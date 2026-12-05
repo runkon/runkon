@@ -355,7 +355,14 @@ fn test_foreach_cancellation() {
     let node = foreach_node("fan-out", "tickets", "child-wf", 1, OnChildFail::Continue);
     let result = execute_foreach(&mut state, &node, 0);
 
-    assert!(result.is_ok(), "expected Ok, got: {:?}", result);
+    assert!(
+        matches!(
+            result,
+            Err(runkon_flow::engine_error::EngineError::Cancelled(_))
+        ),
+        "an external cancel ends the step cancelled, got: {:?}",
+        result
+    );
 
     let items = fan_out_items(&persistence, &state.workflow_run_id, "foreach:fan-out");
     assert_eq!(items.len(), 3, "all 3 fan-out items should be created");
@@ -772,4 +779,121 @@ fn test_foreach_ordered_dependencies_error_propagates() {
         ),
         "error should be EngineError::Workflow"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A child's user cancel cancels the run (#218)
+// ---------------------------------------------------------------------------
+
+use runkon_flow::cancellation_reason::CancellationReason;
+use runkon_flow::engine::{ChildWorkflowContext, ChildWorkflowInput, ChildWorkflowRunner};
+use runkon_flow::engine_error::EngineError;
+use runkon_flow::types::{WorkflowResult, WorkflowRun};
+
+/// Item `b` is user-cancelled, either as `Err(Cancelled)` or as a non-succeeded `Ok`
+/// result carrying `RunCancellationCause`; every other item succeeds.
+struct UserCancelRunner {
+    via_extension: bool,
+}
+
+impl ChildWorkflowRunner for UserCancelRunner {
+    fn execute_child(
+        &self,
+        workflow_name: &str,
+        _parent_ctx: &ChildWorkflowContext,
+        params: ChildWorkflowInput,
+    ) -> runkon_flow::engine_error::Result<WorkflowResult> {
+        let item_id = params.inputs.get("item.id").cloned().unwrap_or_default();
+        let reason = CancellationReason::UserRequested(Some("stop".into()));
+        let mut result = WorkflowResult {
+            workflow_run_id: format!("run-{item_id}"),
+            workflow_name: workflow_name.to_string(),
+            all_succeeded: true,
+            total_duration_ms: 0,
+            extensions: Default::default(),
+        };
+        if item_id == "b" {
+            if !self.via_extension {
+                return Err(EngineError::Cancelled(reason));
+            }
+            result.all_succeeded = false;
+            result
+                .extensions
+                .insert(runkon_flow::RunCancellationCause { reason });
+        }
+        Ok(result)
+    }
+
+    fn resume_child(
+        &self,
+        _workflow_run_id: &str,
+        _model: Option<&str>,
+        _parent_ctx: &ChildWorkflowContext,
+    ) -> runkon_flow::engine_error::Result<WorkflowResult> {
+        unimplemented!()
+    }
+
+    fn find_resumable_child(
+        &self,
+        _parent_run_id: &str,
+        _workflow_name: &str,
+    ) -> runkon_flow::engine_error::Result<Option<WorkflowRun>> {
+        Ok(None)
+    }
+}
+
+fn run_user_cancel_foreach(via_extension: bool, on_child_fail: OnChildFail, fail_fast: bool) {
+    let persistence = make_persistence();
+    let mut state = common::make_foreach_state_with_runner(
+        "user-cancel",
+        Arc::clone(&persistence),
+        UserCancelRunner { via_extension },
+        MockItemProvider::new(
+            "tickets",
+            vec![
+                ("ticket", "a", "A"),
+                ("ticket", "b", "B"),
+                ("ticket", "c", "C"),
+            ],
+        ),
+    );
+    state.exec_config.fail_fast = fail_fast;
+    let node = foreach_node("fan-out", "tickets", "child-wf", 1, on_child_fail);
+    let result = execute_foreach(&mut state, &node, 0);
+
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::Cancelled(CancellationReason::UserRequested(_)))
+        ),
+        "got: {result:?}"
+    );
+    assert!(matches!(
+        state.cancellation.reason(),
+        Some(CancellationReason::UserRequested(_))
+    ));
+    assert!(
+        state.all_succeeded,
+        "the engine sets all_succeeded, not the block"
+    );
+    let items = fan_out_items(&persistence, &state.workflow_run_id, "foreach:fan-out");
+    assert_eq!(count_status(&items, "failed"), 0);
+    assert_eq!(count_status(&items, "skipped"), 1);
+    assert_eq!(count_status(&items, "completed"), 1);
+}
+
+#[test]
+fn test_foreach_child_user_cancel_via_error_cancels_run() {
+    run_user_cancel_foreach(false, OnChildFail::Continue, false);
+}
+
+#[test]
+fn test_foreach_child_user_cancel_via_extension_cancels_run() {
+    run_user_cancel_foreach(true, OnChildFail::Continue, false);
+}
+
+#[test]
+fn test_foreach_child_user_cancel_with_halt_and_fail_fast_stays_cancelled() {
+    run_user_cancel_foreach(false, OnChildFail::Halt, true);
+    run_user_cancel_foreach(true, OnChildFail::Halt, true);
 }

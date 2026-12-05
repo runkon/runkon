@@ -805,6 +805,7 @@ pub fn run_workflow_engine(
     let is_cancelled = matches!(&body_result, Err(EngineError::Cancelled(_)));
 
     let mut failure_cause: Option<RunFailureCause> = None;
+    let mut cancellation_cause: Option<crate::extensions::RunCancellationCause> = None;
 
     emit_event(
         state,
@@ -825,10 +826,19 @@ pub fn run_workflow_engine(
         tracing::info!("Workflow '{}' completed successfully", workflow.name);
         emit_event(state, EngineEvent::RunCompleted { succeeded: true });
     } else if is_cancelled {
+        // The token's reason wins; otherwise the body's own cancel reason (a step
+        // timeout cancels the body without cancelling the run token).
         let cancel_reason = state
             .cancellation
             .reason()
+            .or_else(|| match &body_result {
+                Err(EngineError::Cancelled(r)) => Some(r.clone()),
+                _ => None,
+            })
             .unwrap_or(crate::cancellation_reason::CancellationReason::UserRequested(None));
+        cancellation_cause = Some(crate::extensions::RunCancellationCause {
+            reason: cancel_reason.clone(),
+        });
         // After LeaseLost another engine owns the run and decides its terminal status;
         // writing Cancelled here would overwrite a run it has completed.
         if cancel_reason == crate::cancellation_reason::CancellationReason::LeaseLost {
@@ -878,6 +888,9 @@ pub fn run_workflow_engine(
 
     let mut result_extensions = Extensions::default();
     if let Some(cause) = failure_cause {
+        result_extensions.insert(cause);
+    }
+    if let Some(cause) = cancellation_cause {
         result_extensions.insert(cause);
     }
     if state.has_llm_metrics {

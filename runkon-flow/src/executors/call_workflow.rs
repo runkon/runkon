@@ -36,6 +36,47 @@ fn resolve_cause(
     }
 }
 
+/// When the parent was cancelled, or the child was user-cancelled (which cancels the
+/// parent too), record the step as cancelled and return the cancel error. `None` means
+/// the outcome is an ordinary success or failure.
+fn handle_child_cancel(
+    state: &ExecutionState,
+    step_id: &str,
+    workflow: &str,
+    attempt: u32,
+    outcome: &Result<crate::types::WorkflowResult>,
+    child_token: &crate::cancellation::CancellationToken,
+    prior_child_id: Option<&str>,
+) -> Option<Result<()>> {
+    let reason = (if state.cancellation.is_cancelled() {
+        state.cancellation.error_if_cancelled().err()
+    } else if let Some(reason) = super::child_user_cancel(outcome, child_token) {
+        state.cancellation.cancel(reason.clone());
+        Some(EngineError::Cancelled(reason))
+    } else {
+        None
+    })?;
+    let child_run_id = match outcome {
+        Ok(r) => Some(r.workflow_run_id.clone()),
+        Err(_) => prior_child_id.map(str::to_string),
+    };
+    tracing::info!("Sub-workflow '{workflow}' cancelled; cancelling the parent run");
+    Some(
+        match super::record_step_cancelled(
+            state,
+            step_id,
+            format!("Sub-workflow '{workflow}' cancelled"),
+            child_run_id,
+            attempt,
+            None,
+            None,
+        ) {
+            Ok(()) => Err(reason),
+            Err(e) => Err(e),
+        },
+    )
+}
+
 pub fn execute_call_workflow(
     state: &mut ExecutionState,
     node: &CallWorkflowNode,
@@ -202,11 +243,24 @@ pub fn execute_call_workflow(
                 prior_child.id,
             );
 
-            let msg = match child_runner.resume_child(
+            let resume_token = state.cancellation.child();
+            let resume_outcome = child_runner.resume_child(
                 &prior_child.id,
                 state.model.as_deref(),
                 &state.child_workflow_context(),
+            );
+            if let Some(cancelled) = handle_child_cancel(
+                state,
+                &step_id,
+                &node.workflow,
+                0,
+                &resume_outcome,
+                &resume_token,
+                Some(&prior_child.id),
             ) {
+                return cancelled;
+            }
+            let msg = match resume_outcome {
                 Ok(result) if result.all_succeeded => {
                     {
                         let llm = result.extensions.get::<LlmRunMetrics>();
@@ -342,7 +396,8 @@ pub fn execute_call_workflow(
         };
 
         // Use the child_runner to execute — it resolves the real def by name
-        match child_runner.execute_child(
+        let child_token = state.cancellation.child();
+        let outcome = child_runner.execute_child(
             &node.workflow,
             &state.child_workflow_context(),
             crate::engine::ChildWorkflowInput {
@@ -351,9 +406,21 @@ pub fn execute_call_workflow(
                 as_identity: effective_bot_name.clone(),
                 depth: child_depth,
                 parent_step_id: Some(step_id.clone()),
-                cancellation: state.cancellation.child(),
+                cancellation: child_token.clone(),
             },
+        );
+        if let Some(cancelled) = handle_child_cancel(
+            state,
+            &step_id,
+            &node.workflow,
+            attempt,
+            &outcome,
+            &child_token,
+            None,
         ) {
+            return cancelled;
+        }
+        match outcome {
             Ok(result) => {
                 if result.all_succeeded {
                     {
