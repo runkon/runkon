@@ -21,6 +21,7 @@ use runkon_flow::{FlowEngine, FlowEngineBuilder, RunCancellationCause, RunFailur
 
 use common::{
     make_persistence, named_executors, ActionExecutor, FailingExecutor, MockExecutor,
+    MockItemProvider,
 };
 
 /// Returns `Err(Cancelled(reason))` and counts its calls.
@@ -210,6 +211,12 @@ fn run_top(top: &WorkflowDef, children: Vec<WorkflowDef>) -> Outcome {
     let run = new_run(&persistence, &top.name, None);
     let mut state = test_state(&persistence, &run.id, &top.name, registry(&counters));
     state.child_runner = Some(Arc::new(runner));
+    let mut item_providers = runkon_flow::traits::item_provider::ItemProviderRegistry::new();
+    item_providers.register(MockItemProvider::new(
+        "tickets",
+        vec![("ticket", "a", "A"), ("ticket", "b", "B")],
+    ));
+    state.registry = Arc::new(item_providers);
     let result = engine(&counters)
         .run(top, &mut state)
         .expect("run returns a result");
@@ -335,4 +342,31 @@ fn cancelled_run_reports_the_body_reason_when_the_token_is_not_cancelled() {
         .get::<RunCancellationCause>()
         .expect("cancellation cause");
     assert_eq!(cause.reason, CancellationReason::Timeout);
+}
+
+#[test]
+fn foreach_child_user_cancel_cancels_parent_and_skips_later_step() {
+    let child = parse("workflow child {\n  call stopper\n}");
+    let top = parse(
+        "workflow top {\n  foreach fan {\n    over = tickets\n    max_parallel = 1\n    workflow = child\n  }\n  call after\n}",
+    );
+    let o = run_top(&top, vec![child]);
+    assert_eq!(
+        run_status(&o, &o.result.workflow_run_id),
+        WorkflowRunStatus::Cancelled
+    );
+    assert!(!o.result.all_succeeded);
+    let cause = o
+        .result
+        .extensions
+        .get::<RunCancellationCause>()
+        .expect("cancellation cause on the parent result");
+    assert!(
+        matches!(cause.reason, CancellationReason::UserRequested(_)),
+        "{:?}",
+        cause.reason
+    );
+    assert!(o.result.extensions.get::<RunFailureCause>().is_none());
+    assert_eq!(o.counters.after.load(Ordering::SeqCst), 0, "later step ran");
+    assert_eq!(o.child_runs, 1, "the cancel must stop further items");
 }
