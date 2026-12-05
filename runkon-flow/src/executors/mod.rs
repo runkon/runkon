@@ -34,7 +34,10 @@ pub(crate) fn child_user_cancel(
         Err(EngineError::Cancelled(r)) => is_user(r).then(|| r.clone()),
         Err(_) => None,
         Ok(r) if r.all_succeeded => None,
-        Ok(r) => match r.extensions.get::<crate::extensions::RunCancellationCause>() {
+        Ok(r) => match r
+            .extensions
+            .get::<crate::extensions::RunCancellationCause>()
+        {
             Some(cause) => is_user(&cause.reason).then(|| cause.reason.clone()),
             None => child_token.reason().filter(is_user),
         },

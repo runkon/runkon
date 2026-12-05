@@ -89,10 +89,12 @@ fn handle_child_cancel(
         Err(_) => prior_child_id.map(str::to_string),
     };
     tracing::info!("Sub-workflow '{workflow}' cancelled; cancelling the parent run");
-    Some(match record_child_cancelled(state, step_id, workflow, attempt, child_run_id) {
-        Ok(()) => Err(reason),
-        Err(e) => Err(e),
-    })
+    Some(
+        match record_child_cancelled(state, step_id, workflow, attempt, child_run_id) {
+            Ok(()) => Err(reason),
+            Err(e) => Err(e),
+        },
+    )
 }
 
 pub fn execute_call_workflow(

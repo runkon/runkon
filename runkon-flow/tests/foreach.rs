@@ -850,7 +850,11 @@ fn run_user_cancel_foreach(via_extension: bool, on_child_fail: OnChildFail, fail
         UserCancelRunner { via_extension },
         MockItemProvider::new(
             "tickets",
-            vec![("ticket", "a", "A"), ("ticket", "b", "B"), ("ticket", "c", "C")],
+            vec![
+                ("ticket", "a", "A"),
+                ("ticket", "b", "B"),
+                ("ticket", "c", "C"),
+            ],
         ),
     );
     state.exec_config.fail_fast = fail_fast;
@@ -868,7 +872,10 @@ fn run_user_cancel_foreach(via_extension: bool, on_child_fail: OnChildFail, fail
         state.cancellation.reason(),
         Some(CancellationReason::UserRequested(_))
     ));
-    assert!(state.all_succeeded, "the engine sets all_succeeded, not the block");
+    assert!(
+        state.all_succeeded,
+        "the engine sets all_succeeded, not the block"
+    );
     let items = fan_out_items(&persistence, &state.workflow_run_id, "foreach:fan-out");
     assert_eq!(count_status(&items, "failed"), 0);
     assert_eq!(count_status(&items, "skipped"), 1);
