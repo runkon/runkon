@@ -18,6 +18,29 @@ pub(super) fn p_err(e: impl std::fmt::Display) -> EngineError {
     EngineError::Persistence(format!("{}:{} — {e}", loc.file(), loc.line()))
 }
 
+/// The user-cancel reason of a child run, if the child was cancelled by the user.
+///
+/// `Err(Cancelled(UserRequested))` and a non-succeeded `Ok` result that carries a
+/// `RunCancellationCause` (or, from a runner that drops extensions, a child token) with a
+/// `UserRequested` reason count. Failures and `Timeout` / `FailFast` / `LeaseLost`
+/// cancellations return `None`.
+pub(crate) fn child_user_cancel(
+    outcome: &crate::engine_error::Result<crate::types::WorkflowResult>,
+    child_token: &crate::cancellation::CancellationToken,
+) -> Option<crate::cancellation_reason::CancellationReason> {
+    use crate::cancellation_reason::CancellationReason;
+    let is_user = |r: &CancellationReason| matches!(r, CancellationReason::UserRequested(_));
+    match outcome {
+        Err(EngineError::Cancelled(r)) => is_user(r).then(|| r.clone()),
+        Err(_) => None,
+        Ok(r) if r.all_succeeded => None,
+        Ok(r) => match r.extensions.get::<crate::extensions::RunCancellationCause>() {
+            Some(cause) => is_user(&cause.reason).then(|| cause.reason.clone()),
+            None => child_token.reason().filter(is_user),
+        },
+    }
+}
+
 /// Insert a workflow step record. Returns the new step_id.
 ///
 /// `retry_count` semantics: `Some(n)` → status='running' + started_at=now (set by DB);
@@ -455,6 +478,60 @@ mod tests {
             .get::<ClaudeActionParams>()
             .expect("ClaudeActionParams should be present");
         assert_eq!(cap.max_turns, Some(50));
+    }
+
+    fn result_with(
+        all_succeeded: bool,
+        cause: Option<crate::cancellation_reason::CancellationReason>,
+    ) -> crate::types::WorkflowResult {
+        let mut extensions = crate::extensions::Extensions::default();
+        if let Some(reason) = cause {
+            extensions.insert(crate::extensions::RunCancellationCause { reason });
+        }
+        crate::types::WorkflowResult {
+            workflow_run_id: "r".to_string(),
+            workflow_name: "w".to_string(),
+            all_succeeded,
+            total_duration_ms: 0,
+            extensions,
+        }
+    }
+
+    #[test]
+    fn child_user_cancel_classifies_outcomes() {
+        use crate::cancellation::CancellationToken;
+        use crate::cancellation_reason::CancellationReason as R;
+        let user = R::UserRequested(Some("stop".to_string()));
+
+        let tok = CancellationToken::new();
+        assert_eq!(
+            child_user_cancel(&Ok(result_with(false, Some(user.clone()))), &tok),
+            Some(user.clone())
+        );
+        assert_eq!(
+            child_user_cancel(&Err(EngineError::Cancelled(user.clone())), &tok),
+            Some(user.clone())
+        );
+        assert_eq!(
+            child_user_cancel(&Err(EngineError::Cancelled(R::Timeout)), &tok),
+            None
+        );
+        assert_eq!(
+            child_user_cancel(&Ok(result_with(false, Some(R::Timeout))), &tok),
+            None
+        );
+        assert_eq!(child_user_cancel(&Ok(result_with(false, None)), &tok), None);
+        assert_eq!(
+            child_user_cancel(&Ok(result_with(true, Some(user.clone()))), &tok),
+            None
+        );
+
+        // Runner that drops extensions: fall back to the child token's reason.
+        tok.cancel(user.clone());
+        assert_eq!(
+            child_user_cancel(&Ok(result_with(false, None)), &tok),
+            Some(user)
+        );
     }
 
     #[test]

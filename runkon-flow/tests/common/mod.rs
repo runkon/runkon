@@ -383,6 +383,17 @@ where
     state
 }
 
+/// Like `make_foreach_state` but accepts any `ChildWorkflowRunner`.
+#[allow(dead_code)]
+pub fn make_foreach_state_with_runner<R: ChildWorkflowRunner + 'static, P: ItemProvider + 'static>(
+    wf_name: &str,
+    persistence: Arc<InMemoryWorkflowPersistence>,
+    child_runner: R,
+    provider: P,
+) -> ExecutionState {
+    make_foreach_state_inner(wf_name, persistence, child_runner, provider)
+}
+
 pub fn make_foreach_state<P: ItemProvider + 'static>(
     wf_name: &str,
     persistence: Arc<InMemoryWorkflowPersistence>,
