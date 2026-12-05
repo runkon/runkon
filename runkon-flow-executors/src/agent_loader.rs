@@ -1374,8 +1374,7 @@ mod tests {
         let outside = TempDir::new().unwrap();
         write_file(&outside, "x.md", "SECRET");
         std::fs::create_dir_all(base.path().join(".conductor")).unwrap();
-        std::os::unix::fs::symlink(outside.path(), base.path().join(".conductor/prompts"))
-            .unwrap();
+        std::os::unix::fs::symlink(outside.path(), base.path().join(".conductor/prompts")).unwrap();
         let b = s(&base);
         let err = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd()).unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
