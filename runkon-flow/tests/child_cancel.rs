@@ -140,6 +140,8 @@ struct ChildRunner {
     registry: Arc<ActionRegistry>,
     defs: HashMap<String, WorkflowDef>,
     child_runs: Arc<AtomicUsize>,
+    /// A prior child run to offer for resume; `resume_child` then returns a user cancel.
+    resumable: Option<WorkflowRun>,
 }
 
 impl ChildWorkflowRunner for ChildRunner {
@@ -175,7 +177,10 @@ impl ChildWorkflowRunner for ChildRunner {
         _model: Option<&str>,
         _parent_ctx: &ChildWorkflowContext,
     ) -> EngineResult<WorkflowResult> {
-        unimplemented!()
+        self.child_runs.fetch_add(1, Ordering::SeqCst);
+        Err(EngineError::Cancelled(CancellationReason::UserRequested(
+            None,
+        )))
     }
 
     fn find_resumable_child(
@@ -183,7 +188,7 @@ impl ChildWorkflowRunner for ChildRunner {
         _parent_run_id: &str,
         _workflow_name: &str,
     ) -> EngineResult<Option<WorkflowRun>> {
-        Ok(None)
+        Ok(self.resumable.clone())
     }
 }
 
@@ -195,18 +200,24 @@ struct Outcome {
 }
 
 fn run_top(top: &WorkflowDef, children: Vec<WorkflowDef>) -> Outcome {
+    run_top_with(top, children, false)
+}
+
+fn run_top_with(top: &WorkflowDef, children: Vec<WorkflowDef>, resumable: bool) -> Outcome {
     let counters = Counters {
         stopper: Arc::new(AtomicUsize::new(0)),
         after: Arc::new(AtomicUsize::new(0)),
     };
     let persistence = make_persistence();
     let child_runs = Arc::new(AtomicUsize::new(0));
+    let resumable = resumable.then(|| new_run(&persistence, "child", None));
     let runner = ChildRunner {
         engine: engine(&counters),
         persistence: Arc::clone(&persistence),
         registry: registry(&counters),
         defs: children.into_iter().map(|d| (d.name.clone(), d)).collect(),
         child_runs: Arc::clone(&child_runs),
+        resumable,
     };
     let run = new_run(&persistence, &top.name, None);
     let mut state = test_state(&persistence, &run.id, &top.name, registry(&counters));
@@ -276,6 +287,23 @@ fn child_user_cancel_inside_parallel_cancels_parent() {
     let top = parse("workflow top {\n  call workflow child\n  call after\n}");
     let o = run_top(&top, vec![child]);
     assert_parent_cancelled(&o);
+}
+
+#[test]
+fn resumed_child_user_cancel_cancels_parent_and_keeps_prior_child_id() {
+    let top = parse("workflow top {\n  call workflow child\n  call after\n}");
+    let o = run_top_with(&top, vec![], true);
+    assert_parent_cancelled(&o);
+    assert_eq!(o.child_runs, 1, "the resume path ran once");
+    let steps = o.persistence.get_steps(&o.result.workflow_run_id).unwrap();
+    let wf_step = steps
+        .iter()
+        .find(|s| s.step_name == "workflow:child")
+        .expect("workflow:child step row");
+    assert!(
+        wf_step.child_run_id.is_some(),
+        "the step row keeps the prior child run id"
+    );
 }
 
 #[test]

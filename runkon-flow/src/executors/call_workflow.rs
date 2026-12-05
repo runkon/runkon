@@ -36,34 +36,6 @@ fn resolve_cause(
     }
 }
 
-/// Mark the step row for a cancelled child. There is no Cancelled step status, so the row
-/// is `Failed` with no `step_error`, as `call.rs` does on a cancel.
-fn record_child_cancelled(
-    state: &ExecutionState,
-    step_id: &str,
-    workflow: &str,
-    attempt: u32,
-    child_run_id: Option<String>,
-) -> Result<()> {
-    let generation = state.expect_lease_generation();
-    state.persistence.update_step(
-        step_id,
-        StepUpdate {
-            generation,
-            status: crate::status::WorkflowStepStatus::Failed,
-            child_run_id,
-            result_text: Some(format!("Sub-workflow '{workflow}' cancelled")),
-            context_out: None,
-            markers_out: None,
-            retry_count: Some(attempt as i64),
-            structured_output: None,
-            step_error: None,
-            output_file: None,
-        },
-    )?;
-    Ok(())
-}
-
 /// When the parent was cancelled, or the child was user-cancelled (which cancels the
 /// parent too), record the step as cancelled and return the cancel error. `None` means
 /// the outcome is an ordinary success or failure.
@@ -90,7 +62,15 @@ fn handle_child_cancel(
     };
     tracing::info!("Sub-workflow '{workflow}' cancelled; cancelling the parent run");
     Some(
-        match record_child_cancelled(state, step_id, workflow, attempt, child_run_id) {
+        match super::record_step_cancelled(
+            state,
+            step_id,
+            format!("Sub-workflow '{workflow}' cancelled"),
+            child_run_id,
+            attempt,
+            None,
+            None,
+        ) {
             Ok(()) => Err(reason),
             Err(e) => Err(e),
         },

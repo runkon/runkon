@@ -44,6 +44,36 @@ pub(crate) fn child_user_cancel(
     }
 }
 
+/// Mark a step row as cancelled. There is no Cancelled step status, so the row is `Failed`
+/// with no `step_error`, as `call.rs` does on a cancel.
+pub(crate) fn record_step_cancelled(
+    state: &crate::engine::ExecutionState,
+    step_id: &str,
+    result_text: String,
+    child_run_id: Option<String>,
+    retry_count: u32,
+    context_out: Option<String>,
+    structured_output: Option<String>,
+) -> crate::engine_error::Result<()> {
+    let generation = state.expect_lease_generation();
+    state.persistence.update_step(
+        step_id,
+        crate::traits::persistence::StepUpdate {
+            generation,
+            status: crate::status::WorkflowStepStatus::Failed,
+            child_run_id,
+            result_text: Some(result_text),
+            context_out,
+            markers_out: None,
+            retry_count: Some(retry_count as i64),
+            structured_output,
+            step_error: None,
+            output_file: None,
+        },
+    )?;
+    Ok(())
+}
+
 /// Insert a workflow step record. Returns the new step_id.
 ///
 /// `retry_count` semantics: `Some(n)` → status='running' + started_at=now (set by DB);

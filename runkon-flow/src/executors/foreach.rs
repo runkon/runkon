@@ -701,20 +701,14 @@ pub fn execute_foreach(
     // step_error, as in `call.rs`.
     if state.cancellation.is_cancelled() {
         tracing::info!("foreach '{}': cancelled ({context})", node.name);
-        state.persistence.update_step(
+        super::record_step_cancelled(
+            state,
             &step_id,
-            StepUpdate {
-                generation,
-                status: WorkflowStepStatus::Failed,
-                child_run_id: None,
-                result_text: Some(format!("foreach '{}' cancelled", node.name)),
-                context_out: Some(context),
-                markers_out: None,
-                retry_count: Some(0),
-                structured_output,
-                step_error: None,
-                output_file: None,
-            },
+            format!("foreach '{}' cancelled", node.name),
+            None,
+            0,
+            Some(context),
+            structured_output,
         )?;
         return state.cancellation.error_if_cancelled();
     }
