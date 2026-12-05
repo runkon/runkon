@@ -1458,6 +1458,13 @@ pub(crate) const MAX_CHILD_FAILURE_CAUSE_CHARS: usize = 2000;
 /// succeeded on retry is not reported), and of the failed/timed-out ones the lowest
 /// position wins: it is the first thing that went wrong. Returns `None` when there is no
 /// failed step or the steps cannot be read.
+///
+/// The final attempt is the most recent row for a `(step_name, iteration, position)`,
+/// ordered by `started_at`, then `retry_count`, then `id`. So a row a host kept from an
+/// earlier resume attempt is superseded by the re-run's row, and the result does not
+/// depend on the order `get_steps` returns rows. `started_at` is compared as text, so a
+/// host's timestamps must sort chronologically as strings (RFC 3339 in one offset does).
+/// A row that never started (`started_at` is `None`) ranks below any started row.
 pub fn find_run_failure_cause(
     persistence: &dyn WorkflowPersistence,
     run_id: &str,
@@ -1470,11 +1477,21 @@ pub fn find_run_failure_cause(
         }
     };
 
+    failure_cause_from_steps(steps)
+}
+
+/// Recency of a step row: later `started_at` first, `retry_count` breaks ties within one
+/// attempt, `id` makes the order total.
+fn attempt_recency(s: &crate::types::WorkflowRunStep) -> (&Option<String>, i64, &str) {
+    (&s.started_at, s.retry_count, s.id.as_str())
+}
+
+fn failure_cause_from_steps(steps: Vec<crate::types::WorkflowRunStep>) -> Option<RunFailureCause> {
     let mut finals: HashMap<(String, i64, i64), crate::types::WorkflowRunStep> = HashMap::new();
     for s in steps {
         let key = (s.step_name.clone(), s.iteration, s.position);
         match finals.get(&key) {
-            Some(prev) if prev.retry_count > s.retry_count => {}
+            Some(prev) if attempt_recency(prev) > attempt_recency(&s) => {}
             _ => {
                 finals.insert(key, s);
             }
@@ -2326,6 +2343,72 @@ mod tests {
         let c = find_run_failure_cause(&p, "r").unwrap();
         assert_eq!(c.step_name.as_deref(), Some("loop-step"));
         assert_eq!(c.error, "iter0 failed");
+    }
+
+    fn attempt_row(
+        name: &str,
+        position: u32,
+        status: WorkflowStepStatus,
+        started_at: &str,
+        retry_count: i64,
+        id: &str,
+        error: &str,
+    ) -> WorkflowRunStep {
+        let mut r = row(name, 0, position, status, id);
+        r.started_at = Some(started_at.to_string());
+        r.retry_count = retry_count;
+        r.step_error = Some(error.to_string());
+        r
+    }
+
+    #[test]
+    fn failure_cause_ignores_earlier_attempt_after_resume() {
+        let old_a = attempt_row("A", 3, WorkflowStepStatus::Failed, "2026-01-01T00:00:01Z", 1, "1", "attempt 1");
+        let new_a = attempt_row("A", 3, WorkflowStepStatus::Completed, "2026-01-01T00:01:00Z", 0, "2", "");
+        let b = attempt_row("B", 5, WorkflowStepStatus::Failed, "2026-01-01T00:02:00Z", 0, "3", "b failed");
+        for steps in [
+            vec![old_a.clone(), new_a.clone(), b.clone()],
+            vec![new_a, old_a, b],
+        ] {
+            let c = failure_cause_from_steps(steps).unwrap();
+            assert_eq!(c.step_name.as_deref(), Some("B"));
+            assert_eq!(c.error, "b failed");
+        }
+    }
+
+    #[test]
+    fn failure_cause_reports_resumed_attempt_failure() {
+        let old_a = attempt_row("A", 3, WorkflowStepStatus::Completed, "2026-01-01T00:00:01Z", 1, "1", "");
+        let new_a = attempt_row("A", 3, WorkflowStepStatus::Failed, "2026-01-01T00:01:00Z", 0, "2", "new error");
+        for steps in [vec![old_a.clone(), new_a.clone()], vec![new_a, old_a]] {
+            let c = failure_cause_from_steps(steps).unwrap();
+            assert_eq!(c.step_name.as_deref(), Some("A"));
+            assert_eq!(c.error, "new error");
+        }
+    }
+
+    #[test]
+    fn failure_cause_retry_count_breaks_started_at_tie() {
+        let t = "2026-01-01T00:00:01Z";
+        let failed0 = attempt_row("A", 0, WorkflowStepStatus::Failed, t, 0, "1", "e");
+        let done1 = attempt_row("A", 0, WorkflowStepStatus::Completed, t, 1, "2", "");
+        assert!(failure_cause_from_steps(vec![failed0.clone(), done1.clone()]).is_none());
+        assert!(failure_cause_from_steps(vec![done1, failed0]).is_none());
+
+        let done0 = attempt_row("A", 0, WorkflowStepStatus::Completed, t, 0, "1", "");
+        let failed1 = attempt_row("A", 0, WorkflowStepStatus::Failed, t, 1, "2", "e");
+        assert!(failure_cause_from_steps(vec![done0.clone(), failed1.clone()]).is_some());
+        assert!(failure_cause_from_steps(vec![failed1, done0]).is_some());
+    }
+
+    #[test]
+    fn failure_cause_id_breaks_full_tie() {
+        let t = "2026-01-01T00:00:01Z";
+        let low = attempt_row("A", 0, WorkflowStepStatus::Failed, t, 0, "1", "low");
+        let high = attempt_row("A", 0, WorkflowStepStatus::Failed, t, 0, "2", "high");
+        for steps in [vec![low.clone(), high.clone()], vec![high, low]] {
+            assert_eq!(failure_cause_from_steps(steps).unwrap().error, "high");
+        }
     }
 
     #[test]
