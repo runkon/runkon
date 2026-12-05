@@ -159,6 +159,14 @@ fn build_foreach_structured_output(
     })
 }
 
+/// How one foreach child run ended, as reported by a worker thread.
+enum ChildOutcome {
+    Succeeded,
+    Failed,
+    /// The child was user-cancelled; the run is cancelled with this reason.
+    Cancelled(crate::cancellation_reason::CancellationReason),
+}
+
 /// Execute a `foreach` step: fan out a child workflow over a collection of items.
 pub fn execute_foreach(
     state: &mut ExecutionState,
@@ -325,8 +333,8 @@ pub fn execute_foreach(
         item_ref_map.insert(i.item_id.clone(), i.item_ref.clone());
     }
 
-    // Channel: spawned threads send (fan_out_item_db_id, succeeded, child_run_id).
-    let (tx, rx) = mpsc::channel::<(String, bool, Option<String>)>();
+    // Channel: spawned threads send (fan_out_item_db_id, outcome, child_run_id).
+    let (tx, rx) = mpsc::channel::<(String, ChildOutcome, Option<String>)>();
     let mut child_run_id_by_item: HashMap<String, String> = HashMap::new();
 
     // Snapshot the parent context once; shared via Arc across all thread spawns.
@@ -386,7 +394,7 @@ pub fn execute_foreach(
 
         // 1. When threads are in-flight, block briefly on the first result to yield
         //    the CPU instead of spinning. Then drain any additional ready results.
-        let mut completed: Vec<(String, bool, Option<String>)> = Vec::new();
+        let mut completed: Vec<(String, ChildOutcome, Option<String>)> = Vec::new();
         if in_flight > 0 {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(m) => completed.push(m),
@@ -399,7 +407,7 @@ pub fn execute_foreach(
         }
 
         let mut batch: Vec<(String, FanOutItemUpdate)> = Vec::new();
-        for (item_db_id, succeeded, child_run_id) in completed {
+        for (item_db_id, outcome, child_run_id) in completed {
             in_flight -= 1;
 
             if let Some(run_id) = child_run_id {
@@ -422,6 +430,23 @@ pub fn execute_foreach(
                 );
                 String::new()
             });
+
+            // A user cancel in the child cancels the run. The item is skipped (there is no
+            // cancelled item status) and is neither a failure nor subject to on_child_fail.
+            if let ChildOutcome::Cancelled(reason) = &outcome {
+                state.cancellation.cancel(reason.clone());
+                tracing::info!("foreach '{}': item '{}' → cancelled", node.name, item_ref);
+                batch.push((
+                    item_db_id,
+                    FanOutItemUpdate::Terminal {
+                        status: FanOutItemStatus::Skipped,
+                    },
+                ));
+                skipped_count += 1;
+                terminal_ids.insert(item_id);
+                continue;
+            }
+            let succeeded = matches!(outcome, ChildOutcome::Succeeded);
 
             batch.push((
                 item_db_id,
@@ -590,7 +615,8 @@ pub fn execute_foreach(
                 let depth = state.depth;
 
                 pool.execute(move || {
-                    let (succeeded, child_run_id) = match ctx.child_runner.execute_child(
+                    let child_token = child_cancellation.clone();
+                    let res = ctx.child_runner.execute_child(
                         &workflow_name,
                         &ctx.parent_workflow_ctx,
                         ChildWorkflowInput {
@@ -601,19 +627,31 @@ pub fn execute_foreach(
                             parent_step_id: None,
                             cancellation: child_cancellation,
                         },
-                    ) {
-                        Ok(r) => (r.all_succeeded, Some(r.workflow_run_id)),
-                        Err(e) => {
-                            tracing::error!(
-                                item_db_id = %item_db_id,
-                                error = %e,
-                                "foreach: child workflow execution error; treating item as failed"
-                            );
-                            (false, None)
+                    );
+                    let cancel = super::child_user_cancel(&res, &child_token);
+                    let (outcome, child_run_id) = match res {
+                        Ok(r) => {
+                            let outcome = match cancel {
+                                Some(reason) => ChildOutcome::Cancelled(reason),
+                                None if r.all_succeeded => ChildOutcome::Succeeded,
+                                None => ChildOutcome::Failed,
+                            };
+                            (outcome, Some(r.workflow_run_id))
                         }
+                        Err(e) => match cancel {
+                            Some(reason) => (ChildOutcome::Cancelled(reason), None),
+                            None => {
+                                tracing::error!(
+                                    item_db_id = %item_db_id,
+                                    error = %e,
+                                    "foreach: child workflow execution error; treating item as failed"
+                                );
+                                (ChildOutcome::Failed, None)
+                            }
+                        },
                     };
 
-                    if let Err(e) = tx_clone.send((item_db_id, succeeded, child_run_id)) {
+                    if let Err(e) = tx_clone.send((item_db_id, outcome, child_run_id)) {
                         tracing::error!(
                             "foreach: result channel broken (main thread dropped): {}",
                             e
@@ -657,6 +695,23 @@ pub fn execute_foreach(
     };
 
     let generation = state.expect_lease_generation();
+
+    // A cancelled run (a child's user cancel, or an external cancel) ends cancelled, not
+    // completed or failed. There is no Cancelled step status, so the row is Failed with no
+    // step_error, as in `call.rs`.
+    if state.cancellation.is_cancelled() {
+        tracing::info!("foreach '{}': cancelled ({context})", node.name);
+        super::record_step_cancelled(
+            state,
+            &step_id,
+            format!("foreach '{}' cancelled", node.name),
+            None,
+            0,
+            Some(context),
+            structured_output,
+        )?;
+        return state.cancellation.error_if_cancelled();
+    }
 
     if step_succeeded {
         state.persistence.update_step(

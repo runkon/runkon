@@ -69,6 +69,14 @@ pub struct RunFailureCause {
     pub error: String,
 }
 
+/// Why a workflow run was cancelled, inserted into `WorkflowResult.extensions` by the
+/// engine when a run finishes cancelled. A parent's `call workflow` / `foreach` reads it
+/// to tell a user cancel (which cancels the parent) from a failure.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunCancellationCause {
+    pub reason: crate::cancellation_reason::CancellationReason,
+}
+
 /// The failed earlier attempt of a step occurrence, inserted into
 /// `ActionParams.extensions` on attempt 0 of a resumed occurrence whose latest recorded
 /// row failed and has a `child_run_id`.
