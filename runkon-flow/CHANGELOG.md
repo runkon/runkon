@@ -1,5 +1,37 @@
 # Changelog — runkon-flow
 
+## 0.11.1 — Fixed
+
+- **Fixed (security):** `load_and_concat_snippets` in `runkon-flow-executors` no longer
+  follows a by-name prompt snippet (`<config_dir>/[workflows/<wf>/]prompts/<name>.md`)
+  that is a symlink, or sits under a symlinked directory, resolving outside the worktree
+  and the repository. Such a snippet is now an error ("... escapes the base directory"),
+  the same check agent files already had. Symlinks that stay inside either base still
+  work.
+- **Changed:** `load_agent` rejects an agent name or workflow name that contains `/`,
+  `\`, `..` or NUL with an "invalid characters" error. Before, such a name led to a
+  not-found error or was caught by the containment check.
+
+- **Fixed:** `find_run_failure_cause`, and so a failed run's `RunFailureCause` and the
+  cause appended to a parent's `call workflow` error, no longer cites an earlier
+  attempt's failure after a resume when the host keeps that attempt's step rows. Of
+  several rows for one step occurrence it now uses the most recent (by `started_at`,
+  then `retry_count`, then row id) instead of the one with the highest `retry_count`.
+  A step that failed before the resume and succeeded after it is no longer reported,
+  and the result no longer depends on the order the host returns rows.
+
+- **Fixed:** when a child workflow run is user-cancelled (`Cancelled(UserRequested)`)
+  under a `call workflow` or `foreach` step, the parent run now ends `cancelled` instead
+  of `failed`. The step is not retried, `on_fail` does not run, later steps do not run,
+  and the "Step failed after N attempts" and "finished with failures" lines no longer
+  appear. A child that fails, or whose step times out, still fails the parent step. An
+  external cancel during `foreach` also ends the run `cancelled`.
+- **Added:** `RunCancellationCause`, which the engine puts in `WorkflowResult.extensions`
+  when a run finishes cancelled.
+- **Fixed:** the `RunCancelled` event's reason is the body's cancel reason (for example
+  `Timeout`) when the run token itself was not cancelled, instead of always being
+  `UserRequested(None)`.
+
 ## 0.11.0 — Breaking
 
 - **Fixed:** a literal `{{` no longer pairs with the next `}}` and deletes the text
