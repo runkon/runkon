@@ -44,8 +44,14 @@ fn default_role() -> String {
     "reviewer".to_string()
 }
 
-fn parse_agent_file(path: &Path, default_runtime: Option<&str>) -> Result<AgentDef, String> {
-    let content = fs::read_to_string(path)
+/// Parse an agent file. `path` is the configured path (used for the agent name and error
+/// text); `read_from` is the validated canonical path the content is read from.
+fn parse_agent_file(
+    path: &Path,
+    read_from: &Path,
+    default_runtime: Option<&str>,
+) -> Result<AgentDef, String> {
+    let content = fs::read_to_string(read_from)
         .map_err(|e| format!("Failed to read agent file {}: {e}", path.display()))?;
 
     let file_stem = path
@@ -159,26 +165,35 @@ impl std::fmt::Display for ConfigDir {
 // Path safety helpers
 // ---------------------------------------------------------------------------
 
-fn validate_path_within_base(path: &Path, base: &str) -> Result<PathBuf, String> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|_| format!("Agent file not found: '{}'", path.display()))?;
+fn validate_path_within_base(path: &Path, base: &str, kind: &str) -> Result<PathBuf, String> {
+    let canonical = path.canonicalize().map_err(|e| {
+        format!(
+            "{kind} file '{}' could not be resolved: {e}",
+            path.display()
+        )
+    })?;
     let canonical_base = PathBuf::from(base)
         .canonicalize()
         .map_err(|e| format!("Failed to canonicalize base '{base}': {e}"))?;
     if !canonical.starts_with(&canonical_base) {
         return Err(format!(
-            "Agent path '{}' escapes the base directory — path traversal is not allowed",
+            "{kind} path '{}' escapes the base directory — path traversal is not allowed",
             path.display()
         ));
     }
     Ok(canonical)
 }
 
-fn validate_path_within_either_base(path: &Path, base1: &str, base2: &str) -> Result<(), String> {
-    validate_path_within_base(path, base1)
-        .or_else(|_| validate_path_within_base(path, base2))
-        .map(|_| ())
+/// Canonicalize `path` and require it to stay within `base1` or `base2`. Returns the
+/// canonical path so callers read exactly what they validated.
+fn validate_path_within_either_base(
+    path: &Path,
+    base1: &str,
+    base2: &str,
+    kind: &str,
+) -> Result<PathBuf, String> {
+    validate_path_within_base(path, base1, kind)
+        .or_else(|_| validate_path_within_base(path, base2, kind))
 }
 
 fn workflow_subdir(config_dir: &ConfigDir, workflow: &str, kind: &str) -> PathBuf {
@@ -217,6 +232,11 @@ pub fn load_agent(
     plugin_dirs: &[String],
     default_runtime: Option<&str>,
 ) -> Result<AgentDef, String> {
+    validate_name_segment(name, "Agent")?;
+    if let Some(wf) = workflow_name {
+        validate_name_segment(wf, "Workflow")?;
+    }
+
     let filename = format!("{name}.md");
     let bases = [working_dir, repo_path];
 
@@ -231,8 +251,9 @@ pub fn load_agent(
 
     for subdir in &tiers {
         if let Some(path) = find_in_bases(&bases, subdir, &filename) {
-            validate_path_within_either_base(&path, working_dir, repo_path)?;
-            return parse_agent_file(&path, default_runtime);
+            let canonical =
+                validate_path_within_either_base(&path, working_dir, repo_path, "Agent")?;
+            return parse_agent_file(&path, &canonical, default_runtime);
         }
     }
 
@@ -240,8 +261,8 @@ pub fn load_agent(
     for dir in plugin_dirs {
         let path = Path::new(dir).join("agents").join(&filename);
         if path.is_file() {
-            validate_path_within_base(&path, dir)?;
-            return parse_agent_file(&path, default_runtime);
+            let canonical = validate_path_within_base(&path, dir, "Agent")?;
+            return parse_agent_file(&path, &canonical, default_runtime);
         }
     }
 
@@ -285,10 +306,10 @@ fn searched_listing(
 // Snippet loading
 // ---------------------------------------------------------------------------
 
-fn validate_name_segment(name: &str) -> Result<(), String> {
+fn validate_name_segment(name: &str, kind: &str) -> Result<(), String> {
     if name.contains("..") || name.contains('/') || name.contains('\\') || name.contains('\0') {
         return Err(format!(
-            "Snippet name '{name}' contains invalid characters (path separators or '..' are not allowed)"
+            "{kind} name '{name}' contains invalid characters (path separators or '..' are not allowed)"
         ));
     }
     Ok(())
@@ -301,9 +322,9 @@ fn load_snippet_by_name(
     workflow_name: Option<&str>,
     config_dir: &ConfigDir,
 ) -> Result<String, String> {
-    validate_name_segment(name)?;
+    validate_name_segment(name, "Snippet")?;
     if let Some(wf) = workflow_name {
-        validate_name_segment(wf)?;
+        validate_name_segment(wf, "Workflow")?;
     }
 
     let filename = format!("{name}.md");
@@ -317,7 +338,9 @@ fn load_snippet_by_name(
 
     for subdir in &tiers {
         if let Some(path) = find_in_bases(&bases, subdir, &filename) {
-            return fs::read_to_string(&path)
+            let canonical =
+                validate_path_within_either_base(&path, working_dir, repo_path, "Prompt snippet")?;
+            return fs::read_to_string(&canonical)
                 .map(|s| s.trim().to_string())
                 .map_err(|e| format!("Failed to read snippet {}: {e}", path.display()));
         }
@@ -1322,5 +1345,112 @@ mod tests {
         );
         assert!(err.contains("custom/dir/prompts/missing.md"), "got: {err}");
         assert!(!err.contains(".conductor"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    fn s(t: &TempDir) -> String {
+        t.path().to_str().unwrap().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_path_within_base_reports_canonicalize_cause() {
+        let base = TempDir::new().unwrap();
+        let link = base.path().join("loop.md");
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        let err = validate_path_within_base(&link, &s(&base), "Prompt snippet").unwrap_err();
+        assert!(err.contains("could not be resolved"), "got: {err}");
+        assert!(!err.contains("not found"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_snippet_symlink_outside_base_is_rejected() {
+        let base = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        write_file(&outside, "secret.md", "SECRET");
+        write_file(&base, ".conductor/prompts/keep", "");
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.md"),
+            base.path().join(".conductor/prompts/x.md"),
+        )
+        .unwrap();
+        let b = s(&base);
+        let err = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd()).unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
+        assert!(!err.contains("SECRET"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_snippet_symlinked_prompts_dir_outside_base_is_rejected() {
+        let base = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        write_file(&outside, "x.md", "SECRET");
+        std::fs::create_dir_all(base.path().join(".conductor")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), base.path().join(".conductor/prompts")).unwrap();
+        let b = s(&base);
+        let err = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd()).unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_snippet_symlink_within_base_is_allowed() {
+        let base = TempDir::new().unwrap();
+        write_file(&base, "docs/real.md", "real content");
+        write_file(&base, ".conductor/prompts/keep", "");
+        std::os::unix::fs::symlink(
+            base.path().join("docs/real.md"),
+            base.path().join(".conductor/prompts/x.md"),
+        )
+        .unwrap();
+        let b = s(&base);
+        let out = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd()).unwrap();
+        assert_eq!(out, "real content");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_snippet_symlink_from_worktree_into_repo_is_allowed() {
+        let wt = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        write_file(&repo, "shared/real.md", "from repo");
+        write_file(&wt, ".conductor/prompts/keep", "");
+        std::os::unix::fs::symlink(
+            repo.path().join("shared/real.md"),
+            wt.path().join(".conductor/prompts/x.md"),
+        )
+        .unwrap();
+        let out =
+            load_and_concat_snippets(&s(&wt), &s(&repo), &["x".to_string()], None, &cd()).unwrap();
+        assert_eq!(out, "from repo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_agent_symlink_outside_base_is_rejected() {
+        let base = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        write_file(&outside, "a.md", "SECRET");
+        write_file(&base, ".conductor/agents/keep", "");
+        std::os::unix::fs::symlink(
+            outside.path().join("a.md"),
+            base.path().join(".conductor/agents/a.md"),
+        )
+        .unwrap();
+        let b = s(&base);
+        let err = load_agent(&b, &b, "a", None, &cd(), &[], None).unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
+    }
+
+    #[test]
+    fn load_agent_rejects_invalid_name_and_workflow_name() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        let err = load_agent(&dir, &dir, "../x", None, &cd(), &[], None).unwrap_err();
+        assert!(err.contains("invalid characters"), "got: {err}");
+        let err = load_agent(&dir, &dir, "x", Some("a/b"), &cd(), &[], None).unwrap_err();
+        assert!(err.contains("invalid characters"), "got: {err}");
     }
 }
