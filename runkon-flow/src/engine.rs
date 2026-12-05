@@ -2363,9 +2363,33 @@ mod tests {
 
     #[test]
     fn failure_cause_ignores_earlier_attempt_after_resume() {
-        let old_a = attempt_row("A", 3, WorkflowStepStatus::Failed, "2026-01-01T00:00:01Z", 1, "1", "attempt 1");
-        let new_a = attempt_row("A", 3, WorkflowStepStatus::Completed, "2026-01-01T00:01:00Z", 0, "2", "");
-        let b = attempt_row("B", 5, WorkflowStepStatus::Failed, "2026-01-01T00:02:00Z", 0, "3", "b failed");
+        let old_a = attempt_row(
+            "A",
+            3,
+            WorkflowStepStatus::Failed,
+            "2026-01-01T00:00:01Z",
+            1,
+            "1",
+            "attempt 1",
+        );
+        let new_a = attempt_row(
+            "A",
+            3,
+            WorkflowStepStatus::Completed,
+            "2026-01-01T00:01:00Z",
+            0,
+            "2",
+            "",
+        );
+        let b = attempt_row(
+            "B",
+            5,
+            WorkflowStepStatus::Failed,
+            "2026-01-01T00:02:00Z",
+            0,
+            "3",
+            "b failed",
+        );
         for steps in [
             vec![old_a.clone(), new_a.clone(), b.clone()],
             vec![new_a, old_a, b],
@@ -2378,8 +2402,24 @@ mod tests {
 
     #[test]
     fn failure_cause_reports_resumed_attempt_failure() {
-        let old_a = attempt_row("A", 3, WorkflowStepStatus::Completed, "2026-01-01T00:00:01Z", 1, "1", "");
-        let new_a = attempt_row("A", 3, WorkflowStepStatus::Failed, "2026-01-01T00:01:00Z", 0, "2", "new error");
+        let old_a = attempt_row(
+            "A",
+            3,
+            WorkflowStepStatus::Completed,
+            "2026-01-01T00:00:01Z",
+            1,
+            "1",
+            "",
+        );
+        let new_a = attempt_row(
+            "A",
+            3,
+            WorkflowStepStatus::Failed,
+            "2026-01-01T00:01:00Z",
+            0,
+            "2",
+            "new error",
+        );
         for steps in [vec![old_a.clone(), new_a.clone()], vec![new_a, old_a]] {
             let c = failure_cause_from_steps(steps).unwrap();
             assert_eq!(c.step_name.as_deref(), Some("A"));
