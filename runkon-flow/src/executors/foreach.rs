@@ -639,7 +639,7 @@ pub fn execute_foreach(
                             (outcome, Some(r.workflow_run_id))
                         }
                         Err(e) => match cancel {
-                            Some(reason) => ChildOutcome::Cancelled(reason),
+                            Some(reason) => (ChildOutcome::Cancelled(reason), None),
                             None => {
                                 tracing::error!(
                                     item_db_id = %item_db_id,
