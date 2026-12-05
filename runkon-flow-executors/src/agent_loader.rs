@@ -166,9 +166,12 @@ impl std::fmt::Display for ConfigDir {
 // ---------------------------------------------------------------------------
 
 fn validate_path_within_base(path: &Path, base: &str, kind: &str) -> Result<PathBuf, String> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|_| format!("{kind} file not found: '{}'", path.display()))?;
+    let canonical = path.canonicalize().map_err(|e| {
+        format!(
+            "{kind} file '{}' could not be resolved: {e}",
+            path.display()
+        )
+    })?;
     let canonical_base = PathBuf::from(base)
         .canonicalize()
         .map_err(|e| format!("Failed to canonicalize base '{base}': {e}"))?;
@@ -1347,6 +1350,17 @@ mod tests {
     #[cfg(unix)]
     fn s(t: &TempDir) -> String {
         t.path().to_str().unwrap().to_string()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_path_within_base_reports_canonicalize_cause() {
+        let base = TempDir::new().unwrap();
+        let link = base.path().join("loop.md");
+        std::os::unix::fs::symlink(&link, &link).unwrap();
+        let err = validate_path_within_base(&link, &s(&base), "Prompt snippet").unwrap_err();
+        assert!(err.contains("could not be resolved"), "got: {err}");
+        assert!(!err.contains("not found"), "got: {err}");
     }
 
     #[cfg(unix)]
