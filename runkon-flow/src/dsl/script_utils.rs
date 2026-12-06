@@ -150,8 +150,13 @@ mod tests {
         std::fs::create_dir_all(base.path().join(".conductor/scripts")).unwrap();
         std::fs::write(base.path().join(".conductor/scripts/x.sh"), "").unwrap();
         let fb = FallbackRoots::new([base.path()]).unwrap();
-        let resolver =
-            make_layered_script_resolver(repo.path(), repo.path(), &fb, Path::new(".conductor"), None);
+        let resolver = make_layered_script_resolver(
+            repo.path(),
+            repo.path(),
+            &fb,
+            Path::new(".conductor"),
+            None,
+        );
         let hit = resolver("x.sh").unwrap();
         assert!(hit.starts_with(base.path().canonicalize().unwrap()));
 

@@ -24,7 +24,10 @@ impl DirectoryWorkflowResolver {
     /// The primary root wins on a name collision. A file found in a fallback dir is
     /// canonicalized and must stay inside that dir (symlinks included); an escape is
     /// an `EngineError::Workflow`. The primary root keeps its existing behaviour.
-    pub fn with_fallback_dirs(mut self, dirs: impl IntoIterator<Item = impl Into<PathBuf>>) -> Self {
+    pub fn with_fallback_dirs(
+        mut self,
+        dirs: impl IntoIterator<Item = impl Into<PathBuf>>,
+    ) -> Self {
         self.fallback_dirs = dirs.into_iter().map(Into::into).collect();
         self
     }
@@ -166,14 +169,14 @@ mod tests {
         let base = tempfile::TempDir::new().unwrap();
         let outside = tempfile::TempDir::new().unwrap();
         write_wf(outside.path(), "evil", "workflow evil {\n}");
-        std::os::unix::fs::symlink(
-            outside.path().join("evil.wf"),
-            base.path().join("evil.wf"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("evil.wf"), base.path().join("evil.wf"))
+            .unwrap();
         let resolver =
             DirectoryWorkflowResolver::new(primary.path()).with_fallback_dirs([base.path()]);
         let err = resolver.resolve("evil").unwrap_err();
-        assert!(matches!(&err, EngineError::Workflow(m) if m.contains("escapes")), "{err:?}");
+        assert!(
+            matches!(&err, EngineError::Workflow(m) if m.contains("escapes")),
+            "{err:?}"
+        );
     }
 }

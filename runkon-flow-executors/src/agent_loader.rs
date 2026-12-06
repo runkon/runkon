@@ -235,11 +235,7 @@ pub fn load_agent(
     tiers.push(config_dir.as_path().join("agents"));
     tiers.push(PathBuf::from(".claude/agents"));
 
-    let layers = PipelineLayers::new(
-        Path::new(working_dir),
-        Path::new(repo_path),
-        fallback_roots,
-    );
+    let layers = PipelineLayers::new(Path::new(working_dir), Path::new(repo_path), fallback_roots);
     if let Some(hit) = layers.find_first(&tiers, &filename, "Agent")? {
         tracing::debug!("agent '{name}' resolved from {:?}", hit.origin);
         return parse_agent_file(&hit.path, &hit.canonical, default_runtime);
@@ -332,11 +328,7 @@ fn load_snippet_by_name(
     }
     tiers.push(config_dir.as_path().join("prompts"));
 
-    let layers = PipelineLayers::new(
-        Path::new(working_dir),
-        Path::new(repo_path),
-        fallback_roots,
-    );
+    let layers = PipelineLayers::new(Path::new(working_dir), Path::new(repo_path), fallback_roots);
     if let Some(hit) = layers.find_first(&tiers, &filename, "Prompt snippet")? {
         tracing::debug!("snippet '{name}' resolved from {:?}", hit.origin);
         return fs::read_to_string(&hit.canonical)
@@ -361,12 +353,14 @@ fn load_snippet_by_path(
         .resolve_relative(rel_path, "Prompt snippet")?
         .ok_or_else(|| format!("Prompt snippet file not found: '{rel_path}'"))?;
     tracing::debug!("snippet path '{rel_path}' resolved from {:?}", hit.origin);
-    fs::read_to_string(&hit.canonical).map(|s| s.trim().to_string()).map_err(|e| {
-        format!(
-            "Failed to read snippet file {}: {e}",
-            hit.canonical.display()
-        )
-    })
+    fs::read_to_string(&hit.canonical)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| {
+            format!(
+                "Failed to read snippet file {}: {e}",
+                hit.canonical.display()
+            )
+        })
 }
 
 /// Load and concatenate multiple prompt snippets into a single string.
@@ -806,7 +800,17 @@ mod tests {
 
         write_file(&tmp, ".conductor/agents/worker.md", "Do the work.");
 
-        let agent = load_agent(&dir, &dir, "worker", None, &cd(), &FallbackRoots::default(), &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "worker",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.name, "worker");
         assert_eq!(agent.prompt, "Do the work.");
         assert_eq!(agent.role, runkon_runtimes::AgentRole::Reviewer);
@@ -823,7 +827,17 @@ mod tests {
             "---\nrole: actor\ncan_commit: true\n---\nMake changes.",
         );
 
-        let agent = load_agent(&dir, &dir, "committer", None, &cd(), &FallbackRoots::default(), &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "committer",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.role, runkon_runtimes::AgentRole::Actor);
         assert!(agent.can_commit);
         assert_eq!(agent.prompt, "Make changes.");
@@ -841,7 +855,17 @@ mod tests {
             "Workflow-local agent.",
         );
 
-        let agent = load_agent(&dir, &dir, "worker", Some("my-wf"), &cd(), &FallbackRoots::default(), &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "worker",
+            Some("my-wf"),
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "Workflow-local agent.");
     }
 
@@ -852,7 +876,17 @@ mod tests {
 
         write_file(&tmp, ".claude/agents/fallback.md", "Claude fallback.");
 
-        let agent = load_agent(&dir, &dir, "fallback", None, &cd(), &FallbackRoots::default(), &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "fallback",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "Claude fallback.");
     }
 
@@ -861,7 +895,17 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap().to_string();
 
-        let err = load_agent(&dir, &dir, "ghost", None, &cd(), &FallbackRoots::default(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "ghost",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("ghost"), "got: {err}");
         assert!(err.contains("not found"), "got: {err}");
     }
@@ -878,7 +922,17 @@ mod tests {
             "---\nrole: [unclosed\n---\nPrompt.",
         );
 
-        let err = load_agent(&dir, &dir, "bad", None, &cd(), &FallbackRoots::default(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "bad",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(
             err.contains("Invalid YAML") || err.contains("frontmatter"),
             "got: {err}"
@@ -896,7 +950,17 @@ mod tests {
             "---\nrole: reviewer\ncan_commit: true\n---\nPrompt.",
         );
 
-        let err = load_agent(&dir, &dir, "bad", None, &cd(), &FallbackRoots::default(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "bad",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("can_commit"), "got: {err}");
     }
 
@@ -907,7 +971,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap().to_string();
 
-        let result = load_and_concat_snippets(&dir, &dir, &[], None, &cd(), &FallbackRoots::default()).unwrap();
+        let result =
+            load_and_concat_snippets(&dir, &dir, &[], None, &cd(), &FallbackRoots::default())
+                .unwrap();
         assert!(result.is_empty());
     }
 
@@ -918,8 +984,15 @@ mod tests {
 
         write_file(&tmp, ".conductor/prompts/intro.md", "Hello world.");
 
-        let result =
-            load_and_concat_snippets(&dir, &dir, &["intro".to_string()], None, &cd(), &FallbackRoots::default()).unwrap();
+        let result = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["intro".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(result, "Hello world.");
     }
 
@@ -948,8 +1021,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap().to_string();
 
-        let err = load_and_concat_snippets(&dir, &dir, &["missing".to_string()], None, &cd(), &FallbackRoots::default())
-            .unwrap_err();
+        let err = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["missing".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("missing"), "got: {err}");
     }
 
@@ -965,9 +1045,15 @@ mod tests {
             "Workflow-local.",
         );
 
-        let result =
-            load_and_concat_snippets(&dir, &dir, &["ctx".to_string()], Some("my-wf"), &cd(), &FallbackRoots::default())
-                .unwrap();
+        let result = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["ctx".to_string()],
+            Some("my-wf"),
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(result, "Workflow-local.");
     }
 
@@ -1095,7 +1181,7 @@ mod tests {
         let build = |inputs: &HashMap<String, String>| {
             let params = BuildPromptParams {
                 config_dir: &cd(),
-            fallback_roots: &FallbackRoots::default(),
+                fallback_roots: &FallbackRoots::default(),
                 inputs,
                 snippet_refs: &[],
                 retry_error: None,
@@ -1266,9 +1352,29 @@ mod tests {
         write_file(&tmp, ".conductor/agents/b.md", "Conductor root.");
 
         let def = ConfigDir::default();
-        let agent = load_agent(&dir, &dir, "a", None, &def, &FallbackRoots::default(), &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "a",
+            None,
+            &def,
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "Default root.");
-        let err = load_agent(&dir, &dir, "b", None, &def, &FallbackRoots::default(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "b",
+            None,
+            &def,
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("not found"), "got: {err}");
     }
 
@@ -1282,12 +1388,32 @@ mod tests {
         );
         write_file(&wt, ".conductor/agents/x.md", "worktree shared");
         write_file(&repo, ".conductor/agents/x.md", "repo shared");
-        let agent = load_agent(&w, &r, "x", None, &cd(), &FallbackRoots::default(), &[], None).unwrap();
+        let agent = load_agent(
+            &w,
+            &r,
+            "x",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "worktree shared");
 
         write_file(&wt, ".conductor/workflows/wf/agents/y.md", "worktree local");
         write_file(&repo, ".conductor/workflows/wf/agents/y.md", "repo local");
-        let agent = load_agent(&w, &r, "y", Some("wf"), &cd(), &FallbackRoots::default(), &[], None).unwrap();
+        let agent = load_agent(
+            &w,
+            &r,
+            "y",
+            Some("wf"),
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "worktree local");
     }
 
@@ -1299,9 +1425,25 @@ mod tests {
         write_file(&tmp, ".conductor/prompts/b.md", "Conductor root.");
 
         let def = ConfigDir::default();
-        let ok = load_and_concat_snippets(&dir, &dir, &["a".to_string()], None, &def, &FallbackRoots::default()).unwrap();
+        let ok = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["a".to_string()],
+            None,
+            &def,
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(ok, "Default root.");
-        let err = load_and_concat_snippets(&dir, &dir, &["b".to_string()], None, &def, &FallbackRoots::default()).unwrap_err();
+        let err = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["b".to_string()],
+            None,
+            &def,
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("not found"), "got: {err}");
     }
 
@@ -1315,7 +1457,15 @@ mod tests {
         );
         write_file(&wt, ".conductor/prompts/x.md", "worktree");
         write_file(&repo, ".conductor/prompts/x.md", "repo");
-        let out = load_and_concat_snippets(&w, &r, &["x".to_string()], None, &cd(), &FallbackRoots::default()).unwrap();
+        let out = load_and_concat_snippets(
+            &w,
+            &r,
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(out, "worktree");
     }
 
@@ -1325,7 +1475,17 @@ mod tests {
         let dir = tmp.path().to_str().unwrap().to_string();
         let custom = ConfigDir::new("custom/dir").unwrap();
 
-        let err = load_agent(&dir, &dir, "ghost", Some("my-wf"), &custom, &FallbackRoots::default(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "ghost",
+            Some("my-wf"),
+            &custom,
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(
             err.contains("custom/dir/workflows/my-wf/agents/ghost.md"),
             "got: {err}"
@@ -1342,9 +1502,15 @@ mod tests {
         let dir = tmp.path().to_str().unwrap().to_string();
         let custom = ConfigDir::new("custom/dir").unwrap();
 
-        let err =
-            load_and_concat_snippets(&dir, &dir, &["missing".to_string()], Some("my-wf"), &custom, &FallbackRoots::default())
-                .unwrap_err();
+        let err = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["missing".to_string()],
+            Some("my-wf"),
+            &custom,
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(
             err.contains("custom/dir/workflows/my-wf/prompts/missing.md"),
             "got: {err}"
@@ -1382,7 +1548,15 @@ mod tests {
         )
         .unwrap();
         let b = s(&base);
-        let err = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd(), &FallbackRoots::default()).unwrap_err();
+        let err = load_and_concat_snippets(
+            &b,
+            &b,
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
         assert!(!err.contains("SECRET"));
     }
@@ -1396,7 +1570,15 @@ mod tests {
         std::fs::create_dir_all(base.path().join(".conductor")).unwrap();
         std::os::unix::fs::symlink(outside.path(), base.path().join(".conductor/prompts")).unwrap();
         let b = s(&base);
-        let err = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd(), &FallbackRoots::default()).unwrap_err();
+        let err = load_and_concat_snippets(
+            &b,
+            &b,
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
     }
 
@@ -1412,7 +1594,15 @@ mod tests {
         )
         .unwrap();
         let b = s(&base);
-        let out = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd(), &FallbackRoots::default()).unwrap();
+        let out = load_and_concat_snippets(
+            &b,
+            &b,
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(out, "real content");
     }
 
@@ -1428,8 +1618,15 @@ mod tests {
             wt.path().join(".conductor/prompts/x.md"),
         )
         .unwrap();
-        let out =
-            load_and_concat_snippets(&s(&wt), &s(&repo), &["x".to_string()], None, &cd(), &FallbackRoots::default()).unwrap();
+        let out = load_and_concat_snippets(
+            &s(&wt),
+            &s(&repo),
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(out, "from repo");
     }
 
@@ -1446,7 +1643,17 @@ mod tests {
         )
         .unwrap();
         let b = s(&base);
-        let err = load_agent(&b, &b, "a", None, &cd(), &FallbackRoots::default(), &[], None).unwrap_err();
+        let err = load_agent(
+            &b,
+            &b,
+            "a",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
     }
 
@@ -1454,9 +1661,29 @@ mod tests {
     fn load_agent_rejects_invalid_name_and_workflow_name() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap().to_string();
-        let err = load_agent(&dir, &dir, "../x", None, &cd(), &FallbackRoots::default(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "../x",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("invalid characters"), "got: {err}");
-        let err = load_agent(&dir, &dir, "x", Some("a/b"), &cd(), &FallbackRoots::default(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "x",
+            Some("a/b"),
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("invalid characters"), "got: {err}");
     }
 
@@ -1503,8 +1730,17 @@ mod tests {
         let plugins = vec![plugin.path().to_str().unwrap().to_string()];
         let agent = load_agent(&r, &r, "a", None, &cd(), &fb(&[&base]), &plugins, None).unwrap();
         assert_eq!(agent.prompt, "base agent");
-        let agent =
-            load_agent(&r, &r, "a", None, &cd(), &FallbackRoots::default(), &plugins, None).unwrap();
+        let agent = load_agent(
+            &r,
+            &r,
+            "a",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &plugins,
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "plugin agent");
     }
 
@@ -1560,18 +1796,23 @@ mod tests {
         write_file(&base, ".conductor/agents/keep", "");
         write_file(&base, ".conductor/prompts/keep", "");
         write_file(&base, "docs/keep", "");
-        for rel in [".conductor/agents/a.md", ".conductor/prompts/s.md", "docs/link.md"] {
+        for rel in [
+            ".conductor/agents/a.md",
+            ".conductor/prompts/s.md",
+            "docs/link.md",
+        ] {
             std::os::unix::fs::symlink(outside.path().join("secret.md"), base.path().join(rel))
                 .unwrap();
         }
         let roots = fb(&[&base]);
         let err = load_agent(&r, &r, "a", None, &cd(), &roots, &[], None).unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
-        let err = load_and_concat_snippets(&r, &r, &["s".to_string()], None, &cd(), &roots)
-            .unwrap_err();
+        let err =
+            load_and_concat_snippets(&r, &r, &["s".to_string()], None, &cd(), &roots).unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
-        let err = load_and_concat_snippets(&r, &r, &["docs/link.md".to_string()], None, &cd(), &roots)
-            .unwrap_err();
+        let err =
+            load_and_concat_snippets(&r, &r, &["docs/link.md".to_string()], None, &cd(), &roots)
+                .unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
         assert!(!err.contains("SECRET"));
     }

@@ -183,7 +183,9 @@ impl<'a> PipelineLayers<'a> {
     pub fn resolve_relative(&self, rel: &str, kind: &str) -> Result<Option<ResolvedFile>, String> {
         let rel_path = Path::new(rel);
         if rel_path.is_absolute() {
-            return Err(format!("{kind} path '{rel}' must be relative, not absolute"));
+            return Err(format!(
+                "{kind} path '{rel}' must be relative, not absolute"
+            ));
         }
         if rel_path
             .components()
@@ -243,15 +245,15 @@ fn contain(
     origin: LayerOrigin,
     kind: &str,
 ) -> Result<ResolvedFile, String> {
-    let canonical = path
-        .canonicalize()
-        .map_err(|e| format!("{kind} file '{}' could not be resolved: {e}", path.display()))?;
-    let canonical_root = root.canonicalize().map_err(|e| {
+    let canonical = path.canonicalize().map_err(|e| {
         format!(
-            "Failed to canonicalize base '{}': {e}",
-            root.display()
+            "{kind} file '{}' could not be resolved: {e}",
+            path.display()
         )
     })?;
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize base '{}': {e}", root.display()))?;
     if !canonical.starts_with(&canonical_root) {
         return Err(format!(
             "{kind} path '{}' escapes the base directory — path traversal is not allowed",
@@ -309,13 +311,19 @@ mod tests {
         write(&base, ".conductor/agents/a.md", "base");
         let fb = roots_of(&[&base]);
         let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
-        let hit = layers.find_first(&subdirs(), "a.md", "Agent").unwrap().unwrap();
+        let hit = layers
+            .find_first(&subdirs(), "a.md", "Agent")
+            .unwrap()
+            .unwrap();
         assert_eq!(hit.origin, LayerOrigin::Worktree);
         assert_eq!(fs::read_to_string(&hit.canonical).unwrap(), "repo");
 
         let wt = TempDir::new().unwrap();
         let layers = PipelineLayers::new(wt.path(), repo.path(), &fb);
-        let hit = layers.find_first(&subdirs(), "a.md", "Agent").unwrap().unwrap();
+        let hit = layers
+            .find_first(&subdirs(), "a.md", "Agent")
+            .unwrap()
+            .unwrap();
         assert_eq!(hit.origin, LayerOrigin::Repo);
     }
 
@@ -328,7 +336,10 @@ mod tests {
         write(&b1, ".conductor/agents/a.md", "one");
         let fb = roots_of(&[&b0, &b1]);
         let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
-        let hit = layers.find_first(&subdirs(), "a.md", "Agent").unwrap().unwrap();
+        let hit = layers
+            .find_first(&subdirs(), "a.md", "Agent")
+            .unwrap()
+            .unwrap();
         assert_eq!(hit.origin, LayerOrigin::Fallback(0));
         assert_eq!(fs::read_to_string(&hit.canonical).unwrap(), "zero");
     }
@@ -354,8 +365,14 @@ mod tests {
         let repo = TempDir::new().unwrap();
         let fb = FallbackRoots::default();
         let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
-        assert!(layers.find_first(&subdirs(), "a.md", "Agent").unwrap().is_none());
-        assert!(layers.resolve_relative("x/y.md", "Schema").unwrap().is_none());
+        assert!(layers
+            .find_first(&subdirs(), "a.md", "Agent")
+            .unwrap()
+            .is_none());
+        assert!(layers
+            .resolve_relative("x/y.md", "Schema")
+            .unwrap()
+            .is_none());
     }
 
     #[cfg(unix)]
@@ -377,11 +394,7 @@ mod tests {
         assert!(err.contains("escapes"), "got: {err}");
 
         write(&outside, "s.md", "SECRET");
-        std::os::unix::fs::symlink(
-            outside.path().join("s.md"),
-            base.path().join("s.md"),
-        )
-        .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("s.md"), base.path().join("s.md")).unwrap();
         let err = layers.resolve_relative("s.md", "Schema").unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
     }
@@ -394,9 +407,13 @@ mod tests {
         let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
         let err = layers.resolve_relative("../x.md", "Schema").unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
-        let err = layers.resolve_relative("a/../../x.md", "Schema").unwrap_err();
+        let err = layers
+            .resolve_relative("a/../../x.md", "Schema")
+            .unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
-        let err = layers.resolve_relative("/etc/passwd", "Schema").unwrap_err();
+        let err = layers
+            .resolve_relative("/etc/passwd", "Schema")
+            .unwrap_err();
         assert!(err.contains("absolute"), "got: {err}");
     }
 

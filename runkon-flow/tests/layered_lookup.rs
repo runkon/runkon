@@ -15,9 +15,9 @@ use runkon_flow::status::WorkflowStepStatus;
 use runkon_flow::traits::action_executor::{
     ActionExecutor, ActionOutput, ActionParams, ActionRegistry, StepInfo,
 };
-use runkon_flow::traits::script_env_provider::NoOpScriptEnvProvider;
 use runkon_flow::traits::persistence::{NewRun, WorkflowPersistence};
 use runkon_flow::traits::run_context::{NoopRunContext, RunContext};
+use runkon_flow::traits::script_env_provider::NoOpScriptEnvProvider;
 use runkon_flow::types::{WorkflowResult, WorkflowRun};
 use runkon_flow::{
     CancellationToken, ChildRunInput, DirectoryWorkflowResolver, FallbackRoots, FlowEngine,
@@ -225,6 +225,13 @@ fn validation_reports_a_child_missing_from_every_layer() {
     let parent = parse_workflow_str(PARENT, "parent.wf").unwrap();
     assert!(engine.validate(&parent).is_err());
 
-    write(base.path(), ".conductor/workflows/child.wf", "workflow child {\n}\n", 0o644);
-    engine.validate(&parent).expect("child now resolves from the fallback dir");
+    write(
+        base.path(),
+        ".conductor/workflows/child.wf",
+        "workflow child {\n}\n",
+        0o644,
+    );
+    engine
+        .validate(&parent)
+        .expect("child now resolves from the fallback dir");
 }

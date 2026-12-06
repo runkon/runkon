@@ -10,8 +10,7 @@ pub(crate) mod validation;
 // Re-export everything that is currently public
 pub use api::{
     detect_workflow_cycles, load_workflow_by_name, load_workflow_defs, load_workflow_defs_layered,
-    load_workflow_layered, validate_workflow_name,
-    MAX_WORKFLOW_DEPTH,
+    load_workflow_layered, validate_workflow_name, MAX_WORKFLOW_DEPTH,
 };
 pub use parser::parse_duration_str;
 pub(crate) use parser::parse_workflow_file;

@@ -1771,7 +1771,10 @@ mod schema_layers_tests {
         let mut state = crate::test_helpers::make_test_execution_state(persistence, run.id);
         state.schema_resolver = Some(resolver);
 
-        assert_eq!(resolve_schema(&state, "only-base").unwrap().name, "only-base:base");
+        assert_eq!(
+            resolve_schema(&state, "only-base").unwrap().name,
+            "only-base:base"
+        );
         assert_eq!(resolve_schema(&state, "both").unwrap().name, "both:repo");
         assert!(resolve_schema(&state, "missing").is_err());
     }

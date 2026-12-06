@@ -2011,7 +2011,10 @@ mod tests {
         let _ = execute_script(&mut state, &node, 0);
         let steps = persistence.get_steps(&run_id).unwrap();
         let step = &steps[0];
-        (step.status.clone(), step.context_out.clone().unwrap_or_default())
+        (
+            step.status.clone(),
+            step.context_out.clone().unwrap_or_default(),
+        )
     }
 
     #[cfg(unix)]
@@ -2020,14 +2023,22 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let wd = tempfile::tempdir().unwrap();
         let base = tempfile::tempdir().unwrap();
-        write_script(base.path(), ".conductor/scripts/x.sh", "#!/bin/sh\necho from-base\n");
+        write_script(
+            base.path(),
+            ".conductor/scripts/x.sh",
+            "#!/bin/sh\necho from-base\n",
+        );
         let p = base.path().join(".conductor/scripts/x.sh");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (status, out) = run_ctx_out(".conductor/scripts/x.sh", wd.path(), base.path());
         assert_eq!(status, WorkflowStepStatus::Completed, "out: {out}");
         assert!(out.contains("from-base"), "out: {out}");
 
-        write_script(wd.path(), ".conductor/scripts/x.sh", "#!/bin/sh\necho from-worktree\n");
+        write_script(
+            wd.path(),
+            ".conductor/scripts/x.sh",
+            "#!/bin/sh\necho from-worktree\n",
+        );
         let p = wd.path().join(".conductor/scripts/x.sh");
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (status, out) = run_ctx_out(".conductor/scripts/x.sh", wd.path(), base.path());

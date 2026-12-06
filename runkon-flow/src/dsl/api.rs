@@ -209,7 +209,10 @@ fn ensure_wf_files_within(dir: &Path, root: &Path) -> Result<(), String> {
     for entry in entries {
         let path = entry.path();
         let canonical = path.canonicalize().map_err(|e| {
-            format!("Workflow file '{}' could not be resolved: {e}", path.display())
+            format!(
+                "Workflow file '{}' could not be resolved: {e}",
+                path.display()
+            )
         })?;
         if !canonical.starts_with(&canonical_root) {
             return Err(format!(
@@ -287,7 +290,11 @@ mod layered_tests {
     fn write_wf(root: &Path, name: &str) {
         let dir = root.join(".conductor/workflows");
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(format!("{name}.wf")), format!("workflow {name} {{\n}}")).unwrap();
+        fs::write(
+            dir.join(format!("{name}.wf")),
+            format!("workflow {name} {{\n}}"),
+        )
+        .unwrap();
     }
 
     #[test]
