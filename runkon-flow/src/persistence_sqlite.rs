@@ -2098,8 +2098,16 @@ mod tests {
         use crate::engine_error::EngineError;
 
         let (p, run_id) = make_run_db();
-        let gen_a = p.acquire_lease(&run_id, "a", -1).unwrap().unwrap();
-        // A's lease has expired; B takes over and the generation moves on.
+        let gen_a = p.acquire_lease(&run_id, "a", 60).unwrap().unwrap();
+        // Expire A's lease directly (a negative TTL does not parse in SQLite's
+        // datetime modifier); B takes over and the generation moves on.
+        p.lock()
+            .unwrap()
+            .execute(
+                "UPDATE workflow_runs SET lease_until = datetime('now', '-10 seconds') WHERE id = ?1",
+                [&run_id],
+            )
+            .unwrap();
         let gen_b = p.acquire_lease(&run_id, "b", 60).unwrap().unwrap();
         assert_ne!(gen_a, gen_b);
 
