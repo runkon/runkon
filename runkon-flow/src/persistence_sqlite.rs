@@ -935,13 +935,16 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
             Some(rc) => ("running", Some(Utc::now().to_rfc3339()), rc),
             None => ("pending", None, 0),
         };
-        conn.execute(
+        let inserted = conn
+            .execute(
             "INSERT INTO workflow_run_steps \
              (id, workflow_run_id, step_name, role, can_commit, status, position, iteration, \
               started_at, retry_count, gate_type, gate_prompt, gate_timeout, gate_options) \
-             VALUES (:id, :workflow_run_id, :step_name, :role, :can_commit, :status, :position, :iteration, :started_at, :retry_count, :gate_type, :gate_prompt, :gate_timeout, :gate_options)",
+             SELECT :id, :workflow_run_id, :step_name, :role, :can_commit, :status, :position, :iteration, :started_at, :retry_count, :gate_type, :gate_prompt, :gate_timeout, :gate_options \
+             WHERE (SELECT generation FROM workflow_runs WHERE id = :workflow_run_id) = :generation",
             named_params![
                 ":id": id,
+                ":generation": new_step.generation,
                 ":workflow_run_id": new_step.workflow_run_id,
                 ":step_name": new_step.step_name,
                 ":role": new_step.role,
@@ -958,6 +961,24 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
             ],
         )
         .map_err(db_err)?;
+        if inserted == 0 {
+            // The fence refused the row: either the run is gone or its generation moved on.
+            let exists: bool = conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE id = ?1)",
+                    [&new_step.workflow_run_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            return Err(if exists {
+                EngineError::Cancelled(CancellationReason::LeaseLost)
+            } else {
+                EngineError::Persistence(format!(
+                    "workflow run {} not found",
+                    new_step.workflow_run_id
+                ))
+            });
+        }
         Ok(id)
     }
 
@@ -1765,6 +1786,7 @@ mod tests {
             ("plain", None, Some(0)),
         ] {
             p.insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: run.id.clone(),
                 step_name: name.to_string(),
                 role: "gate".to_string(),
@@ -1828,6 +1850,7 @@ mod tests {
             ("running", "agent", None, Some(3)),
         ] {
             p.insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: run.id.clone(),
                 step_name: name.to_string(),
                 role: role.to_string(),
@@ -1895,6 +1918,7 @@ mod tests {
 
         let step_id = p
             .insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: run.id.clone(),
                 step_name: "step-1".to_string(),
                 role: "agent".to_string(),
@@ -2008,6 +2032,103 @@ mod tests {
         .unwrap();
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)));
         (p, "run-1".to_string(), "step-1".to_string())
+    }
+
+    fn make_run_db() -> (SqliteWorkflowPersistence, String) {
+        use crate::traits::persistence::NewRun;
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_canonical_schema(&conn).unwrap();
+        let p = SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)));
+        let run = p
+            .create_run(NewRun {
+                workflow_name: "wf".to_string(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "manual".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            })
+            .unwrap();
+        (p, run.id)
+    }
+
+    fn new_step_with_generation(
+        run_id: &str,
+        generation: i64,
+    ) -> crate::traits::persistence::NewStep {
+        crate::traits::persistence::NewStep {
+            generation,
+            workflow_run_id: run_id.to_string(),
+            step_name: "s".to_string(),
+            role: "actor".to_string(),
+            can_commit: false,
+            position: 0,
+            iteration: 0,
+            retry_count: None,
+            gate: None,
+        }
+    }
+
+    #[test]
+    fn insert_step_returns_lease_lost_on_stale_generation() {
+        use crate::cancellation_reason::CancellationReason;
+        use crate::engine_error::EngineError;
+
+        let (p, run_id) = make_run_db();
+        // Acquire lease -> generation becomes 1.
+        p.acquire_lease(&run_id, "tok", 60).unwrap();
+
+        let result = p.insert_step(new_step_with_generation(&run_id, 0));
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::Cancelled(CancellationReason::LeaseLost))
+            ),
+            "stale generation should return LeaseLost; got {result:?}"
+        );
+        assert!(p.get_steps(&run_id).unwrap().is_empty());
+
+        p.insert_step(new_step_with_generation(&run_id, 1)).unwrap();
+        assert_eq!(p.get_steps(&run_id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn insert_step_refused_after_lease_takeover() {
+        use crate::cancellation_reason::CancellationReason;
+        use crate::engine_error::EngineError;
+
+        let (p, run_id) = make_run_db();
+        let gen_a = p.acquire_lease(&run_id, "a", 60).unwrap().unwrap();
+        // Expire A's lease directly (a negative TTL does not parse in SQLite's
+        // datetime modifier); B takes over and the generation moves on.
+        p.lock()
+            .unwrap()
+            .execute(
+                "UPDATE workflow_runs SET lease_until = datetime('now', '-10 seconds') WHERE id = ?1",
+                [&run_id],
+            )
+            .unwrap();
+        let gen_b = p.acquire_lease(&run_id, "b", 60).unwrap().unwrap();
+        assert_ne!(gen_a, gen_b);
+
+        let result = p.insert_step(new_step_with_generation(&run_id, gen_a));
+        assert!(matches!(
+            result,
+            Err(EngineError::Cancelled(CancellationReason::LeaseLost))
+        ));
+        assert!(p.get_steps(&run_id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn insert_step_unknown_run_is_a_persistence_error() {
+        use crate::engine_error::EngineError;
+
+        let (p, _run_id) = make_run_db();
+        let result = p.insert_step(new_step_with_generation("missing", 0));
+        assert!(
+            matches!(result, Err(EngineError::Persistence(_))),
+            "{result:?}"
+        );
     }
 
     #[test]

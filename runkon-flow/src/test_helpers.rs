@@ -387,6 +387,7 @@ pub fn seed_step_with(
     use crate::traits::persistence::{NewStep, WorkflowPersistence};
     let id = p
         .insert_step(NewStep {
+            generation: update.generation,
             workflow_run_id: run.to_string(),
             step_name: name.to_string(),
             role: "actor".to_string(),

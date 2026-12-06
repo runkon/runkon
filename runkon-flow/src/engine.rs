@@ -2513,6 +2513,7 @@ mod tests {
         // parent-side agents expect.
         let step_b = p
             .insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: child_run.to_string(),
                 step_name: "step-b".to_string(),
                 role: "actor".to_string(),
@@ -2525,6 +2526,7 @@ mod tests {
             .unwrap();
         let step_a = p
             .insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: child_run.to_string(),
                 step_name: "step-a".to_string(),
                 role: "actor".to_string(),

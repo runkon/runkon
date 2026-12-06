@@ -390,6 +390,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             (WorkflowStepStatus::Pending, None, 0)
         };
         let gate_cols = new_step.gate_columns();
+        let expected_generation = new_step.generation;
         let step = WorkflowRunStep {
             id: id.clone(),
             workflow_run_id: new_step.workflow_run_id,
@@ -425,7 +426,18 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             output_file: None,
             step_error: None,
         };
+        // Check the generation and insert under one lock so a takeover cannot slip between.
         let mut store = self.lock()?;
+        let run_generation = store
+            .runs
+            .get(&step.workflow_run_id)
+            .ok_or_else(|| {
+                EngineError::Persistence(format!("workflow run {} not found", step.workflow_run_id))
+            })?
+            .generation;
+        if run_generation != expected_generation {
+            return Err(EngineError::Cancelled(CancellationReason::LeaseLost));
+        }
         store.steps.insert(id.clone(), step);
         Ok(id)
     }
@@ -703,6 +715,7 @@ mod tests {
 
     fn make_new_step(run_id: &str, name: &str) -> NewStep {
         NewStep {
+            generation: 0,
             workflow_run_id: run_id.to_string(),
             step_name: name.to_string(),
             role: "actor".to_string(),
@@ -777,6 +790,7 @@ mod tests {
         let run = p.create_run(make_new_run("test")).unwrap();
         let step_id = p
             .insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: run.id.clone(),
                 step_name: "step1".to_string(),
                 role: "actor".to_string(),
@@ -874,6 +888,69 @@ mod tests {
     }
 
     #[test]
+    fn insert_step_returns_lease_lost_on_stale_generation() {
+        use crate::cancellation_reason::CancellationReason;
+        use crate::engine_error::EngineError;
+
+        let p = InMemoryWorkflowPersistence::new();
+        let run = p.create_run(make_new_run("test")).unwrap();
+        // Acquire lease -> generation becomes 1.
+        p.acquire_lease(&run.id, "tok", 60).unwrap();
+
+        let result = p.insert_step(make_new_step(&run.id, "s"));
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::Cancelled(CancellationReason::LeaseLost))
+            ),
+            "stale generation should return LeaseLost; got {result:?}"
+        );
+        assert!(p.get_steps(&run.id).unwrap().is_empty());
+
+        p.insert_step(NewStep {
+            generation: 1,
+            ..make_new_step(&run.id, "s")
+        })
+        .unwrap();
+        assert_eq!(p.get_steps(&run.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn insert_step_refused_after_lease_takeover() {
+        use crate::cancellation_reason::CancellationReason;
+        use crate::engine_error::EngineError;
+
+        let p = InMemoryWorkflowPersistence::new();
+        let run = p.create_run(make_new_run("test")).unwrap();
+        let gen_a = p.acquire_lease(&run.id, "a", -1).unwrap().unwrap();
+        // A's lease has expired; B takes over and the generation moves on.
+        let gen_b = p.acquire_lease(&run.id, "b", 60).unwrap().unwrap();
+        assert_ne!(gen_a, gen_b);
+
+        let result = p.insert_step(NewStep {
+            generation: gen_a,
+            ..make_new_step(&run.id, "s")
+        });
+        assert!(matches!(
+            result,
+            Err(EngineError::Cancelled(CancellationReason::LeaseLost))
+        ));
+        assert!(p.get_steps(&run.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn insert_step_unknown_run_is_a_persistence_error() {
+        use crate::engine_error::EngineError;
+
+        let p = InMemoryWorkflowPersistence::new();
+        let result = p.insert_step(make_new_step("missing", "s"));
+        assert!(
+            matches!(result, Err(EngineError::Persistence(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
     fn update_step_returns_lease_lost_on_stale_generation() {
         use crate::cancellation_reason::CancellationReason;
         use crate::engine_error::EngineError;
@@ -882,7 +959,12 @@ mod tests {
         let run = p.create_run(make_new_run("test")).unwrap();
         // Acquire lease → generation becomes 1.
         p.acquire_lease(&run.id, "tok", 60).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "s")).unwrap();
+        let step_id = p
+            .insert_step(NewStep {
+                generation: 1,
+                ..make_new_step(&run.id, "s")
+            })
+            .unwrap();
 
         // Supply stale generation=0; DB has generation=1.
         let result = p.update_step(
