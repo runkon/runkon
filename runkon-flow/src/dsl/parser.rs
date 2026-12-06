@@ -1835,12 +1835,9 @@ workflow wf {
 
     #[test]
     fn parse_optional_rejects_non_bool() {
-        let err = parse_workflow_str(
-            "workflow wf { call a { optional = \"maybe\" } }",
-            "t.wf",
-        )
-        .unwrap_err()
-        .to_string();
+        let err = parse_workflow_str("workflow wf { call a { optional = \"maybe\" } }", "t.wf")
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("invalid optional"), "{err}");
         let err = parse_workflow_str(
             "workflow wf { call workflow w { optional = \"maybe\" } }",
@@ -1854,8 +1851,14 @@ workflow wf {
     #[test]
     fn parse_optional_rejected_elsewhere() {
         let cases = [
-            ("parallel block", "parallel { optional = true\n call a\n call b }"),
-            ("parallel call", "parallel { call a { optional = true }\n call b }"),
+            (
+                "parallel block",
+                "parallel { optional = true\n call a\n call b }",
+            ),
+            (
+                "parallel call",
+                "parallel { call a { optional = true }\n call b }",
+            ),
             ("script", "script s { run = \"x.sh\"\n optional = true }"),
             (
                 "gate",

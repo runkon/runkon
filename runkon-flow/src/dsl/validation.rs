@@ -1143,8 +1143,7 @@ workflow wf {
 
     #[test]
     fn non_optional_missing_workflow_is_error() {
-        let def =
-            parse_workflow_str("workflow wf { call workflow hook }", "test.wf").unwrap();
+        let def = parse_workflow_str("workflow wf { call workflow hook }", "test.wf").unwrap();
         let registry = ItemProviderRegistry::new();
         let ctx = empty_ctx(&registry);
         let report = validate_workflow_semantics(&def, &no_loader, &ctx);
@@ -1186,8 +1185,7 @@ workflow wf {
     #[test]
     fn optional_agent_reported_per_agent_exists() {
         let def =
-            parse_workflow_str("workflow wf { call hook { optional = true } }", "test.wf")
-                .unwrap();
+            parse_workflow_str("workflow wf { call hook { optional = true } }", "test.wf").unwrap();
         let registry = ItemProviderRegistry::new();
         let mut ctx = empty_ctx(&registry);
 

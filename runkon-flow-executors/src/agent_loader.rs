@@ -231,9 +231,7 @@ pub fn load_agent(
         AgentLookup::Found { path, canonical } => {
             parse_agent_file(&path, &canonical, default_runtime)
         }
-        AgentLookup::NotFound { searched } => {
-            Err(format!("Agent '{name}' not found. {searched}"))
-        }
+        AgentLookup::NotFound { searched } => Err(format!("Agent '{name}' not found. {searched}")),
     }
 }
 

@@ -83,7 +83,10 @@ impl ChildWorkflowRunner for ListedRunner {
         _: &ChildWorkflowContext,
         params: ChildWorkflowInput,
     ) -> EngineResult<WorkflowResult> {
-        self.executed.lock().unwrap().push(workflow_name.to_string());
+        self.executed
+            .lock()
+            .unwrap()
+            .push(workflow_name.to_string());
         self.inputs.lock().unwrap().push(params.inputs.clone());
         Ok(WorkflowResult {
             workflow_run_id: format!("child-{workflow_name}"),
@@ -239,7 +242,11 @@ fn missing_optional_workflow_is_skipped() {
     let rows = out.steps("workflow:hook");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, WorkflowStepStatus::Skipped);
-    assert!(rows[0].1.as_deref().unwrap().contains("optional workflow 'hook' not found"));
+    assert!(rows[0]
+        .1
+        .as_deref()
+        .unwrap()
+        .contains("optional workflow 'hook' not found"));
     assert!(runner.executed.lock().unwrap().is_empty(), "no child run");
     assert!(dispatched.lock().unwrap().is_empty());
 }
@@ -259,8 +266,17 @@ fn missing_optional_agent_is_skipped() {
     let rows = out.steps("hook");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, WorkflowStepStatus::Skipped);
-    assert!(rows[0].1.as_deref().unwrap().contains("optional agent 'hook' not found"));
-    let names: Vec<String> = dispatched.lock().unwrap().iter().map(|d| d.0.clone()).collect();
+    assert!(rows[0]
+        .1
+        .as_deref()
+        .unwrap()
+        .contains("optional agent 'hook' not found"));
+    let names: Vec<String> = dispatched
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|d| d.0.clone())
+        .collect();
     assert_eq!(names, vec!["after".to_string()]);
 }
 
@@ -289,12 +305,25 @@ fn present_optional_targets_run_normally() {
     );
     assert!(out.result.all_succeeded);
     assert_eq!(*runner.executed.lock().unwrap(), vec!["hook".to_string()]);
-    assert_eq!(runner.inputs.lock().unwrap()[0].get("branch").map(String::as_str), Some("main"));
-    assert_eq!(out.steps("workflow:hook")[0].0, WorkflowStepStatus::Completed);
+    assert_eq!(
+        runner.inputs.lock().unwrap()[0]
+            .get("branch")
+            .map(String::as_str),
+        Some("main")
+    );
+    assert_eq!(
+        out.steps("workflow:hook")[0].0,
+        WorkflowStepStatus::Completed
+    );
     assert_eq!(out.steps("agent_hook")[0].0, WorkflowStepStatus::Completed);
     // A named executor is its own definition.
     assert_eq!(out.steps("named")[0].0, WorkflowStepStatus::Completed);
-    let names: Vec<String> = dispatched.lock().unwrap().iter().map(|d| d.0.clone()).collect();
+    let names: Vec<String> = dispatched
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|d| d.0.clone())
+        .collect();
     assert_eq!(names, vec!["agent_hook".to_string()]);
 }
 
@@ -366,10 +395,7 @@ fn seed(
     .unwrap();
 }
 
-fn resume(
-    known_workflows: &[&'static str],
-    def: &WorkflowDef,
-) -> (Outcome, Arc<ListedRunner>) {
+fn resume(known_workflows: &[&'static str], def: &WorkflowDef) -> (Outcome, Arc<ListedRunner>) {
     let p = make_persistence();
     let run_id = p
         .create_run(NewRun {
@@ -383,7 +409,14 @@ fn resume(
         .unwrap()
         .id;
     // First run: the hook was skipped, then `flaky` failed.
-    seed(&p, &run_id, "workflow:hook", "workflow", 0, WorkflowStepStatus::Skipped);
+    seed(
+        &p,
+        &run_id,
+        "workflow:hook",
+        "workflow",
+        0,
+        WorkflowStepStatus::Skipped,
+    );
     seed(&p, &run_id, "flaky", "actor", 1, WorkflowStepStatus::Failed);
 
     let runner = ListedRunner::new(known_workflows);
@@ -413,11 +446,22 @@ fn resume_reskips_missing_hook_and_reruns_failed_step() {
     let def = make_def("wf", vec![call_wf("hook", true, None), call_node("flaky")]);
     let (out, runner) = resume(&[], &def);
     assert!(out.result.all_succeeded);
-    assert!(runner.executed.lock().unwrap().is_empty(), "still no child run");
+    assert!(
+        runner.executed.lock().unwrap().is_empty(),
+        "still no child run"
+    );
     let hook = out.steps("workflow:hook");
-    assert!(hook.iter().all(|r| r.0 == WorkflowStepStatus::Skipped), "{hook:?}");
-    assert!(hook.iter().any(|r| r.1.as_deref().is_some_and(|t| t.contains("not found"))));
-    assert!(out.steps("flaky").iter().any(|r| r.0 == WorkflowStepStatus::Completed));
+    assert!(
+        hook.iter().all(|r| r.0 == WorkflowStepStatus::Skipped),
+        "{hook:?}"
+    );
+    assert!(hook
+        .iter()
+        .any(|r| r.1.as_deref().is_some_and(|t| t.contains("not found"))));
+    assert!(out
+        .steps("flaky")
+        .iter()
+        .any(|r| r.0 == WorkflowStepStatus::Completed));
 }
 
 #[test]
@@ -442,14 +486,21 @@ fn runner_without_the_hook_fails_the_step() {
     assert!(!out.result.all_succeeded);
     let rows = out.steps("workflow:hook");
     assert_eq!(rows[0].0, WorkflowStepStatus::Failed);
-    assert!(rows[0].1.as_deref().unwrap().contains("does not implement child_workflow_exists"));
+    assert!(rows[0]
+        .1
+        .as_deref()
+        .unwrap()
+        .contains("does not implement child_workflow_exists"));
 }
 
 #[test]
 fn check_error_honours_on_fail_continue() {
     let def = make_def(
         "wf",
-        vec![call_wf("hook", true, Some(OnFail::Continue)), call_node("after")],
+        vec![
+            call_wf("hook", true, Some(OnFail::Continue)),
+            call_node("after"),
+        ],
     );
     let dispatched = Arc::new(Mutex::new(vec![]));
     let out = run(
