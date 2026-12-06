@@ -2052,7 +2052,10 @@ mod tests {
         (p, run.id)
     }
 
-    fn new_step_with_generation(run_id: &str, generation: i64) -> crate::traits::persistence::NewStep {
+    fn new_step_with_generation(
+        run_id: &str,
+        generation: i64,
+    ) -> crate::traits::persistence::NewStep {
         crate::traits::persistence::NewStep {
             generation,
             workflow_run_id: run_id.to_string(),
@@ -2114,7 +2117,10 @@ mod tests {
 
         let (p, _run_id) = make_run_db();
         let result = p.insert_step(new_step_with_generation("missing", 0));
-        assert!(matches!(result, Err(EngineError::Persistence(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(EngineError::Persistence(_))),
+            "{result:?}"
+        );
     }
 
     #[test]

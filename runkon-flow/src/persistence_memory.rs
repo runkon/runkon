@@ -432,10 +432,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             .runs
             .get(&step.workflow_run_id)
             .ok_or_else(|| {
-                EngineError::Persistence(format!(
-                    "workflow run {} not found",
-                    step.workflow_run_id
-                ))
+                EngineError::Persistence(format!("workflow run {} not found", step.workflow_run_id))
             })?
             .generation;
         if run_generation != expected_generation {
@@ -947,7 +944,10 @@ mod tests {
 
         let p = InMemoryWorkflowPersistence::new();
         let result = p.insert_step(make_new_step("missing", "s"));
-        assert!(matches!(result, Err(EngineError::Persistence(_))), "{result:?}");
+        assert!(
+            matches!(result, Err(EngineError::Persistence(_))),
+            "{result:?}"
+        );
     }
 
     #[test]
