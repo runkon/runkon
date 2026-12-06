@@ -3,6 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use runkon_flow::constants::FLOW_OUTPUT_INSTRUCTION;
+use runkon_flow::lookup::{FallbackRoots, PipelineLayers};
 use runkon_flow::output_schema::{ArrayItems, FieldDef, FieldType, OutputSchema};
 use runkon_runtimes::{AgentDef, AgentRole};
 use serde::Deserialize;
@@ -184,18 +185,6 @@ fn validate_path_within_base(path: &Path, base: &str, kind: &str) -> Result<Path
     Ok(canonical)
 }
 
-/// Canonicalize `path` and require it to stay within `base1` or `base2`. Returns the
-/// canonical path so callers read exactly what they validated.
-fn validate_path_within_either_base(
-    path: &Path,
-    base1: &str,
-    base2: &str,
-    kind: &str,
-) -> Result<PathBuf, String> {
-    validate_path_within_base(path, base1, kind)
-        .or_else(|_| validate_path_within_base(path, base2, kind))
-}
-
 fn workflow_subdir(config_dir: &ConfigDir, workflow: &str, kind: &str) -> PathBuf {
     config_dir
         .as_path()
@@ -204,31 +193,29 @@ fn workflow_subdir(config_dir: &ConfigDir, workflow: &str, kind: &str) -> PathBu
         .join(kind)
 }
 
-/// First existing `<base>/<subdir>/<filename>`, trying each base in order.
-fn find_in_bases(bases: &[&str], subdir: &Path, filename: &str) -> Option<PathBuf> {
-    bases.iter().find_map(|base| {
-        let path = PathBuf::from(base).join(subdir).join(filename);
-        path.is_file().then_some(path)
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Agent loading
 // ---------------------------------------------------------------------------
 
 /// Load an agent definition by name from the standard search order.
 ///
-/// Resolution order (first match wins; each is tried in `working_dir`, then `repo_path`):
+/// Resolution order (first match wins). Each tier is tried in `working_dir`, then
+/// `repo_path`; then the same tiers in each of `fallback_roots`, in order; then the
+/// plugin directories:
 /// 1. `<config_dir>/workflows/<workflow_name>/agents/<name>.md` — workflow-local override
 /// 2. `<config_dir>/agents/<name>.md` — shared agents
 /// 3. `.claude/agents/<name>.md` — Claude Code agents fallback
-/// 4. `<plugin_dir>/agents/<name>.md` — extra plugin directories
+/// 4. `<plugin_dir>/agents/<name>.md` — extra plugin directories (lowest priority)
+///
+/// A hit in a fallback root must stay inside that root, symlinks included.
+#[allow(clippy::too_many_arguments)]
 pub fn load_agent(
     working_dir: &str,
     repo_path: &str,
     name: &str,
     workflow_name: Option<&str>,
     config_dir: &ConfigDir,
+    fallback_roots: &FallbackRoots,
     plugin_dirs: &[String],
     default_runtime: Option<&str>,
 ) -> Result<AgentDef, String> {
@@ -249,12 +236,10 @@ pub fn load_agent(
     tiers.push(config_dir.as_path().join("agents"));
     tiers.push(PathBuf::from(".claude/agents"));
 
-    for subdir in &tiers {
-        if let Some(path) = find_in_bases(&bases, subdir, &filename) {
-            let canonical =
-                validate_path_within_either_base(&path, working_dir, repo_path, "Agent")?;
-            return parse_agent_file(&path, &canonical, default_runtime);
-        }
+    let layers = PipelineLayers::new(Path::new(working_dir), Path::new(repo_path), fallback_roots);
+    if let Some(hit) = layers.find_first(&tiers, &filename, "Agent")? {
+        tracing::debug!("agent '{name}' resolved from {:?}", hit.origin);
+        return parse_agent_file(&hit.path, &hit.canonical, default_runtime);
     }
 
     // 4. Extra plugin directories (lowest priority)
@@ -272,17 +257,18 @@ pub fn load_agent(
         .collect();
     Err(format!(
         "Agent '{name}' not found. {}",
-        searched_listing(&bases, &tiers, &filename, &plugin_paths)
+        searched_listing(&bases, &tiers, fallback_roots, &filename, &plugin_paths)
     ))
 }
 
 /// Render the "Searched ..." part of a not-found error from the paths actually tried.
 ///
-/// `subdirs` are relative to each base (worktree, then repo); `extra` are complete
-/// paths (plugin directories).
+/// `subdirs` are relative to each base (worktree, then repo) and to each fallback root;
+/// `extra` are complete paths (plugin directories).
 fn searched_listing(
     bases: &[&str],
     subdirs: &[PathBuf],
+    fallback_roots: &FallbackRoots,
     filename: &str,
     extra: &[PathBuf],
 ) -> String {
@@ -295,6 +281,12 @@ fn searched_listing(
     let mut out = format!("Searched (under {}):", base_list.join(", then "));
     for subdir in subdirs {
         out.push_str(&format!("\n  {}", subdir.join(filename).display()));
+    }
+    for root in fallback_roots.iter() {
+        out.push_str(&format!("\nThen under fallback root {}:", root.display()));
+        for subdir in subdirs {
+            out.push_str(&format!("\n  {}", subdir.join(filename).display()));
+        }
     }
     for path in extra {
         out.push_str(&format!("\n  {}", path.display()));
@@ -321,6 +313,7 @@ fn load_snippet_by_name(
     name: &str,
     workflow_name: Option<&str>,
     config_dir: &ConfigDir,
+    fallback_roots: &FallbackRoots,
 ) -> Result<String, String> {
     validate_name_segment(name, "Snippet")?;
     if let Some(wf) = workflow_name {
@@ -336,65 +329,54 @@ fn load_snippet_by_name(
     }
     tiers.push(config_dir.as_path().join("prompts"));
 
-    for subdir in &tiers {
-        if let Some(path) = find_in_bases(&bases, subdir, &filename) {
-            let canonical =
-                validate_path_within_either_base(&path, working_dir, repo_path, "Prompt snippet")?;
-            return fs::read_to_string(&canonical)
-                .map(|s| s.trim().to_string())
-                .map_err(|e| format!("Failed to read snippet {}: {e}", path.display()));
-        }
+    let layers = PipelineLayers::new(Path::new(working_dir), Path::new(repo_path), fallback_roots);
+    if let Some(hit) = layers.find_first(&tiers, &filename, "Prompt snippet")? {
+        tracing::debug!("snippet '{name}' resolved from {:?}", hit.origin);
+        return fs::read_to_string(&hit.canonical)
+            .map(|s| s.trim().to_string())
+            .map_err(|e| format!("Failed to read snippet {}: {e}", hit.path.display()));
     }
 
     Err(format!(
         "Prompt snippet '{name}' not found. {}",
-        searched_listing(&bases, &tiers, &filename, &[])
+        searched_listing(&bases, &tiers, fallback_roots, &filename, &[])
     ))
 }
 
-fn load_snippet_by_path(repo_path: &str, rel_path: &str) -> Result<String, String> {
-    if Path::new(rel_path).is_absolute() {
-        return Err(format!(
-            "Explicit prompt snippet path '{rel_path}' must be relative, not absolute"
-        ));
-    }
-
-    let joined = PathBuf::from(repo_path).join(rel_path);
-    let Ok(canonical) = joined.canonicalize() else {
-        return Err(format!("Prompt snippet file not found: '{rel_path}'"));
-    };
-
-    let canonical_repo = PathBuf::from(repo_path)
-        .canonicalize()
-        .map_err(|e| format!("Failed to canonicalize repo root '{repo_path}': {e}"))?;
-
-    if !canonical.starts_with(&canonical_repo) {
-        return Err(format!(
-            "Prompt snippet path '{rel_path}' escapes the repository root — path traversal is not allowed"
-        ));
-    }
-
-    if !canonical.is_file() {
-        return Err(format!("Prompt snippet file not found: '{rel_path}'"));
-    }
-
-    fs::read_to_string(&canonical)
+fn load_snippet_by_path(
+    repo_path: &str,
+    rel_path: &str,
+    fallback_roots: &FallbackRoots,
+) -> Result<String, String> {
+    let repo = Path::new(repo_path);
+    let layers = PipelineLayers::new(repo, repo, fallback_roots);
+    let hit = layers
+        .resolve_relative(rel_path, "Prompt snippet")?
+        .ok_or_else(|| format!("Prompt snippet file not found: '{rel_path}'"))?;
+    tracing::debug!("snippet path '{rel_path}' resolved from {:?}", hit.origin);
+    fs::read_to_string(&hit.canonical)
         .map(|s| s.trim().to_string())
-        .map_err(|e| format!("Failed to read snippet file {}: {e}", canonical.display()))
+        .map_err(|e| {
+            format!(
+                "Failed to read snippet file {}: {e}",
+                hit.canonical.display()
+            )
+        })
 }
 
 /// Load and concatenate multiple prompt snippets into a single string.
 ///
 /// Snippet refs containing `/` or `\` are treated as explicit paths relative to
-/// `repo_path`; all others are resolved by name via the standard search order under
-/// `config_dir` (`<config_dir>/workflows/<workflow_name>/prompts`, then
-/// `<config_dir>/prompts`; worktree before repo).
+/// `repo_path`, then to each of `fallback_roots`; all others are resolved by name via the
+/// standard search order under `config_dir` (`<config_dir>/workflows/<workflow_name>/prompts`,
+/// then `<config_dir>/prompts`; worktree before repo, then each fallback root).
 pub fn load_and_concat_snippets(
     working_dir: &str,
     repo_path: &str,
     refs: &[String],
     workflow_name: Option<&str>,
     config_dir: &ConfigDir,
+    fallback_roots: &FallbackRoots,
 ) -> Result<String, String> {
     if refs.is_empty() {
         return Ok(String::new());
@@ -403,9 +385,16 @@ pub fn load_and_concat_snippets(
     let mut parts = Vec::with_capacity(refs.len());
     for name in refs {
         let content = if name.contains('/') || name.contains('\\') {
-            load_snippet_by_path(repo_path, name)?
+            load_snippet_by_path(repo_path, name, fallback_roots)?
         } else {
-            load_snippet_by_name(working_dir, repo_path, name, workflow_name, config_dir)?
+            load_snippet_by_name(
+                working_dir,
+                repo_path,
+                name,
+                workflow_name,
+                config_dir,
+                fallback_roots,
+            )?
         };
         parts.push(content);
     }
@@ -692,6 +681,9 @@ pub struct BuildPromptParams<'a> {
     /// Required: pass `&ConfigDir::default()` for the neutral default, or
     /// `&ConfigDir::new("<host dir>")?` for a host-specific root.
     pub config_dir: &'a ConfigDir,
+    /// Host fallback roots searched after the worktree and repo for agents and prompt
+    /// snippets. Pass `&FallbackRoots::default()` for repo-only lookup.
+    pub fallback_roots: &'a FallbackRoots,
 }
 
 /// Load an agent and build the fully-substituted prompt.
@@ -717,6 +709,7 @@ pub fn load_agent_and_build_prompt(
         agent_name,
         Some(workflow_name),
         params.config_dir,
+        params.fallback_roots,
         plugin_dirs,
         params.default_runtime,
     )?;
@@ -728,6 +721,7 @@ pub fn load_agent_and_build_prompt(
             params.snippet_refs,
             Some(workflow_name),
             params.config_dir,
+            params.fallback_roots,
         )?;
         if text.is_empty() {
             vec![]
@@ -807,7 +801,17 @@ mod tests {
 
         write_file(&tmp, ".conductor/agents/worker.md", "Do the work.");
 
-        let agent = load_agent(&dir, &dir, "worker", None, &cd(), &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "worker",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.name, "worker");
         assert_eq!(agent.prompt, "Do the work.");
         assert_eq!(agent.role, runkon_runtimes::AgentRole::Reviewer);
@@ -824,7 +828,17 @@ mod tests {
             "---\nrole: actor\ncan_commit: true\n---\nMake changes.",
         );
 
-        let agent = load_agent(&dir, &dir, "committer", None, &cd(), &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "committer",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.role, runkon_runtimes::AgentRole::Actor);
         assert!(agent.can_commit);
         assert_eq!(agent.prompt, "Make changes.");
@@ -842,7 +856,17 @@ mod tests {
             "Workflow-local agent.",
         );
 
-        let agent = load_agent(&dir, &dir, "worker", Some("my-wf"), &cd(), &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "worker",
+            Some("my-wf"),
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "Workflow-local agent.");
     }
 
@@ -853,7 +877,17 @@ mod tests {
 
         write_file(&tmp, ".claude/agents/fallback.md", "Claude fallback.");
 
-        let agent = load_agent(&dir, &dir, "fallback", None, &cd(), &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "fallback",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "Claude fallback.");
     }
 
@@ -862,7 +896,17 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap().to_string();
 
-        let err = load_agent(&dir, &dir, "ghost", None, &cd(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "ghost",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("ghost"), "got: {err}");
         assert!(err.contains("not found"), "got: {err}");
     }
@@ -879,7 +923,17 @@ mod tests {
             "---\nrole: [unclosed\n---\nPrompt.",
         );
 
-        let err = load_agent(&dir, &dir, "bad", None, &cd(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "bad",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(
             err.contains("Invalid YAML") || err.contains("frontmatter"),
             "got: {err}"
@@ -897,7 +951,17 @@ mod tests {
             "---\nrole: reviewer\ncan_commit: true\n---\nPrompt.",
         );
 
-        let err = load_agent(&dir, &dir, "bad", None, &cd(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "bad",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("can_commit"), "got: {err}");
     }
 
@@ -908,7 +972,9 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap().to_string();
 
-        let result = load_and_concat_snippets(&dir, &dir, &[], None, &cd()).unwrap();
+        let result =
+            load_and_concat_snippets(&dir, &dir, &[], None, &cd(), &FallbackRoots::default())
+                .unwrap();
         assert!(result.is_empty());
     }
 
@@ -919,8 +985,15 @@ mod tests {
 
         write_file(&tmp, ".conductor/prompts/intro.md", "Hello world.");
 
-        let result =
-            load_and_concat_snippets(&dir, &dir, &["intro".to_string()], None, &cd()).unwrap();
+        let result = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["intro".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(result, "Hello world.");
     }
 
@@ -938,6 +1011,7 @@ mod tests {
             &["first".to_string(), "second".to_string()],
             None,
             &cd(),
+            &FallbackRoots::default(),
         )
         .unwrap();
         assert_eq!(result, "First.\n\nSecond.");
@@ -948,8 +1022,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap().to_string();
 
-        let err = load_and_concat_snippets(&dir, &dir, &["missing".to_string()], None, &cd())
-            .unwrap_err();
+        let err = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["missing".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("missing"), "got: {err}");
     }
 
@@ -965,9 +1046,15 @@ mod tests {
             "Workflow-local.",
         );
 
-        let result =
-            load_and_concat_snippets(&dir, &dir, &["ctx".to_string()], Some("my-wf"), &cd())
-                .unwrap();
+        let result = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["ctx".to_string()],
+            Some("my-wf"),
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(result, "Workflow-local.");
     }
 
@@ -1060,6 +1147,7 @@ mod tests {
 
         let params = BuildPromptParams {
             config_dir: &cd(),
+            fallback_roots: &FallbackRoots::default(),
             inputs: &inputs,
             snippet_refs: &[],
             retry_error: None,
@@ -1094,6 +1182,7 @@ mod tests {
         let build = |inputs: &HashMap<String, String>| {
             let params = BuildPromptParams {
                 config_dir: &cd(),
+                fallback_roots: &FallbackRoots::default(),
                 inputs,
                 snippet_refs: &[],
                 retry_error: None,
@@ -1133,6 +1222,7 @@ mod tests {
         let snippet_refs = vec!["extra".to_string()];
         let params = BuildPromptParams {
             config_dir: &cd(),
+            fallback_roots: &FallbackRoots::default(),
             inputs: &inputs,
             snippet_refs: &snippet_refs,
             retry_error: None,
@@ -1162,6 +1252,7 @@ mod tests {
         let inputs = HashMap::new();
         let params = BuildPromptParams {
             config_dir: &cd(),
+            fallback_roots: &FallbackRoots::default(),
             inputs: &inputs,
             snippet_refs: &[],
             retry_error: None,
@@ -1191,6 +1282,7 @@ mod tests {
         let inputs = HashMap::new();
         let params = BuildPromptParams {
             config_dir: &cd(),
+            fallback_roots: &FallbackRoots::default(),
             inputs: &inputs,
             snippet_refs: &[],
             retry_error: None,
@@ -1213,6 +1305,7 @@ mod tests {
         let inputs = HashMap::new();
         let params = BuildPromptParams {
             config_dir: &cd(),
+            fallback_roots: &FallbackRoots::default(),
             inputs: &inputs,
             snippet_refs: &[],
             retry_error: None,
@@ -1260,9 +1353,29 @@ mod tests {
         write_file(&tmp, ".conductor/agents/b.md", "Conductor root.");
 
         let def = ConfigDir::default();
-        let agent = load_agent(&dir, &dir, "a", None, &def, &[], None).unwrap();
+        let agent = load_agent(
+            &dir,
+            &dir,
+            "a",
+            None,
+            &def,
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "Default root.");
-        let err = load_agent(&dir, &dir, "b", None, &def, &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "b",
+            None,
+            &def,
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("not found"), "got: {err}");
     }
 
@@ -1276,12 +1389,32 @@ mod tests {
         );
         write_file(&wt, ".conductor/agents/x.md", "worktree shared");
         write_file(&repo, ".conductor/agents/x.md", "repo shared");
-        let agent = load_agent(&w, &r, "x", None, &cd(), &[], None).unwrap();
+        let agent = load_agent(
+            &w,
+            &r,
+            "x",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "worktree shared");
 
         write_file(&wt, ".conductor/workflows/wf/agents/y.md", "worktree local");
         write_file(&repo, ".conductor/workflows/wf/agents/y.md", "repo local");
-        let agent = load_agent(&w, &r, "y", Some("wf"), &cd(), &[], None).unwrap();
+        let agent = load_agent(
+            &w,
+            &r,
+            "y",
+            Some("wf"),
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap();
         assert_eq!(agent.prompt, "worktree local");
     }
 
@@ -1293,9 +1426,25 @@ mod tests {
         write_file(&tmp, ".conductor/prompts/b.md", "Conductor root.");
 
         let def = ConfigDir::default();
-        let ok = load_and_concat_snippets(&dir, &dir, &["a".to_string()], None, &def).unwrap();
+        let ok = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["a".to_string()],
+            None,
+            &def,
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(ok, "Default root.");
-        let err = load_and_concat_snippets(&dir, &dir, &["b".to_string()], None, &def).unwrap_err();
+        let err = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["b".to_string()],
+            None,
+            &def,
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("not found"), "got: {err}");
     }
 
@@ -1309,7 +1458,15 @@ mod tests {
         );
         write_file(&wt, ".conductor/prompts/x.md", "worktree");
         write_file(&repo, ".conductor/prompts/x.md", "repo");
-        let out = load_and_concat_snippets(&w, &r, &["x".to_string()], None, &cd()).unwrap();
+        let out = load_and_concat_snippets(
+            &w,
+            &r,
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(out, "worktree");
     }
 
@@ -1319,7 +1476,17 @@ mod tests {
         let dir = tmp.path().to_str().unwrap().to_string();
         let custom = ConfigDir::new("custom/dir").unwrap();
 
-        let err = load_agent(&dir, &dir, "ghost", Some("my-wf"), &custom, &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "ghost",
+            Some("my-wf"),
+            &custom,
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(
             err.contains("custom/dir/workflows/my-wf/agents/ghost.md"),
             "got: {err}"
@@ -1336,9 +1503,15 @@ mod tests {
         let dir = tmp.path().to_str().unwrap().to_string();
         let custom = ConfigDir::new("custom/dir").unwrap();
 
-        let err =
-            load_and_concat_snippets(&dir, &dir, &["missing".to_string()], Some("my-wf"), &custom)
-                .unwrap_err();
+        let err = load_and_concat_snippets(
+            &dir,
+            &dir,
+            &["missing".to_string()],
+            Some("my-wf"),
+            &custom,
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(
             err.contains("custom/dir/workflows/my-wf/prompts/missing.md"),
             "got: {err}"
@@ -1376,7 +1549,15 @@ mod tests {
         )
         .unwrap();
         let b = s(&base);
-        let err = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd()).unwrap_err();
+        let err = load_and_concat_snippets(
+            &b,
+            &b,
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
         assert!(!err.contains("SECRET"));
     }
@@ -1390,7 +1571,15 @@ mod tests {
         std::fs::create_dir_all(base.path().join(".conductor")).unwrap();
         std::os::unix::fs::symlink(outside.path(), base.path().join(".conductor/prompts")).unwrap();
         let b = s(&base);
-        let err = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd()).unwrap_err();
+        let err = load_and_concat_snippets(
+            &b,
+            &b,
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
     }
 
@@ -1406,7 +1595,15 @@ mod tests {
         )
         .unwrap();
         let b = s(&base);
-        let out = load_and_concat_snippets(&b, &b, &["x".to_string()], None, &cd()).unwrap();
+        let out = load_and_concat_snippets(
+            &b,
+            &b,
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(out, "real content");
     }
 
@@ -1422,8 +1619,15 @@ mod tests {
             wt.path().join(".conductor/prompts/x.md"),
         )
         .unwrap();
-        let out =
-            load_and_concat_snippets(&s(&wt), &s(&repo), &["x".to_string()], None, &cd()).unwrap();
+        let out = load_and_concat_snippets(
+            &s(&wt),
+            &s(&repo),
+            &["x".to_string()],
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+        )
+        .unwrap();
         assert_eq!(out, "from repo");
     }
 
@@ -1440,7 +1644,17 @@ mod tests {
         )
         .unwrap();
         let b = s(&base);
-        let err = load_agent(&b, &b, "a", None, &cd(), &[], None).unwrap_err();
+        let err = load_agent(
+            &b,
+            &b,
+            "a",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
     }
 
@@ -1448,9 +1662,159 @@ mod tests {
     fn load_agent_rejects_invalid_name_and_workflow_name() {
         let tmp = TempDir::new().unwrap();
         let dir = tmp.path().to_str().unwrap().to_string();
-        let err = load_agent(&dir, &dir, "../x", None, &cd(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "../x",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("invalid characters"), "got: {err}");
-        let err = load_agent(&dir, &dir, "x", Some("a/b"), &cd(), &[], None).unwrap_err();
+        let err = load_agent(
+            &dir,
+            &dir,
+            "x",
+            Some("a/b"),
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+            None,
+        )
+        .unwrap_err();
         assert!(err.contains("invalid characters"), "got: {err}");
+    }
+
+    // ── fallback roots ──────────────────────────────────────────────────────
+
+    fn fb(dirs: &[&TempDir]) -> FallbackRoots {
+        FallbackRoots::new(dirs.iter().map(|d| d.path().to_path_buf())).unwrap()
+    }
+
+    #[test]
+    fn fallback_agent_resolves_and_repo_shadows_it() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        let r = repo.path().to_str().unwrap().to_string();
+        write_file(&base, ".conductor/agents/a.md", "base agent");
+        let roots = fb(&[&base]);
+        let agent = load_agent(&r, &r, "a", None, &cd(), &roots, &[], None).unwrap();
+        assert_eq!(agent.prompt, "base agent");
+
+        write_file(&repo, ".conductor/agents/a.md", "repo agent");
+        let agent = load_agent(&r, &r, "a", None, &cd(), &roots, &[], None).unwrap();
+        assert_eq!(agent.prompt, "repo agent");
+    }
+
+    #[test]
+    fn repo_shared_agent_beats_fallback_workflow_local_agent() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        let r = repo.path().to_str().unwrap().to_string();
+        write_file(&repo, ".conductor/agents/a.md", "repo shared");
+        write_file(&base, ".conductor/workflows/wf/agents/a.md", "base local");
+        let agent = load_agent(&r, &r, "a", Some("wf"), &cd(), &fb(&[&base]), &[], None).unwrap();
+        assert_eq!(agent.prompt, "repo shared");
+    }
+
+    #[test]
+    fn fallback_root_beats_plugin_dir() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        let plugin = TempDir::new().unwrap();
+        let r = repo.path().to_str().unwrap().to_string();
+        write_file(&base, ".conductor/agents/a.md", "base agent");
+        write_file(&plugin, "agents/a.md", "plugin agent");
+        let plugins = vec![plugin.path().to_str().unwrap().to_string()];
+        let agent = load_agent(&r, &r, "a", None, &cd(), &fb(&[&base]), &plugins, None).unwrap();
+        assert_eq!(agent.prompt, "base agent");
+        let agent = load_agent(
+            &r,
+            &r,
+            "a",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &plugins,
+            None,
+        )
+        .unwrap();
+        assert_eq!(agent.prompt, "plugin agent");
+    }
+
+    #[test]
+    fn agent_not_found_lists_fallback_paths() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        let r = repo.path().to_str().unwrap().to_string();
+        let roots = fb(&[&base]);
+        let err = load_agent(&r, &r, "ghost", None, &cd(), &roots, &[], None).unwrap_err();
+        let root = roots.iter().next().unwrap().display().to_string();
+        assert!(err.contains(&root), "got: {err}");
+        assert!(err.contains(".conductor/agents/ghost.md"), "got: {err}");
+    }
+
+    #[test]
+    fn fallback_snippet_by_name_and_by_path() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        let r = repo.path().to_str().unwrap().to_string();
+        write_file(&base, ".conductor/prompts/n.md", "base by name");
+        write_file(&base, "docs/p.md", "base by path");
+        let roots = fb(&[&base]);
+        let refs = ["n".to_string(), "docs/p.md".to_string()];
+        let out = load_and_concat_snippets(&r, &r, &refs, None, &cd(), &roots).unwrap();
+        assert_eq!(out, "base by name\n\nbase by path");
+
+        write_file(&repo, ".conductor/prompts/n.md", "repo by name");
+        write_file(&repo, "docs/p.md", "repo by path");
+        let out = load_and_concat_snippets(&r, &r, &refs, None, &cd(), &roots).unwrap();
+        assert_eq!(out, "repo by name\n\nrepo by path");
+    }
+
+    #[test]
+    fn snippet_path_traversal_is_refused_with_fallback_roots() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        let r = repo.path().to_str().unwrap().to_string();
+        let roots = fb(&[&base]);
+        let err = load_and_concat_snippets(&r, &r, &["../x.md".to_string()], None, &cd(), &roots)
+            .unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_symlink_escape_is_refused_for_agent_and_snippets() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let r = repo.path().to_str().unwrap().to_string();
+        write_file(&outside, "secret.md", "SECRET");
+        write_file(&base, ".conductor/agents/keep", "");
+        write_file(&base, ".conductor/prompts/keep", "");
+        write_file(&base, "docs/keep", "");
+        for rel in [
+            ".conductor/agents/a.md",
+            ".conductor/prompts/s.md",
+            "docs/link.md",
+        ] {
+            std::os::unix::fs::symlink(outside.path().join("secret.md"), base.path().join(rel))
+                .unwrap();
+        }
+        let roots = fb(&[&base]);
+        let err = load_agent(&r, &r, "a", None, &cd(), &roots, &[], None).unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
+        let err =
+            load_and_concat_snippets(&r, &r, &["s".to_string()], None, &cd(), &roots).unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
+        let err =
+            load_and_concat_snippets(&r, &r, &["docs/link.md".to_string()], None, &cd(), &roots)
+                .unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
+        assert!(!err.contains("SECRET"));
     }
 }
