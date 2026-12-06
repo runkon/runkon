@@ -269,6 +269,20 @@ pub(crate) fn contain(
     origin: LayerOrigin,
     kind: &str,
 ) -> Result<ResolvedFile, String> {
+    let canonical = contain_path(&path, root, kind)?;
+    Ok(ResolvedFile {
+        path,
+        canonical,
+        root: root.to_path_buf(),
+        origin,
+    })
+}
+
+/// Canonicalize `path` and require it to stay inside `root`; returns the canonical path.
+///
+/// The single containment check: every lookup (layered files, scripts, workflow scans)
+/// goes through here so they share one rule and one set of error messages.
+pub(crate) fn contain_path(path: &Path, root: &Path, kind: &str) -> Result<PathBuf, String> {
     let canonical = path.canonicalize().map_err(|e| {
         format!(
             "{kind} file '{}' could not be resolved: {e}",
@@ -284,12 +298,7 @@ pub(crate) fn contain(
             path.display()
         ));
     }
-    Ok(ResolvedFile {
-        path,
-        canonical,
-        root: root.to_path_buf(),
-        origin,
-    })
+    Ok(canonical)
 }
 
 #[cfg(test)]
@@ -485,5 +494,90 @@ mod tests {
         assert!(err.contains("not an existing directory"), "got: {err}");
         let err = FallbackRoots::new(["/tmp/a\0b"]).unwrap_err();
         assert!(err.contains("NUL"), "got: {err}");
+    }
+
+    #[test]
+    fn resolve_relative_reports_repo_when_worktree_is_the_repo() {
+        let repo = TempDir::new().unwrap();
+        write(&repo, "s.yaml", "repo");
+        let fb = FallbackRoots::default();
+        let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
+        let hit = layers
+            .resolve_relative("s.yaml", "Schema")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.origin, LayerOrigin::Repo);
+    }
+
+    #[test]
+    fn resolve_relative_skips_a_distinct_worktree() {
+        let wt = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        write(&wt, "s.yaml", "worktree");
+        let fb = FallbackRoots::default();
+        let layers = PipelineLayers::new(wt.path(), repo.path(), &fb);
+        assert!(layers
+            .resolve_relative("s.yaml", "Schema")
+            .unwrap()
+            .is_none());
+        write(&repo, "s.yaml", "repo");
+        let hit = layers
+            .resolve_relative("s.yaml", "Schema")
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit.origin, LayerOrigin::Repo);
+        assert_eq!(fs::read_to_string(&hit.canonical).unwrap(), "repo");
+    }
+
+    #[test]
+    fn find_first_local_tiers_are_subdir_major() {
+        // Worktree's later subdir loses to the repo's earlier subdir? No: local tiers
+        // are subdir-major, so the earlier subdir wins across roots.
+        let wt = TempDir::new().unwrap();
+        let repo = TempDir::new().unwrap();
+        write(&wt, ".claude/agents/a.md", "wt-claude");
+        write(&repo, ".conductor/agents/a.md", "repo-conductor");
+        let fb = FallbackRoots::default();
+        let layers = PipelineLayers::new(wt.path(), repo.path(), &fb);
+        let subs = vec![
+            PathBuf::from(".conductor/agents"),
+            PathBuf::from(".claude/agents"),
+        ];
+        let hit = layers.find_first(&subs, "a.md", "Agent").unwrap().unwrap();
+        assert_eq!(hit.origin, LayerOrigin::Repo);
+        assert_eq!(
+            fs::read_to_string(&hit.canonical).unwrap(),
+            "repo-conductor"
+        );
+    }
+
+    #[test]
+    fn find_first_fallback_tiers_are_root_major() {
+        // A fallback root's later subdir beats the next root's earlier subdir.
+        let repo = TempDir::new().unwrap();
+        let b0 = TempDir::new().unwrap();
+        let b1 = TempDir::new().unwrap();
+        write(&b0, ".claude/agents/a.md", "b0-claude");
+        write(&b1, ".conductor/agents/a.md", "b1-conductor");
+        let fb = roots_of(&[&b0, &b1]);
+        let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
+        let subs = vec![
+            PathBuf::from(".conductor/agents"),
+            PathBuf::from(".claude/agents"),
+        ];
+        let hit = layers.find_first(&subs, "a.md", "Agent").unwrap().unwrap();
+        assert_eq!(hit.origin, LayerOrigin::Fallback(0));
+        assert_eq!(fs::read_to_string(&hit.canonical).unwrap(), "b0-claude");
+    }
+
+    #[test]
+    fn find_first_with_no_subdirs_finds_nothing() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        write(&repo, "a.md", "x");
+        write(&base, "a.md", "y");
+        let fb = roots_of(&[&base]);
+        let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
+        assert!(layers.find_first(&[], "a.md", "Agent").unwrap().is_none());
     }
 }

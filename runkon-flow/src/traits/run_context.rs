@@ -87,6 +87,8 @@ pub struct NoopRunContext {
     run_id: String,
     workflow_name: String,
     fallback_roots: FallbackRoots,
+    repo_path: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -98,6 +100,8 @@ impl Default for NoopRunContext {
             run_id: "noop-run".to_string(),
             workflow_name: "noop-wf".to_string(),
             fallback_roots: FallbackRoots::default(),
+            repo_path: None,
+            config_dir: None,
         }
     }
 }
@@ -121,6 +125,18 @@ impl NoopRunContext {
     /// Set the fallback roots returned by `fallback_roots()`.
     pub fn with_fallback_roots(mut self, roots: FallbackRoots) -> Self {
         self.fallback_roots = roots;
+        self
+    }
+
+    /// Set the repo path returned by `repo_path()` (defaults to the working directory).
+    pub fn with_repo_path(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.repo_path = Some(dir.into());
+        self
+    }
+
+    /// Set the config dir returned by `config_dir()` (defaults to `.conductor`).
+    pub fn with_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config_dir = Some(dir.into());
         self
     }
 
@@ -169,6 +185,18 @@ impl RunContext for NoopRunContext {
 
     fn shutdown(&self) -> Option<&Arc<AtomicBool>> {
         None
+    }
+
+    fn repo_path(&self) -> &Path {
+        self.repo_path
+            .as_deref()
+            .unwrap_or_else(|| self.working_dir())
+    }
+
+    fn config_dir(&self) -> &Path {
+        self.config_dir
+            .as_deref()
+            .unwrap_or(Path::new(".conductor"))
     }
 
     fn fallback_roots(&self) -> &FallbackRoots {

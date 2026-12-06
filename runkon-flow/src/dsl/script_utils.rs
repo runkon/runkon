@@ -3,13 +3,6 @@
 use crate::lookup::{FallbackRoots, PipelineLayers};
 use std::path::{Path, PathBuf};
 
-fn path_is_within_dir(dir: &Path, file: &Path) -> bool {
-    match (dir.canonicalize(), file.canonicalize()) {
-        (Ok(canon_dir), Ok(canon_file)) => canon_file.starts_with(&canon_dir),
-        _ => false,
-    }
-}
-
 /// Returns the ordered list of `(search_root, candidate_path)` pairs for a
 /// script name. The caller must pass a relative `run`; absolute paths are
 /// rejected up-front by [`resolve_script_path`].
@@ -20,61 +13,51 @@ pub(crate) fn script_search_paths(run: &str, search_roots: &[&Path]) -> Vec<(Pat
         .collect()
 }
 
+/// The first search root holding `run`, as `(joined candidate, canonical path)`.
+///
+/// Absolute and `..` values are `Ok(None)`. A candidate that is present on disk (a
+/// dangling symlink counts) but cannot be validated is an `Err`, via the shared
+/// [`crate::lookup::contain_path`].
+fn resolve_script_candidate(
+    run: &str,
+    search_roots: &[&Path],
+) -> Result<Option<(PathBuf, PathBuf)>, String> {
+    if Path::new(run).is_absolute() || run.contains("..") {
+        return Ok(None);
+    }
+    for (root, candidate) in script_search_paths(run, search_roots) {
+        if candidate.symlink_metadata().is_err() {
+            continue;
+        }
+        let canonical = crate::lookup::contain_path(&candidate, &root, "script")?;
+        return Ok(Some((candidate, canonical)));
+    }
+    Ok(None)
+}
+
 /// Resolve a script name to an existing path using the provided search roots.
 ///
 /// Absolute paths are rejected unconditionally: a workflow `run:` value that
 /// resolves outside the supplied search roots cannot be executed, even if it
 /// exists on disk. This blocks a hostile `.wf` file from invoking arbitrary
-/// system binaries via `run: /etc/shadow` or similar.
+/// system binaries via `run: /etc/shadow` or similar. A candidate that fails
+/// containment is `None`; use [`resolve_script_path_checked`] to get the cause.
 pub fn resolve_script_path(run: &str, search_roots: &[&Path]) -> Option<PathBuf> {
-    if Path::new(run).is_absolute() {
-        return None;
-    }
-    if run.contains("..") {
-        return None;
-    }
-    let pairs = script_search_paths(run, search_roots);
-    for (root, candidate) in &pairs {
-        if candidate.exists() && path_is_within_dir(root, candidate) {
-            return Some(candidate.clone());
-        }
-    }
-    None
+    resolve_script_candidate(run, search_roots)
+        .ok()
+        .flatten()
+        .map(|(candidate, _)| candidate)
 }
 
 /// Like [`resolve_script_path`], but a candidate that exists and cannot be validated
-/// (it cannot be canonicalized, or it escapes its root through a symlink) is an `Err`
-/// naming the path, not a silent skip. `Ok(None)` means no root has the file.
+/// (it cannot be canonicalized, it is a dangling symlink, or it escapes its root through
+/// a symlink) is an `Err` naming the path, not a silent skip. `Ok(None)` means no root
+/// has the file. On a hit the canonical path is returned.
 pub fn resolve_script_path_checked(
     run: &str,
     search_roots: &[&Path],
 ) -> Result<Option<PathBuf>, String> {
-    if Path::new(run).is_absolute() || run.contains("..") {
-        return Ok(None);
-    }
-    for (root, candidate) in script_search_paths(run, search_roots) {
-        if !candidate.exists() {
-            continue;
-        }
-        let canonical = candidate.canonicalize().map_err(|e| {
-            format!(
-                "script '{}' could not be resolved: {e}",
-                candidate.display()
-            )
-        })?;
-        let canonical_root = root
-            .canonicalize()
-            .map_err(|e| format!("Failed to canonicalize base '{}': {e}", root.display()))?;
-        if !canonical.starts_with(&canonical_root) {
-            return Err(format!(
-                "script '{}' escapes the base directory '{}' — path traversal is not allowed",
-                candidate.display(),
-                root.display()
-            ));
-        }
-        return Ok(Some(canonical));
-    }
-    Ok(None)
+    resolve_script_candidate(run, search_roots).map(|hit| hit.map(|(_, canonical)| canonical))
 }
 
 /// Returns the default skills directory (`$HOME/.claude/skills`), or `None`
@@ -196,5 +179,77 @@ mod tests {
         let hit = resolver("x.sh").unwrap();
         assert!(hit.starts_with(repo.path()));
         assert!(resolver("../x.sh").is_err());
+    }
+
+    fn touch(root: &Path, rel: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "#!/bin/sh\n").unwrap();
+    }
+
+    #[test]
+    fn checked_absolute_and_dotdot_are_none() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = [tmp.path()];
+        assert_eq!(resolve_script_path_checked("/bin/sh", &roots), Ok(None));
+        assert_eq!(resolve_script_path_checked("../x.sh", &roots), Ok(None));
+        assert_eq!(resolve_script_path_checked("a/../x.sh", &roots), Ok(None));
+    }
+
+    #[test]
+    fn checked_no_root_has_the_file_is_none() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        assert_eq!(
+            resolve_script_path_checked("x.sh", &[a.path(), b.path()]),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn checked_first_root_wins_and_returns_canonical_path() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        touch(a.path(), "x.sh");
+        touch(b.path(), "x.sh");
+        let hit = resolve_script_path_checked("x.sh", &[a.path(), b.path()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit, a.path().join("x.sh").canonicalize().unwrap());
+        // Only the later root has it: that one is found.
+        let c = tempfile::tempdir().unwrap();
+        let hit = resolve_script_path_checked("x.sh", &[c.path(), b.path()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(hit, b.path().join("x.sh").canonicalize().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_symlink_escaping_its_root_is_an_error() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        touch(outside.path(), "evil.sh");
+        std::os::unix::fs::symlink(outside.path().join("evil.sh"), root.path().join("x.sh"))
+            .unwrap();
+        let err = resolve_script_path_checked("x.sh", &[root.path()]).unwrap_err();
+        assert!(err.contains("escapes the base directory"), "got: {err}");
+        assert!(err.contains("x.sh"), "got: {err}");
+        // The unchecked variant refuses it too.
+        assert_eq!(resolve_script_path("x.sh", &[root.path()]), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checked_dangling_symlink_is_an_error_naming_the_path() {
+        // Pinned: a candidate that is present but unresolvable fails visibly instead of
+        // being skipped to a later root.
+        let root = tempfile::tempdir().unwrap();
+        let later = tempfile::tempdir().unwrap();
+        touch(later.path(), "x.sh");
+        std::os::unix::fs::symlink(root.path().join("gone.sh"), root.path().join("x.sh")).unwrap();
+        let err = resolve_script_path_checked("x.sh", &[root.path(), later.path()]).unwrap_err();
+        assert!(err.contains("could not be resolved"), "got: {err}");
+        assert!(err.contains("x.sh"), "got: {err}");
     }
 }

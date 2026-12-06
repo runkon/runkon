@@ -580,8 +580,9 @@ fn run_script_once(
 /// layers validation uses (`script_search_roots`: worktree, repo, fallback roots, each
 /// with its `<config_dir>/scripts` subdir) and run its shell-quoted canonical path.
 ///
-/// A templated `run`, a worktree hit, or no hit at all (`run` may be a plain shell
-/// command) keeps `script_cmd` unchanged. A candidate that exists but cannot be
+/// A templated `run`, a worktree hit, or a miss for a `run` that is not script-shaped
+/// (it may be a plain shell command) keeps `script_cmd` unchanged. A miss for a
+/// script-shaped `run` is an `Err` naming the roots searched. A candidate that exists but cannot be
 /// validated (unresolvable, or escaping its root) is an `Err`, never a silent fallback.
 fn layered_script_cmd(
     state: &ExecutionState,
@@ -611,16 +612,44 @@ fn layered_script_cmd(
                 &canonical.to_string_lossy(),
             ))
         }
+        None if looks_like_script_path(&node.run) => Err(format!(
+            "script '{}' not found in the worktree or any layered root (searched: {})",
+            node.run,
+            root_refs
+                .iter()
+                .map(|r| r.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
         None => {
             tracing::debug!(
-                "script '{}': '{}' not found in any layered root ({} searched); running as written",
+                "script '{}': '{}' is not a script path; running as written",
                 node.name,
-                node.run,
-                root_refs.len()
+                node.run
             );
             Ok(script_cmd)
         }
     }
+}
+
+/// Whether `run` names a script file rather than a shell command: one token with no
+/// whitespace or shell metacharacters, relative, and either containing a `/` or ending in
+/// a common script extension. A miss for such a value fails visibly; anything else (`make`,
+/// `echo hi`, `python3.11`, an absolute path) is left for the shell.
+fn looks_like_script_path(run: &str) -> bool {
+    const SCRIPT_EXTS: [&str; 7] = ["sh", "bash", "zsh", "py", "rb", "js", "pl"];
+    let plain = !run.is_empty()
+        && !run
+            .chars()
+            .any(|c| c.is_whitespace() || "|&;<>()$`\\\"'*?[]{}!#~".contains(c));
+    if !plain || Path::new(run).is_absolute() || run.contains("..") {
+        return false;
+    }
+    run.contains('/')
+        || Path::new(run)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SCRIPT_EXTS.contains(&e))
 }
 
 pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: u32) -> Result<()> {
@@ -2152,6 +2181,122 @@ mod tests {
             let (status, out) = run_ctx_out(run, wd.path(), base.path());
             assert_ne!(status, WorkflowStepStatus::Completed, "{run}: {out}");
             assert!(!out.contains("pwned"), "{run}: {out}");
+        }
+    }
+
+    fn exec_with_ctx(ctx: NoopRunContext, run: &str) -> (WorkflowStepStatus, String, Result<()>) {
+        let (persistence, run_id) = make_persistence();
+        let mut state =
+            crate::test_helpers::make_test_execution_state(persistence.clone(), run_id.clone());
+        state.run_ctx = Arc::new(ctx) as Arc<dyn crate::traits::run_context::RunContext>;
+        let node = make_node("layered", run);
+        let res = execute_script(&mut state, &node, 0);
+        let steps = persistence.get_steps(&run_id).unwrap();
+        let step = &steps[0];
+        let out = step
+            .context_out
+            .clone()
+            .or_else(|| step.result_text.clone())
+            .unwrap_or_default();
+        (step.status.clone(), out, res)
+    }
+
+    #[cfg(unix)]
+    fn write_exec(root: &Path, rel: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        write_script(root, rel, body);
+        let p = root.join(rel);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_script_found_only_in_repo_path_distinct_from_working_dir() {
+        let wd = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        write_exec(
+            repo.path(),
+            ".conductor/scripts/x.sh",
+            "#!/bin/sh\necho from-repo-path\n",
+        );
+        let ctx = NoopRunContext::default()
+            .with_working_dir(wd.path())
+            .with_repo_path(repo.path());
+        let (status, out, _) = exec_with_ctx(ctx, "x.sh");
+        assert_eq!(status, WorkflowStepStatus::Completed, "out: {out}");
+        assert!(out.contains("from-repo-path"), "out: {out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_config_dir_is_used_for_script_lookup() {
+        let wd = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        write_exec(
+            base.path(),
+            ".pipeline/scripts/x.sh",
+            "#!/bin/sh\necho from-custom-config\n",
+        );
+        let ctx = NoopRunContext::default()
+            .with_working_dir(wd.path())
+            .with_config_dir(".pipeline")
+            .with_fallback_roots(crate::lookup::FallbackRoots::new([base.path()]).unwrap());
+        let (status, out, _) = exec_with_ctx(ctx, "x.sh");
+        assert_eq!(status, WorkflowStepStatus::Completed, "out: {out}");
+        assert!(out.contains("from-custom-config"), "out: {out}");
+
+        // The default `.conductor` dir does not see it.
+        let ctx = NoopRunContext::default()
+            .with_working_dir(wd.path())
+            .with_fallback_roots(crate::lookup::FallbackRoots::new([base.path()]).unwrap());
+        let (status, _, _) = exec_with_ctx(ctx, "x.sh");
+        assert_ne!(status, WorkflowStepStatus::Completed);
+    }
+
+    #[test]
+    fn script_shaped_run_missing_from_every_layer_fails_naming_the_roots() {
+        let wd = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        for run in ["nope.sh", "scripts/nope"] {
+            let ctx = NoopRunContext::default()
+                .with_working_dir(wd.path())
+                .with_fallback_roots(crate::lookup::FallbackRoots::new([base.path()]).unwrap());
+            let (status, out, res) = exec_with_ctx(ctx, run);
+            assert!(res.is_err(), "{run}");
+            assert_ne!(status, WorkflowStepStatus::Completed, "{run}");
+            assert!(out.contains("not found"), "{run}: {out}");
+            assert!(
+                out.contains(&base.path().display().to_string()),
+                "{run}: roots should be listed: {out}"
+            );
+        }
+    }
+
+    #[test]
+    fn plain_shell_command_miss_still_runs_as_written() {
+        let wd = tempfile::tempdir().unwrap();
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (status, out, _) = exec_with_ctx(ctx, "echo plain-command");
+        assert_eq!(status, WorkflowStepStatus::Completed, "out: {out}");
+        assert!(out.contains("plain-command"), "out: {out}");
+    }
+
+    #[test]
+    fn looks_like_script_path_classification() {
+        for yes in ["x.sh", "a/b", "tools/run.py", "./x"] {
+            assert!(looks_like_script_path(yes), "{yes}");
+        }
+        for no in [
+            "make",
+            "python3.11",
+            "echo hi",
+            "/bin/sh",
+            "../x.sh",
+            "a|b",
+            "",
+            "$HOME/x.sh",
+        ] {
+            assert!(!looks_like_script_path(no), "{no}");
         }
     }
 }
