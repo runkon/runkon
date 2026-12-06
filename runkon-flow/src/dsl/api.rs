@@ -161,6 +161,9 @@ pub fn load_workflow_layered(
     parse_workflow_file(&hit.canonical).map(|def| (def, hit.origin))
 }
 
+/// Definitions (each paired with its layer) and warnings from a layered load.
+pub type LayeredWorkflowDefs = (Vec<(WorkflowDef, LayerOrigin)>, Vec<WorkflowWarning>);
+
 /// Load all workflow definitions through the pipeline layers.
 ///
 /// The union of names across the worktree, repo and fallback roots; when a name appears
@@ -170,7 +173,7 @@ pub fn load_workflow_layered(
 pub fn load_workflow_defs_layered(
     layers: &PipelineLayers<'_>,
     workflows_subdir: &Path,
-) -> Result<(Vec<(WorkflowDef, LayerOrigin)>, Vec<WorkflowWarning>), String> {
+) -> Result<LayeredWorkflowDefs, String> {
     let mut map: HashMap<String, (WorkflowDef, LayerOrigin)> = HashMap::new();
     let mut warnings_map: HashMap<String, WorkflowWarning> = HashMap::new();
 

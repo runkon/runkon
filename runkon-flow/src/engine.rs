@@ -1741,7 +1741,8 @@ mod schema_layers_tests {
         let repo_path = repo.path().to_path_buf();
 
         // The "schema" is just its file content, carried in the schema name.
-        let resolver: Arc<dyn Fn(&str) -> Result<OutputSchema> + Send + Sync> =
+        type SchemaFn = dyn Fn(&str) -> Result<OutputSchema> + Send + Sync;
+        let resolver: Arc<SchemaFn> =
             Arc::new(move |name: &str| {
                 let layers = PipelineLayers::new(&repo_path, &repo_path, &fb);
                 let subdirs = [std::path::PathBuf::from(".conductor/schemas")];
