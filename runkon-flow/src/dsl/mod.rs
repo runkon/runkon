@@ -9,13 +9,17 @@ pub(crate) mod validation;
 
 // Re-export everything that is currently public
 pub use api::{
-    detect_workflow_cycles, load_workflow_by_name, load_workflow_defs, validate_workflow_name,
+    detect_workflow_cycles, load_workflow_by_name, load_workflow_defs, load_workflow_defs_layered,
+    load_workflow_layered, validate_workflow_name,
     MAX_WORKFLOW_DEPTH,
 };
 pub use parser::parse_duration_str;
 pub(crate) use parser::parse_workflow_file;
 pub use parser::parse_workflow_str;
-pub use script_utils::{default_skills_dir, make_script_resolver, resolve_script_path};
+pub use script_utils::{
+    default_skills_dir, make_layered_script_resolver, make_script_resolver, resolve_script_path,
+    script_search_roots,
+};
 pub(crate) use types::effective_require_output;
 #[allow(unused_imports)]
 pub use types::QualityGateConfig;

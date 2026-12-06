@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use crate::lookup::{LayerOrigin, PipelineLayers};
 
 use super::parser::parse_workflow_file;
 use super::types::{collect_workflow_refs, WorkflowDef, WorkflowWarning};
@@ -137,6 +139,88 @@ pub fn load_workflow_by_name(workflow_dirs: &[&Path], name: &str) -> Result<Work
     parse_workflow_file(&workflows_dir.join(&filename))
 }
 
+/// Load one workflow by name through the pipeline layers.
+///
+/// `workflows_subdir` is relative to each layer root (for example
+/// `.conductor/workflows`). The first match wins: worktree, repo, then each fallback root
+/// in order. Every hit is canonicalized and must stay inside its root (symlinks
+/// included); an escape is an error. Returns the layer the definition came from.
+pub fn load_workflow_layered(
+    layers: &PipelineLayers<'_>,
+    workflows_subdir: &Path,
+    name: &str,
+) -> Result<(WorkflowDef, LayerOrigin), String> {
+    validate_workflow_name(name)?;
+    let filename = format!("{name}.wf");
+    let hit = layers
+        .find_first(&[workflows_subdir.to_path_buf()], &filename, "Workflow")?
+        .ok_or_else(|| {
+            format!("Workflow '{name}' not found in any of the configured workflow directories")
+        })?;
+    tracing::debug!("workflow '{name}' resolved from {:?}", hit.origin);
+    parse_workflow_file(&hit.canonical).map(|def| (def, hit.origin))
+}
+
+/// Load all workflow definitions through the pipeline layers.
+///
+/// The union of names across the worktree, repo and fallback roots; when a name appears
+/// in several layers the earlier layer wins (repo before fallback). Each definition is
+/// paired with its layer. A `.wf` file in a fallback root that resolves outside that
+/// root is an error.
+pub fn load_workflow_defs_layered(
+    layers: &PipelineLayers<'_>,
+    workflows_subdir: &Path,
+) -> Result<(Vec<(WorkflowDef, LayerOrigin)>, Vec<WorkflowWarning>), String> {
+    let mut map: HashMap<String, (WorkflowDef, LayerOrigin)> = HashMap::new();
+    let mut warnings_map: HashMap<String, WorkflowWarning> = HashMap::new();
+
+    for (root, origin) in layers.roots() {
+        let dir: PathBuf = root.join(workflows_subdir);
+        if !dir.is_dir() {
+            continue;
+        }
+        if matches!(origin, LayerOrigin::Fallback(_)) {
+            ensure_wf_files_within(&dir, &root)?;
+        }
+        let (defs, warnings) = scan_wf_dir(&dir)?;
+        for def in defs {
+            map.entry(def.name.clone()).or_insert((def, origin));
+        }
+        for (key, w) in deduplicate_warnings(warnings) {
+            warnings_map.entry(key).or_insert(w);
+        }
+    }
+
+    let mut defs: Vec<(WorkflowDef, LayerOrigin)> = map.into_values().collect();
+    defs.sort_by(|a, b| a.0.name.cmp(&b.0.name));
+    let mut all_warnings: Vec<WorkflowWarning> = warnings_map.into_values().collect();
+    all_warnings.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok((defs, all_warnings))
+}
+
+fn ensure_wf_files_within(dir: &Path, root: &Path) -> Result<(), String> {
+    let canonical_root = root
+        .canonicalize()
+        .map_err(|e| format!("Failed to canonicalize base '{}': {e}", root.display()))?;
+    let entries = filter_wf_dir_entries(
+        fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?,
+        dir,
+    );
+    for entry in entries {
+        let path = entry.path();
+        let canonical = path.canonicalize().map_err(|e| {
+            format!("Workflow file '{}' could not be resolved: {e}", path.display())
+        })?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(format!(
+                "Workflow path '{}' escapes the base directory — path traversal is not allowed",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Maximum allowed workflow nesting depth.
 pub const MAX_WORKFLOW_DEPTH: u32 = 5;
 
@@ -193,4 +277,69 @@ where
 
     stack.pop();
     Ok(())
+}
+
+#[cfg(test)]
+mod layered_tests {
+    use super::*;
+    use crate::lookup::FallbackRoots;
+
+    fn write_wf(root: &Path, name: &str) {
+        let dir = root.join(".conductor/workflows");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{name}.wf")), format!("workflow {name} {{\n}}")).unwrap();
+    }
+
+    #[test]
+    fn layered_load_finds_fallback_only_and_repo_shadows() {
+        let repo = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        write_wf(base.path(), "only-base");
+        write_wf(base.path(), "both");
+        write_wf(repo.path(), "both");
+        let fb = FallbackRoots::new([base.path()]).unwrap();
+        let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
+        let sub = Path::new(".conductor/workflows");
+
+        let (def, origin) = load_workflow_layered(&layers, sub, "only-base").unwrap();
+        assert_eq!(def.name, "only-base");
+        assert_eq!(origin, LayerOrigin::Fallback(0));
+        let (_, origin) = load_workflow_layered(&layers, sub, "both").unwrap();
+        assert_eq!(origin, LayerOrigin::Worktree);
+        assert!(load_workflow_layered(&layers, sub, "nope")
+            .unwrap_err()
+            .contains("not found"));
+
+        let (defs, _) = load_workflow_defs_layered(&layers, sub).unwrap();
+        let got: Vec<_> = defs.iter().map(|(d, o)| (d.name.as_str(), *o)).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("both", LayerOrigin::Worktree),
+                ("only-base", LayerOrigin::Fallback(0))
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn layered_load_refuses_symlink_out_of_fallback_root() {
+        let repo = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_wf(outside.path(), "evil");
+        fs::create_dir_all(base.path().join(".conductor/workflows")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join(".conductor/workflows/evil.wf"),
+            base.path().join(".conductor/workflows/evil.wf"),
+        )
+        .unwrap();
+        let fb = FallbackRoots::new([base.path()]).unwrap();
+        let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
+        let sub = Path::new(".conductor/workflows");
+        let err = load_workflow_layered(&layers, sub, "evil").unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
+        let err = load_workflow_defs_layered(&layers, sub).unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
+    }
 }

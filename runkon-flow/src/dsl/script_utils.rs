@@ -1,5 +1,6 @@
 //! Path resolution utilities for workflow script steps.
 
+use crate::lookup::FallbackRoots;
 use std::path::{Path, PathBuf};
 
 fn path_is_within_dir(dir: &Path, file: &Path) -> bool {
@@ -68,6 +69,48 @@ pub fn make_script_resolver(
     }
 }
 
+/// The ordered script search roots shared by validation and run time: `dir` and
+/// `dir/<config_dir>/scripts` for the worktree and the repo, then the same pair for each
+/// fallback root (repo first, fallback after), then the skills dir last.
+pub fn script_search_roots(
+    working_dir: &Path,
+    repo_path: &Path,
+    fallback: &FallbackRoots,
+    config_dir: &Path,
+    skills_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs: Vec<&Path> = vec![working_dir];
+    if repo_path != working_dir {
+        dirs.push(repo_path);
+    }
+    dirs.extend(fallback.iter());
+    let mut roots = Vec::new();
+    for dir in dirs {
+        roots.push(dir.to_path_buf());
+        roots.push(dir.join(config_dir).join("scripts"));
+    }
+    roots.extend(skills_dir.map(Path::to_path_buf));
+    roots
+}
+
+/// Build a resolver closure for `validate_script_steps` that searches the same layers
+/// as the run: worktree, repo, fallback roots, then the skills dir.
+pub fn make_layered_script_resolver(
+    working_dir: &Path,
+    repo_path: &Path,
+    fallback: &FallbackRoots,
+    config_dir: &Path,
+    skills_dir: Option<&Path>,
+) -> impl Fn(&str) -> Result<PathBuf, String> {
+    make_script_resolver(script_search_roots(
+        working_dir,
+        repo_path,
+        fallback,
+        config_dir,
+        skills_dir,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +141,24 @@ mod tests {
             err.contains("absolute paths are not allowed"),
             "error should explain why absolute paths fail; got: {err}"
         );
+    }
+
+    #[test]
+    fn layered_resolver_finds_fallback_script_and_repo_shadows_it() {
+        let repo = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(base.path().join(".conductor/scripts")).unwrap();
+        std::fs::write(base.path().join(".conductor/scripts/x.sh"), "").unwrap();
+        let fb = FallbackRoots::new([base.path()]).unwrap();
+        let resolver =
+            make_layered_script_resolver(repo.path(), repo.path(), &fb, Path::new(".conductor"), None);
+        let hit = resolver("x.sh").unwrap();
+        assert!(hit.starts_with(base.path().canonicalize().unwrap()));
+
+        std::fs::create_dir_all(repo.path().join(".conductor/scripts")).unwrap();
+        std::fs::write(repo.path().join(".conductor/scripts/x.sh"), "").unwrap();
+        let hit = resolver("x.sh").unwrap();
+        assert!(hit.starts_with(repo.path()));
+        assert!(resolver("../x.sh").is_err());
     }
 }

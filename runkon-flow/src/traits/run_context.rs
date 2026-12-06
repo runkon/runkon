@@ -1,3 +1,4 @@
+use crate::lookup::FallbackRoots;
 use std::collections::HashMap;
 use std::path::Path;
 #[cfg(any(test, feature = "test-utils"))]
@@ -49,6 +50,15 @@ pub trait RunContext: Send + Sync {
     fn shutdown(&self) -> Option<&Arc<AtomicBool>> {
         None
     }
+
+    /// Pipeline roots searched after the worktree and repo for every pipeline file
+    /// (agents, prompt snippets, scripts, workflows, schemas). Empty by default.
+    ///
+    /// A host sets this once; `call workflow` children share the parent's run context,
+    /// so they resolve through the same layers.
+    fn fallback_roots(&self) -> &FallbackRoots {
+        FallbackRoots::empty()
+    }
 }
 
 /// No-op `RunContext` implementation for tests.
@@ -64,6 +74,7 @@ pub struct NoopRunContext {
     working_dir: PathBuf,
     run_id: String,
     workflow_name: String,
+    fallback_roots: FallbackRoots,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -74,6 +85,7 @@ impl Default for NoopRunContext {
             working_dir: PathBuf::from("/tmp"),
             run_id: "noop-run".to_string(),
             workflow_name: "noop-wf".to_string(),
+            fallback_roots: FallbackRoots::default(),
         }
     }
 }
@@ -91,6 +103,12 @@ impl NoopRunContext {
     /// Set a specific working directory.
     pub fn with_working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.working_dir = dir.into();
+        self
+    }
+
+    /// Set the fallback roots returned by `fallback_roots()`.
+    pub fn with_fallback_roots(mut self, roots: FallbackRoots) -> Self {
+        self.fallback_roots = roots;
         self
     }
 
@@ -139,5 +157,9 @@ impl RunContext for NoopRunContext {
 
     fn shutdown(&self) -> Option<&Arc<AtomicBool>> {
         None
+    }
+
+    fn fallback_roots(&self) -> &FallbackRoots {
+        &self.fallback_roots
     }
 }

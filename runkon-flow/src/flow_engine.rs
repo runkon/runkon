@@ -166,6 +166,9 @@ pub struct RunInput {
     pub target_label: Option<String>,
     pub default_as_identity: Option<String>,
     pub triggered_by_hook: bool,
+    /// Host schema lookup. Build it on [`crate::lookup::PipelineLayers`] so schemas
+    /// resolve repo-first, then through the host's fallback roots, like every other
+    /// pipeline file.
     #[allow(clippy::type_complexity)]
     pub schema_resolver:
         Option<Arc<dyn Fn(&str) -> crate::engine_error::Result<OutputSchema> + Send + Sync>>,
@@ -1022,6 +1025,20 @@ impl FlowEngineBuilder {
     /// node it encounters. Re-reads on every call so hot-reload is preserved.
     pub fn workflow_dir(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.workflow_resolver = Some(Box::new(DirectoryWorkflowResolver::new(path)));
+        self
+    }
+
+    /// Like [`workflow_dir`](Self::workflow_dir), but also searches `fallback_dirs` in
+    /// order after `path`, so `FlowEngine::validate()` resolves `call workflow` children
+    /// through the same layers as the run. A fallback hit must stay inside its dir.
+    pub fn workflow_dir_with_fallbacks(
+        mut self,
+        path: impl Into<std::path::PathBuf>,
+        fallback_dirs: impl IntoIterator<Item = impl Into<std::path::PathBuf>>,
+    ) -> Self {
+        self.workflow_resolver = Some(Box::new(
+            DirectoryWorkflowResolver::new(path).with_fallback_dirs(fallback_dirs),
+        ));
         self
     }
 

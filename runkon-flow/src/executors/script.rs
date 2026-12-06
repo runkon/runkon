@@ -576,6 +576,31 @@ fn run_script_once(
     }
 }
 
+/// When a non-templated `run` is missing from the worktree, resolve it against the
+/// host's fallback roots and run its shell-quoted canonical path. Anything else (a
+/// templated `run`, a worktree hit, no fallback hit) keeps `script_cmd` unchanged.
+fn layered_script_cmd(state: &ExecutionState, node: &ScriptNode, script_cmd: String) -> String {
+    let fallback = state.run_ctx.fallback_roots();
+    if fallback.is_empty()
+        || node.run.contains("{{")
+        || state.run_ctx.working_dir().join(&node.run).exists()
+    {
+        return script_cmd;
+    }
+    let roots: Vec<&Path> = fallback.iter().collect();
+    match crate::dsl::resolve_script_path(&node.run, &roots).and_then(|p| p.canonicalize().ok()) {
+        Some(canonical) => {
+            tracing::debug!(
+                "script '{}': resolved from fallback root: {}",
+                node.name,
+                canonical.display()
+            );
+            crate::prompt_builder::shell_quote(&canonical.to_string_lossy())
+        }
+        None => script_cmd,
+    }
+}
+
 pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: u32) -> Result<()> {
     let pos = state.position;
     state.position += 1;
@@ -648,6 +673,8 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         |v, out| out.push_str(&crate::prompt_builder::shell_quote(v)),
         crate::prompt_builder::Unresolved::Strip,
     );
+
+    let script_cmd = layered_script_cmd(state, node, script_cmd);
 
     tracing::info!("script '{}': executing command", node.name);
 
@@ -1954,5 +1981,83 @@ mod tests {
             .collect();
         assert_eq!(paths.len(), 2);
         assert_ne!(paths[0], paths[1]);
+    }
+
+    fn fallback_state(
+        persistence: Arc<InMemoryWorkflowPersistence>,
+        run_id: String,
+        wd: &Path,
+        base: &Path,
+    ) -> ExecutionState {
+        let mut state = crate::test_helpers::make_test_execution_state(persistence, run_id);
+        state.run_ctx = Arc::new(
+            NoopRunContext::default()
+                .with_working_dir(wd)
+                .with_fallback_roots(crate::lookup::FallbackRoots::new([base]).unwrap()),
+        ) as Arc<dyn crate::traits::run_context::RunContext>;
+        state
+    }
+
+    fn write_script(root: &Path, rel: &str, body: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+
+    fn run_ctx_out(rel: &str, wd: &Path, base: &Path) -> (WorkflowStepStatus, String) {
+        let (persistence, run_id) = make_persistence();
+        let mut state = fallback_state(Arc::clone(&persistence), run_id.clone(), wd, base);
+        let node = make_node("layered", rel);
+        let _ = execute_script(&mut state, &node, 0);
+        let steps = persistence.get_steps(&run_id).unwrap();
+        let step = &steps[0];
+        (step.status.clone(), step.context_out.clone().unwrap_or_default())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_only_in_fallback_root_runs_and_worktree_shadows() {
+        use std::os::unix::fs::PermissionsExt;
+        let wd = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        write_script(base.path(), ".conductor/scripts/x.sh", "#!/bin/sh\necho from-base\n");
+        let p = base.path().join(".conductor/scripts/x.sh");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (status, out) = run_ctx_out(".conductor/scripts/x.sh", wd.path(), base.path());
+        assert_eq!(status, WorkflowStepStatus::Completed, "out: {out}");
+        assert!(out.contains("from-base"), "out: {out}");
+
+        write_script(wd.path(), ".conductor/scripts/x.sh", "#!/bin/sh\necho from-worktree\n");
+        let p = wd.path().join(".conductor/scripts/x.sh");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (status, out) = run_ctx_out(".conductor/scripts/x.sh", wd.path(), base.path());
+        assert_eq!(status, WorkflowStepStatus::Completed, "out: {out}");
+        assert!(out.contains("from-worktree"), "out: {out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_escaping_fallback_root_is_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let wd = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_script(outside.path(), "evil.sh", "#!/bin/sh\necho pwned\n");
+        std::fs::set_permissions(
+            outside.path().join("evil.sh"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::create_dir_all(base.path().join("scripts")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("evil.sh"),
+            base.path().join("scripts/link.sh"),
+        )
+        .unwrap();
+        for run in ["scripts/link.sh", "../evil.sh"] {
+            let (status, out) = run_ctx_out(run, wd.path(), base.path());
+            assert_ne!(status, WorkflowStepStatus::Completed, "{run}: {out}");
+            assert!(!out.contains("pwned"), "{run}: {out}");
+        }
     }
 }
