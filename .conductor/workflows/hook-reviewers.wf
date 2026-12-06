@@ -1,0 +1,40 @@
+workflow hook-reviewers {
+  meta {
+    title       = "Hook: extra reviewers (runkon)"
+    description = "runkon's reviewers for the base review-pr: DB Migrations (the SQLite schema and its SQL, which live in Rust source)."
+    trigger     = "manual"
+    targets     = ["pr", "worktree"]
+    group       = "Hooks"
+  }
+
+  // The inputs the base review-pr passes to hook-reviewers. A child doesn't see the
+  // parent's variables, so a hook declares all five; previous_round and user_decisions
+  // feed the shared review-diff-scope prompt.
+  inputs {
+    base_branch default = ""
+    scope default = "full"
+    since default = ""
+    previous_round default = ""
+    user_decisions default = ""
+  }
+
+  // DB Migrations: fires when the diff changes the SQLite schema or the SQL that runs
+  // against it (#182). An incremental review decides from the commits since the last one.
+  script detect-db-migrations {
+    run = ".conductor/scripts/detect-db-migrations.sh"
+    env = {
+      BASE_BRANCH = "{{base_branch}}"
+      SCOPE       = "{{scope}}"
+      SINCE       = "{{since}}"
+    }
+  }
+
+  // The step names must start with review-: the base aggregate-reviews.sh finds reviewers
+  // by that convention, and each reviewer emits the review-findings schema.
+  parallel {
+    output    = "review-findings"
+    with      = ["review-diff-scope", "off-diff-findings"]
+    fail_fast = false
+    call review-db-migrations { retries = 1  if = "detect-db-migrations.has_db_migrations" }
+  }
+}

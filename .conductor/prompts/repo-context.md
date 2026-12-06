@@ -1,0 +1,31 @@
+## Repository context
+
+### All reviewers
+
+runkon is a Rust workspace of crates published to crates.io: `runkon-flow` is the embeddable core (the workflow DSL, the engine and its trait surface, optional SQLite persistence behind the `sqlite` feature); `runkon-runtimes`, `runkon-flow-executors`, `runkon-anthropic`, `runkon-google` and `runkon-notify` build on top, and `runkon-test-support` holds shared test helpers. conductor and other hosts embed it. The SQLite schema lives in Rust source (`runkon-flow/src/persistence_sqlite.rs`), not in migration files.
+
+### Architecture
+
+- Layer violations: consumers reaching into another crate's internal types, executors depending on runtime internals.
+- Crate boundaries: `runkon-flow` stays the neutral core; consumer-specific shape belongs in the downstream crate or the host. Generic types in `runkon-flow` must not take a host's (conductor's) domain shape.
+- API surface consistency across `runkon-flow/src/traits/` (`WorkflowPersistence`, `RunContext`, `ActionExecutor`, `ItemProvider`, `WorkflowResolver`, `GateResolver`, `GateApprovalStore`, `ScriptEnvProvider`).
+- **Published trait surface (semver discipline):** a breaking change to `runkon-flow`'s public traits and shared types is a semver-major. In `runkon-flow/src/traits/`, flag new concrete `*Context` structs on per-step traits, new consumer-specific fields on shared types (`ActionOutput`, `ActionParams`, `WorkflowRun`, `WorkflowRunStep`), and new non-storage methods on `WorkflowPersistence`. The keystone direction is `&dyn RunContext` plus `metadata: HashMap<String, String>`; harness-neutral lifecycle fields (e.g. `generation: i64`) are fine. Domain-shaped additions on the published surface lock consumers into a breaking-change cycle.
+
+### Security
+
+- SQL in `runkon-flow/src/persistence_sqlite.rs` uses bound parameters.
+- Script steps and agent runtimes spawn processes: command injection through workflow inputs, variables or step output reaching a shell or `Command` argument.
+- Unsafe deserialization of workflow files, step output (FLOW_OUTPUT) and provider API responses.
+
+### Test coverage
+
+- New public functions or methods in any runkon crate without unit tests; new trait implementations without tests against the trait's contract; new SQLite queries or persistence code in `runkon-flow/src/persistence_sqlite.rs` without tests (they run under the `sqlite` feature).
+- Rust test markers are `#[test]`, `#[cfg(test)]` and `#[tokio::test]`.
+
+### Duplication and abstraction
+
+- Duplication across executor or runtime implementations, and across persistence backends, is in scope.
+
+### Error handling
+
+- `unwrap()` or `expect()` in non-test library code: runkon is a library, so a panic takes down the host. Errors go through the crate's error types.
