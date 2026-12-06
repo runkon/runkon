@@ -78,6 +78,16 @@ pub struct ValidationReport {
     pub info: Vec<String>,
 }
 
+/// Info note for an `optional = true` agent call whose target was not found.
+pub(crate) fn optional_agent_skip_note(name: &str) -> String {
+    format!("optional agent '{name}' not found; the call will be skipped")
+}
+
+/// Info note for an `optional = true` workflow call whose target was not found.
+pub(crate) fn optional_workflow_skip_note(name: &str) -> String {
+    format!("optional workflow '{name}' not found; the call will be skipped")
+}
+
 impl ValidationReport {
     pub fn is_ok(&self) -> bool {
         self.errors.is_empty()
@@ -174,10 +184,9 @@ fn validate_nodes<F>(
                     if let Some(agent_exists) = ctx.agent_exists {
                         match agent_exists(n.agent.label()) {
                             Ok(true) => {}
-                            Ok(false) => report.info.push(format!(
-                                "optional agent '{}' not found; the call will be skipped",
-                                n.agent.label()
-                            )),
+                            Ok(false) => {
+                                report.info.push(optional_agent_skip_note(n.agent.label()))
+                            }
                             Err(e) => report.errors.push(ValidationError {
                                 message: format!(
                                     "Could not check optional agent '{}': {e}",
@@ -212,10 +221,7 @@ fn validate_nodes<F>(
                         }
                     }
                     Err(WorkflowLoadError::NotFound(_)) if n.optional => {
-                        report.info.push(format!(
-                            "optional workflow '{}' not found; the call will be skipped",
-                            n.workflow
-                        ));
+                        report.info.push(optional_workflow_skip_note(&n.workflow));
                     }
                     Err(e) => {
                         report.errors.push(ValidationError {
@@ -618,6 +624,16 @@ pub(crate) fn collect_script_nodes(nodes: &[WorkflowNode]) -> Vec<&ScriptNode> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn engine_error_converts_to_workflow_load_error() {
+        use super::WorkflowLoadError;
+        use crate::engine_error::EngineError;
+        let nf = WorkflowLoadError::from(EngineError::WorkflowNotFound("x".into()));
+        assert!(matches!(nf, WorkflowLoadError::NotFound(_)), "{nf:?}");
+        let inv = WorkflowLoadError::from(EngineError::Workflow("boom".into()));
+        assert!(matches!(inv, WorkflowLoadError::Invalid(_)), "{inv:?}");
+    }
+
     use std::any::Any;
     use std::collections::HashMap;
 

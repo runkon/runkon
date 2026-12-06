@@ -866,9 +866,9 @@ fn validate_nodes_impl(
                 let name = n.agent.label();
                 if n.optional && !ctx.action_registry.has_action(name) {
                     // Skipped at run time, not an error; reported so a misspelt hook is visible.
-                    report.info.push(format!(
-                        "optional agent '{name}' not found; the call will be skipped"
-                    ));
+                    report
+                        .info
+                        .push(crate::dsl::validation::optional_agent_skip_note(name));
                 } else if !ctx.action_registry.has_action(name) {
                     report.errors.push(ValidationError {
                         message: format!(
@@ -960,10 +960,11 @@ fn validate_nodes_impl(
                             }
                             // A missing optional sub-workflow is skipped at run time; report it.
                             Err(EngineError::WorkflowNotFound(_)) if n.optional => {
-                                report.info.push(format!(
-                                    "optional workflow '{}' not found; the call will be skipped",
-                                    n.workflow
-                                ));
+                                report.info.push(
+                                    crate::dsl::validation::optional_workflow_skip_note(
+                                        &n.workflow,
+                                    ),
+                                );
                             }
                             Err(e) => {
                                 // Report every load failure so all missing sub-workflows
@@ -1746,6 +1747,19 @@ mod tests {
                 .any(|e| e.message.contains("in sub-workflow 'child'")),
             "got: {errors:?}"
         );
+    }
+
+    #[test]
+    fn validate_report_present_optional_sub_workflow_has_no_info() {
+        let child = make_def("child", vec![]);
+        let engine = FlowEngineBuilder::new()
+            .workflow_resolver(Box::new(InMemoryWorkflowResolver::new([("child", child)])))
+            .build()
+            .unwrap();
+        let root = make_def("root", vec![call_wf_node("child", true)]);
+        let report = engine.validate_report(&root);
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert!(report.info.is_empty(), "{:?}", report.info);
     }
 
     #[test]
