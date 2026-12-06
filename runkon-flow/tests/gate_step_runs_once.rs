@@ -208,6 +208,7 @@ fn approval_then_resume_runs_next_step_once() {
     let run_id = state.workflow_run_id.clone();
     let gate_id = persistence
         .insert_step(NewStep {
+            generation: 0,
             workflow_run_id: run_id.clone(),
             step_name: GATE.to_string(),
             role: "gate".to_string(),
