@@ -1742,21 +1742,20 @@ mod schema_layers_tests {
 
         // The "schema" is just its file content, carried in the schema name.
         type SchemaFn = dyn Fn(&str) -> Result<OutputSchema> + Send + Sync;
-        let resolver: Arc<SchemaFn> =
-            Arc::new(move |name: &str| {
-                let layers = PipelineLayers::new(&repo_path, &repo_path, &fb);
-                let subdirs = [std::path::PathBuf::from(".conductor/schemas")];
-                let hit = layers
-                    .find_first(&subdirs, &format!("{name}.yaml"), "Schema")
-                    .map_err(EngineError::Workflow)?
-                    .ok_or_else(|| EngineError::Workflow(format!("schema '{name}' not found")))?;
-                let text = std::fs::read_to_string(&hit.canonical).unwrap();
-                Ok(OutputSchema {
-                    name: format!("{name}:{text}"),
-                    fields: vec![],
-                    markers: None,
-                })
-            });
+        let resolver: Arc<SchemaFn> = Arc::new(move |name: &str| {
+            let layers = PipelineLayers::new(&repo_path, &repo_path, &fb);
+            let subdirs = [std::path::PathBuf::from(".conductor/schemas")];
+            let hit = layers
+                .find_first(&subdirs, &format!("{name}.yaml"), "Schema")
+                .map_err(EngineError::Workflow)?
+                .ok_or_else(|| EngineError::Workflow(format!("schema '{name}' not found")))?;
+            let text = std::fs::read_to_string(&hit.canonical).unwrap();
+            Ok(OutputSchema {
+                name: format!("{name}:{text}"),
+                fields: vec![],
+                markers: None,
+            })
+        });
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = persistence
