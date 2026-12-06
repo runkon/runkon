@@ -1028,16 +1028,18 @@ impl FlowEngineBuilder {
         self
     }
 
-    /// Like [`workflow_dir`](Self::workflow_dir), but also searches `fallback_dirs` in
-    /// order after `path`, so `FlowEngine::validate()` resolves `call workflow` children
+    /// Like [`workflow_dir`](Self::workflow_dir), but also searches
+    /// `<root>/<workflows_subdir>` for each of `fallback_roots`, in order, after `path`, so `FlowEngine::validate()` resolves `call workflow` children
     /// through the same layers as the run. A fallback hit must stay inside its dir.
     pub fn workflow_dir_with_fallbacks(
         mut self,
         path: impl Into<std::path::PathBuf>,
-        fallback_dirs: impl IntoIterator<Item = impl Into<std::path::PathBuf>>,
+        fallback_roots: &crate::lookup::FallbackRoots,
+        workflows_subdir: impl AsRef<std::path::Path>,
     ) -> Self {
         self.workflow_resolver = Some(Box::new(
-            DirectoryWorkflowResolver::new(path).with_fallback_dirs(fallback_dirs),
+            DirectoryWorkflowResolver::new(path)
+                .with_fallback_roots(fallback_roots, workflows_subdir),
         ));
         self
     }

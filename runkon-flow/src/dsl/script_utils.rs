@@ -1,6 +1,6 @@
 //! Path resolution utilities for workflow script steps.
 
-use crate::lookup::FallbackRoots;
+use crate::lookup::{FallbackRoots, PipelineLayers};
 use std::path::{Path, PathBuf};
 
 fn path_is_within_dir(dir: &Path, file: &Path) -> bool {
@@ -42,6 +42,41 @@ pub fn resolve_script_path(run: &str, search_roots: &[&Path]) -> Option<PathBuf>
     None
 }
 
+/// Like [`resolve_script_path`], but a candidate that exists and cannot be validated
+/// (it cannot be canonicalized, or it escapes its root through a symlink) is an `Err`
+/// naming the path, not a silent skip. `Ok(None)` means no root has the file.
+pub fn resolve_script_path_checked(
+    run: &str,
+    search_roots: &[&Path],
+) -> Result<Option<PathBuf>, String> {
+    if Path::new(run).is_absolute() || run.contains("..") {
+        return Ok(None);
+    }
+    for (root, candidate) in script_search_paths(run, search_roots) {
+        if !candidate.exists() {
+            continue;
+        }
+        let canonical = candidate.canonicalize().map_err(|e| {
+            format!(
+                "script '{}' could not be resolved: {e}",
+                candidate.display()
+            )
+        })?;
+        let canonical_root = root
+            .canonicalize()
+            .map_err(|e| format!("Failed to canonicalize base '{}': {e}", root.display()))?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err(format!(
+                "script '{}' escapes the base directory '{}' — path traversal is not allowed",
+                candidate.display(),
+                root.display()
+            ));
+        }
+        return Ok(Some(canonical));
+    }
+    Ok(None)
+}
+
 /// Returns the default skills directory (`$HOME/.claude/skills`), or `None`
 /// if the `HOME` environment variable is not set.
 pub fn default_skills_dir() -> Option<PathBuf> {
@@ -79,15 +114,11 @@ pub fn script_search_roots(
     config_dir: &Path,
     skills_dir: Option<&Path>,
 ) -> Vec<PathBuf> {
-    let mut dirs: Vec<&Path> = vec![working_dir];
-    if repo_path != working_dir {
-        dirs.push(repo_path);
-    }
-    dirs.extend(fallback.iter());
     let mut roots = Vec::new();
-    for dir in dirs {
-        roots.push(dir.to_path_buf());
-        roots.push(dir.join(config_dir).join("scripts"));
+    for (dir, _) in PipelineLayers::new(working_dir, repo_path, fallback).roots() {
+        let scripts = dir.join(config_dir).join("scripts");
+        roots.push(dir);
+        roots.push(scripts);
     }
     roots.extend(skills_dir.map(Path::to_path_buf));
     roots

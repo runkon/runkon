@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::dsl::{InputDecl, ScriptNode, WorkflowDef};
 use crate::engine::{handle_on_fail, record_step_success, ExecutionState};
@@ -576,28 +576,50 @@ fn run_script_once(
     }
 }
 
-/// When a non-templated `run` is missing from the worktree, resolve it against the
-/// host's fallback roots and run its shell-quoted canonical path. Anything else (a
-/// templated `run`, a worktree hit, no fallback hit) keeps `script_cmd` unchanged.
-fn layered_script_cmd(state: &ExecutionState, node: &ScriptNode, script_cmd: String) -> String {
-    let fallback = state.run_ctx.fallback_roots();
-    if fallback.is_empty()
-        || node.run.contains("{{")
-        || state.run_ctx.working_dir().join(&node.run).exists()
-    {
-        return script_cmd;
+/// When a non-templated `run` is missing from the worktree, resolve it through the same
+/// layers validation uses (`script_search_roots`: worktree, repo, fallback roots, each
+/// with its `<config_dir>/scripts` subdir) and run its shell-quoted canonical path.
+///
+/// A templated `run`, a worktree hit, or no hit at all (`run` may be a plain shell
+/// command) keeps `script_cmd` unchanged. A candidate that exists but cannot be
+/// validated (unresolvable, or escaping its root) is an `Err`, never a silent fallback.
+fn layered_script_cmd(
+    state: &ExecutionState,
+    node: &ScriptNode,
+    script_cmd: String,
+) -> Result<String, String> {
+    let ctx = &state.run_ctx;
+    if node.run.contains("{{") || ctx.working_dir().join(&node.run).exists() {
+        return Ok(script_cmd);
     }
-    let roots: Vec<&Path> = fallback.iter().collect();
-    match crate::dsl::resolve_script_path(&node.run, &roots).and_then(|p| p.canonicalize().ok()) {
+    let roots = crate::dsl::script_search_roots(
+        ctx.working_dir(),
+        ctx.repo_path(),
+        ctx.fallback_roots(),
+        ctx.config_dir(),
+        None,
+    );
+    let root_refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
+    match crate::dsl::resolve_script_path_checked(&node.run, &root_refs)? {
         Some(canonical) => {
             tracing::debug!(
-                "script '{}': resolved from fallback root: {}",
+                "script '{}': resolved from layered root: {}",
                 node.name,
                 canonical.display()
             );
-            crate::prompt_builder::shell_quote(&canonical.to_string_lossy())
+            Ok(crate::prompt_builder::shell_quote(
+                &canonical.to_string_lossy(),
+            ))
         }
-        None => script_cmd,
+        None => {
+            tracing::debug!(
+                "script '{}': '{}' not found in any layered root ({} searched); running as written",
+                node.name,
+                node.run,
+                root_refs.len()
+            );
+            Ok(script_cmd)
+        }
     }
 }
 
@@ -674,7 +696,23 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         crate::prompt_builder::Unresolved::Strip,
     );
 
-    let script_cmd = layered_script_cmd(state, node, script_cmd);
+    let script_cmd = match layered_script_cmd(state, node, script_cmd) {
+        Ok(cmd) => cmd,
+        Err(e) => {
+            let step_id = super::insert_step_record(
+                state,
+                &node.name,
+                crate::constants::STEP_ROLE_SCRIPT,
+                pos,
+                iteration,
+                Some(0),
+            )?;
+            let err_msg = format!("Script '{}': {e}", node.name);
+            tracing::warn!("{}", err_msg);
+            mark_attempt_failed(state, &step_id, &err_msg, 0, None)?;
+            return fail_step(state, node, err_msg, iteration, 1);
+        }
+    };
 
     tracing::info!("script '{}': executing command", node.name);
 
@@ -2015,6 +2053,51 @@ mod tests {
             step.status.clone(),
             step.context_out.clone().unwrap_or_default(),
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bare_script_name_resolves_from_fallback_config_scripts_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let wd = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        write_script(
+            base.path(),
+            ".conductor/scripts/x.sh",
+            "#!/bin/sh\necho bare-from-base\n",
+        );
+        let p = base.path().join(".conductor/scripts/x.sh");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (status, out) = run_ctx_out("x.sh", wd.path(), base.path());
+        assert_eq!(status, WorkflowStepStatus::Completed, "out: {out}");
+        assert!(out.contains("bare-from-base"), "out: {out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn script_symlinked_out_of_fallback_root_fails_the_step_with_cause() {
+        let wd = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_script(outside.path(), "evil.sh", "#!/bin/sh\necho evil\n");
+        std::fs::create_dir_all(base.path().join(".conductor/scripts")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("evil.sh"),
+            base.path().join(".conductor/scripts/x.sh"),
+        )
+        .unwrap();
+        let (persistence, run_id) = make_persistence();
+        let mut state = fallback_state(
+            Arc::clone(&persistence),
+            run_id.clone(),
+            wd.path(),
+            base.path(),
+        );
+        let node = make_node("layered", "x.sh");
+        assert!(execute_script(&mut state, &node, 0).is_err());
+        let steps = persistence.get_steps(&run_id).unwrap();
+        let err = steps[0].result_text.clone().unwrap_or_default();
+        assert!(err.contains("escapes the base directory"), "got: {err}");
     }
 
     #[cfg(unix)]

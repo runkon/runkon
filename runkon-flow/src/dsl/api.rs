@@ -183,7 +183,7 @@ pub fn load_workflow_defs_layered(
             continue;
         }
         if matches!(origin, LayerOrigin::Fallback(_)) {
-            ensure_wf_files_within(&dir, &root)?;
+            ensure_wf_files_within(&dir, &root, origin)?;
         }
         let (defs, warnings) = scan_wf_dir(&dir)?;
         for def in defs {
@@ -201,28 +201,13 @@ pub fn load_workflow_defs_layered(
     Ok((defs, all_warnings))
 }
 
-fn ensure_wf_files_within(dir: &Path, root: &Path) -> Result<(), String> {
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|e| format!("Failed to canonicalize base '{}': {e}", root.display()))?;
+fn ensure_wf_files_within(dir: &Path, root: &Path, origin: LayerOrigin) -> Result<(), String> {
     let entries = filter_wf_dir_entries(
         fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {e}", dir.display()))?,
         dir,
     );
     for entry in entries {
-        let path = entry.path();
-        let canonical = path.canonicalize().map_err(|e| {
-            format!(
-                "Workflow file '{}' could not be resolved: {e}",
-                path.display()
-            )
-        })?;
-        if !canonical.starts_with(&canonical_root) {
-            return Err(format!(
-                "Workflow path '{}' escapes the base directory — path traversal is not allowed",
-                path.display()
-            ));
-        }
+        crate::lookup::contain(entry.path(), root, origin, "Workflow")?;
     }
     Ok(())
 }

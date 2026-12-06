@@ -51,6 +51,18 @@ pub trait RunContext: Send + Sync {
         None
     }
 
+    /// The repository root searched after the working directory (the worktree). Defaults
+    /// to the working directory, which is right when the run is not in a separate worktree.
+    fn repo_path(&self) -> &Path {
+        self.working_dir()
+    }
+
+    /// Config directory (relative to each root) that holds `scripts/` and the other
+    /// pipeline subdirs. Defaults to `.conductor`.
+    fn config_dir(&self) -> &Path {
+        Path::new(".conductor")
+    }
+
     /// Pipeline roots searched after the worktree and repo for every pipeline file
     /// (agents, prompt snippets, scripts, workflows, schemas). Empty by default.
     ///

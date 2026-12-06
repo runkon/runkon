@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use crate::lookup::{contain, FallbackRoots, LayerOrigin};
 use std::sync::Arc;
 
 use crate::dsl::parse_workflow_file;
@@ -19,16 +21,21 @@ impl DirectoryWorkflowResolver {
         }
     }
 
-    /// Also search these workflow directories, in order, after the primary root.
+    /// Also search `<root>/<workflows_subdir>` for each fallback root, in the order of
+    /// `roots`, after the primary root.
     ///
     /// The primary root wins on a name collision. A file found in a fallback dir is
     /// canonicalized and must stay inside that dir (symlinks included); an escape is
     /// an `EngineError::Workflow`. The primary root keeps its existing behaviour.
-    pub fn with_fallback_dirs(
+    pub fn with_fallback_roots(
         mut self,
-        dirs: impl IntoIterator<Item = impl Into<PathBuf>>,
+        roots: &FallbackRoots,
+        workflows_subdir: impl AsRef<Path>,
     ) -> Self {
-        self.fallback_dirs = dirs.into_iter().map(Into::into).collect();
+        self.fallback_dirs = roots
+            .iter()
+            .map(|r| r.join(workflows_subdir.as_ref()))
+            .collect();
         self
     }
 }
@@ -53,24 +60,9 @@ impl WorkflowResolver for DirectoryWorkflowResolver {
             if !candidate.exists() {
                 continue;
             }
-            let canonical_dir = dir.canonicalize().map_err(|e| {
-                EngineError::Workflow(format!(
-                    "Failed to canonicalize workflow dir '{}': {e}",
-                    dir.display()
-                ))
-            })?;
-            let canonical = candidate.canonicalize().map_err(|e| {
-                EngineError::Workflow(format!(
-                    "Workflow file '{}' could not be resolved: {e}",
-                    candidate.display()
-                ))
-            })?;
-            if !canonical.starts_with(&canonical_dir) {
-                return Err(EngineError::Workflow(format!(
-                    "Workflow path '{}' escapes the base directory — path traversal is not allowed",
-                    candidate.display()
-                )));
-            }
+            let hit = contain(candidate, dir, LayerOrigin::Repo, "Workflow")
+                .map_err(EngineError::Workflow)?;
+            let canonical = hit.canonical;
             return parse_workflow_file(&canonical)
                 .map(Arc::new)
                 .map_err(EngineError::Workflow);
@@ -152,8 +144,8 @@ mod tests {
         write_wf(base.path(), "child", "workflow child {\n}");
         write_wf(base.path(), "both", "workflow base_both {\n}");
         write_wf(primary.path(), "both", "workflow both {\n}");
-        let resolver =
-            DirectoryWorkflowResolver::new(primary.path()).with_fallback_dirs([base.path()]);
+        let resolver = DirectoryWorkflowResolver::new(primary.path())
+            .with_fallback_roots(&FallbackRoots::new([base.path()]).unwrap(), ".");
         assert_eq!(resolver.resolve("child").unwrap().name, "child");
         assert_eq!(resolver.resolve("both").unwrap().name, "both");
         assert!(matches!(
@@ -171,8 +163,8 @@ mod tests {
         write_wf(outside.path(), "evil", "workflow evil {\n}");
         std::os::unix::fs::symlink(outside.path().join("evil.wf"), base.path().join("evil.wf"))
             .unwrap();
-        let resolver =
-            DirectoryWorkflowResolver::new(primary.path()).with_fallback_dirs([base.path()]);
+        let resolver = DirectoryWorkflowResolver::new(primary.path())
+            .with_fallback_roots(&FallbackRoots::new([base.path()]).unwrap(), ".");
         let err = resolver.resolve("evil").unwrap_err();
         assert!(
             matches!(&err, EngineError::Workflow(m) if m.contains("escapes")),

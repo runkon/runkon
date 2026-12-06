@@ -36,7 +36,10 @@ pub struct GeminiAgentContext {
     /// prompt snippets are searched. See [`runkon_flow_executors::ConfigDir`].
     pub config_dir: runkon_flow_executors::ConfigDir,
     /// Host fallback roots searched after the worktree and repo for agents and prompt
-    /// snippets (`RunContext::fallback_roots()`). Use `FallbackRoots::default()` for none.
+    /// snippets. The agent executors get this context, not a `RunContext`, so the host
+    /// hands the roots over here: set it to `run_ctx.fallback_roots().clone()` so agents
+    /// resolve through the same layers as scripts and workflows. Use
+    /// `FallbackRoots::default()` for none.
     pub fallback_roots: runkon_flow::lookup::FallbackRoots,
     /// Per-invocation runtime override.
     pub runtime_override: Option<String>,

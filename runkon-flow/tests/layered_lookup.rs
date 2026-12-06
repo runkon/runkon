@@ -124,7 +124,6 @@ fn child_workflow_and_its_script_resolve_through_fallback_roots() {
         0o755,
     );
     let roots = FallbackRoots::new([base.path()]).unwrap();
-    let fallback_wf_dir = base.path().join(".conductor/workflows");
     let repo_wf_dir = repo.path().join(".conductor/workflows");
     std::fs::create_dir_all(&repo_wf_dir).unwrap();
 
@@ -138,7 +137,7 @@ fn child_workflow_and_its_script_resolve_through_fallback_roots() {
     let engine = Arc::new(
         FlowEngineBuilder::new()
             .action(recorder())
-            .workflow_dir_with_fallbacks(&repo_wf_dir, [&fallback_wf_dir])
+            .workflow_dir_with_fallbacks(&repo_wf_dir, &roots, ".conductor/workflows")
             .build()
             .expect("engine build"),
     );
@@ -180,7 +179,7 @@ fn child_workflow_and_its_script_resolve_through_fallback_roots() {
         persistence: Arc::clone(&persistence),
         registry: Arc::clone(&registry),
         resolver: DirectoryWorkflowResolver::new(&repo_wf_dir)
-            .with_fallback_dirs([&fallback_wf_dir]),
+            .with_fallback_roots(&roots, ".conductor/workflows"),
     }));
 
     let result = engine.run(&parent, &mut state).expect("run");
@@ -215,11 +214,11 @@ fn validation_reports_a_child_missing_from_every_layer() {
     let repo = tempfile::tempdir().unwrap();
     let base = tempfile::tempdir().unwrap();
     let repo_wf_dir = repo.path().join(".conductor/workflows");
-    let fallback_wf_dir = base.path().join(".conductor/workflows");
     std::fs::create_dir_all(&repo_wf_dir).unwrap();
-    std::fs::create_dir_all(&fallback_wf_dir).unwrap();
+    std::fs::create_dir_all(base.path().join(".conductor/workflows")).unwrap();
+    let roots = FallbackRoots::new([base.path()]).unwrap();
     let engine = FlowEngineBuilder::new()
-        .workflow_dir_with_fallbacks(&repo_wf_dir, [&fallback_wf_dir])
+        .workflow_dir_with_fallbacks(&repo_wf_dir, &roots, ".conductor/workflows")
         .build()
         .unwrap();
     let parent = parse_workflow_str(PARENT, "parent.wf").unwrap();

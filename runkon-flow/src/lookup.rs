@@ -153,25 +153,16 @@ impl<'a> PipelineLayers<'a> {
         filename: &str,
         kind: &str,
     ) -> Result<Option<ResolvedFile>, String> {
-        let local = [
-            (self.working_dir, LayerOrigin::Worktree),
-            (self.repo_path, LayerOrigin::Repo),
-        ];
-        for subdir in subdirs {
-            for (root, origin) in local {
-                let path = root.join(subdir).join(filename);
-                if path.is_file() {
-                    return self.contain_local(path, root, origin, kind).map(Some);
-                }
-            }
+        let roots = self.roots();
+        let (local, fallback): (Vec<_>, Vec<_>) = roots
+            .iter()
+            .map(|(r, o)| (r.as_path(), *o))
+            .partition(|(_, o)| !matches!(o, LayerOrigin::Fallback(_)));
+        if let Some((path, root, origin)) = probe(&local, subdirs, filename, true) {
+            return self.contain_local(path, root, origin, kind).map(Some);
         }
-        for (i, root) in self.fallback.iter().enumerate() {
-            for subdir in subdirs {
-                let path = root.join(subdir).join(filename);
-                if path.is_file() {
-                    return contain(path, root, LayerOrigin::Fallback(i), kind).map(Some);
-                }
-            }
+        if let Some((path, root, origin)) = probe(&fallback, subdirs, filename, false) {
+            return contain(path, root, origin, kind).map(Some);
         }
         Ok(None)
     }
@@ -196,20 +187,24 @@ impl<'a> PipelineLayers<'a> {
                 "{kind} path '{rel}' escapes the base directory — path traversal is not allowed"
             ));
         }
-        let mut roots = vec![(self.repo_path, LayerOrigin::Repo)];
-        roots.extend(
-            self.fallback
-                .iter()
-                .enumerate()
-                .map(|(i, r)| (r, LayerOrigin::Fallback(i))),
-        );
-        for (root, origin) in roots {
-            let path = root.join(rel_path);
-            if path.is_file() {
-                return contain(path, root, origin, kind).map(Some);
-            }
+        // Repo tier onward: the worktree entry stands for the repo only when they are
+        // the same directory (`roots()` omits the repo entry then).
+        let same_dir = self.repo_path == self.working_dir;
+        let roots: Vec<(PathBuf, LayerOrigin)> = self
+            .roots()
+            .into_iter()
+            .filter_map(|(r, o)| match o {
+                LayerOrigin::Worktree if same_dir => Some((r, LayerOrigin::Repo)),
+                LayerOrigin::Worktree => None,
+                other => Some((r, other)),
+            })
+            .collect();
+        let borrowed: Vec<(&Path, LayerOrigin)> =
+            roots.iter().map(|(r, o)| (r.as_path(), *o)).collect();
+        match probe(&borrowed, &[PathBuf::new()], rel, true) {
+            Some((path, root, origin)) => contain(path, root, origin, kind).map(Some),
+            None => Ok(None),
         }
-        Ok(None)
     }
 
     /// Containment for a worktree/repo hit: inside the worktree or the repo.
@@ -239,7 +234,36 @@ impl<'a> PipelineLayers<'a> {
     }
 }
 
-fn contain(
+/// First `<root>/<subdir>/<filename>` that is a file, with its root and origin.
+///
+/// `subdir_major` picks the loop nesting: every root for the first subdir before the next
+/// subdir (`true`), or every subdir of the first root before the next root (`false`).
+fn probe<'r>(
+    roots: &[(&'r Path, LayerOrigin)],
+    subdirs: &[PathBuf],
+    filename: &str,
+    subdir_major: bool,
+) -> Option<(PathBuf, &'r Path, LayerOrigin)> {
+    let candidate = |root: &'r Path, origin: LayerOrigin, subdir: &PathBuf| {
+        let path = root.join(subdir).join(filename);
+        path.is_file().then_some((path, root, origin))
+    };
+    if subdir_major {
+        subdirs
+            .iter()
+            .find_map(|s| roots.iter().find_map(|&(r, o)| candidate(r, o, s)))
+    } else {
+        roots
+            .iter()
+            .find_map(|&(r, o)| subdirs.iter().find_map(|s| candidate(r, o, s)))
+    }
+}
+
+/// Canonicalize `path` and require it to stay inside `root`, symlinks included.
+///
+/// The single containment check for every pipeline-file lookup; callers map its
+/// `String` error into their own error type.
+pub(crate) fn contain(
     path: PathBuf,
     root: &Path,
     origin: LayerOrigin,
