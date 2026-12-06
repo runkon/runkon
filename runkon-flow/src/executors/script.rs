@@ -642,7 +642,7 @@ fn looks_like_script_path(run: &str) -> bool {
         && !run
             .chars()
             .any(|c| c.is_whitespace() || "|&;<>()$`\\\"'*?[]{}!#~".contains(c));
-    if !plain || Path::new(run).is_absolute() || run.contains("..") {
+    if !plain || !crate::dsl::is_root_relative_script(run) {
         return false;
     }
     run.contains('/')

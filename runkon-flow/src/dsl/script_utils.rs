@@ -18,11 +18,18 @@ pub(crate) fn script_search_paths(run: &str, search_roots: &[&Path]) -> Vec<(Pat
 /// Absolute and `..` values are `Ok(None)`. A candidate that is present on disk (a
 /// dangling symlink counts) but cannot be validated is an `Err`, via the shared
 /// [`crate::lookup::contain_path`].
+/// Whether `run` may be looked up under a search root: not absolute and without `..`.
+///
+/// The single guard shared by script resolution and by the run-time miss classifier.
+pub(crate) fn is_root_relative_script(run: &str) -> bool {
+    !Path::new(run).is_absolute() && !run.contains("..")
+}
+
 fn resolve_script_candidate(
     run: &str,
     search_roots: &[&Path],
 ) -> Result<Option<(PathBuf, PathBuf)>, String> {
-    if Path::new(run).is_absolute() || run.contains("..") {
+    if !is_root_relative_script(run) {
         return Ok(None);
     }
     for (root, candidate) in script_search_paths(run, search_roots) {

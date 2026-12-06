@@ -4,6 +4,7 @@ mod api;
 mod lexer;
 mod parser;
 mod script_utils;
+pub(crate) use script_utils::is_root_relative_script;
 mod types;
 pub(crate) mod validation;
 
