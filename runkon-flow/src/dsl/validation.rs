@@ -113,6 +113,7 @@ where
         &mut produced,
         &mut errors,
         &mut warnings,
+        &mut info,
         loader,
         &bool_inputs,
         ctx,
@@ -124,6 +125,7 @@ where
         &mut always_produced,
         &mut errors,
         &mut warnings,
+        &mut info,
         loader,
         &bool_inputs,
         ctx,
@@ -156,6 +158,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_nodes<F>(
     nodes: &[WorkflowNode],
     produced: &mut HashSet<String>,
@@ -345,7 +348,7 @@ fn validate_nodes<F>(
                 );
             }
             WorkflowNode::ForEach(n) => {
-                validate_foreach_node(n, errors, warnings, loader, ctx);
+                validate_foreach_node(n, errors, warnings, info, loader, ctx);
                 produced.insert(format!("foreach:{}", n.name));
             }
         }
