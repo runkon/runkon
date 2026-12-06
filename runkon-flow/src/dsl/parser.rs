@@ -1862,7 +1862,7 @@ workflow wf {
             ("script", "script s { run = \"x.sh\"\n optional = true }"),
             (
                 "gate",
-                "gate human_approval g { prompt = \"ok?\"\n optional = true }",
+                "gate human_approval { prompt = \"ok?\"\n optional = true }",
             ),
             (
                 "foreach",

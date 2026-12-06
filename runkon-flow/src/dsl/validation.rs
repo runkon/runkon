@@ -348,7 +348,7 @@ fn validate_nodes<F>(
                 );
             }
             WorkflowNode::ForEach(n) => {
-                validate_foreach_node(n, errors, warnings, info, loader, ctx);
+                validate_foreach_node(n, errors, warnings, loader, ctx);
                 produced.insert(format!("foreach:{}", n.name));
             }
         }
@@ -359,7 +359,6 @@ fn validate_foreach_node<F>(
     n: &super::types::ForEachNode,
     errors: &mut Vec<ValidationError>,
     warnings: &mut Vec<String>,
-    info: &mut Vec<String>,
     loader: &F,
     ctx: &ValidationContext<'_>,
 ) where
