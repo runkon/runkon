@@ -337,6 +337,12 @@ pub struct ExecutionState {
     pub triggered_by_hook: bool,
     /// Schema resolver callback — (schema_name) → OutputSchema.
     /// The host closes over working_dir and repo_path at construction time.
+    ///
+    /// To resolve schemas in the same order as every other pipeline file, build the
+    /// closure on [`crate::lookup::PipelineLayers`]: `find_first` over
+    /// `[<cfg>/workflows/<wf>/schemas, <cfg>/schemas]` (or `resolve_relative` for a path
+    /// reference), with the host's `FallbackRoots`. Repo schemas then shadow fallback
+    /// schemas and fallback hits are contained in their root.
     #[allow(clippy::type_complexity)]
     pub schema_resolver: Option<Arc<dyn Fn(&str) -> Result<OutputSchema> + Send + Sync>>,
     /// Runner for child workflows (call workflow nodes).
@@ -1707,6 +1713,71 @@ pub fn build_variable_map(state: &ExecutionState) -> HashMap<String, String> {
 /// Generate the FLOW_OUTPUT instruction (used when no schema is set).
 pub fn flow_output_instruction() -> &'static str {
     FLOW_OUTPUT_INSTRUCTION
+}
+
+#[cfg(test)]
+mod schema_layers_tests {
+    use super::*;
+    use crate::lookup::{FallbackRoots, PipelineLayers};
+    use crate::persistence_memory::InMemoryWorkflowPersistence;
+    use crate::traits::persistence::NewRun;
+
+    fn write(root: &std::path::Path, rel: &str, content: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, content).unwrap();
+    }
+
+    /// A host schema resolver built on `PipelineLayers` resolves a schema that exists only
+    /// in the fallback root, and a repo schema shadows the fallback one.
+    #[test]
+    fn schema_resolver_on_pipeline_layers_is_layered() {
+        let repo = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        write(base.path(), ".conductor/schemas/only-base.yaml", "base");
+        write(base.path(), ".conductor/schemas/both.yaml", "base");
+        write(repo.path(), ".conductor/schemas/both.yaml", "repo");
+        let fb = FallbackRoots::new([base.path()]).unwrap();
+        let repo_path = repo.path().to_path_buf();
+
+        // The "schema" is just its file content, carried in the schema name.
+        type SchemaFn = dyn Fn(&str) -> Result<OutputSchema> + Send + Sync;
+        let resolver: Arc<SchemaFn> = Arc::new(move |name: &str| {
+            let layers = PipelineLayers::new(&repo_path, &repo_path, &fb);
+            let subdirs = [std::path::PathBuf::from(".conductor/schemas")];
+            let hit = layers
+                .find_first(&subdirs, &format!("{name}.yaml"), "Schema")
+                .map_err(EngineError::Workflow)?
+                .ok_or_else(|| EngineError::Workflow(format!("schema '{name}' not found")))?;
+            let text = std::fs::read_to_string(&hit.canonical).unwrap();
+            Ok(OutputSchema {
+                name: format!("{name}:{text}"),
+                fields: vec![],
+                markers: None,
+            })
+        });
+
+        let persistence = Arc::new(InMemoryWorkflowPersistence::new());
+        let run = persistence
+            .create_run(NewRun {
+                workflow_name: "wf".to_string(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "manual".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            })
+            .unwrap();
+        let mut state = crate::test_helpers::make_test_execution_state(persistence, run.id);
+        state.schema_resolver = Some(resolver);
+
+        assert_eq!(
+            resolve_schema(&state, "only-base").unwrap().name,
+            "only-base:base"
+        );
+        assert_eq!(resolve_schema(&state, "both").unwrap().name, "both:repo");
+        assert!(resolve_schema(&state, "missing").is_err());
+    }
 }
 
 #[cfg(test)]

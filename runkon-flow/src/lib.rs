@@ -11,6 +11,7 @@ pub mod executors;
 pub mod extensions;
 pub mod flow_engine;
 pub mod helpers;
+pub mod lookup;
 pub mod output_schema;
 pub mod persistence_memory;
 #[cfg(feature = "sqlite")]
@@ -44,6 +45,7 @@ pub use extensions::LlmRunMetrics;
 pub use extensions::RunCancellationCause;
 pub use extensions::RunFailureCause;
 pub use flow_engine::{ChildRunInput, FlowEngine, FlowEngineBuilder, RunInput};
+pub use lookup::{FallbackRoots, LayerOrigin, PipelineLayers, ResolvedFile};
 pub use traits::action_executor::ActionRegistry;
 pub use traits::gate_resolver::GateResolverRegistry;
 pub use traits::item_provider::ItemProviderRegistry;

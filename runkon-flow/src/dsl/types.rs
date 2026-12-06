@@ -334,7 +334,9 @@ pub struct ScriptNode {
     /// Step name used as the step key in step_results and resume skip sets.
     pub name: String,
     /// Path to the script to run (supports `{{variable}}` substitution).
-    /// Resolved in order: worktree dir → repo dir → `~/.claude/skills/`.
+    /// Validation resolves it in order: worktree dir → repo dir → host fallback roots →
+    /// `~/.claude/skills/`. At run time a non-templated path missing from the worktree
+    /// is looked up in the fallback roots (`RunContext::fallback_roots`).
     pub run: String,
     /// Environment variable overrides (values support `{{variable}}` substitution).
     #[serde(default)]

@@ -37,6 +37,12 @@ pub struct ClaudeAgentContext {
     /// Root directory (relative to the worktree and repo) under which agents and
     /// prompt snippets are searched. See [`runkon_flow_executors::ConfigDir`].
     pub config_dir: runkon_flow_executors::ConfigDir,
+    /// Host fallback roots searched after the worktree and repo for agents and prompt
+    /// snippets. The agent executors get this context, not a `RunContext`, so the host
+    /// hands the roots over here: set it to `run_ctx.fallback_roots().clone()` so agents
+    /// resolve through the same layers as scripts and workflows. Use
+    /// `FallbackRoots::default()` for none.
+    pub fallback_roots: runkon_flow::lookup::FallbackRoots,
     /// Per-invocation runtime override. When `Some`, the executor resolves and
     /// validates against this runtime instead of `agent_def.runtime`. Used by
     /// the host (e.g. when a workflow's model picker explicitly selects a
@@ -102,6 +108,7 @@ impl ClaudeAgentExecutor {
             schema: params.schema,
             default_runtime: ctx.default_runtime.as_deref(),
             config_dir: &ctx.config_dir,
+            fallback_roots: &ctx.fallback_roots,
         };
 
         let (agent_def, prompt) = agent_loader::load_agent_and_build_prompt(
@@ -389,6 +396,7 @@ mod tests {
             runtimes: std::collections::HashMap::new(),
             default_runtime: None,
             config_dir: runkon_flow_executors::ConfigDir::new(".conductor").unwrap(),
+            fallback_roots: runkon_flow::lookup::FallbackRoots::default(),
             runtime_override: None,
         }
     }
@@ -589,6 +597,7 @@ mod tests {
             runtimes: std::collections::HashMap::new(),
             default_runtime: None,
             config_dir: runkon_flow_executors::ConfigDir::new(".conductor").unwrap(),
+            fallback_roots: runkon_flow::lookup::FallbackRoots::default(),
             runtime_override: None,
         };
         let params = ClaudeAgentParams {

@@ -1,3 +1,4 @@
+use crate::lookup::FallbackRoots;
 use std::collections::HashMap;
 use std::path::Path;
 #[cfg(any(test, feature = "test-utils"))]
@@ -49,6 +50,27 @@ pub trait RunContext: Send + Sync {
     fn shutdown(&self) -> Option<&Arc<AtomicBool>> {
         None
     }
+
+    /// The repository root searched after the working directory (the worktree). Defaults
+    /// to the working directory, which is right when the run is not in a separate worktree.
+    fn repo_path(&self) -> &Path {
+        self.working_dir()
+    }
+
+    /// Config directory (relative to each root) that holds `scripts/` and the other
+    /// pipeline subdirs. Defaults to `.conductor`.
+    fn config_dir(&self) -> &Path {
+        Path::new(".conductor")
+    }
+
+    /// Pipeline roots searched after the worktree and repo for every pipeline file
+    /// (agents, prompt snippets, scripts, workflows, schemas). Empty by default.
+    ///
+    /// A host sets this once; `call workflow` children share the parent's run context,
+    /// so they resolve through the same layers.
+    fn fallback_roots(&self) -> &FallbackRoots {
+        FallbackRoots::empty()
+    }
 }
 
 /// No-op `RunContext` implementation for tests.
@@ -64,6 +86,9 @@ pub struct NoopRunContext {
     working_dir: PathBuf,
     run_id: String,
     workflow_name: String,
+    fallback_roots: FallbackRoots,
+    repo_path: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -74,6 +99,9 @@ impl Default for NoopRunContext {
             working_dir: PathBuf::from("/tmp"),
             run_id: "noop-run".to_string(),
             workflow_name: "noop-wf".to_string(),
+            fallback_roots: FallbackRoots::default(),
+            repo_path: None,
+            config_dir: None,
         }
     }
 }
@@ -91,6 +119,24 @@ impl NoopRunContext {
     /// Set a specific working directory.
     pub fn with_working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.working_dir = dir.into();
+        self
+    }
+
+    /// Set the fallback roots returned by `fallback_roots()`.
+    pub fn with_fallback_roots(mut self, roots: FallbackRoots) -> Self {
+        self.fallback_roots = roots;
+        self
+    }
+
+    /// Set the repo path returned by `repo_path()` (defaults to the working directory).
+    pub fn with_repo_path(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.repo_path = Some(dir.into());
+        self
+    }
+
+    /// Set the config dir returned by `config_dir()` (defaults to `.conductor`).
+    pub fn with_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.config_dir = Some(dir.into());
         self
     }
 
@@ -139,5 +185,21 @@ impl RunContext for NoopRunContext {
 
     fn shutdown(&self) -> Option<&Arc<AtomicBool>> {
         None
+    }
+
+    fn repo_path(&self) -> &Path {
+        self.repo_path
+            .as_deref()
+            .unwrap_or_else(|| self.working_dir())
+    }
+
+    fn config_dir(&self) -> &Path {
+        self.config_dir
+            .as_deref()
+            .unwrap_or(Path::new(".conductor"))
+    }
+
+    fn fallback_roots(&self) -> &FallbackRoots {
+        &self.fallback_roots
     }
 }
