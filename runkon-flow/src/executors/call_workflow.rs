@@ -99,6 +99,59 @@ pub fn execute_call_workflow(
         return Ok(());
     }
 
+    // `optional = true`: skip when no definition of the target exists. This runs before
+    // the depth check, so a missing hook is skipped even at the maximum depth. Resume
+    // re-checks, so a hook added since the first run does run.
+    if node.optional {
+        let runner = match &state.child_runner {
+            Some(r) => r.clone(),
+            None => {
+                return Err(EngineError::Workflow(format!(
+                    "call_workflow '{}': no ChildWorkflowRunner configured — cannot execute sub-workflow",
+                    node.workflow
+                )));
+            }
+        };
+        match runner.child_workflow_exists(&node.workflow, &state.child_workflow_context()) {
+            Ok(true) => {}
+            Ok(false) => {
+                return super::record_optional_skip(
+                    state,
+                    &wf_step_name,
+                    "workflow",
+                    pos,
+                    iteration,
+                    "workflow",
+                    &node.workflow,
+                );
+            }
+            Err(e) => {
+                let msg = format!(
+                    "optional workflow '{}': existence check failed: {e}",
+                    node.workflow
+                );
+                super::record_optional_check_failure(
+                    state,
+                    &wf_step_name,
+                    "workflow",
+                    pos,
+                    iteration,
+                    &msg,
+                )?;
+                return handle_on_fail(
+                    state,
+                    node.workflow.clone(),
+                    &node.workflow,
+                    &node.on_fail,
+                    msg,
+                    1,
+                    iteration,
+                    1,
+                );
+            }
+        }
+    }
+
     let child_depth = state.depth + 1;
     if child_depth > crate::dsl::MAX_WORKFLOW_DEPTH {
         let msg = format!(

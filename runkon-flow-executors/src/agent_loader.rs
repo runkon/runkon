@@ -219,6 +219,78 @@ pub fn load_agent(
     plugin_dirs: &[String],
     default_runtime: Option<&str>,
 ) -> Result<AgentDef, String> {
+    match locate_agent(
+        working_dir,
+        repo_path,
+        name,
+        workflow_name,
+        config_dir,
+        fallback_roots,
+        plugin_dirs,
+    )? {
+        AgentLookup::Found { path, canonical } => {
+            parse_agent_file(&path, &canonical, default_runtime)
+        }
+        AgentLookup::NotFound { searched } => {
+            Err(format!("Agent '{name}' not found. {searched}"))
+        }
+    }
+}
+
+/// Check whether an agent definition exists, without reading or parsing it.
+///
+/// Searches exactly the way [`load_agent`] does, in the same order and with the same
+/// root-escape checks. `Ok(Some(path))` is the canonical path of the file `load_agent`
+/// would read, `Ok(None)` means no file exists in any search root, and `Err` is an
+/// invalid name or a hit that escapes its root. Use it for `optional = true` calls: only
+/// `Ok(None)` means "missing".
+pub fn find_agent(
+    working_dir: &str,
+    repo_path: &str,
+    name: &str,
+    workflow_name: Option<&str>,
+    config_dir: &ConfigDir,
+    fallback_roots: &FallbackRoots,
+    plugin_dirs: &[String],
+) -> Result<Option<PathBuf>, String> {
+    Ok(
+        match locate_agent(
+            working_dir,
+            repo_path,
+            name,
+            workflow_name,
+            config_dir,
+            fallback_roots,
+            plugin_dirs,
+        )? {
+            AgentLookup::Found { canonical, .. } => Some(canonical),
+            AgentLookup::NotFound { .. } => None,
+        },
+    )
+}
+
+enum AgentLookup {
+    Found {
+        /// The configured path (used for the agent name and error text).
+        path: PathBuf,
+        /// The validated canonical path to read from.
+        canonical: PathBuf,
+    },
+    NotFound {
+        /// The "Searched ..." listing for the not-found error.
+        searched: String,
+    },
+}
+
+fn locate_agent(
+    working_dir: &str,
+    repo_path: &str,
+    name: &str,
+    workflow_name: Option<&str>,
+    config_dir: &ConfigDir,
+    fallback_roots: &FallbackRoots,
+    plugin_dirs: &[String],
+) -> Result<AgentLookup, String> {
     validate_name_segment(name, "Agent")?;
     if let Some(wf) = workflow_name {
         validate_name_segment(wf, "Workflow")?;
@@ -239,7 +311,10 @@ pub fn load_agent(
     let layers = PipelineLayers::new(Path::new(working_dir), Path::new(repo_path), fallback_roots);
     if let Some(hit) = layers.find_first(&tiers, &filename, "Agent")? {
         tracing::debug!("agent '{name}' resolved from {:?}", hit.origin);
-        return parse_agent_file(&hit.path, &hit.canonical, default_runtime);
+        return Ok(AgentLookup::Found {
+            path: hit.path,
+            canonical: hit.canonical,
+        });
     }
 
     // 4. Extra plugin directories (lowest priority)
@@ -247,7 +322,7 @@ pub fn load_agent(
         let path = Path::new(dir).join("agents").join(&filename);
         if path.is_file() {
             let canonical = validate_path_within_base(&path, dir, "Agent")?;
-            return parse_agent_file(&path, &canonical, default_runtime);
+            return Ok(AgentLookup::Found { path, canonical });
         }
     }
 
@@ -255,10 +330,9 @@ pub fn load_agent(
         .iter()
         .map(|dir| Path::new(dir).join("agents").join(&filename))
         .collect();
-    Err(format!(
-        "Agent '{name}' not found. {}",
-        searched_listing(&bases, &tiers, fallback_roots, &filename, &plugin_paths)
-    ))
+    Ok(AgentLookup::NotFound {
+        searched: searched_listing(&bases, &tiers, fallback_roots, &filename, &plugin_paths),
+    })
 }
 
 /// Render the "Searched ..." part of a not-found error from the paths actually tried.
@@ -909,6 +983,90 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("ghost"), "got: {err}");
         assert!(err.contains("not found"), "got: {err}");
+    }
+
+    #[test]
+    fn find_agent_missing_is_none() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        let got = find_agent(
+            &dir,
+            &dir,
+            "ghost",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+        )
+        .unwrap();
+        assert!(got.is_none());
+    }
+
+    #[test]
+    fn find_agent_hits_fallback_root() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        write_file(&base, ".conductor/agents/hook.md", "Base hook.");
+        let fb = FallbackRoots::new([base.path()]).unwrap();
+        let dir = repo.path().to_str().unwrap().to_string();
+        let got = find_agent(&dir, &dir, "hook", None, &cd(), &fb, &[]).unwrap();
+        assert!(got.expect("found").ends_with(".conductor/agents/hook.md"));
+    }
+
+    #[test]
+    fn find_agent_hits_plugin_dir() {
+        let repo = TempDir::new().unwrap();
+        let plugin = TempDir::new().unwrap();
+        write_file(&plugin, "agents/hook.md", "Plugin hook.");
+        let dir = repo.path().to_str().unwrap().to_string();
+        let plugins = vec![plugin.path().to_str().unwrap().to_string()];
+        let got = find_agent(
+            &dir,
+            &dir,
+            "hook",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &plugins,
+        )
+        .unwrap();
+        assert!(got.is_some());
+    }
+
+    #[test]
+    fn find_agent_rejects_invalid_name() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_str().unwrap().to_string();
+        let err = find_agent(
+            &dir,
+            &dir,
+            "../x",
+            None,
+            &cd(),
+            &FallbackRoots::default(),
+            &[],
+        )
+        .unwrap_err();
+        assert!(err.contains("invalid characters"), "got: {err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn find_agent_symlink_out_of_fallback_root_is_error() {
+        let repo = TempDir::new().unwrap();
+        let base = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        write_file(&outside, "evil.md", "Evil.");
+        write_file(&base, ".conductor/agents/keep", "");
+        std::os::unix::fs::symlink(
+            outside.path().join("evil.md"),
+            base.path().join(".conductor/agents/evil.md"),
+        )
+        .unwrap();
+        let fb = FallbackRoots::new([base.path()]).unwrap();
+        let dir = repo.path().to_str().unwrap().to_string();
+        let err = find_agent(&dir, &dir, "evil", None, &cd(), &fb, &[]).unwrap_err();
+        assert!(err.contains("escapes"), "got: {err}");
     }
 
     #[test]

@@ -278,6 +278,7 @@ impl Parser {
                     self.expect(&Token::LBrace)?;
                     let kvs = self.parse_kvs()?;
                     self.expect(&Token::RBrace)?;
+                    Self::reject_optional(&kvs, "`meta`")?;
 
                     if let Some(t) = kvs.get("title") {
                         title = Some(t.as_str().to_string());
@@ -428,6 +429,20 @@ impl Parser {
         Ok((retries, on_fail, as_identity))
     }
 
+    /// `optional` is only meaningful on `call` and `call workflow`; reject it on every
+    /// other construct instead of silently ignoring it.
+    fn reject_optional(
+        kvs: &HashMap<String, KvValue>,
+        construct: &str,
+    ) -> std::result::Result<(), String> {
+        if kvs.contains_key("optional") {
+            return Err(format!(
+                "`optional` is only allowed on `call` and `call workflow`, not on {construct}"
+            ));
+        }
+        Ok(())
+    }
+
     fn parse_call(&mut self) -> std::result::Result<CallNode, String> {
         self.expect(&Token::Call)?;
         let agent = self.expect_agent_ref()?;
@@ -441,11 +456,18 @@ impl Parser {
         let mut timeout = None;
         let mut max_turns = None;
         let mut require_output = None;
+        let mut optional = false;
 
         if self.peek() == &Token::LBrace {
             self.advance();
             let mut kvs = self.parse_kvs()?;
             self.expect(&Token::RBrace)?;
+
+            if let Some(o) = kvs.remove("optional") {
+                optional = o
+                    .into_bool()
+                    .map_err(|e| format!("call: invalid optional: {e}"))?;
+            }
 
             (retries, on_fail, as_identity) =
                 Self::extract_retries_on_fail_as_identity(&mut kvs, "")?;
@@ -483,6 +505,7 @@ impl Parser {
             timeout,
             max_turns,
             require_output,
+            optional,
         })
     }
 
@@ -495,6 +518,7 @@ impl Parser {
         let mut retries = 0u32;
         let mut on_fail = None;
         let mut as_identity = None;
+        let mut optional = false;
 
         if self.peek() == &Token::LBrace {
             self.advance();
@@ -514,6 +538,11 @@ impl Parser {
             kvs.extend(self.parse_kvs()?);
             self.expect(&Token::RBrace)?;
 
+            if let Some(o) = kvs.remove("optional") {
+                optional = o.into_bool().map_err(|e| {
+                    format!("call workflow '{workflow_name}': invalid optional: {e}")
+                })?;
+            }
             (retries, on_fail, as_identity) =
                 Self::extract_retries_on_fail_as_identity(&mut kvs, "")?;
         }
@@ -524,6 +553,7 @@ impl Parser {
             retries,
             on_fail,
             as_identity,
+            optional,
         })
     }
 
@@ -546,7 +576,8 @@ impl Parser {
     ) -> std::result::Result<(Condition, Vec<WorkflowNode>), String> {
         let condition = self.parse_condition()?;
         self.expect(&Token::LBrace)?;
-        let _kvs = self.parse_kvs()?;
+        let kvs = self.parse_kvs()?;
+        Self::reject_optional(&kvs, "an `if`/`unless` block")?;
         let body = self.parse_body()?;
         Ok((condition, body))
     }
@@ -611,6 +642,7 @@ impl Parser {
         self.expect(&Token::LBrace)?;
 
         let kvs = self.parse_kvs()?;
+        Self::reject_optional(&kvs, "`while`")?;
         let (max_iterations, stuck_after, on_max_iter) = Self::parse_loop_options(&kvs, "while")?;
 
         let body = self.parse_body()?;
@@ -649,6 +681,7 @@ impl Parser {
                     ))
                 }
             };
+            Self::reject_optional(&kvs, "`do ... while`")?;
             let (max_iterations, stuck_after, on_max_iter) = Self::parse_loop_options(&kvs, "do")?;
             Ok(WorkflowNode::DoWhile(DoWhileNode {
                 step,
@@ -678,6 +711,7 @@ impl Parser {
         self.expect(&Token::LBrace)?;
 
         let mut kvs = self.parse_kvs()?;
+        Self::reject_optional(&kvs, "`parallel`")?;
 
         let fail_fast = kvs
             .get("fail_fast")
@@ -711,6 +745,7 @@ impl Parser {
                 self.advance();
                 let mut call_kvs = self.parse_kvs()?;
                 self.expect(&Token::RBrace)?;
+                Self::reject_optional(&call_kvs, "a `parallel` call")?;
                 if let Some(o) = call_kvs.get("output") {
                     call_outputs.insert(idx.clone(), o.as_str().to_string());
                 }
@@ -772,6 +807,7 @@ impl Parser {
         self.expect(&Token::LBrace)?;
         let kvs = self.parse_kvs()?;
         self.expect(&Token::RBrace)?;
+        Self::reject_optional(&kvs, "`gate`")?;
 
         if gate_type == QUALITY_GATE_TYPE {
             let source = kvs
@@ -905,6 +941,7 @@ impl Parser {
 
         let mut kvs = self.parse_kvs()?;
         self.expect(&Token::RBrace)?;
+        Self::reject_optional(&kvs, "`script`")?;
 
         if kvs.contains_key("require_output") {
             return Err(format!(
@@ -956,6 +993,7 @@ impl Parser {
 
         let mut kvs = self.parse_kvs()?;
         self.expect(&Token::RBrace)?;
+        Self::reject_optional(&kvs, "`foreach`")?;
 
         let over: String = match kvs.get("over").map(|v| v.as_str()) {
             Some(s) => s.to_string(),
@@ -1755,6 +1793,90 @@ workflow wf {
                 assert_eq!(p.calls[1], AgentRef::Name("agent_b".to_string()));
             }
             other => panic!("expected Parallel node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_optional_on_call_and_call_workflow() {
+        let src = r#"
+workflow wf {
+    call hook_a { optional = true }
+    call hook_b { optional = false }
+    call hook_c
+    call workflow hook_w {
+        optional = true
+        inputs { x = "1" }
+    }
+    call workflow hook_v {
+        inputs { x = "1" }
+        optional = true
+    }
+    call workflow hook_u { optional = false }
+    call workflow hook_t
+}
+"#;
+        let def = parse_workflow_str(src, "t.wf").unwrap();
+        let call = |i: usize| match &def.body[i] {
+            WorkflowNode::Call(c) => c.optional,
+            other => panic!("expected Call, got {other:?}"),
+        };
+        let wf = |i: usize| match &def.body[i] {
+            WorkflowNode::CallWorkflow(c) => c.optional,
+            other => panic!("expected CallWorkflow, got {other:?}"),
+        };
+        assert!(call(0));
+        assert!(!call(1));
+        assert!(!call(2));
+        assert!(wf(3));
+        assert!(wf(4));
+        assert!(!wf(5));
+        assert!(!wf(6));
+    }
+
+    #[test]
+    fn parse_optional_rejects_non_bool() {
+        let err = parse_workflow_str(
+            "workflow wf { call a { optional = \"maybe\" } }",
+            "t.wf",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid optional"), "{err}");
+        let err = parse_workflow_str(
+            "workflow wf { call workflow w { optional = \"maybe\" } }",
+            "t.wf",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("invalid optional"), "{err}");
+    }
+
+    #[test]
+    fn parse_optional_rejected_elsewhere() {
+        let cases = [
+            ("parallel block", "parallel { optional = true\n call a\n call b }"),
+            ("parallel call", "parallel { call a { optional = true }\n call b }"),
+            ("script", "script s { run = \"x.sh\"\n optional = true }"),
+            (
+                "gate",
+                "gate human_approval g { prompt = \"ok?\"\n optional = true }",
+            ),
+            (
+                "foreach",
+                "foreach f { over = tickets\n scope = {}\n optional = true\n }",
+            ),
+            ("while", "while a.b { optional = true\n call c }"),
+            ("do-while", "do { optional = true\n call c } while a.b"),
+            ("plain do", "do { optional = true\n call c }"),
+            ("if", "if a.b { optional = true\n call c }"),
+            ("unless", "unless a.b { optional = true\n call c }"),
+        ];
+        for (label, body) in cases {
+            let src = format!("workflow wf {{\n{body}\n}}");
+            let err = parse_workflow_str(&src, "t.wf")
+                .expect_err(label)
+                .to_string();
+            assert!(err.contains("optional"), "{label}: {err}");
         }
     }
 

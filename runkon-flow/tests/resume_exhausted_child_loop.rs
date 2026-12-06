@@ -160,6 +160,7 @@ fn parent_resumed_after_child_exhausted_loop_reruns_it_and_continues() {
         "parent",
         vec![
             WorkflowNode::CallWorkflow(CallWorkflowNode {
+                optional: false,
                 workflow: "child".to_string(),
                 inputs: HashMap::new(),
                 retries: 0,

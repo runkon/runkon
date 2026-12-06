@@ -1049,6 +1049,7 @@ mod tests {
     #[test]
     fn leaf_keys_from_call_workflow_node() {
         let node = WorkflowNode::CallWorkflow(CallWorkflowNode {
+            optional: false,
             workflow: "child-wf".to_string(),
             inputs: Default::default(),
             retries: 0,
@@ -1190,6 +1191,7 @@ mod tests {
     #[test]
     fn leaf_keys_path_agent_uses_file_stem() {
         let node = WorkflowNode::Call(CallNode {
+            optional: false,
             agent: AgentRef::Path(".claude/agents/plan.md".to_string()),
             retries: 0,
             on_fail: None,

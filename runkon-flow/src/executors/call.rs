@@ -71,6 +71,54 @@ fn execute_call_inner(
     let agent_label = node.agent.label();
     let step_key = node.agent.step_key();
 
+    // `optional = true`: skip when no definition of the agent exists. Resume re-checks.
+    if node.optional {
+        let mut plugin_dirs = state.extra_plugin_dirs.clone();
+        for dir in &node.plugin_dirs {
+            if !plugin_dirs.contains(dir) {
+                plugin_dirs.push(dir.clone());
+            }
+        }
+        match state
+            .action_registry
+            .definition_exists(agent_label, &*state.run_ctx, &plugin_dirs)
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return super::record_optional_skip(
+                    state,
+                    agent_label,
+                    "actor",
+                    pos,
+                    iteration,
+                    "agent",
+                    agent_label,
+                );
+            }
+            Err(e) => {
+                let msg = format!("optional agent '{agent_label}': existence check failed: {e}");
+                super::record_optional_check_failure(
+                    state,
+                    agent_label,
+                    "actor",
+                    pos,
+                    iteration,
+                    &msg,
+                )?;
+                return handle_on_fail(
+                    state,
+                    step_key,
+                    agent_label,
+                    &node.on_fail,
+                    msg,
+                    node.retries,
+                    iteration,
+                    1,
+                );
+            }
+        }
+    }
+
     // Load output schema if specified
     let schema = schema_name
         .map(|name| resolve_schema(state, name))
@@ -432,6 +480,7 @@ mod tests {
         state.lease_generation = Some(0);
 
         let node = CallNode {
+            optional: false,
             agent: AgentRef::Name("sleeping_exec".to_string()),
             output: None,
             with: vec![],

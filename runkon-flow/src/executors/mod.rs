@@ -135,7 +135,8 @@ pub(super) struct StepSpec<'a> {
 /// Insert a step then immediately apply a non-Running status update.
 ///
 /// Used for terminal/transitional statuses set at insert time:
-/// gate dry-run (Completed), gate waiting (Waiting), parallel conditional-skip (Skipped).
+/// gate dry-run (Completed), gate waiting (Waiting), parallel conditional-skip (Skipped),
+/// missing `optional = true` call target (Skipped).
 /// Returns the new step_id.
 pub(super) fn insert_step_with_status(
     state: &crate::engine::ExecutionState,
@@ -170,6 +171,54 @@ pub(super) fn insert_step_with_status(
         },
     )?;
     Ok(step_id)
+}
+
+/// Record an `optional = true` call whose target has no definition as a `skipped` row.
+///
+/// No child run, no markers and no `step_results` entry, like a parallel call whose `if`
+/// is false. `what` is `"workflow"` or `"agent"`.
+pub(super) fn record_optional_skip(
+    state: &crate::engine::ExecutionState,
+    step_name: &str,
+    role: &str,
+    pos: i64,
+    iteration: u32,
+    what: &str,
+    target: &str,
+) -> crate::engine_error::Result<()> {
+    tracing::info!("Step '{step_name}': skipped, optional {what} '{target}' not found");
+    insert_step_with_status(
+        state,
+        StepSpec {
+            step_name,
+            role,
+            pos,
+            iteration,
+            retry_count: None,
+            status: crate::status::WorkflowStepStatus::Skipped,
+            result_text: Some(format!("skipped: optional {what} '{target}' not found")),
+            gate: None,
+        },
+    )?;
+    Ok(())
+}
+
+/// Record a failed row for an `optional = true` call whose existence check errored.
+/// An error is not "missing": the caller routes the message through `handle_on_fail`.
+pub(super) fn record_optional_check_failure(
+    state: &crate::engine::ExecutionState,
+    step_name: &str,
+    role: &str,
+    pos: i64,
+    iteration: u32,
+    message: &str,
+) -> crate::engine_error::Result<()> {
+    let step_id = insert_step_record(state, step_name, role, pos, iteration, Some(0))?;
+    state.persistence.update_step(
+        &step_id,
+        crate::traits::persistence::StepUpdate::failed(state.expect_lease_generation(), message, 0),
+    )?;
+    Ok(())
 }
 
 /// Insert a step record and emit a StepRetrying event when `attempt > 0`.

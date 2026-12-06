@@ -89,6 +89,7 @@ pub fn make_def(name: &str, body: Vec<WorkflowNode>) -> WorkflowDef {
 
 pub fn call_node(agent: &str) -> WorkflowNode {
     WorkflowNode::Call(CallNode {
+        optional: false,
         agent: AgentRef::Name(agent.to_string()),
         retries: 0,
         on_fail: None,
