@@ -440,6 +440,10 @@ pub struct CallNode {
     /// `true` when an output schema is in effect for the step, `false` otherwise.
     #[serde(default)]
     pub require_output: Option<bool>,
+    /// `optional = true`: when no definition of the agent is found in any search
+    /// root, the step is recorded as `skipped` instead of failing.
+    #[serde(default)]
+    pub optional: bool,
 }
 
 /// A sub-workflow invocation node.
@@ -453,6 +457,10 @@ pub struct CallWorkflowNode {
     pub on_fail: Option<OnFail>,
     /// Named GitHub App bot identity inherited by child call nodes.
     pub as_identity: Option<String>,
+    /// `optional = true`: when no definition of the workflow is found in any search
+    /// root, the step is recorded as `skipped` (no child run, no markers).
+    #[serde(default)]
+    pub optional: bool,
 }
 
 /// A condition in an `if`/`unless` block.
@@ -663,36 +671,63 @@ pub(crate) fn count_nodes(nodes: &[WorkflowNode]) -> usize {
     count
 }
 
-/// Collect all agent references in a node tree (for validation before execution).
+/// Collect the agent references a run requires (for validation before execution).
+///
+/// The agent of an `optional = true` call is left out: a missing definition skips that
+/// step instead of failing the run. Its `on_fail` agent stays required. See
+/// [`collect_optional_agent_names`] for the optional set.
 pub fn collect_agent_names(nodes: &[WorkflowNode]) -> Vec<AgentRef> {
     let mut refs = Vec::new();
+    collect_agent_refs_impl(nodes, false, &mut refs);
+    refs
+}
+
+/// Collect the agent references of `optional = true` calls in a node tree.
+pub fn collect_optional_agent_names(nodes: &[WorkflowNode]) -> Vec<AgentRef> {
+    let mut refs = Vec::new();
+    collect_agent_refs_impl(nodes, true, &mut refs);
+    refs
+}
+
+fn on_fail_agent(on_fail: &Option<OnFail>) -> Option<AgentRef> {
+    match on_fail {
+        Some(OnFail::Agent(a)) => Some(a.clone()),
+        _ => None,
+    }
+}
+
+/// `optional_set` selects which set to collect: `false` the required refs (everything but
+/// the agents of optional calls), `true` only the agents of optional calls.
+fn collect_agent_refs_impl(nodes: &[WorkflowNode], optional_set: bool, refs: &mut Vec<AgentRef>) {
+    let include_required = !optional_set;
     for node in nodes {
         match node {
             WorkflowNode::Call(n) => {
-                refs.push(n.agent.clone());
-                if let Some(OnFail::Agent(ref a)) = n.on_fail {
-                    refs.push(a.clone());
+                if n.optional == optional_set {
+                    refs.push(n.agent.clone());
+                }
+                if include_required {
+                    refs.extend(on_fail_agent(&n.on_fail));
                 }
             }
-            WorkflowNode::CallWorkflow(n) => {
-                if let Some(OnFail::Agent(ref a)) = n.on_fail {
-                    refs.push(a.clone());
-                }
+            WorkflowNode::CallWorkflow(n) if include_required => {
+                refs.extend(on_fail_agent(&n.on_fail));
             }
-            WorkflowNode::Script(n) => {
-                if let Some(OnFail::Agent(ref a)) = n.on_fail {
-                    refs.push(a.clone());
-                }
+            WorkflowNode::Script(n) if include_required => {
+                refs.extend(on_fail_agent(&n.on_fail));
             }
-            WorkflowNode::Parallel(n) => refs.extend(n.calls.iter().cloned()),
+            WorkflowNode::Parallel(n) if include_required => {
+                refs.extend(n.calls.iter().cloned());
+            }
+            WorkflowNode::CallWorkflow(_) | WorkflowNode::Script(_) | WorkflowNode::Parallel(_) => {
+            }
             _ => {
                 if let Some(body) = node.body() {
-                    refs.extend(collect_agent_names(body));
+                    collect_agent_refs_impl(body, optional_set, refs);
                 }
             }
         }
     }
-    refs
 }
 
 /// Collect all prompt snippet references (`with` values) from a node tree.
@@ -866,6 +901,7 @@ mod tests {
 
     fn call(agent: &str) -> WorkflowNode {
         WorkflowNode::Call(CallNode {
+            optional: false,
             agent: AgentRef::Name(agent.to_string()),
             retries: 0,
             on_fail: None,
@@ -881,6 +917,7 @@ mod tests {
 
     fn call_with_output(agent: &str, output: &str) -> WorkflowNode {
         WorkflowNode::Call(CallNode {
+            optional: false,
             agent: AgentRef::Name(agent.to_string()),
             output: Some(output.to_string()),
             retries: 0,
@@ -896,6 +933,7 @@ mod tests {
 
     fn call_with_snippets(agent: &str, snippets: &[&str]) -> WorkflowNode {
         WorkflowNode::Call(CallNode {
+            optional: false,
             agent: AgentRef::Name(agent.to_string()),
             with: snippets.iter().map(|s| s.to_string()).collect(),
             retries: 0,
@@ -911,6 +949,7 @@ mod tests {
 
     fn call_with_plugin_dirs(agent: &str, dirs: &[&str]) -> WorkflowNode {
         WorkflowNode::Call(CallNode {
+            optional: false,
             agent: AgentRef::Name(agent.to_string()),
             plugin_dirs: dirs.iter().map(|s| s.to_string()).collect(),
             retries: 0,
@@ -926,6 +965,7 @@ mod tests {
 
     fn call_with_identity(agent: &str, identity: &str) -> WorkflowNode {
         WorkflowNode::Call(CallNode {
+            optional: false,
             agent: AgentRef::Name(agent.to_string()),
             as_identity: Some(identity.to_string()),
             retries: 0,
@@ -973,6 +1013,7 @@ mod tests {
 
     fn call_workflow(name: &str) -> WorkflowNode {
         WorkflowNode::CallWorkflow(CallWorkflowNode {
+            optional: false,
             workflow: name.to_string(),
             inputs: HashMap::new(),
             retries: 0,
@@ -1122,6 +1163,42 @@ mod tests {
         let names: Vec<&str> = refs.iter().map(|r| r.label()).collect();
         assert!(names.contains(&"agent_a"));
         assert!(names.contains(&"agent_b"));
+    }
+
+    fn optional_call(agent: &str, on_fail: Option<&str>) -> WorkflowNode {
+        let WorkflowNode::Call(mut c) = call(agent) else {
+            unreachable!()
+        };
+        c.optional = true;
+        c.on_fail = on_fail.map(|a| OnFail::Agent(AgentRef::Name(a.to_string())));
+        WorkflowNode::Call(c)
+    }
+
+    #[test]
+    fn collect_agent_names_leaves_out_optional_agent_but_keeps_on_fail() {
+        let nodes = vec![call("req"), optional_call("hook", Some("fixer"))];
+        let names: Vec<String> = collect_agent_names(&nodes)
+            .iter()
+            .map(|r| r.label().to_string())
+            .collect();
+        assert!(names.contains(&"req".to_string()));
+        assert!(names.contains(&"fixer".to_string()));
+        assert!(!names.contains(&"hook".to_string()));
+    }
+
+    #[test]
+    fn collect_optional_agent_names_finds_nested() {
+        let nested = WorkflowNode::Do(DoNode {
+            output: None,
+            with: vec![],
+            body: vec![optional_call("inner_hook", Some("fixer"))],
+        });
+        let nodes = vec![call("req"), optional_call("hook", None), nested];
+        let names: Vec<String> = collect_optional_agent_names(&nodes)
+            .iter()
+            .map(|r| r.label().to_string())
+            .collect();
+        assert_eq!(names, vec!["hook".to_string(), "inner_hook".to_string()]);
     }
 
     #[test]

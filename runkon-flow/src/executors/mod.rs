@@ -135,7 +135,8 @@ pub(super) struct StepSpec<'a> {
 /// Insert a step then immediately apply a non-Running status update.
 ///
 /// Used for terminal/transitional statuses set at insert time:
-/// gate dry-run (Completed), gate waiting (Waiting), parallel conditional-skip (Skipped).
+/// gate dry-run (Completed), gate waiting (Waiting), parallel conditional-skip (Skipped),
+/// missing `optional = true` call target (Skipped).
 /// Returns the new step_id.
 pub(super) fn insert_step_with_status(
     state: &crate::engine::ExecutionState,
@@ -170,6 +171,98 @@ pub(super) fn insert_step_with_status(
         },
     )?;
     Ok(step_id)
+}
+
+/// Identity of a step row: the fields every optional-call record repeats.
+#[derive(Clone, Copy)]
+pub(super) struct StepIdent<'a> {
+    pub step_name: &'a str,
+    pub role: &'a str,
+    pub pos: i64,
+    pub iteration: u32,
+}
+
+/// What an `optional = true` call does after its existence check.
+pub(super) enum OptionalGate {
+    /// The target exists: run the call as usual.
+    Proceed,
+    /// The target is missing and a `skipped` row is recorded: the call is done.
+    Skipped,
+    /// The existence check errored and a failed row is recorded. The caller routes the
+    /// message through its own `on_fail` handling.
+    CheckFailed(String),
+}
+
+/// Resolve the existence-check result of an `optional = true` call.
+///
+/// A missing target records a `skipped` row (no child run, no markers and no
+/// `step_results` entry, like a parallel call whose `if` is false). A check error is not
+/// "missing": it records a failed row and returns the message. `what` is `"workflow"` or
+/// `"agent"`; `target` is the name used in messages.
+pub(super) fn resolve_optional_gate<E: std::fmt::Display>(
+    state: &crate::engine::ExecutionState,
+    ident: StepIdent<'_>,
+    what: &str,
+    target: &str,
+    exists: std::result::Result<bool, E>,
+) -> crate::engine_error::Result<OptionalGate> {
+    match exists {
+        Ok(true) => Ok(OptionalGate::Proceed),
+        Ok(false) => {
+            tracing::info!(
+                "Step '{}': skipped, optional {what} '{target}' not found",
+                ident.step_name
+            );
+            insert_step_with_status(
+                state,
+                StepSpec {
+                    step_name: ident.step_name,
+                    role: ident.role,
+                    pos: ident.pos,
+                    iteration: ident.iteration,
+                    retry_count: None,
+                    status: crate::status::WorkflowStepStatus::Skipped,
+                    result_text: Some(format!("skipped: optional {what} '{target}' not found")),
+                    gate: None,
+                },
+            )?;
+            Ok(OptionalGate::Skipped)
+        }
+        Err(e) => {
+            let msg = format!("optional {what} '{target}': existence check failed: {e}");
+            let step_id = insert_step_record(
+                state,
+                ident.step_name,
+                ident.role,
+                ident.pos,
+                ident.iteration,
+                Some(0),
+            )?;
+            state.persistence.update_step(
+                &step_id,
+                crate::traits::persistence::StepUpdate::failed(
+                    state.expect_lease_generation(),
+                    &msg,
+                    0,
+                ),
+            )?;
+            Ok(OptionalGate::CheckFailed(msg))
+        }
+    }
+}
+
+/// Plugin dirs for a call node: the run-wide extras plus the node's own, without duplicates.
+pub(super) fn merged_plugin_dirs(
+    state: &crate::engine::ExecutionState,
+    node_dirs: &[String],
+) -> Vec<String> {
+    let mut dirs = state.extra_plugin_dirs.clone();
+    for dir in node_dirs {
+        if !dirs.contains(dir) {
+            dirs.push(dir.clone());
+        }
+    }
+    dirs
 }
 
 /// Insert a step record and emit a StepRetrying event when `attempt > 0`.

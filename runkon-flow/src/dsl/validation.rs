@@ -26,11 +26,66 @@ impl fmt::Display for ValidationError {
     }
 }
 
+/// Why a workflow loader failed, so validation can tell "no such workflow" (fine for an
+/// `optional = true` call) from a workflow that exists but can't be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkflowLoadError {
+    /// No definition of the workflow was found in any search root.
+    NotFound(String),
+    /// A definition exists (or the name is unusable) but loading it failed: a parse
+    /// error, a symlink escaping its root, an invalid name or an I/O error.
+    Invalid(String),
+}
+
+impl fmt::Display for WorkflowLoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(m) | Self::Invalid(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for WorkflowLoadError {}
+
+impl From<String> for WorkflowLoadError {
+    fn from(message: String) -> Self {
+        Self::Invalid(message)
+    }
+}
+
+impl From<crate::engine_error::EngineError> for WorkflowLoadError {
+    fn from(e: crate::engine_error::EngineError) -> Self {
+        match e {
+            crate::engine_error::EngineError::WorkflowNotFound(_) => Self::NotFound(e.to_string()),
+            other => Self::Invalid(other.to_string()),
+        }
+    }
+}
+
+impl From<WorkflowLoadError> for String {
+    fn from(e: WorkflowLoadError) -> Self {
+        e.to_string()
+    }
+}
+
 /// The result of running `validate_workflow_semantics`.
 #[derive(Debug, Default)]
 pub struct ValidationReport {
     pub errors: Vec<ValidationError>,
     pub warnings: Vec<String>,
+    /// Informational notes that don't fail validation, such as `optional = true` targets
+    /// that were not found and will be skipped.
+    pub info: Vec<String>,
+}
+
+/// Info note for an `optional = true` agent call whose target was not found.
+pub(crate) fn optional_agent_skip_note(name: &str) -> String {
+    format!("optional agent '{name}' not found; the call will be skipped")
+}
+
+/// Info note for an `optional = true` workflow call whose target was not found.
+pub(crate) fn optional_workflow_skip_note(name: &str) -> String {
+    format!("optional workflow '{name}' not found; the call will be skipped")
 }
 
 impl ValidationReport {
@@ -45,6 +100,11 @@ pub struct ValidationContext<'a> {
     pub registry: &'a ItemProviderRegistry,
     /// Valid target labels for workflows. Empty slice means target validation is skipped.
     pub valid_targets: &'a [&'a str],
+    /// Reports whether an agent definition exists, for `optional = true` calls.
+    /// `Ok(false)` is reported as info; `Err` is a validation error. `None` skips the
+    /// check, and nothing is reported.
+    #[allow(clippy::type_complexity)]
+    pub agent_exists: Option<&'a dyn Fn(&str) -> Result<bool, String>>,
 }
 
 pub fn validate_workflow_semantics<F>(
@@ -53,10 +113,9 @@ pub fn validate_workflow_semantics<F>(
     ctx: &ValidationContext<'_>,
 ) -> ValidationReport
 where
-    F: Fn(&str) -> std::result::Result<WorkflowDef, String>,
+    F: Fn(&str) -> std::result::Result<WorkflowDef, WorkflowLoadError>,
 {
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
+    let mut report = ValidationReport::default();
     let mut produced: HashSet<String> = HashSet::new();
 
     let bool_inputs: HashSet<String> = def
@@ -69,8 +128,7 @@ where
     validate_nodes(
         &def.body,
         &mut produced,
-        &mut errors,
-        &mut warnings,
+        &mut report,
         loader,
         &bool_inputs,
         ctx,
@@ -80,8 +138,7 @@ where
     validate_nodes(
         &def.always,
         &mut always_produced,
-        &mut errors,
-        &mut warnings,
+        &mut report,
         loader,
         &bool_inputs,
         ctx,
@@ -90,7 +147,7 @@ where
     if !ctx.valid_targets.is_empty() {
         for target in &def.targets {
             if !ctx.valid_targets.contains(&target.as_str()) {
-                errors.push(ValidationError {
+                report.errors.push(ValidationError {
                     message: format!(
                         "Unknown target '{}' in workflow '{}'. Valid targets: {}",
                         target,
@@ -107,23 +164,39 @@ where
         }
     }
 
-    ValidationReport { errors, warnings }
+    report
 }
 
 fn validate_nodes<F>(
     nodes: &[WorkflowNode],
     produced: &mut HashSet<String>,
-    errors: &mut Vec<ValidationError>,
-    warnings: &mut Vec<String>,
+    report: &mut ValidationReport,
     loader: &F,
     bool_inputs: &HashSet<String>,
     ctx: &ValidationContext<'_>,
 ) where
-    F: Fn(&str) -> std::result::Result<WorkflowDef, String>,
+    F: Fn(&str) -> std::result::Result<WorkflowDef, WorkflowLoadError>,
 {
     for node in nodes {
         match node {
             WorkflowNode::Call(n) => {
+                if n.optional {
+                    if let Some(agent_exists) = ctx.agent_exists {
+                        match agent_exists(n.agent.label()) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                report.info.push(optional_agent_skip_note(n.agent.label()))
+                            }
+                            Err(e) => report.errors.push(ValidationError {
+                                message: format!(
+                                    "Could not check optional agent '{}': {e}",
+                                    n.agent.label()
+                                ),
+                                hint: None,
+                            }),
+                        }
+                    }
+                }
                 produced.insert(n.agent.step_key());
             }
             WorkflowNode::CallWorkflow(n) => {
@@ -131,7 +204,7 @@ fn validate_nodes<F>(
                     Ok(sub_def) => {
                         for input_decl in &sub_def.inputs {
                             if input_decl.required && !n.inputs.contains_key(&input_decl.name) {
-                                errors.push(ValidationError {
+                                report.errors.push(ValidationError {
                                     message: format!(
                                         "Sub-workflow '{}' requires input '{}' but it was not provided at the call site",
                                         n.workflow, input_decl.name
@@ -147,8 +220,11 @@ fn validate_nodes<F>(
                             }
                         }
                     }
+                    Err(WorkflowLoadError::NotFound(_)) if n.optional => {
+                        report.info.push(optional_workflow_skip_note(&n.workflow));
+                    }
                     Err(e) => {
-                        errors.push(ValidationError {
+                        report.errors.push(ValidationError {
                             message: format!(
                                 "Sub-workflow '{}' could not be loaded: {}",
                                 n.workflow, e
@@ -161,7 +237,7 @@ fn validate_nodes<F>(
             }
             WorkflowNode::Parallel(n) => {
                 for (step_name, _marker) in n.call_if.values() {
-                    check_condition_reachable(step_name, produced, errors);
+                    check_condition_reachable(step_name, produced, &mut report.errors);
                 }
                 for call in &n.calls {
                     produced.insert(call.step_key());
@@ -172,8 +248,7 @@ fn validate_nodes<F>(
                     &n.condition,
                     &n.body,
                     produced,
-                    errors,
-                    warnings,
+                    report,
                     loader,
                     bool_inputs,
                     ctx,
@@ -184,21 +259,19 @@ fn validate_nodes<F>(
                     &n.condition,
                     &n.body,
                     produced,
-                    errors,
-                    warnings,
+                    report,
                     loader,
                     bool_inputs,
                     ctx,
                 );
             }
             WorkflowNode::While(n) => {
-                check_condition_reachable(&n.step, produced, errors);
+                check_condition_reachable(&n.step, produced, &mut report.errors);
                 let mut body_produced = produced.clone();
                 validate_nodes(
                     &n.body,
                     &mut body_produced,
-                    errors,
-                    warnings,
+                    report,
                     loader,
                     bool_inputs,
                     ctx,
@@ -206,31 +279,15 @@ fn validate_nodes<F>(
                 produced.extend(body_produced);
             }
             WorkflowNode::DoWhile(n) => {
-                validate_nodes(
-                    &n.body,
-                    produced,
-                    errors,
-                    warnings,
-                    loader,
-                    bool_inputs,
-                    ctx,
-                );
-                check_condition_reachable(&n.step, produced, errors);
+                validate_nodes(&n.body, produced, report, loader, bool_inputs, ctx);
+                check_condition_reachable(&n.step, produced, &mut report.errors);
             }
             WorkflowNode::Do(n) => {
-                validate_nodes(
-                    &n.body,
-                    produced,
-                    errors,
-                    warnings,
-                    loader,
-                    bool_inputs,
-                    ctx,
-                );
+                validate_nodes(&n.body, produced, report, loader, bool_inputs, ctx);
             }
             WorkflowNode::Gate(n) => {
                 if n.gate_type == QUALITY_GATE_TYPE && n.quality_gate.is_none() {
-                    errors.push(ValidationError {
+                    report.errors.push(ValidationError {
                         message: format!(
                             "Quality gate '{}' is missing required `source` and `threshold` fields",
                             n.name
@@ -240,7 +297,7 @@ fn validate_nodes<F>(
                 }
                 if let Some(source) = n.quality_gate.as_ref().map(|qg| &qg.source) {
                     if !produced.contains(source.as_str()) {
-                        errors.push(ValidationError {
+                        report.errors.push(ValidationError {
                             message: format!(
                                 "Quality gate '{}' references source step '{}' which has not been produced at this point in the workflow",
                                 n.name, source
@@ -257,18 +314,10 @@ fn validate_nodes<F>(
                 produced.insert(n.name.clone());
             }
             WorkflowNode::Always(n) => {
-                validate_nodes(
-                    &n.body,
-                    produced,
-                    errors,
-                    warnings,
-                    loader,
-                    bool_inputs,
-                    ctx,
-                );
+                validate_nodes(&n.body, produced, report, loader, bool_inputs, ctx);
             }
             WorkflowNode::ForEach(n) => {
-                validate_foreach_node(n, errors, warnings, loader, ctx);
+                validate_foreach_node(n, &mut report.errors, &mut report.warnings, loader, ctx);
                 produced.insert(format!("foreach:{}", n.name));
             }
         }
@@ -282,7 +331,7 @@ fn validate_foreach_node<F>(
     loader: &F,
     ctx: &ValidationContext<'_>,
 ) where
-    F: Fn(&str) -> std::result::Result<WorkflowDef, String>,
+    F: Fn(&str) -> std::result::Result<WorkflowDef, WorkflowLoadError>,
 {
     match loader(&n.workflow) {
         Ok(child_def) => {
@@ -446,37 +495,27 @@ fn check_bool_input_declared(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_conditional_branch<F>(
     condition: &Condition,
     body: &[WorkflowNode],
     produced: &mut HashSet<String>,
-    errors: &mut Vec<ValidationError>,
-    warnings: &mut Vec<String>,
+    report: &mut ValidationReport,
     loader: &F,
     bool_inputs: &HashSet<String>,
     ctx: &ValidationContext<'_>,
 ) where
-    F: Fn(&str) -> std::result::Result<WorkflowDef, String>,
+    F: Fn(&str) -> std::result::Result<WorkflowDef, WorkflowLoadError>,
 {
     match condition {
         Condition::StepMarker { step, .. } => {
-            check_condition_reachable(step, produced, errors);
+            check_condition_reachable(step, produced, &mut report.errors);
         }
         Condition::BoolInput { input } => {
-            check_bool_input_declared(input, bool_inputs, errors);
+            check_bool_input_declared(input, bool_inputs, &mut report.errors);
         }
     }
     let mut branch_produced = produced.clone();
-    validate_nodes(
-        body,
-        &mut branch_produced,
-        errors,
-        warnings,
-        loader,
-        bool_inputs,
-        ctx,
-    );
+    validate_nodes(body, &mut branch_produced, report, loader, bool_inputs, ctx);
     produced.extend(branch_produced);
 }
 
@@ -585,6 +624,16 @@ pub(crate) fn collect_script_nodes(nodes: &[WorkflowNode]) -> Vec<&ScriptNode> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn engine_error_converts_to_workflow_load_error() {
+        use super::WorkflowLoadError;
+        use crate::engine_error::EngineError;
+        let nf = WorkflowLoadError::from(EngineError::WorkflowNotFound("x".into()));
+        assert!(matches!(nf, WorkflowLoadError::NotFound(_)), "{nf:?}");
+        let inv = WorkflowLoadError::from(EngineError::Workflow("boom".into()));
+        assert!(matches!(inv, WorkflowLoadError::Invalid(_)), "{inv:?}");
+    }
+
     use std::any::Any;
     use std::collections::HashMap;
 
@@ -596,8 +645,11 @@ mod tests {
     };
     use crate::traits::run_context::RunContext;
 
-    fn no_loader(name: &str) -> Result<crate::dsl::WorkflowDef, String> {
-        Err(format!("sub-workflow '{}' not found", name))
+    fn no_loader(name: &str) -> Result<crate::dsl::WorkflowDef, super::WorkflowLoadError> {
+        Err(super::WorkflowLoadError::NotFound(format!(
+            "sub-workflow '{}' not found",
+            name
+        )))
     }
 
     fn always_resolve_ok(run: &str) -> Result<std::path::PathBuf, String> {
@@ -614,6 +666,7 @@ mod tests {
         ValidationContext {
             registry,
             valid_targets: CONDUCTOR_TARGETS,
+            agent_exists: None,
         }
     }
 
@@ -1036,5 +1089,95 @@ workflow wf {
             "deeply nested workflow with valid produce-set should have no errors; got: {:?}",
             report.errors
         );
+    }
+
+    // ---- optional calls ----
+
+    const OPTIONAL_WF: &str = r#"
+workflow wf {
+    call workflow hook { optional = true }
+}
+"#;
+
+    #[test]
+    fn missing_optional_workflow_is_info_not_error() {
+        let def = parse_workflow_str(OPTIONAL_WF, "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let ctx = empty_ctx(&registry);
+        let report = validate_workflow_semantics(&def, &no_loader, &ctx);
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert_eq!(report.info.len(), 1, "{:?}", report.info);
+        assert!(report.info[0].contains("optional workflow 'hook' not found"));
+    }
+
+    #[test]
+    fn non_optional_missing_workflow_is_error() {
+        let def = parse_workflow_str("workflow wf { call workflow hook }", "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let ctx = empty_ctx(&registry);
+        let report = validate_workflow_semantics(&def, &no_loader, &ctx);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.info.is_empty());
+    }
+
+    #[test]
+    fn optional_workflow_that_fails_to_load_is_still_an_error() {
+        let def = parse_workflow_str(OPTIONAL_WF, "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let ctx = empty_ctx(&registry);
+        let bad = |_: &str| -> Result<crate::dsl::WorkflowDef, super::WorkflowLoadError> {
+            Err(super::WorkflowLoadError::Invalid("parse error".to_string()))
+        };
+        let report = validate_workflow_semantics(&def, &bad, &ctx);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.info.is_empty());
+    }
+
+    #[test]
+    fn present_optional_workflow_is_fully_validated() {
+        let def = parse_workflow_str(OPTIONAL_WF, "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let ctx = empty_ctx(&registry);
+        let loader = |_: &str| -> Result<crate::dsl::WorkflowDef, super::WorkflowLoadError> {
+            Ok(parse_workflow_str(
+                "workflow hook { inputs { need required } call a }",
+                "hook.wf",
+            )
+            .unwrap())
+        };
+        let report = validate_workflow_semantics(&def, &loader, &ctx);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].message.contains("requires input 'need'"));
+        assert!(report.info.is_empty());
+    }
+
+    #[test]
+    fn optional_agent_reported_per_agent_exists() {
+        let def =
+            parse_workflow_str("workflow wf { call hook { optional = true } }", "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let mut ctx = empty_ctx(&registry);
+
+        let missing = |_: &str| Ok(false);
+        ctx.agent_exists = Some(&missing);
+        let report = validate_workflow_semantics(&def, &no_loader, &ctx);
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert_eq!(report.info.len(), 1);
+        assert!(report.info[0].contains("optional agent 'hook' not found"));
+
+        let present = |_: &str| Ok(true);
+        ctx.agent_exists = Some(&present);
+        let report = validate_workflow_semantics(&def, &no_loader, &ctx);
+        assert!(report.is_ok() && report.info.is_empty());
+
+        let failing = |_: &str| Err("boom".to_string());
+        ctx.agent_exists = Some(&failing);
+        let report = validate_workflow_semantics(&def, &no_loader, &ctx);
+        assert_eq!(report.errors.len(), 1);
+        assert!(report.errors[0].message.contains("boom"));
+
+        ctx.agent_exists = None;
+        let report = validate_workflow_semantics(&def, &no_loader, &ctx);
+        assert!(report.is_ok() && report.info.is_empty());
     }
 }

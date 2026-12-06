@@ -442,6 +442,29 @@ pub trait ChildWorkflowRunner: Send + Sync {
         parent_run_id: &str,
         workflow_name: &str,
     ) -> Result<Option<crate::types::WorkflowRun>>;
+
+    /// Report whether a definition of `workflow_name` exists.
+    ///
+    /// Called for `call workflow` steps marked `optional = true`: `Ok(false)` records the
+    /// step as skipped, `Ok(true)` runs it like any other call. It must search the same
+    /// roots `execute_child` resolves from, fallback roots included, so the answer can't
+    /// disagree with what would actually run. Return `Err` for anything other than a
+    /// clean "not found" (an unreadable root, say): an error fails the step rather than
+    /// skipping it.
+    ///
+    /// The default returns an error, because a runner that doesn't implement this can't
+    /// say whether the target exists and guessing either way would hide the mismatch.
+    fn child_workflow_exists(
+        &self,
+        workflow_name: &str,
+        parent_ctx: &ChildWorkflowContext,
+    ) -> Result<bool> {
+        let _ = parent_ctx;
+        Err(EngineError::Workflow(format!(
+            "call workflow '{workflow_name}' is optional, but this ChildWorkflowRunner \
+             does not implement child_workflow_exists"
+        )))
+    }
 }
 
 /// Re-acquire the run's lease with `token` and report whether this engine still owns it.
@@ -1129,6 +1152,7 @@ pub fn run_on_fail_agent(
         .insert("retry_count".to_string(), retries.to_string());
 
     let on_fail_node = crate::dsl::CallNode {
+        optional: false,
         agent: on_fail_agent.clone(),
         retries: 0,
         on_fail: None,

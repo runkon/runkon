@@ -139,6 +139,7 @@ fn parent_in_harness_a_can_invoke_child_in_harness_b() {
     let parent_def = make_def(
         "parent-wf",
         vec![WorkflowNode::CallWorkflow(CallWorkflowNode {
+            optional: false,
             workflow: "child-wf".to_string(),
             inputs: HashMap::new(),
             retries: 0,

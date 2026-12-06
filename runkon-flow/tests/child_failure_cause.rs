@@ -131,6 +131,7 @@ impl ChildWorkflowRunner for RecursiveChildRunner {
 
 fn call_wf(name: &str) -> WorkflowNode {
     WorkflowNode::CallWorkflow(CallWorkflowNode {
+        optional: false,
         workflow: name.to_string(),
         inputs: HashMap::new(),
         retries: 0,

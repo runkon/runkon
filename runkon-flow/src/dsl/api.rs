@@ -6,6 +6,7 @@ use crate::lookup::{LayerOrigin, PipelineLayers};
 
 use super::parser::parse_workflow_file;
 use super::types::{collect_workflow_refs, WorkflowDef, WorkflowWarning};
+use super::validation::WorkflowLoadError;
 
 // ---------------------------------------------------------------------------
 // Public API / loaders
@@ -124,7 +125,10 @@ pub fn validate_workflow_name(name: &str) -> Result<(), String> {
 ///
 /// Searches `workflow_dirs` in reverse order (highest-priority first), returning
 /// the first directory that contains `<name>.wf`.
-pub fn load_workflow_by_name(workflow_dirs: &[&Path], name: &str) -> Result<WorkflowDef, String> {
+pub fn load_workflow_by_name(
+    workflow_dirs: &[&Path],
+    name: &str,
+) -> Result<WorkflowDef, WorkflowLoadError> {
     validate_workflow_name(name)?;
 
     let filename = format!("{name}.wf");
@@ -133,10 +137,12 @@ pub fn load_workflow_by_name(workflow_dirs: &[&Path], name: &str) -> Result<Work
         .rev()
         .find(|d| d.join(&filename).exists())
         .ok_or_else(|| {
-            format!("Workflow '{name}' not found in any of the configured workflow directories")
+            WorkflowLoadError::NotFound(format!(
+                "Workflow '{name}' not found in any of the configured workflow directories"
+            ))
         })?;
 
-    parse_workflow_file(&workflows_dir.join(&filename))
+    Ok(parse_workflow_file(&workflows_dir.join(&filename))?)
 }
 
 /// Load one workflow by name through the pipeline layers.
@@ -149,16 +155,18 @@ pub fn load_workflow_layered(
     layers: &PipelineLayers<'_>,
     workflows_subdir: &Path,
     name: &str,
-) -> Result<(WorkflowDef, LayerOrigin), String> {
+) -> Result<(WorkflowDef, LayerOrigin), WorkflowLoadError> {
     validate_workflow_name(name)?;
     let filename = format!("{name}.wf");
     let hit = layers
         .find_first(&[workflows_subdir.to_path_buf()], &filename, "Workflow")?
         .ok_or_else(|| {
-            format!("Workflow '{name}' not found in any of the configured workflow directories")
+            WorkflowLoadError::NotFound(format!(
+                "Workflow '{name}' not found in any of the configured workflow directories"
+            ))
         })?;
     tracing::debug!("workflow '{name}' resolved from {:?}", hit.origin);
-    parse_workflow_file(&hit.canonical).map(|def| (def, hit.origin))
+    Ok((parse_workflow_file(&hit.canonical)?, hit.origin))
 }
 
 /// Definitions (each paired with its layer) and warnings from a layered load.
@@ -218,7 +226,7 @@ pub const MAX_WORKFLOW_DEPTH: u32 = 5;
 /// Detect circular workflow references via static reachability analysis.
 pub fn detect_workflow_cycles<F>(root_name: &str, loader: &F) -> std::result::Result<(), String>
 where
-    F: Fn(&str) -> std::result::Result<WorkflowDef, String>,
+    F: Fn(&str) -> std::result::Result<WorkflowDef, WorkflowLoadError>,
 {
     let mut visited = Vec::new();
     detect_cycles_inner(root_name, loader, &mut visited)
@@ -230,7 +238,7 @@ fn detect_cycles_inner<F>(
     stack: &mut Vec<String>,
 ) -> std::result::Result<(), String>
 where
-    F: Fn(&str) -> std::result::Result<WorkflowDef, String>,
+    F: Fn(&str) -> std::result::Result<WorkflowDef, WorkflowLoadError>,
 {
     if stack.contains(&name.to_string()) {
         stack.push(name.to_string());
@@ -286,6 +294,28 @@ mod layered_tests {
     }
 
     #[test]
+    fn load_by_name_classifies_not_found_and_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        write_wf(dir.path(), "good");
+        let wf_dir = dir.path().join(".conductor/workflows");
+        fs::write(wf_dir.join("broken.wf"), "this is not a workflow {{{").unwrap();
+        let dirs = [wf_dir.as_path()];
+
+        assert_eq!(load_workflow_by_name(&dirs, "good").unwrap().name, "good");
+
+        let err = load_workflow_by_name(&dirs, "missing").unwrap_err();
+        assert!(matches!(err, WorkflowLoadError::NotFound(_)), "got: {err}");
+
+        // A malformed file exists, so it must not read as missing (and be skipped as an
+        // absent optional call).
+        let err = load_workflow_by_name(&dirs, "broken").unwrap_err();
+        assert!(matches!(err, WorkflowLoadError::Invalid(_)), "got: {err}");
+
+        let err = load_workflow_by_name(&dirs, "../escape").unwrap_err();
+        assert!(matches!(err, WorkflowLoadError::Invalid(_)), "got: {err}");
+    }
+
+    #[test]
     fn layered_load_finds_fallback_only_and_repo_shadows() {
         let repo = tempfile::tempdir().unwrap();
         let base = tempfile::tempdir().unwrap();
@@ -301,9 +331,9 @@ mod layered_tests {
         assert_eq!(origin, LayerOrigin::Fallback(0));
         let (_, origin) = load_workflow_layered(&layers, sub, "both").unwrap();
         assert_eq!(origin, LayerOrigin::Worktree);
-        assert!(load_workflow_layered(&layers, sub, "nope")
-            .unwrap_err()
-            .contains("not found"));
+        let err = load_workflow_layered(&layers, sub, "nope").unwrap_err();
+        assert!(matches!(err, WorkflowLoadError::NotFound(_)), "got: {err}");
+        assert!(err.to_string().contains("not found"));
 
         let (defs, _) = load_workflow_defs_layered(&layers, sub).unwrap();
         let got: Vec<_> = defs.iter().map(|(d, o)| (d.name.as_str(), *o)).collect();
@@ -333,7 +363,8 @@ mod layered_tests {
         let layers = PipelineLayers::new(repo.path(), repo.path(), &fb);
         let sub = Path::new(".conductor/workflows");
         let err = load_workflow_layered(&layers, sub, "evil").unwrap_err();
-        assert!(err.contains("escapes"), "got: {err}");
+        assert!(matches!(err, WorkflowLoadError::Invalid(_)), "got: {err}");
+        assert!(err.to_string().contains("escapes"), "got: {err}");
         let err = load_workflow_defs_layered(&layers, sub).unwrap_err();
         assert!(err.contains("escapes"), "got: {err}");
     }

@@ -6,7 +6,8 @@ use std::time::Duration;
 use crate::cancellation::CancellationToken;
 use crate::cancellation_reason::CancellationReason;
 use crate::dsl::{
-    detect_workflow_cycles, ValidationError, WorkflowDef, WorkflowNode, QUALITY_GATE_TYPE,
+    detect_workflow_cycles, ValidationError, ValidationReport, WorkflowDef, WorkflowLoadError,
+    WorkflowNode, QUALITY_GATE_TYPE,
 };
 use crate::engine::{
     lease_still_held, run_workflow_engine, ChildWorkflowContext, ChildWorkflowRunner,
@@ -374,6 +375,12 @@ impl FlowEngine {
     /// registries a run will use, call [`FlowEngine::validate_with`].
     pub fn validate(&self, def: &WorkflowDef) -> Result<(), Vec<ValidationError>> {
         self.validate_with(def, &self.action_registry, &self.item_provider_registry)
+    }
+
+    /// Like [`FlowEngine::validate`], but returns the full [`ValidationReport`], including
+    /// `info` notes for `optional = true` targets that were not found.
+    pub fn validate_report(&self, def: &WorkflowDef) -> ValidationReport {
+        self.validate_report_with(def, &self.action_registry, &self.item_provider_registry)
     }
 
     /// Build the merged event-sink slice: engine-wide sinks followed by per-run `extra` sinks.
@@ -761,15 +768,38 @@ impl FlowEngine {
     /// same validation before executing. [`FlowEngine::validate`] calls this with the
     /// builder's own registries.
     ///
-    /// Collects all errors before returning.
+    /// Collects all errors before returning. `Ok(())` means valid; use
+    /// [`FlowEngine::validate_report_with`] to also see informational notes, such as
+    /// `optional = true` targets that were not found and will be skipped.
     pub fn validate_with(
         &self,
         def: &WorkflowDef,
         action_registry: &ActionRegistry,
         item_provider_registry: &ItemProviderRegistry,
     ) -> Result<(), Vec<ValidationError>> {
+        let report = self.validate_report_with(def, action_registry, item_provider_registry);
+        for note in &report.info {
+            tracing::info!("workflow '{}': {note}", def.name);
+        }
+        if report.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(report.errors)
+        }
+    }
+
+    /// Like [`FlowEngine::validate_with`], but returns the full [`ValidationReport`]:
+    /// errors plus `info` notes for `optional = true` calls whose target (a workflow or an
+    /// `ActionExecutor`) does not exist and will be skipped. A misspelled hook name shows
+    /// up there instead of being skipped silently.
+    pub fn validate_report_with(
+        &self,
+        def: &WorkflowDef,
+        action_registry: &ActionRegistry,
+        item_provider_registry: &ItemProviderRegistry,
+    ) -> ValidationReport {
         let gate_resolver_registry: &GateResolverRegistry = &self.gate_resolver_registry;
-        let mut errors = Vec::new();
+        let mut report = ValidationReport::default();
 
         // Cycle / depth detection — only when a workflow resolver is configured.
         // Without a resolver we cannot traverse sub-workflows, so we degrade gracefully.
@@ -777,17 +807,17 @@ impl FlowEngine {
             let r = Arc::clone(resolver);
             let root_name = def.name.clone();
             // Inject the root def so detect_workflow_cycles can resolve it by name.
-            let cycle_loader = |name: &str| -> std::result::Result<WorkflowDef, String> {
+            let cycle_loader = |name: &str| -> std::result::Result<WorkflowDef, WorkflowLoadError> {
                 if name == root_name.as_str() {
                     Ok(def.clone())
                 } else {
                     r.resolve(name)
                         .map(|arc_def| (*arc_def).clone())
-                        .map_err(|e| e.to_string())
+                        .map_err(WorkflowLoadError::from)
                 }
             };
             if let Err(cycle_msg) = detect_workflow_cycles(&def.name, &cycle_loader) {
-                errors.push(ValidationError {
+                report.errors.push(ValidationError {
                     message: cycle_msg,
                     hint: None,
                 });
@@ -801,13 +831,8 @@ impl FlowEngine {
             workflow_resolver: &self.workflow_resolver,
         };
         let mut visited: HashSet<String> = HashSet::new();
-        validate_workflow_sections(&ctx, &def.body, &def.always, &mut errors, &mut visited);
-
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors)
-        }
+        validate_workflow_sections(&ctx, &def.body, &def.always, &mut report, &mut visited);
+        report
     }
 }
 
@@ -822,25 +847,30 @@ fn validate_workflow_sections(
     ctx: &ValidateCtx<'_>,
     body: &[WorkflowNode],
     always: &[WorkflowNode],
-    errors: &mut Vec<ValidationError>,
+    report: &mut ValidationReport,
     visited: &mut HashSet<String>,
 ) {
-    validate_nodes_impl(ctx, body, errors, visited);
-    validate_nodes_impl(ctx, always, errors, visited);
+    validate_nodes_impl(ctx, body, report, visited);
+    validate_nodes_impl(ctx, always, report, visited);
 }
 
 fn validate_nodes_impl(
     ctx: &ValidateCtx<'_>,
     nodes: &[WorkflowNode],
-    errors: &mut Vec<ValidationError>,
+    report: &mut ValidationReport,
     visited: &mut HashSet<String>,
 ) {
     for node in nodes {
         match node {
             WorkflowNode::Call(n) => {
                 let name = n.agent.label();
-                if !ctx.action_registry.has_action(name) {
-                    errors.push(ValidationError {
+                if n.optional && !ctx.action_registry.has_action(name) {
+                    // Skipped at run time, not an error; reported so a misspelt hook is visible.
+                    report
+                        .info
+                        .push(crate::dsl::validation::optional_agent_skip_note(name));
+                } else if !ctx.action_registry.has_action(name) {
+                    report.errors.push(ValidationError {
                         message: format!(
                             "call '{}': no registered ActionExecutor for '{}'",
                             n.agent.step_key(),
@@ -857,7 +887,7 @@ fn validate_nodes_impl(
                 for agent_ref in &n.calls {
                     let name = agent_ref.label();
                     if !ctx.action_registry.has_action(name) {
-                        errors.push(ValidationError {
+                        report.errors.push(ValidationError {
                             message: format!(
                                 "parallel call '{}': no registered ActionExecutor for '{}'",
                                 agent_ref.step_key(),
@@ -873,7 +903,7 @@ fn validate_nodes_impl(
             }
             WorkflowNode::ForEach(n) => {
                 if ctx.item_provider_registry.get(&n.over).is_none() {
-                    errors.push(ValidationError {
+                    report.errors.push(ValidationError {
                         message: format!(
                             "foreach '{}': no registered ItemProvider for '{}'",
                             n.name, n.over
@@ -890,7 +920,7 @@ fn validate_nodes_impl(
                 if n.gate_type != QUALITY_GATE_TYPE {
                     let type_str = n.gate_type.as_str();
                     if !ctx.gate_resolver_registry.has_type(type_str) {
-                        errors.push(ValidationError {
+                        report.errors.push(ValidationError {
                             message: format!(
                                 "gate '{}': no registered GateResolver for type '{}'",
                                 n.name, type_str
@@ -909,16 +939,17 @@ fn validate_nodes_impl(
                     if let Some(resolver) = ctx.workflow_resolver {
                         match resolver.resolve(&n.workflow).map(|d| (*d).clone()) {
                             Ok(sub_def) => {
-                                let mut sub_errors = Vec::new();
+                                let mut sub_report = ValidationReport::default();
                                 validate_workflow_sections(
                                     ctx,
                                     &sub_def.body,
                                     &sub_def.always,
-                                    &mut sub_errors,
+                                    &mut sub_report,
                                     visited,
                                 );
-                                for sub_err in sub_errors {
-                                    errors.push(ValidationError {
+                                report.info.append(&mut sub_report.info);
+                                for sub_err in sub_report.errors {
+                                    report.errors.push(ValidationError {
                                         message: format!(
                                             "in sub-workflow '{}': {}",
                                             n.workflow, sub_err.message
@@ -927,10 +958,18 @@ fn validate_nodes_impl(
                                     });
                                 }
                             }
+                            // A missing optional sub-workflow is skipped at run time; report it.
+                            Err(EngineError::WorkflowNotFound(_)) if n.optional => {
+                                report.info.push(
+                                    crate::dsl::validation::optional_workflow_skip_note(
+                                        &n.workflow,
+                                    ),
+                                );
+                            }
                             Err(e) => {
                                 // Report every load failure so all missing sub-workflows
                                 // surface in one pass, not just the first one.
-                                errors.push(ValidationError {
+                                report.errors.push(ValidationError {
                                     message: format!(
                                         "call workflow '{}': sub-workflow could not be loaded: {}",
                                         n.workflow, e
@@ -944,7 +983,7 @@ fn validate_nodes_impl(
             }
             _ => {
                 if let Some(body) = node.body() {
-                    validate_nodes_impl(ctx, body, errors, visited);
+                    validate_nodes_impl(ctx, body, report, visited);
                 }
             }
         }
@@ -1584,6 +1623,7 @@ mod tests {
         let root_def = make_def(
             "root",
             vec![WorkflowNode::CallWorkflow(CallWorkflowNode {
+                optional: false,
                 workflow: "sub_wf".to_string(),
                 inputs: HashMap::new(),
                 retries: 0,
@@ -1614,6 +1654,7 @@ mod tests {
         let cycle_def = make_def(
             "cycle_wf",
             vec![WorkflowNode::CallWorkflow(CallWorkflowNode {
+                optional: false,
                 workflow: "cycle_wf".to_string(),
                 inputs: HashMap::new(),
                 retries: 0,
@@ -1639,6 +1680,106 @@ mod tests {
         );
     }
 
+    fn call_wf_node(name: &str, optional: bool) -> WorkflowNode {
+        WorkflowNode::CallWorkflow(CallWorkflowNode {
+            optional,
+            workflow: name.to_string(),
+            inputs: HashMap::new(),
+            retries: 0,
+            on_fail: None,
+            as_identity: None,
+        })
+    }
+
+    #[test]
+    fn validate_missing_optional_sub_workflow_is_not_an_error() {
+        let engine = FlowEngineBuilder::new()
+            .workflow_resolver(Box::new(InMemoryWorkflowResolver::new(
+                [] as [(String, WorkflowDef); 0]
+            )))
+            .build()
+            .unwrap();
+        let root = make_def("root", vec![call_wf_node("hook", true)]);
+        engine.validate(&root).unwrap();
+        let report = engine.validate_report(&root);
+        assert!(report.is_ok());
+        assert_eq!(
+            report.info,
+            vec!["optional workflow 'hook' not found; the call will be skipped"]
+        );
+
+        let required = make_def("root", vec![call_wf_node("hook", false)]);
+        assert!(engine.validate(&required).is_err());
+    }
+
+    #[test]
+    fn validate_missing_optional_agent_is_not_an_error() {
+        let engine = FlowEngineBuilder::new().build().unwrap();
+        let WorkflowNode::Call(mut c) = call_node("hook") else {
+            unreachable!()
+        };
+        c.optional = true;
+        let root = make_def("root", vec![WorkflowNode::Call(c)]);
+        engine.validate(&root).unwrap();
+        let report = engine.validate_report(&root);
+        assert!(report.is_ok());
+        assert_eq!(
+            report.info,
+            vec!["optional agent 'hook' not found; the call will be skipped"]
+        );
+        assert!(engine
+            .validate(&make_def("root", vec![call_node("hook")]))
+            .is_err());
+    }
+
+    #[test]
+    fn validate_present_optional_sub_workflow_is_validated() {
+        let child = make_def("child", vec![call_node("missing_in_child")]);
+        let engine = FlowEngineBuilder::new()
+            .workflow_resolver(Box::new(InMemoryWorkflowResolver::new([("child", child)])))
+            .build()
+            .unwrap();
+        let root = make_def("root", vec![call_wf_node("child", true)]);
+        let errors = engine.validate(&root).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("in sub-workflow 'child'")),
+            "got: {errors:?}"
+        );
+    }
+
+    #[test]
+    fn validate_report_present_optional_sub_workflow_has_no_info() {
+        let child = make_def("child", vec![]);
+        let engine = FlowEngineBuilder::new()
+            .workflow_resolver(Box::new(InMemoryWorkflowResolver::new([("child", child)])))
+            .build()
+            .unwrap();
+        let root = make_def("root", vec![call_wf_node("child", true)]);
+        let report = engine.validate_report(&root);
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert!(report.info.is_empty(), "{:?}", report.info);
+    }
+
+    #[test]
+    fn validate_present_optional_sub_workflow_cycle_is_reported() {
+        let child = make_def("child", vec![call_wf_node("root", false)]);
+        let root = make_def("root", vec![call_wf_node("child", true)]);
+        let engine = FlowEngineBuilder::new()
+            .workflow_resolver(Box::new(InMemoryWorkflowResolver::new([
+                ("child", child),
+                ("root", root.clone()),
+            ])))
+            .build()
+            .unwrap();
+        let errors = engine.validate(&root).unwrap_err();
+        assert!(
+            errors.iter().any(|e| e.message.contains("Circular")),
+            "got: {errors:?}"
+        );
+    }
+
     // AC-new-1: WorkflowNotFound error when resolver misses a sub-workflow
     #[test]
     fn resolver_returns_not_found_error_for_missing_sub_workflow() {
@@ -1652,6 +1793,7 @@ mod tests {
         let root_def = make_def(
             "root",
             vec![WorkflowNode::CallWorkflow(CallWorkflowNode {
+                optional: false,
                 workflow: "missing_sub".to_string(),
                 inputs: HashMap::new(),
                 retries: 0,
@@ -1683,6 +1825,7 @@ mod tests {
         let root_def = make_def(
             "root",
             vec![WorkflowNode::CallWorkflow(CallWorkflowNode {
+                optional: false,
                 workflow: "sub_wf".to_string(),
                 inputs: HashMap::new(),
                 retries: 0,
@@ -2248,6 +2391,7 @@ mod tests {
             .unwrap();
 
         let timed_out_call = WorkflowNode::Call(CallNode {
+            optional: false,
             agent: crate::dsl::AgentRef::Name("slow".to_string()),
             retries: 0,
             on_fail: None,
@@ -2661,6 +2805,7 @@ mod tests {
             "wf",
             vec![
                 WorkflowNode::CallWorkflow(CallWorkflowNode {
+                    optional: false,
                     workflow: "child-wf".to_string(),
                     inputs: HashMap::new(),
                     retries: 0,
@@ -3403,6 +3548,7 @@ mod tests {
         let (_a, _b, mut state) = make_counting_state(Arc::clone(&persistence), run.id.clone());
         let call_wf = || {
             WorkflowNode::CallWorkflow(CallWorkflowNode {
+                optional: false,
                 workflow: "child-wf".to_string(),
                 inputs: HashMap::new(),
                 retries: 0,
