@@ -71,6 +71,37 @@ fn execute_call_inner(
     let agent_label = node.agent.label();
     let step_key = node.agent.step_key();
 
+    // `optional = true`: skip when no definition of the agent exists. Resume re-checks.
+    if node.optional {
+        let plugin_dirs = super::merged_plugin_dirs(state, &node.plugin_dirs);
+        let exists =
+            state
+                .action_registry
+                .definition_exists(agent_label, &*state.run_ctx, &plugin_dirs);
+        let ident = super::StepIdent {
+            step_name: agent_label,
+            role: "actor",
+            pos,
+            iteration,
+        };
+        match super::resolve_optional_gate(state, ident, "agent", agent_label, exists)? {
+            super::OptionalGate::Proceed => {}
+            super::OptionalGate::Skipped => return Ok(()),
+            super::OptionalGate::CheckFailed(msg) => {
+                return handle_on_fail(
+                    state,
+                    step_key,
+                    agent_label,
+                    &node.on_fail,
+                    msg,
+                    node.retries,
+                    iteration,
+                    1,
+                );
+            }
+        }
+    }
+
     // Load output schema if specified
     let schema = schema_name
         .map(|name| resolve_schema(state, name))
@@ -104,12 +135,7 @@ fn execute_call_inner(
             .or(state.default_as_identity.as_deref())
             .map(String::from);
 
-        let mut merged_plugin_dirs = state.extra_plugin_dirs.clone();
-        for dir in &node.plugin_dirs {
-            if !merged_plugin_dirs.contains(dir) {
-                merged_plugin_dirs.push(dir.clone());
-            }
-        }
+        let merged_plugin_dirs = super::merged_plugin_dirs(state, &node.plugin_dirs);
 
         let info = super::build_step_info(state, &step_id);
 
@@ -432,6 +458,7 @@ mod tests {
         state.lease_generation = Some(0);
 
         let node = CallNode {
+            optional: false,
             agent: AgentRef::Name("sleeping_exec".to_string()),
             output: None,
             with: vec![],

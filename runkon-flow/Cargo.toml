@@ -124,3 +124,7 @@ required-features = ["test-utils"]
 [[test]]
 name = "layered_lookup"
 required-features = ["test-utils"]
+
+[[test]]
+name = "optional_calls"
+required-features = ["test-utils"]

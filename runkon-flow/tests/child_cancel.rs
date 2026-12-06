@@ -350,6 +350,7 @@ fn user_cancelled_child_is_not_retried() {
     let child = parse("workflow child {\n  call stopper\n}");
     let top = WorkflowDef {
         body: vec![WorkflowNode::CallWorkflow(CallWorkflowNode {
+            optional: false,
             workflow: "child".to_string(),
             inputs: HashMap::new(),
             retries: 2,

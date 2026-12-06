@@ -20,6 +20,29 @@ pub trait ActionExecutor: Send + Sync {
         let _ = execution_id;
         Ok(())
     }
+
+    /// Report whether a definition of `name` (an agent file, for instance) exists.
+    ///
+    /// Called for `call` steps marked `optional = true` when `name` has no executor
+    /// registered under its own name: `Ok(false)` records the step as skipped, `Ok(true)`
+    /// runs it. `plugin_dirs` are the step's effective plugin directories. Return `Err`
+    /// for anything other than a clean "not found": an error fails the step rather than
+    /// skipping it.
+    ///
+    /// The default returns an error, because an executor that doesn't implement this
+    /// can't say whether the target exists.
+    fn definition_exists(
+        &self,
+        ctx: &dyn RunContext,
+        name: &str,
+        plugin_dirs: &[String],
+    ) -> Result<bool, EngineError> {
+        let _ = (ctx, plugin_dirs);
+        Err(EngineError::Workflow(format!(
+            "call '{name}' is optional, but executor '{}' does not implement definition_exists",
+            self.name()
+        )))
+    }
 }
 
 /// Engine-populated per-call info for a workflow step.
@@ -140,6 +163,27 @@ impl ActionRegistry {
         }
     }
 
+    /// Report whether a definition of `name` exists, for `optional = true` calls.
+    ///
+    /// A **named** executor registered for `name` counts as present: the executor is the
+    /// definition. Otherwise the fallback executor's
+    /// [`ActionExecutor::definition_exists`] decides. With no executor at all the target
+    /// is missing.
+    pub fn definition_exists(
+        &self,
+        name: &str,
+        ctx: &dyn RunContext,
+        plugin_dirs: &[String],
+    ) -> Result<bool, EngineError> {
+        if self.named.contains_key(name) {
+            return Ok(true);
+        }
+        match self.fallback.as_deref() {
+            Some(e) => e.definition_exists(ctx, name, plugin_dirs),
+            None => Ok(false),
+        }
+    }
+
     /// Call `cancel()` on the executor for `name`, if registered.
     /// Used by `FlowEngine::cancel_run()` to fire-and-forget executor-level cancellation.
     pub fn cancel(&self, name: &str, execution_id: &str) -> Result<(), EngineError> {
@@ -208,6 +252,63 @@ mod tests {
             .dispatch("anything", ctx.as_ref(), &info, &params)
             .unwrap();
         assert_eq!(output.markers, vec!["done"]);
+    }
+
+    struct KnowsAgents(&'static [&'static str]);
+
+    impl ActionExecutor for KnowsAgents {
+        fn name(&self) -> &str {
+            "knows"
+        }
+        fn execute(
+            &self,
+            _ctx: &dyn RunContext,
+            _info: &StepInfo,
+            _params: &ActionParams,
+        ) -> Result<ActionOutput, EngineError> {
+            Ok(ActionOutput::default())
+        }
+        fn definition_exists(
+            &self,
+            _ctx: &dyn RunContext,
+            name: &str,
+            _plugin_dirs: &[String],
+        ) -> Result<bool, EngineError> {
+            Ok(self.0.contains(&name))
+        }
+    }
+
+    #[test]
+    fn definition_exists_rules() {
+        let ctx = make_run_ctx();
+        let none = ActionRegistry::new(HashMap::new(), None);
+        assert!(!none.definition_exists("a", ctx.as_ref(), &[]).unwrap());
+
+        let named = ActionRegistry::new(
+            [(
+                "a".to_string(),
+                Box::new(NoopExecutor) as Box<dyn ActionExecutor>,
+            )]
+            .into_iter()
+            .collect(),
+            None,
+        );
+        assert!(named.definition_exists("a", ctx.as_ref(), &[]).unwrap());
+        assert!(!named.definition_exists("b", ctx.as_ref(), &[]).unwrap());
+
+        let fallback = ActionRegistry::new(HashMap::new(), Some(Box::new(KnowsAgents(&["a"]))));
+        assert!(fallback.definition_exists("a", ctx.as_ref(), &[]).unwrap());
+        assert!(!fallback.definition_exists("b", ctx.as_ref(), &[]).unwrap());
+    }
+
+    #[test]
+    fn definition_exists_default_hook_errors() {
+        let ctx = make_run_ctx();
+        let registry = ActionRegistry::new(HashMap::new(), Some(Box::new(NoopExecutor)));
+        let err = registry
+            .definition_exists("a", ctx.as_ref(), &[])
+            .unwrap_err();
+        assert!(err.to_string().contains("definition_exists"), "{err}");
     }
 
     #[test]
