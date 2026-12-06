@@ -129,7 +129,7 @@ pub fn load_workflow_by_name(
     workflow_dirs: &[&Path],
     name: &str,
 ) -> Result<WorkflowDef, WorkflowLoadError> {
-    validate_workflow_name(name).map_err(WorkflowLoadError::Invalid)?;
+    validate_workflow_name(name)?;
 
     let filename = format!("{name}.wf");
     let workflows_dir = workflow_dirs
@@ -142,7 +142,7 @@ pub fn load_workflow_by_name(
             ))
         })?;
 
-    parse_workflow_file(&workflows_dir.join(&filename)).map_err(WorkflowLoadError::Invalid)
+    Ok(parse_workflow_file(&workflows_dir.join(&filename))?)
 }
 
 /// Load one workflow by name through the pipeline layers.
@@ -156,20 +156,17 @@ pub fn load_workflow_layered(
     workflows_subdir: &Path,
     name: &str,
 ) -> Result<(WorkflowDef, LayerOrigin), WorkflowLoadError> {
-    validate_workflow_name(name).map_err(WorkflowLoadError::Invalid)?;
+    validate_workflow_name(name)?;
     let filename = format!("{name}.wf");
     let hit = layers
-        .find_first(&[workflows_subdir.to_path_buf()], &filename, "Workflow")
-        .map_err(WorkflowLoadError::Invalid)?
+        .find_first(&[workflows_subdir.to_path_buf()], &filename, "Workflow")?
         .ok_or_else(|| {
             WorkflowLoadError::NotFound(format!(
                 "Workflow '{name}' not found in any of the configured workflow directories"
             ))
         })?;
     tracing::debug!("workflow '{name}' resolved from {:?}", hit.origin);
-    parse_workflow_file(&hit.canonical)
-        .map(|def| (def, hit.origin))
-        .map_err(WorkflowLoadError::Invalid)
+    Ok((parse_workflow_file(&hit.canonical)?, hit.origin))
 }
 
 /// Definitions (each paired with its layer) and warnings from a layered load.
@@ -294,6 +291,28 @@ mod layered_tests {
             format!("workflow {name} {{\n}}"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn load_by_name_classifies_not_found_and_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        write_wf(dir.path(), "good");
+        let wf_dir = dir.path().join(".conductor/workflows");
+        fs::write(wf_dir.join("broken.wf"), "this is not a workflow {{{").unwrap();
+        let dirs = [wf_dir.as_path()];
+
+        assert_eq!(load_workflow_by_name(&dirs, "good").unwrap().name, "good");
+
+        let err = load_workflow_by_name(&dirs, "missing").unwrap_err();
+        assert!(matches!(err, WorkflowLoadError::NotFound(_)), "got: {err}");
+
+        // A malformed file exists, so it must not read as missing (and be skipped as an
+        // absent optional call).
+        let err = load_workflow_by_name(&dirs, "broken").unwrap_err();
+        assert!(matches!(err, WorkflowLoadError::Invalid(_)), "got: {err}");
+
+        let err = load_workflow_by_name(&dirs, "../escape").unwrap_err();
+        assert!(matches!(err, WorkflowLoadError::Invalid(_)), "got: {err}");
     }
 
     #[test]

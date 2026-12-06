@@ -112,32 +112,17 @@ pub fn execute_call_workflow(
                 )));
             }
         };
-        match runner.child_workflow_exists(&node.workflow, &state.child_workflow_context()) {
-            Ok(true) => {}
-            Ok(false) => {
-                return super::record_optional_skip(
-                    state,
-                    &wf_step_name,
-                    "workflow",
-                    pos,
-                    iteration,
-                    "workflow",
-                    &node.workflow,
-                );
-            }
-            Err(e) => {
-                let msg = format!(
-                    "optional workflow '{}': existence check failed: {e}",
-                    node.workflow
-                );
-                super::record_optional_check_failure(
-                    state,
-                    &wf_step_name,
-                    "workflow",
-                    pos,
-                    iteration,
-                    &msg,
-                )?;
+        let exists = runner.child_workflow_exists(&node.workflow, &state.child_workflow_context());
+        let ident = super::StepIdent {
+            step_name: &wf_step_name,
+            role: "workflow",
+            pos,
+            iteration,
+        };
+        match super::resolve_optional_gate(state, ident, "workflow", &node.workflow, exists)? {
+            super::OptionalGate::Proceed => {}
+            super::OptionalGate::Skipped => return Ok(()),
+            super::OptionalGate::CheckFailed(msg) => {
                 return handle_on_fail(
                     state,
                     node.workflow.clone(),

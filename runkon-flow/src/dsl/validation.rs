@@ -53,6 +53,15 @@ impl From<String> for WorkflowLoadError {
     }
 }
 
+impl From<crate::engine_error::EngineError> for WorkflowLoadError {
+    fn from(e: crate::engine_error::EngineError) -> Self {
+        match e {
+            crate::engine_error::EngineError::WorkflowNotFound(_) => Self::NotFound(e.to_string()),
+            other => Self::Invalid(other.to_string()),
+        }
+    }
+}
+
 impl From<WorkflowLoadError> for String {
     fn from(e: WorkflowLoadError) -> Self {
         e.to_string()
@@ -96,9 +105,7 @@ pub fn validate_workflow_semantics<F>(
 where
     F: Fn(&str) -> std::result::Result<WorkflowDef, WorkflowLoadError>,
 {
-    let mut errors = Vec::new();
-    let mut warnings = Vec::new();
-    let mut info = Vec::new();
+    let mut report = ValidationReport::default();
     let mut produced: HashSet<String> = HashSet::new();
 
     let bool_inputs: HashSet<String> = def
@@ -111,9 +118,7 @@ where
     validate_nodes(
         &def.body,
         &mut produced,
-        &mut errors,
-        &mut warnings,
-        &mut info,
+        &mut report,
         loader,
         &bool_inputs,
         ctx,
@@ -123,9 +128,7 @@ where
     validate_nodes(
         &def.always,
         &mut always_produced,
-        &mut errors,
-        &mut warnings,
-        &mut info,
+        &mut report,
         loader,
         &bool_inputs,
         ctx,
@@ -134,7 +137,7 @@ where
     if !ctx.valid_targets.is_empty() {
         for target in &def.targets {
             if !ctx.valid_targets.contains(&target.as_str()) {
-                errors.push(ValidationError {
+                report.errors.push(ValidationError {
                     message: format!(
                         "Unknown target '{}' in workflow '{}'. Valid targets: {}",
                         target,
@@ -151,20 +154,13 @@ where
         }
     }
 
-    ValidationReport {
-        errors,
-        warnings,
-        info,
-    }
+    report
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_nodes<F>(
     nodes: &[WorkflowNode],
     produced: &mut HashSet<String>,
-    errors: &mut Vec<ValidationError>,
-    warnings: &mut Vec<String>,
-    info: &mut Vec<String>,
+    report: &mut ValidationReport,
     loader: &F,
     bool_inputs: &HashSet<String>,
     ctx: &ValidationContext<'_>,
@@ -178,11 +174,11 @@ fn validate_nodes<F>(
                     if let Some(agent_exists) = ctx.agent_exists {
                         match agent_exists(n.agent.label()) {
                             Ok(true) => {}
-                            Ok(false) => info.push(format!(
+                            Ok(false) => report.info.push(format!(
                                 "optional agent '{}' not found; the call will be skipped",
                                 n.agent.label()
                             )),
-                            Err(e) => errors.push(ValidationError {
+                            Err(e) => report.errors.push(ValidationError {
                                 message: format!(
                                     "Could not check optional agent '{}': {e}",
                                     n.agent.label()
@@ -199,7 +195,7 @@ fn validate_nodes<F>(
                     Ok(sub_def) => {
                         for input_decl in &sub_def.inputs {
                             if input_decl.required && !n.inputs.contains_key(&input_decl.name) {
-                                errors.push(ValidationError {
+                                report.errors.push(ValidationError {
                                     message: format!(
                                         "Sub-workflow '{}' requires input '{}' but it was not provided at the call site",
                                         n.workflow, input_decl.name
@@ -216,13 +212,13 @@ fn validate_nodes<F>(
                         }
                     }
                     Err(WorkflowLoadError::NotFound(_)) if n.optional => {
-                        info.push(format!(
+                        report.info.push(format!(
                             "optional workflow '{}' not found; the call will be skipped",
                             n.workflow
                         ));
                     }
                     Err(e) => {
-                        errors.push(ValidationError {
+                        report.errors.push(ValidationError {
                             message: format!(
                                 "Sub-workflow '{}' could not be loaded: {}",
                                 n.workflow, e
@@ -235,7 +231,7 @@ fn validate_nodes<F>(
             }
             WorkflowNode::Parallel(n) => {
                 for (step_name, _marker) in n.call_if.values() {
-                    check_condition_reachable(step_name, produced, errors);
+                    check_condition_reachable(step_name, produced, &mut report.errors);
                 }
                 for call in &n.calls {
                     produced.insert(call.step_key());
@@ -246,9 +242,7 @@ fn validate_nodes<F>(
                     &n.condition,
                     &n.body,
                     produced,
-                    errors,
-                    warnings,
-                    info,
+                    report,
                     loader,
                     bool_inputs,
                     ctx,
@@ -259,23 +253,19 @@ fn validate_nodes<F>(
                     &n.condition,
                     &n.body,
                     produced,
-                    errors,
-                    warnings,
-                    info,
+                    report,
                     loader,
                     bool_inputs,
                     ctx,
                 );
             }
             WorkflowNode::While(n) => {
-                check_condition_reachable(&n.step, produced, errors);
+                check_condition_reachable(&n.step, produced, &mut report.errors);
                 let mut body_produced = produced.clone();
                 validate_nodes(
                     &n.body,
                     &mut body_produced,
-                    errors,
-                    warnings,
-                    info,
+                    report,
                     loader,
                     bool_inputs,
                     ctx,
@@ -283,33 +273,15 @@ fn validate_nodes<F>(
                 produced.extend(body_produced);
             }
             WorkflowNode::DoWhile(n) => {
-                validate_nodes(
-                    &n.body,
-                    produced,
-                    errors,
-                    warnings,
-                    info,
-                    loader,
-                    bool_inputs,
-                    ctx,
-                );
-                check_condition_reachable(&n.step, produced, errors);
+                validate_nodes(&n.body, produced, report, loader, bool_inputs, ctx);
+                check_condition_reachable(&n.step, produced, &mut report.errors);
             }
             WorkflowNode::Do(n) => {
-                validate_nodes(
-                    &n.body,
-                    produced,
-                    errors,
-                    warnings,
-                    info,
-                    loader,
-                    bool_inputs,
-                    ctx,
-                );
+                validate_nodes(&n.body, produced, report, loader, bool_inputs, ctx);
             }
             WorkflowNode::Gate(n) => {
                 if n.gate_type == QUALITY_GATE_TYPE && n.quality_gate.is_none() {
-                    errors.push(ValidationError {
+                    report.errors.push(ValidationError {
                         message: format!(
                             "Quality gate '{}' is missing required `source` and `threshold` fields",
                             n.name
@@ -319,7 +291,7 @@ fn validate_nodes<F>(
                 }
                 if let Some(source) = n.quality_gate.as_ref().map(|qg| &qg.source) {
                     if !produced.contains(source.as_str()) {
-                        errors.push(ValidationError {
+                        report.errors.push(ValidationError {
                             message: format!(
                                 "Quality gate '{}' references source step '{}' which has not been produced at this point in the workflow",
                                 n.name, source
@@ -336,19 +308,10 @@ fn validate_nodes<F>(
                 produced.insert(n.name.clone());
             }
             WorkflowNode::Always(n) => {
-                validate_nodes(
-                    &n.body,
-                    produced,
-                    errors,
-                    warnings,
-                    info,
-                    loader,
-                    bool_inputs,
-                    ctx,
-                );
+                validate_nodes(&n.body, produced, report, loader, bool_inputs, ctx);
             }
             WorkflowNode::ForEach(n) => {
-                validate_foreach_node(n, errors, warnings, loader, ctx);
+                validate_foreach_node(n, &mut report.errors, &mut report.warnings, loader, ctx);
                 produced.insert(format!("foreach:{}", n.name));
             }
         }
@@ -526,14 +489,11 @@ fn check_bool_input_declared(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn validate_conditional_branch<F>(
     condition: &Condition,
     body: &[WorkflowNode],
     produced: &mut HashSet<String>,
-    errors: &mut Vec<ValidationError>,
-    warnings: &mut Vec<String>,
-    info: &mut Vec<String>,
+    report: &mut ValidationReport,
     loader: &F,
     bool_inputs: &HashSet<String>,
     ctx: &ValidationContext<'_>,
@@ -542,23 +502,14 @@ fn validate_conditional_branch<F>(
 {
     match condition {
         Condition::StepMarker { step, .. } => {
-            check_condition_reachable(step, produced, errors);
+            check_condition_reachable(step, produced, &mut report.errors);
         }
         Condition::BoolInput { input } => {
-            check_bool_input_declared(input, bool_inputs, errors);
+            check_bool_input_declared(input, bool_inputs, &mut report.errors);
         }
     }
     let mut branch_produced = produced.clone();
-    validate_nodes(
-        body,
-        &mut branch_produced,
-        errors,
-        warnings,
-        info,
-        loader,
-        bool_inputs,
-        ctx,
-    );
+    validate_nodes(body, &mut branch_produced, report, loader, bool_inputs, ctx);
     produced.extend(branch_produced);
 }
 

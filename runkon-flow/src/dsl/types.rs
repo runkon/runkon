@@ -689,37 +689,37 @@ pub fn collect_optional_agent_names(nodes: &[WorkflowNode]) -> Vec<AgentRef> {
     refs
 }
 
+fn on_fail_agent(on_fail: &Option<OnFail>) -> Option<AgentRef> {
+    match on_fail {
+        Some(OnFail::Agent(a)) => Some(a.clone()),
+        _ => None,
+    }
+}
+
+/// `optional_set` selects which set to collect: `false` the required refs (everything but
+/// the agents of optional calls), `true` only the agents of optional calls.
 fn collect_agent_refs_impl(nodes: &[WorkflowNode], optional_set: bool, refs: &mut Vec<AgentRef>) {
+    let include_required = !optional_set;
     for node in nodes {
         match node {
             WorkflowNode::Call(n) => {
                 if n.optional == optional_set {
                     refs.push(n.agent.clone());
                 }
-                if !optional_set {
-                    if let Some(OnFail::Agent(ref a)) = n.on_fail {
-                        refs.push(a.clone());
-                    }
+                if include_required {
+                    refs.extend(on_fail_agent(&n.on_fail));
                 }
             }
-            WorkflowNode::CallWorkflow(n) => {
-                if !optional_set {
-                    if let Some(OnFail::Agent(ref a)) = n.on_fail {
-                        refs.push(a.clone());
-                    }
-                }
+            WorkflowNode::CallWorkflow(n) if include_required => {
+                refs.extend(on_fail_agent(&n.on_fail));
             }
-            WorkflowNode::Script(n) => {
-                if !optional_set {
-                    if let Some(OnFail::Agent(ref a)) = n.on_fail {
-                        refs.push(a.clone());
-                    }
-                }
+            WorkflowNode::Script(n) if include_required => {
+                refs.extend(on_fail_agent(&n.on_fail));
             }
-            WorkflowNode::Parallel(n) => {
-                if !optional_set {
-                    refs.extend(n.calls.iter().cloned());
-                }
+            WorkflowNode::Parallel(n) if include_required => {
+                refs.extend(n.calls.iter().cloned());
+            }
+            WorkflowNode::CallWorkflow(_) | WorkflowNode::Script(_) | WorkflowNode::Parallel(_) => {
             }
             _ => {
                 if let Some(body) = node.body() {
