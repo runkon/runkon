@@ -208,6 +208,7 @@ fn workflow_subdir(config_dir: &ConfigDir, workflow: &str, kind: &str) -> PathBu
 /// 4. `<plugin_dir>/agents/<name>.md` — extra plugin directories (lowest priority)
 ///
 /// A hit in a fallback root must stay inside that root, symlinks included.
+#[allow(clippy::too_many_arguments)]
 pub fn load_agent(
     working_dir: &str,
     repo_path: &str,

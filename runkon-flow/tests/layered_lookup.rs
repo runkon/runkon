@@ -20,8 +20,8 @@ use runkon_flow::traits::run_context::{NoopRunContext, RunContext};
 use runkon_flow::traits::script_env_provider::NoOpScriptEnvProvider;
 use runkon_flow::types::{WorkflowResult, WorkflowRun};
 use runkon_flow::{
-    CancellationToken, ChildRunInput, DirectoryWorkflowResolver, FallbackRoots, FlowEngine,
-    FlowEngineBuilder, ItemProviderRegistry, WorkflowResolver,
+    ChildRunInput, DirectoryWorkflowResolver, FallbackRoots, FlowEngine, FlowEngineBuilder,
+    ItemProviderRegistry, WorkflowResolver,
 };
 
 /// Records whether the run context it sees carries the expected fallback roots.
