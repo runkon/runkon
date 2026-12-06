@@ -1,5 +1,11 @@
 # Changelog — runkon-anthropic
 
+## 0.12.0 — Breaking
+
+- **Changed (breaking):** `ClaudeAgentContext` has a new required `fallback_roots` field.
+  Agents and prompt snippets are searched in these roots after the worktree and repo.
+  Pass `FallbackRoots::default()` (from `runkon_flow::lookup`) for the old behaviour.
+
 ## 0.9.0 — Breaking
 
 - **Changed (breaking):** `ClaudeAgentContext` and `runkon-google`'s `GeminiAgentContext`

@@ -1,5 +1,82 @@
 # Changelog — runkon-flow
 
+## 0.12.0 — Breaking
+
+- **Fixed:** an engine whose lease was taken over can no longer insert a step row.
+  `insert_step` is now fenced by lease generation, like `update_step`, closing the window
+  between a lease check and the next step's insert. A refused insert cancels the run with
+  `LeaseLost`.
+- **Changed (breaking):** `NewStep` has a new required `generation: i64` field. A host
+  implementing `WorkflowPersistence` must write the row only when it equals the run's
+  current `generation`, checked atomically with the insert, and return
+  `EngineError::Cancelled(CancellationReason::LeaseLost)` without writing otherwise. A
+  missing run stays an error. SQL backends can use
+  `INSERT … SELECT … WHERE (SELECT generation FROM workflow_runs WHERE id = ?) = ?` and
+  treat zero affected rows as `LeaseLost`. The built-in SQLite and in-memory backends do
+  this.
+
+- **Added:** `optional = true` on `call` and `call workflow`, for pipeline hooks. When no
+  definition of the target is found in any search root, the step is recorded `skipped`
+  (no child run, no markers), at run time, in dry runs and on resume. A present target
+  runs like any other call, with the same inputs, resume, depth limit and
+  `retries`/`on_fail`. Presence is checked again on resume, so a hook added since the
+  first run does run. The key is a parse error on any other construct.
+- **Added:** `ChildWorkflowRunner::child_workflow_exists`, `ActionExecutor::definition_exists`
+  and `ActionRegistry::definition_exists`, which the engine asks whether an optional
+  target exists. A named executor counts as present. Their defaults return an error, so a
+  host must implement them before it can use optional calls; an error fails the step
+  (`on_fail` applies) rather than skipping it. Also added: `dsl::collect_optional_agent_names`,
+  `dsl::WorkflowLoadError` and `ValidationReport::info`, where validation lists the
+  optional targets it did not find. A present optional target is still fully validated
+  (inputs, cycles, depth, sub-workflow contents).
+- **Changed:** `collect_agent_names` no longer includes the agent of an optional call, so
+  a host's "Missing agent definitions" check passes for an unfilled hook. An `on_fail`
+  agent is still included.
+- **Changed (breaking):** the loader passed to `validate_workflow_semantics` and
+  `detect_workflow_cycles` returns `Result<WorkflowDef, WorkflowLoadError>`, and
+  `load_workflow_by_name` and `load_workflow_layered` return `WorkflowLoadError`. Map
+  "not found" to `WorkflowLoadError::NotFound`; anything else is `Invalid`. `String`
+  converts to `Invalid`. `ValidationReport` has a new `info` field, `ValidationContext` a
+  new `agent_exists` field (`None` skips the optional-agent check), and `CallNode` and
+  `CallWorkflowNode` a new `optional` field.
+- **Added, runkon-flow-executors:** `find_agent`, the lookup-only half of `load_agent`
+  (same search order and root-escape checks, returns `Ok(None)` when no file exists), for
+  implementing `definition_exists` and `agent_exists`.
+
+- **Added:** layered lookup across host fallback roots. A host supplies one ordered list
+  (`runkon_flow::lookup::FallbackRoots`) through the new `RunContext::fallback_roots()`
+  (default: empty), and `call workflow` children inherit it with the shared run context.
+  The roots are searched after the worktree and repo for agents, prompt snippets, scripts
+  and workflows. The first match wins, so a repo file shadows a fallback file at the same
+  relative path. A fallback root mirrors a repo root (it contains `<config_dir>/`). A hit
+  in a fallback root must stay inside that root, symlinks included, or the lookup fails.
+  New helpers: `PipelineLayers` (with `LayerOrigin` and `ResolvedFile` for provenance),
+  `load_workflow_layered`, `load_workflow_defs_layered`, `script_search_roots`,
+  `make_layered_script_resolver`, `DirectoryWorkflowResolver::with_fallback_roots`,
+  `resolve_script_path_checked`, `RunContext::repo_path` and `RunContext::config_dir`
+  (defaulted; run-time script lookup uses them so it matches validation),
+  `FlowEngineBuilder::workflow_dir_with_fallbacks` (so `FlowEngine::validate` resolves
+  children through the same layers) and `NoopRunContext::with_fallback_roots`, `with_repo_path` and `with_config_dir`. Recording
+  which layer a step's definition came from is not persisted yet.
+- **Changed:** a script step whose non-templated `run` path is missing from the working
+  directory now runs the file found through the same layers validation uses (worktree,
+  repo and fallback roots, each with its `<config_dir>/scripts` subdir). A candidate that
+  exists but escapes its root (or is a dangling symlink) fails the step with the path and
+  cause, and so does a script-shaped `run` (relative, one token, containing `/` or ending in
+  a script extension such as `.sh`) that no layer has: the error lists the roots searched.
+  Other values (`make`, `echo hi`) still run as written. The script still runs with the
+  worktree as its working directory, so a script from a fallback root must locate its
+  siblings with `$(dirname "$0")`, not a working-directory-relative path.
+- **Changed (breaking), runkon-flow-executors:** `load_agent` and
+  `load_and_concat_snippets` take a `fallback_roots: &FallbackRoots` argument, and
+  `BuildPromptParams` has a new required `fallback_roots` field. Pass
+  `&FallbackRoots::default()` for the old behaviour. Explicit snippet paths now also
+  reject `..` components and are searched in the fallback roots after the repo.
+- **Changed (breaking), runkon-google:** `GeminiAgentContext` has a new required
+  `fallback_roots` field. Use `FallbackRoots::default()` for the old behaviour.
+- **Changed:** a host's `schema_resolver` should be built on `PipelineLayers` so schemas
+  resolve repo-first and then through the fallback roots like every other pipeline file.
+
 ## 0.11.1 — Fixed
 
 - **Fixed (security):** `load_and_concat_snippets` in `runkon-flow-executors` no longer
