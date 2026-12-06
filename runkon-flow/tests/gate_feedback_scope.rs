@@ -148,6 +148,7 @@ fn seed_decided_gate(
 ) {
     let id = p
         .insert_step(NewStep {
+            generation: 0,
             workflow_run_id: run_id.to_string(),
             step_name: name.to_string(),
             role: "gate".to_string(),
@@ -275,6 +276,7 @@ fn rejection_reason_replaces_an_earlier_gates_value() {
 fn seed_dry_run_gate_row(p: &InMemoryWorkflowPersistence, run_id: &str, name: &str, pos: i64) {
     let id = p
         .insert_step(NewStep {
+            generation: 0,
             workflow_run_id: run_id.to_string(),
             step_name: name.to_string(),
             role: "reviewer".to_string(),

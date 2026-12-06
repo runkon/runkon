@@ -77,6 +77,7 @@ fn seed(
 ) {
     let id = p
         .insert_step(NewStep {
+            generation: 0,
             workflow_run_id: run_id.to_string(),
             step_name: step.to_string(),
             role: "actor".to_string(),

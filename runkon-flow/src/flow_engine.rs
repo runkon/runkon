@@ -2288,6 +2288,7 @@ mod tests {
         // Pre-seed alpha as a completed step so resume() will skip it.
         let step_id = persistence
             .insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: run.id.clone(),
                 step_name: "alpha".to_string(),
                 role: "actor".to_string(),
@@ -2397,6 +2398,7 @@ mod tests {
         use crate::traits::persistence::{NewStep, StepUpdate, WorkflowPersistence};
         let step_id = persistence
             .insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: run_id.to_string(),
                 step_name: name.to_string(),
                 role: "actor".to_string(),
@@ -2590,6 +2592,7 @@ mod tests {
                     context: &str| {
             let step_id = persistence
                 .insert_step(NewStep {
+                    generation: 0,
                     workflow_run_id: run_id.to_string(),
                     step_name: name.to_string(),
                     role: "actor".to_string(),
@@ -2712,6 +2715,7 @@ mod tests {
         // Pre-seed alpha as a completed step.
         let step_id = persistence
             .insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: run.id.clone(),
                 step_name: "alpha".to_string(),
                 role: "actor".to_string(),
@@ -2802,6 +2806,7 @@ mod tests {
         // Pre-seed the condition step (outside the while loop) as completed with a "continue" marker.
         let cond_id = persistence
             .insert_step(NewStep {
+                generation: 0,
                 workflow_run_id: run.id.clone(),
                 step_name: "cond".to_string(),
                 role: "actor".to_string(),
@@ -2835,6 +2840,7 @@ mod tests {
             for (pos_offset, name) in [(0i64, "body_a"), (1, "body_b")] {
                 let sid = persistence
                     .insert_step(NewStep {
+                        generation: 0,
                         workflow_run_id: run.id.clone(),
                         step_name: name.to_string(),
                         role: "actor".to_string(),

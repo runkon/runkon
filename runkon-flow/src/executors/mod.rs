@@ -102,6 +102,7 @@ fn insert_step_inner(
     state
         .persistence
         .insert_step(NewStep {
+            generation: state.expect_lease_generation(),
             workflow_run_id: state.workflow_run_id.clone(),
             step_name: step_name.to_string(),
             role: role.to_string(),
@@ -111,7 +112,11 @@ fn insert_step_inner(
             retry_count,
             gate,
         })
-        .map_err(p_err)
+        // Keep a lost lease as a cancellation; wrapping it would turn it into a step failure.
+        .map_err(|e| match e {
+            EngineError::Cancelled(_) => e,
+            other => p_err(other),
+        })
 }
 
 /// Everything needed to insert a step and immediately apply a non-Running status.
@@ -479,6 +484,43 @@ mod tests {
         assert!(!eff(None, false));
         assert!(!eff(Some(false), true));
         assert!(eff(Some(true), false));
+    }
+
+    #[test]
+    fn insert_step_record_surfaces_lease_lost_without_writing_a_row() {
+        use crate::cancellation_reason::CancellationReason;
+        use crate::engine_error::EngineError;
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+        use crate::traits::persistence::{NewRun, WorkflowPersistence};
+
+        let persistence = Arc::new(InMemoryWorkflowPersistence::new());
+        let run = persistence
+            .create_run(NewRun {
+                workflow_name: "wf".to_string(),
+                parent_run_id: "parent".to_string(),
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            })
+            .unwrap();
+        // Another engine took the lease over: the generation is now 2.
+        persistence.acquire_lease(&run.id, "a", -1).unwrap();
+        persistence.acquire_lease(&run.id, "b", 60).unwrap();
+
+        let mut state =
+            crate::test_helpers::make_test_execution_state(persistence.clone(), run.id.clone());
+        state.lease_generation = Some(1);
+
+        let result = insert_step_record(&state, "s", "actor", 0, 0, None);
+        assert!(
+            matches!(
+                result,
+                Err(EngineError::Cancelled(CancellationReason::LeaseLost))
+            ),
+            "expected an unwrapped LeaseLost; got {result:?}"
+        );
+        assert!(persistence.get_steps(&run.id).unwrap().is_empty());
     }
 
     fn make_inputs() -> Arc<HashMap<String, String>> {

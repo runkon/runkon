@@ -1250,6 +1250,7 @@ mod tests {
                 let step_id = self
                     .persistence
                     .insert_step(NewStep {
+                        generation: 0,
                         workflow_run_id: run.id.clone(),
                         step_name: "step-1".into(),
                         role: "assistant".into(),
@@ -1439,6 +1440,7 @@ mod tests {
                     let step_id = self
                         .persistence
                         .insert_step(NewStep {
+                            generation: 0,
                             workflow_run_id: run.id.clone(),
                             step_name: "step-1".into(),
                             role: "assistant".into(),

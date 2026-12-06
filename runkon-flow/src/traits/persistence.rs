@@ -23,7 +23,14 @@ pub struct NewRun {
 ///
 /// When `retry_count` is `Some`, the step is inserted with `status = 'running'`
 /// and `started_at` set atomically. When `None`, the step starts as `'pending'`.
+///
+/// `generation` must match the parent `workflow_runs.generation` at write time;
+/// a mismatch means another engine re-claimed the run and the insert is rejected
+/// with `EngineError::Cancelled(CancellationReason::LeaseLost)`, writing no row.
+/// Default is intentionally not derived — a silent `generation: 0` would mask
+/// stale-write bugs.
 pub struct NewStep {
+    pub generation: i64,
     pub workflow_run_id: String,
     pub step_name: String,
     pub role: String,
@@ -269,6 +276,12 @@ pub trait WorkflowPersistence: GateApprovalStore + Send + Sync {
 
     // --- Steps ---
 
+    /// Insert a step row, fenced by lease generation.
+    ///
+    /// The generation check and the insert must be atomic: if
+    /// `new_step.generation` differs from the run's current generation, write
+    /// nothing and return `EngineError::Cancelled(CancellationReason::LeaseLost)`.
+    /// A missing run is an error, not `LeaseLost`.
     fn insert_step(&self, new_step: NewStep) -> Result<String, EngineError>;
     fn update_step(&self, step_id: &str, update: StepUpdate) -> Result<(), EngineError>;
     fn get_steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, EngineError>;
@@ -487,6 +500,7 @@ mod gate_info_tests {
 
     fn new_step(gate: Option<GateStepInfo>) -> NewStep {
         NewStep {
+            generation: 0,
             workflow_run_id: "run".into(),
             step_name: "gate".into(),
             role: "gate".into(),
