@@ -1,0 +1,11 @@
+# runkon's verify config, read by the base's lib-verify-config.sh (conductor 0.25.0+).
+# crates default to the cargo workspace members; conductor defaults to the installed one.
+
+# The features each crate's tests need, as in CI's test job. runkon-flow's sqlite
+# feature gates the SQLite persistence backend and its tests (#128).
+[features]
+runkon-flow = ["test-utils", "sqlite"]
+runkon-anthropic = ["test-utils"]
+runkon-flow-executors = ["test-utils"]
+runkon-google = ["test-utils"]
+runkon-notify = ["test-utils"]

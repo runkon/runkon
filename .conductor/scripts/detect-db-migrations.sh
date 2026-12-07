@@ -15,8 +15,12 @@ set -euo pipefail
 #
 # BASE_BRANCH, SCOPE and SINCE are injected by the workflow (see
 # detect-workflow-changes.sh).
+# lib-diff-range.sh comes from the pipeline base; lib_path finds it (conductor 0.25.0+).
+# shellcheck source=lib-path.sh
+source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
+  || echo "${CONDUCTOR_PIPELINE_BASE:-/nonexistent}/scripts/lib-path.sh")"
 # shellcheck source=lib-diff-range.sh
-source "$(dirname "$0")/lib-diff-range.sh"
+source "$(lib_path lib-diff-range.sh)"
 resolve_diff_range
 
 # Schema identifiers, then upper-case SQL (word-bounded, so DEFAULT_TIMEOUT and
