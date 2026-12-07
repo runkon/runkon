@@ -1,5 +1,9 @@
-# runkon's verify config, read by the base's lib-verify-config.sh (conductor 0.25.0+).
+# runkon's verify config, read by the base's lib-verify-config.sh (conductor 0.25.1+).
 # crates default to the cargo workspace members; conductor defaults to the installed one.
+
+# CI's clippy job runs --all-features, so feature-gated code (runkon-flow's sqlite,
+# test-utils) is linted in verify too.
+clippy_args = ["--all-features"]
 
 # The features each crate's tests need, as in CI's test job. runkon-flow's sqlite
 # feature gates the SQLite persistence backend and its tests (#128).
