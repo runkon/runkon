@@ -78,14 +78,35 @@ pub struct ValidationReport {
     pub info: Vec<String>,
 }
 
-/// Info note for an `optional = true` agent call whose target was not found.
-pub(crate) fn optional_agent_skip_note(name: &str) -> String {
-    format!("optional agent '{name}' not found; the call will be skipped")
+/// What a `call` names: an agent (an `ActionExecutor`) or a workflow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallTarget {
+    Agent,
+    Workflow,
 }
 
-/// Info note for an `optional = true` workflow call whose target was not found.
-pub(crate) fn optional_workflow_skip_note(name: &str) -> String {
-    format!("optional workflow '{name}' not found; the call will be skipped")
+/// Report a call whose target was not found. This is the one place the `optional = true`
+/// rule lives, so [`validate_workflow_semantics`] and `FlowEngine::validate_report_with`
+/// can't disagree on it: an optional call is skipped at run time, so it gets an info note
+/// (a misspelt hook stays visible); any other call gets `required_error`.
+pub(crate) fn report_missing_target(
+    report: &mut ValidationReport,
+    target: CallTarget,
+    name: &str,
+    optional: bool,
+    required_error: impl FnOnce() -> ValidationError,
+) {
+    if optional {
+        let kind = match target {
+            CallTarget::Agent => "agent",
+            CallTarget::Workflow => "workflow",
+        };
+        report.info.push(format!(
+            "optional {kind} '{name}' not found; the call will be skipped"
+        ));
+    } else {
+        report.errors.push(required_error());
+    }
 }
 
 impl ValidationReport {
@@ -180,13 +201,23 @@ fn validate_nodes<F>(
     for node in nodes {
         match node {
             WorkflowNode::Call(n) => {
+                // Only optional agents are checked here: a host reports missing required
+                // agents itself (its "Missing agent definitions" check).
                 if n.optional {
                     if let Some(agent_exists) = ctx.agent_exists {
-                        match agent_exists(n.agent.label()) {
+                        let name = n.agent.label();
+                        match agent_exists(name) {
                             Ok(true) => {}
-                            Ok(false) => {
-                                report.info.push(optional_agent_skip_note(n.agent.label()))
-                            }
+                            Ok(false) => report_missing_target(
+                                report,
+                                CallTarget::Agent,
+                                name,
+                                n.optional,
+                                || ValidationError {
+                                    message: format!("Agent '{name}' not found"),
+                                    hint: None,
+                                },
+                            ),
                             Err(e) => report.errors.push(ValidationError {
                                 message: format!(
                                     "Could not check optional agent '{}': {e}",
@@ -220,17 +251,25 @@ fn validate_nodes<F>(
                             }
                         }
                     }
-                    Err(WorkflowLoadError::NotFound(_)) if n.optional => {
-                        report.info.push(optional_workflow_skip_note(&n.workflow));
-                    }
                     Err(e) => {
-                        report.errors.push(ValidationError {
+                        let load_error = || ValidationError {
                             message: format!(
                                 "Sub-workflow '{}' could not be loaded: {}",
                                 n.workflow, e
                             ),
                             hint: None,
-                        });
+                        };
+                        if matches!(e, WorkflowLoadError::NotFound(_)) {
+                            report_missing_target(
+                                report,
+                                CallTarget::Workflow,
+                                &n.workflow,
+                                n.optional,
+                                load_error,
+                            );
+                        } else {
+                            report.errors.push(load_error());
+                        }
                     }
                 }
                 produced.insert(n.workflow.clone());
