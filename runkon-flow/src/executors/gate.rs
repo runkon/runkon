@@ -217,6 +217,39 @@ fn record_gate_outcome(
     );
 }
 
+const REJECTED_CONTINUING: &str = "gate rejected (continuing)";
+
+/// What every decided gate does once its row is settled: record the feedback and (for an
+/// `on_reject = continue` gate) the outcome, return the run to `Running`, and emit
+/// `GateResolved`. A rejection that fails the run records no outcome, as no later step runs.
+fn conclude_decision(
+    state: &mut ExecutionState,
+    node: &GateNode,
+    feedback: Option<String>,
+    approved: bool,
+) {
+    record_gate_feedback(state, &node.name, feedback);
+    let outcome = if approved {
+        "gate approved"
+    } else {
+        REJECTED_CONTINUING
+    };
+    record_gate_outcome(state, node, outcome, !approved);
+    let context = if approved {
+        "after approval"
+    } else {
+        "after rejection"
+    };
+    clear_run_waiting(state, &node.name, context);
+    emit_event(
+        state,
+        EngineEvent::GateResolved {
+            gate_name: node.name.clone(),
+            approved,
+        },
+    );
+}
+
 fn finish_approved(
     state: &mut ExecutionState,
     node: &GateNode,
@@ -224,16 +257,7 @@ fn finish_approved(
     selections: Option<Vec<String>>,
 ) -> Result<()> {
     tracing::info!("Gate '{}' approved", node.name);
-    record_gate_feedback(state, &node.name, gate_feedback_value(feedback, selections));
-    record_gate_outcome(state, node, "gate approved", false);
-    clear_run_waiting(state, &node.name, "after approval");
-    emit_event(
-        state,
-        EngineEvent::GateResolved {
-            gate_name: node.name.clone(),
-            approved: true,
-        },
-    );
+    conclude_decision(state, node, gate_feedback_value(feedback, selections), true);
     Ok(())
 }
 
@@ -248,15 +272,7 @@ fn finish_rejected(
     }
     tracing::warn!("Gate '{}' rejected", node.name);
     state.all_succeeded = false;
-    record_gate_feedback(state, &node.name, feedback.clone());
-    clear_run_waiting(state, &node.name, "after rejection");
-    emit_event(
-        state,
-        EngineEvent::GateResolved {
-            gate_name: node.name.clone(),
-            approved: false,
-        },
-    );
+    conclude_decision(state, node, feedback.clone(), false);
     let reason = feedback.unwrap_or_else(|| format!("Gate '{}' rejected", node.name));
     Err(EngineError::Workflow(reason))
 }
@@ -272,25 +288,15 @@ fn finish_rejected_continue(
     feedback: Option<String>,
 ) -> Result<()> {
     tracing::info!("Gate '{}' rejected (continuing)", node.name);
-    let result_text = "gate rejected (continuing)";
     update_gate_step(
         state,
         step_id,
         WorkflowStepStatus::Completed,
-        result_text,
+        REJECTED_CONTINUING,
         &[GATE_REJECTED_MARKER.to_string()],
         None,
     )?;
-    record_gate_feedback(state, &node.name, feedback);
-    record_gate_outcome(state, node, result_text, true);
-    clear_run_waiting(state, &node.name, "after rejection (continue)");
-    emit_event(
-        state,
-        EngineEvent::GateResolved {
-            gate_name: node.name.clone(),
-            approved: false,
-        },
-    );
+    conclude_decision(state, node, feedback, false);
     Ok(())
 }
 
@@ -836,12 +842,12 @@ mod tests {
         let markers = |state: &ExecutionState| state.step_results["approve"].markers.clone();
 
         let (mut state, _cp, _run_id) = make_state(VecSink::new());
-        record_gate_outcome(&mut state, &node, "gate rejected (continuing)", true);
+        record_gate_outcome(&mut state, &node, REJECTED_CONTINUING, true);
         assert_eq!(markers(&state), vec![GATE_REJECTED_MARKER.to_string()]);
         finish_approved(&mut state, &node, None, None).unwrap();
         assert!(markers(&state).is_empty());
 
-        record_gate_outcome(&mut state, &node, "gate rejected (continuing)", true);
+        record_gate_outcome(&mut state, &node, REJECTED_CONTINUING, true);
         record_gate_outcome(&mut state, &node, "gate timed out (continuing)", false);
         assert!(markers(&state).is_empty());
 
