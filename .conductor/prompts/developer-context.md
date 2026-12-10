@@ -18,7 +18,7 @@ Things that are easy to miss:
 
 ### Commit subjects
 
-A conventional commit line with the crate as scope and the ticket at the end: `<type>(<scope>): <imperative summary> (#N)`. Scopes are the crate without its `runkon-` prefix (`flow`, `runtimes`, `flow-executors`, `anthropic`, `google`, `notify`, `test-support`) or `pipeline` for `.conductor/` changes. Mark a breaking change with `!`: `fix(flow)!: a run waiting at a gate reports status waiting (#207)`. Examples: `feat(flow): on_reject = continue on human gates (#239)`, `refactor(flow): one rule for filling declared inputs (#213)`, `chore(pipeline): move to pipeline base 0.27.5`. A commit made to address review findings ends in `(review)`, as the address-reviews brief says.
+For a change to a crate, the crate's name, a colon, an imperative summary and the ticket: `<crate>: <what> (#N)`, for example `runkon-flow: on_reject = continue on human gates (#239)` or `runkon-flow: fence insert_step by lease generation (#193)`. For a change to `.conductor/` only, `feat(pipeline): … (#N)` or `chore(pipeline): … (#N)`, for example `feat(pipeline): add a DB Migrations reviewer to review-pr (#182)`. A breaking change says so in its changelog fragment (`**Changed (breaking):**`), not in the subject. A commit made to address review findings ends in `(review)`, as the address-reviews brief says.
 
 ### Commands not to run
 
