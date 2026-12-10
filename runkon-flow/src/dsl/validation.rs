@@ -286,6 +286,11 @@ fn validate_nodes<F>(
                 validate_nodes(&n.body, produced, report, loader, bool_inputs, ctx);
             }
             WorkflowNode::Gate(n) => {
+                // A gate that can continue after a rejection sets the `rejected` marker, so
+                // later conditions may test it.
+                if n.on_reject == super::types::OnReject::Continue {
+                    produced.insert(n.name.clone());
+                }
                 if n.gate_type == QUALITY_GATE_TYPE && n.quality_gate.is_none() {
                     report.errors.push(ValidationError {
                         message: format!(
@@ -1008,6 +1013,44 @@ workflow wf {
             "error should mention ordered; errors: {:?}",
             report.errors
         );
+    }
+
+    // ---- gate rejected marker ----
+
+    fn gate_condition_report(on_reject: &str) -> crate::dsl::ValidationReport {
+        let src = format!(
+            r#"
+workflow wf {{
+    gate human_review {{
+        prompt = "ok?"
+        {on_reject}
+    }}
+    if human_review.rejected {{
+        call fix
+    }}
+}}
+"#
+        );
+        let def = parse_workflow_str(&src, "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let ctx = empty_ctx(&registry);
+        validate_workflow_semantics(&def, &no_loader, &ctx)
+    }
+
+    #[test]
+    fn condition_on_gate_with_on_reject_continue_is_valid() {
+        let report = gate_condition_report("on_reject = continue");
+        assert!(report.is_ok(), "errors: {:?}", report.errors);
+    }
+
+    #[test]
+    fn condition_on_gate_that_fails_when_rejected_is_an_error() {
+        // Without on_reject = continue a rejection ends the run, so no later step can
+        // see the gate's marker.
+        for on_reject in ["", "on_reject = fail"] {
+            let report = gate_condition_report(on_reject);
+            assert!(!report.is_ok(), "{on_reject:?} should not validate");
+        }
     }
 
     // ---- quality gate source step validation ----

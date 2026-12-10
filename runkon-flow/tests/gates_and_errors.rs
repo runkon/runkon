@@ -473,6 +473,7 @@ fn quality_gate_node(
         approval_mode: ApprovalMode::default(),
         timeout_secs: 0,
         on_timeout: OnTimeout::Fail,
+        on_reject: Default::default(),
         as_identity: None,
         quality_gate: Some(QualityGateConfig {
             source: source.to_string(),
@@ -857,6 +858,7 @@ fn pr_checks_gate() -> WorkflowNode {
         approval_mode: ApprovalMode::default(),
         timeout_secs: 30,
         on_timeout: OnTimeout::Fail,
+        on_reject: Default::default(),
         as_identity: None,
         quality_gate: None,
         options: None,
@@ -1202,4 +1204,258 @@ fn script_env_supplied_input_runs() {
         .insert("auto_rereview".to_string(), "true".to_string());
     let result = engine.run(&def, &mut state).expect("run should succeed");
     assert!(result.all_succeeded);
+}
+
+// ---------------------------------------------------------------------------
+// on_reject = continue (runkon#239)
+// ---------------------------------------------------------------------------
+
+/// `human_review` resolver that decides once, then stays `Pending`.
+struct DecidingReviewResolver(Mutex<Option<GatePoll>>);
+
+impl DecidingReviewResolver {
+    fn new(decision: GatePoll) -> Self {
+        Self(Mutex::new(Some(decision)))
+    }
+}
+
+impl GateResolver for DecidingReviewResolver {
+    fn gate_type(&self) -> &str {
+        "human_review"
+    }
+    fn poll(
+        &self,
+        _run_id: &str,
+        _params: &GateParams,
+        _ctx: &dyn RunContext,
+    ) -> Result<GatePoll, EngineError> {
+        Ok(self.0.lock().unwrap().take().unwrap_or(GatePoll::Pending))
+    }
+}
+
+const ON_REJECT_CONTINUE_WF: &str = r#"
+workflow review-loop {
+  meta {
+    description = "on_reject = continue"
+    trigger     = "manual"
+  }
+  gate human_review {
+    prompt     = "Accept the PR?"
+    timeout    = "1h"
+    on_reject  = continue
+  }
+  if human_review.rejected {
+    call fix
+  }
+  call after
+}
+"#;
+
+fn on_reject_engine(
+    decision: GatePoll,
+    executors: &[&str],
+) -> (
+    runkon_flow::FlowEngine,
+    HashMap<String, Box<dyn ActionExecutor>>,
+) {
+    let mut builder = FlowEngineBuilder::new().gate_resolver(DecidingReviewResolver::new(decision));
+    for name in executors {
+        builder = builder.action(Box::new(MockExecutor::new(name)));
+    }
+    let engine = builder.build().expect("engine build failed");
+    let named = named_executors(
+        executors
+            .iter()
+            .map(|n| Box::new(MockExecutor::new(n)) as Box<dyn ActionExecutor>),
+    );
+    (engine, named)
+}
+
+fn step<'a>(
+    steps: &'a [runkon_flow::types::WorkflowRunStep],
+    name: &str,
+) -> Option<&'a runkon_flow::types::WorkflowRunStep> {
+    steps.iter().find(|s| s.step_name == name)
+}
+
+#[test]
+fn on_reject_continue_rejection_completes_gate_and_continues() {
+    let def = runkon_flow::dsl::parse_workflow_str(ON_REJECT_CONTINUE_WF, "test.wf")
+        .expect("DSL should parse");
+    let (engine, named) = on_reject_engine(
+        GatePoll::Rejected("tighten the error message".to_string()),
+        &["fix", "after"],
+    );
+    engine.validate(&def).expect("workflow should be valid");
+    let persistence = make_persistence();
+    let mut state = make_state("review-loop", Arc::clone(&persistence), named);
+    state.exec_config = fast_poll_config();
+    let result = engine.run(&def, &mut state).expect("run should succeed");
+
+    assert!(
+        result.all_succeeded,
+        "a continued rejection must not fail the run"
+    );
+    let steps = persistence.get_steps(&result.workflow_run_id).unwrap();
+    let gate = step(&steps, "human_review").expect("gate row");
+    assert_eq!(gate.status, WorkflowStepStatus::Completed);
+    assert_eq!(gate.markers_out.as_deref(), Some(r#"["rejected"]"#));
+    assert_eq!(
+        gate.gate_approved_at, None,
+        "a rejection is not an approval"
+    );
+    assert_eq!(
+        gate.gate_approved_by.as_deref(),
+        Some("gate_resolver:human_review")
+    );
+    assert_eq!(
+        gate.gate_feedback.as_deref(),
+        Some("tighten the error message")
+    );
+    assert_eq!(
+        step(&steps, "fix").map(|s| &s.status),
+        Some(&WorkflowStepStatus::Completed),
+        "`if human_review.rejected` must hold"
+    );
+    assert_eq!(
+        step(&steps, "after").map(|s| &s.status),
+        Some(&WorkflowStepStatus::Completed)
+    );
+    assert_eq!(
+        state.last_gate_feedback.as_deref(),
+        Some("tighten the error message"),
+        "the feedback must be readable like an approval's"
+    );
+    assert_eq!(
+        state
+            .gate_feedback_by_gate
+            .get("human_review")
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("tighten the error message")
+    );
+}
+
+#[test]
+fn on_reject_continue_approval_skips_the_rejected_branch() {
+    let def = runkon_flow::dsl::parse_workflow_str(ON_REJECT_CONTINUE_WF, "test.wf")
+        .expect("DSL should parse");
+    let (engine, named) = on_reject_engine(GatePoll::Approved(None), &["fix", "after"]);
+    let persistence = make_persistence();
+    let mut state = make_state("review-loop", Arc::clone(&persistence), named);
+    state.exec_config = fast_poll_config();
+    let result = engine.run(&def, &mut state).expect("run should succeed");
+
+    assert!(result.all_succeeded);
+    let steps = persistence.get_steps(&result.workflow_run_id).unwrap();
+    assert!(
+        step(&steps, "fix").is_none(),
+        "approved gate must not set `rejected`"
+    );
+    assert_eq!(
+        step(&steps, "after").map(|s| &s.status),
+        Some(&WorkflowStepStatus::Completed)
+    );
+}
+
+#[test]
+fn on_reject_fail_rejection_still_fails_the_run() {
+    let src = ON_REJECT_CONTINUE_WF
+        .replace("on_reject  = continue", "")
+        .replace("  if human_review.rejected {\n    call fix\n  }\n", "");
+    let def = runkon_flow::dsl::parse_workflow_str(&src, "test.wf").expect("DSL should parse");
+    let (engine, named) = on_reject_engine(GatePoll::Rejected("no".to_string()), &["fix", "after"]);
+    let persistence = make_persistence();
+    let mut state = make_state("review-loop", Arc::clone(&persistence), named);
+    state.exec_config = fast_poll_config();
+    let run_id = state.workflow_run_id.clone();
+    let failed = match engine.run(&def, &mut state) {
+        Ok(r) => !r.all_succeeded,
+        Err(_) => true,
+    };
+    assert!(
+        failed,
+        "a rejection without on_reject = continue must fail the run"
+    );
+    let steps = persistence.get_steps(&run_id).unwrap();
+    assert_eq!(
+        step(&steps, "human_review").map(|s| &s.status),
+        Some(&WorkflowStepStatus::Failed)
+    );
+    assert!(step(&steps, "after").is_none());
+}
+
+#[test]
+fn on_reject_continue_rejection_survives_resume() {
+    // `flaky` fails on the first run, inside the rejected branch. On resume the gate must
+    // not wait again, and its restored marker must take the branch again so `flaky` reruns.
+    let src = ON_REJECT_CONTINUE_WF.replace("    call fix\n", "    call fix\n    call flaky\n");
+    let def = runkon_flow::dsl::parse_workflow_str(&src, "test.wf").expect("DSL should parse");
+
+    let persistence = make_persistence();
+    let mut first = FlowEngineBuilder::new()
+        .gate_resolver(DecidingReviewResolver::new(GatePoll::Rejected(
+            "redo it".to_string(),
+        )))
+        .action(Box::new(MockExecutor::new("fix")))
+        .action(Box::new(MockExecutor::new("after")));
+    first = first.action(Box::new(NamedFailing("flaky")));
+    let first = first.build().expect("engine build failed");
+    let mut state = make_state(
+        "review-loop",
+        Arc::clone(&persistence),
+        named_executors([
+            Box::new(MockExecutor::new("fix")) as Box<dyn ActionExecutor>,
+            Box::new(NamedFailing("flaky")) as Box<dyn ActionExecutor>,
+            Box::new(MockExecutor::new("after")) as Box<dyn ActionExecutor>,
+        ]),
+    );
+    state.exec_config = fast_poll_config();
+    let run_id = state.workflow_run_id.clone();
+    let first_ok = matches!(first.run(&def, &mut state), Ok(r) if r.all_succeeded);
+    assert!(!first_ok, "the first run must fail at `flaky`");
+
+    // The resumed engine's resolver would approve: if the gate waited again, the
+    // rejected branch would be skipped and `flaky` would never complete.
+    let (second, named) = on_reject_engine(GatePoll::Approved(None), &["fix", "flaky", "after"]);
+    // As a host does before resuming a run whose engine has stopped.
+    persistence.clear_lease_owner(&run_id, 60);
+    let mut resumed = make_state("review-loop", Arc::clone(&persistence), named);
+    resumed.workflow_run_id = run_id.clone();
+    resumed.exec_config = fast_poll_config();
+    let result = second
+        .resume(&def, &mut resumed)
+        .expect("resume should succeed");
+    assert!(result.all_succeeded);
+
+    let steps = persistence.get_steps(&run_id).unwrap();
+    let gates: Vec<_> = steps
+        .iter()
+        .filter(|s| s.step_name == "human_review")
+        .collect();
+    assert_eq!(gates.len(), 1, "resume must not insert a second gate row");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s.step_name == "flaky" && s.status == WorkflowStepStatus::Completed),
+        "the restored `rejected` marker must take the branch again"
+    );
+}
+
+/// An executor with a chosen name that always fails.
+struct NamedFailing(&'static str);
+
+impl ActionExecutor for NamedFailing {
+    fn name(&self) -> &str {
+        self.0
+    }
+    fn execute(
+        &self,
+        _ctx: &dyn RunContext,
+        _info: &runkon_flow::traits::action_executor::StepInfo,
+        _params: &runkon_flow::traits::action_executor::ActionParams,
+    ) -> Result<ActionOutput, EngineError> {
+        Err(EngineError::Workflow("flaky failure".to_string()))
+    }
 }
