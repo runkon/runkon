@@ -289,6 +289,18 @@ fn validate_nodes<F>(
                 // A gate that can continue after a rejection sets the `rejected` marker, so
                 // later conditions may test it.
                 if n.on_reject == super::types::OnReject::Continue {
+                    // The parser refuses this too; a definition built in code skips it.
+                    if !super::types::ON_REJECT_GATE_TYPES.contains(&n.gate_type.as_str()) {
+                        report.errors.push(ValidationError {
+                            message: format!(
+                                "Gate '{}' has `on_reject = continue`, which is valid only on {} gates, not {}",
+                                n.name,
+                                super::types::ON_REJECT_GATE_TYPES.join(" and "),
+                                n.gate_type
+                            ),
+                            hint: Some("Remove `on_reject`, or use a human_approval or human_review gate".to_string()),
+                        });
+                    }
                     produced.insert(n.name.clone());
                 }
                 if n.gate_type == QUALITY_GATE_TYPE && n.quality_gate.is_none() {
@@ -1050,6 +1062,32 @@ workflow wf {{
         for on_reject in ["", "on_reject = fail"] {
             let report = gate_condition_report(on_reject);
             assert!(!report.is_ok(), "{on_reject:?} should not validate");
+        }
+    }
+
+    #[test]
+    fn on_reject_continue_on_a_non_human_gate_is_an_error() {
+        // A definition built in code, not parsed: validation must still refuse it.
+        for gate_type in ["pr_checks", "pr_approval", crate::dsl::QUALITY_GATE_TYPE] {
+            let mut def = parse_workflow_str(
+                "workflow wf {\n    gate human_review {\n        prompt = \"ok?\"\n        on_reject = continue\n    }\n}\n",
+                "test.wf",
+            )
+            .unwrap();
+            match &mut def.body[0] {
+                crate::dsl::WorkflowNode::Gate(g) => g.gate_type = gate_type.to_string(),
+                other => panic!("expected Gate node, got {other:?}"),
+            }
+            let registry = ItemProviderRegistry::new();
+            let ctx = empty_ctx(&registry);
+            let report = validate_workflow_semantics(&def, &no_loader, &ctx);
+            assert!(
+                report.errors.iter().any(|e| e
+                    .message
+                    .contains("valid only on human_approval and human_review")),
+                "{gate_type}: errors: {:?}",
+                report.errors
+            );
         }
     }
 

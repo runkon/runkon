@@ -159,6 +159,35 @@ pub(crate) fn record_gate_feedback(
         .insert(gate_name.to_string(), value);
 }
 
+/// Record a gate step's final status, result text, markers and error, fenced by the run's
+/// lease generation. Every gate path that finishes its own row goes through here.
+fn update_gate_step(
+    state: &ExecutionState,
+    step_id: &str,
+    status: WorkflowStepStatus,
+    result_text: &str,
+    markers: &[String],
+    step_error: Option<String>,
+) -> Result<()> {
+    let markers_out = (!markers.is_empty())
+        .then(|| serde_json::to_string(markers).expect("Vec<String> serialization is infallible"));
+    state.persistence.update_step(
+        step_id,
+        StepUpdate {
+            generation: state.expect_lease_generation(),
+            status,
+            child_run_id: None,
+            result_text: Some(result_text.to_string()),
+            context_out: None,
+            markers_out,
+            retry_count: None,
+            structured_output: None,
+            step_error,
+            output_file: None,
+        },
+    )
+}
+
 /// For a gate with `on_reject = continue`, record its outcome for conditions: the
 /// `rejected` marker when rejected, none otherwise. In a loop this replaces an earlier
 /// iteration's outcome, so `if <gate>.rejected` reflects the latest decision.
@@ -243,27 +272,17 @@ fn finish_rejected_continue(
     feedback: Option<String>,
 ) -> Result<()> {
     tracing::info!("Gate '{}' rejected (continuing)", node.name);
-    let markers = vec![GATE_REJECTED_MARKER.to_string()];
-    let result_text = "gate rejected (continuing)".to_string();
-    state.persistence.update_step(
+    let result_text = "gate rejected (continuing)";
+    update_gate_step(
+        state,
         step_id,
-        StepUpdate {
-            generation: state.expect_lease_generation(),
-            status: WorkflowStepStatus::Completed,
-            child_run_id: None,
-            result_text: Some(result_text.clone()),
-            context_out: None,
-            markers_out: Some(
-                serde_json::to_string(&markers).expect("Vec<String> serialization is infallible"),
-            ),
-            retry_count: None,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
-        },
+        WorkflowStepStatus::Completed,
+        result_text,
+        &[GATE_REJECTED_MARKER.to_string()],
+        None,
     )?;
     record_gate_feedback(state, &node.name, feedback);
-    record_gate_outcome(state, node, &result_text, true);
+    record_gate_outcome(state, node, result_text, true);
     clear_run_waiting(state, &node.name, "after rejection (continue)");
     emit_event(
         state,
@@ -570,24 +589,9 @@ pub fn execute_quality_gate(
     let on_fail_action = qg.on_fail_action.clone();
 
     let step_id = super::insert_step_record(state, &node.name, "gate", pos, iteration, None)?;
-    let generation = state.expect_lease_generation();
 
     let set_step_status = |status: WorkflowStepStatus, context: &str| -> Result<()> {
-        state.persistence.update_step(
-            &step_id,
-            StepUpdate {
-                generation,
-                status,
-                child_run_id: None,
-                result_text: Some(context.to_string()),
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-            },
-        )
+        update_gate_step(state, &step_id, status, context, &[], None)
     };
 
     // Look up the source step's structured output
@@ -687,23 +691,15 @@ pub fn handle_gate_timeout(
     node: &GateNode,
 ) -> Result<()> {
     tracing::warn!("Gate '{}' timed out", node.name);
-    let generation = state.expect_lease_generation();
     match node.on_timeout {
         OnTimeout::Fail => {
-            state.persistence.update_step(
+            update_gate_step(
+                state,
                 step_id,
-                StepUpdate {
-                    generation,
-                    status: WorkflowStepStatus::Failed,
-                    child_run_id: None,
-                    result_text: Some("gate timed out".to_string()),
-                    context_out: None,
-                    markers_out: None,
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: Some(format!("Gate '{}' timed out", node.name)),
-                    output_file: None,
-                },
+                WorkflowStepStatus::Failed,
+                "gate timed out",
+                &[],
+                Some(format!("Gate '{}' timed out", node.name)),
             )?;
             state.all_succeeded = false;
             record_gate_feedback(state, &node.name, None);
@@ -714,20 +710,13 @@ pub fn handle_gate_timeout(
             )))
         }
         OnTimeout::Continue => {
-            state.persistence.update_step(
+            update_gate_step(
+                state,
                 step_id,
-                StepUpdate {
-                    generation,
-                    status: WorkflowStepStatus::TimedOut,
-                    child_run_id: None,
-                    result_text: Some("gate timed out (continuing)".to_string()),
-                    context_out: None,
-                    markers_out: None,
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: None,
-                    output_file: None,
-                },
+                WorkflowStepStatus::TimedOut,
+                "gate timed out (continuing)",
+                &[],
+                None,
             )?;
             record_gate_feedback(state, &node.name, None);
             record_gate_outcome(state, node, "gate timed out (continuing)", false);
