@@ -54,9 +54,16 @@ static SQL_UPDATE_TERMINAL: std::sync::LazyLock<String> = std::sync::LazyLock::n
          output_file = COALESCE(:output_file, output_file) \
          WHERE id = :id \
          AND {GENERATION_FENCE_SQL} \
-         AND status NOT IN ({TERMINAL_STATUSES_SQL})"
+         AND (status NOT IN ({TERMINAL_STATUSES_SQL}) OR {REJECTED_GATE_CONTINUING_SQL})"
     )
 });
+
+/// The one terminal row a terminal write may replace: a gate that `reject_gate` recorded
+/// as `failed` (a rejecter in `gate_approved_by`, no `gate_approved_at`), which the engine
+/// completes when the gate has `on_reject = continue` (#247). The engine never writes
+/// `completed` to a rejected gate otherwise.
+const REJECTED_GATE_CONTINUING_SQL: &str = "(:status = 'completed' AND status = 'failed' \
+     AND gate_type IS NOT NULL AND gate_approved_by IS NOT NULL AND gate_approved_at IS NULL)";
 
 /// Precomputed SQL for the already-terminal disambiguation check in `update_step`.
 static SQL_CHECK_TERMINAL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
@@ -2024,7 +2031,11 @@ mod tests {
                 position INTEGER NOT NULL DEFAULT 0,
                 iteration INTEGER NOT NULL DEFAULT 0,
                 output_file TEXT,
-                gate_options TEXT
+                gate_options TEXT,
+                gate_type TEXT,
+                gate_approved_by TEXT,
+                gate_approved_at TEXT,
+                gate_feedback TEXT
             );
             INSERT INTO workflow_runs (id, generation) VALUES ('run-1', 1);
             INSERT INTO workflow_run_steps (id, workflow_run_id, status) VALUES ('step-1', 'run-1', 'running');",
@@ -2386,6 +2397,102 @@ mod tests {
         let (status, _, ctx, markers, so) = step_outputs(&p);
         assert_eq!(status, "failed");
         assert!(ctx.is_none() && markers.is_none() && so.is_none());
+    }
+
+    /// The engine's write for a gate with `on_reject = continue` (#247).
+    fn completed_rejected() -> crate::traits::persistence::StepUpdate {
+        crate::traits::persistence::StepUpdate {
+            generation: 1,
+            status: crate::status::WorkflowStepStatus::Completed,
+            child_run_id: None,
+            result_text: Some("rejected, continuing".into()),
+            context_out: None,
+            markers_out: Some("[\"rejected\"]".into()),
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        }
+    }
+
+    use crate::traits::gate_approval_store::GateApprovalStore as _;
+
+    fn make_gate_step_db() -> (SqliteWorkflowPersistence, String) {
+        let (p, _run_id, step_id) = make_step_db();
+        p.lock()
+            .unwrap()
+            .execute(
+                "UPDATE workflow_run_steps SET gate_type = 'human_review', status = 'waiting' \
+                 WHERE id = ?1",
+                [&step_id],
+            )
+            .unwrap();
+        (p, step_id)
+    }
+
+    fn gate_row(
+        p: &SqliteWorkflowPersistence,
+    ) -> (String, Option<String>, Option<String>, Option<String>) {
+        p.lock()
+            .unwrap()
+            .query_row(
+                "SELECT status, markers_out, gate_feedback, gate_approved_at \
+                 FROM workflow_run_steps WHERE id = 'step-1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn update_step_completes_a_rejected_gate_that_continues() {
+        // A person's rejection through reject_gate, then the engine continuing past it.
+        let (p, step_id) = make_gate_step_db();
+        p.reject_gate(&step_id, "alice", Some("another round"))
+            .unwrap();
+        p.update_step(&step_id, completed_rejected()).unwrap();
+        let (status, markers, feedback, approved_at) = gate_row(&p);
+        assert_eq!(status, "completed");
+        assert_eq!(markers.as_deref(), Some("[\"rejected\"]"));
+        assert_eq!(feedback.as_deref(), Some("another round"));
+        assert!(approved_at.is_none(), "a rejection is not an approval");
+    }
+
+    #[test]
+    fn update_step_keeps_a_rejected_gate_failed_on_a_failed_write() {
+        // Without on_reject = continue the engine writes failed: nothing changes.
+        let (p, step_id) = make_gate_step_db();
+        p.reject_gate(&step_id, "alice", None).unwrap();
+        let mut update = completed_rejected();
+        update.status = crate::status::WorkflowStepStatus::Failed;
+        update.markers_out = None;
+        p.update_step(&step_id, update).unwrap();
+        assert_eq!(gate_row(&p).0, "failed");
+    }
+
+    #[test]
+    fn update_step_does_not_complete_a_failed_gate_nobody_rejected() {
+        // A gate that failed another way (a timeout, a recovery pass) has no rejecter.
+        let (p, step_id) = make_gate_step_db();
+        p.lock()
+            .unwrap()
+            .execute(
+                "UPDATE workflow_run_steps SET status = 'failed' WHERE id = ?1",
+                [&step_id],
+            )
+            .unwrap();
+        p.update_step(&step_id, completed_rejected()).unwrap();
+        assert_eq!(gate_row(&p).0, "failed");
+    }
+
+    #[test]
+    fn update_step_rejected_gate_completion_respects_the_lease_fence() {
+        let (p, step_id) = make_gate_step_db();
+        p.reject_gate(&step_id, "alice", None).unwrap();
+        let mut update = completed_rejected();
+        update.generation = 0;
+        assert!(p.update_step(&step_id, update).is_err());
+        assert_eq!(gate_row(&p).0, "failed");
     }
 
     fn step_output_file(p: &SqliteWorkflowPersistence) -> Option<String> {
