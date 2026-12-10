@@ -238,8 +238,39 @@ impl InputDecl {
     /// Whether a run is expected to carry a value for this input: it is required,
     /// has a `default`, or is a boolean. Optional inputs with no default may be absent.
     pub fn expects_value(&self) -> bool {
-        self.required || self.default.is_some() || self.input_type == InputType::Boolean
+        self.required || self.value_when_absent().is_some()
     }
+
+    /// The value a run gets for this input when the caller supplied none: its `default`,
+    /// else `"false"` for a boolean, else none. A missing required input is an error
+    /// instead; [`fill_declared_inputs`] applies both rules.
+    pub fn value_when_absent(&self) -> Option<&str> {
+        self.default
+            .as_deref()
+            .or((self.input_type == InputType::Boolean).then_some("false"))
+    }
+}
+
+/// Apply a workflow's input declarations to the values a run was given, in declaration
+/// order: a missing required input is an error (`Err` carries its name), and any other
+/// missing input gets [`InputDecl::value_when_absent`], if it has one. Supplied values are
+/// never replaced, and undeclared inputs are left alone.
+pub fn fill_declared_inputs<'a>(
+    decls: &'a [InputDecl],
+    inputs: &mut HashMap<String, String>,
+) -> Result<(), &'a str> {
+    for decl in decls {
+        if inputs.contains_key(&decl.name) {
+            continue;
+        }
+        if decl.required {
+            return Err(&decl.name);
+        }
+        if let Some(value) = decl.value_when_absent() {
+            inputs.insert(decl.name.clone(), value.to_string());
+        }
+    }
+    Ok(())
 }
 
 /// A node in the workflow execution graph.
@@ -901,6 +932,80 @@ mod tests {
         assert!(decl(false, Some("d"), InputType::String).expects_value());
         assert!(decl(false, None, InputType::Boolean).expects_value());
         assert!(!decl(false, None, InputType::String).expects_value());
+    }
+
+    fn named_decl(
+        name: &str,
+        required: bool,
+        default: Option<&str>,
+        input_type: InputType,
+    ) -> InputDecl {
+        InputDecl {
+            name: name.to_string(),
+            required,
+            default: default.map(str::to_string),
+            description: None,
+            input_type,
+        }
+    }
+
+    #[test]
+    fn input_decl_value_when_absent() {
+        let d = |default, ty| named_decl("x", false, default, ty);
+        assert_eq!(
+            d(Some("d"), InputType::String).value_when_absent(),
+            Some("d")
+        );
+        assert_eq!(
+            d(None, InputType::Boolean).value_when_absent(),
+            Some("false")
+        );
+        // An explicit default wins over the boolean "false".
+        assert_eq!(
+            d(Some("true"), InputType::Boolean).value_when_absent(),
+            Some("true")
+        );
+        assert_eq!(d(None, InputType::String).value_when_absent(), None);
+    }
+
+    #[test]
+    fn fill_declared_inputs_applies_defaults_and_keeps_supplied_values() {
+        let decls = vec![
+            named_decl("given", false, Some("default"), InputType::String),
+            named_decl("defaulted", false, Some("d"), InputType::String),
+            named_decl("flag", false, None, InputType::Boolean),
+            named_decl("optional", false, None, InputType::String),
+            named_decl("needed", true, None, InputType::String),
+        ];
+        let mut inputs = HashMap::from([
+            ("given".to_string(), "supplied".to_string()),
+            ("needed".to_string(), "here".to_string()),
+            ("extra".to_string(), "undeclared".to_string()),
+        ]);
+        fill_declared_inputs(&decls, &mut inputs).unwrap();
+        assert_eq!(
+            inputs,
+            HashMap::from([
+                ("given".to_string(), "supplied".to_string()),
+                ("defaulted".to_string(), "d".to_string()),
+                ("flag".to_string(), "false".to_string()),
+                ("needed".to_string(), "here".to_string()),
+                ("extra".to_string(), "undeclared".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn fill_declared_inputs_reports_the_first_missing_required_input() {
+        let decls = vec![
+            named_decl("first", true, None, InputType::String),
+            named_decl("second", true, Some("ignored"), InputType::String),
+        ];
+        let mut inputs = HashMap::new();
+        assert_eq!(fill_declared_inputs(&decls, &mut inputs), Err("first"));
+        // A required input's default does not stand in for a missing value.
+        let mut inputs = HashMap::from([("first".to_string(), "v".to_string())]);
+        assert_eq!(fill_declared_inputs(&decls, &mut inputs), Err("second"));
     }
 
     // ── helpers ──────────────────────────────────────────────────────────────

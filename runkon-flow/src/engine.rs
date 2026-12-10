@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cancellation::CancellationToken;
 use crate::constants::FLOW_OUTPUT_INSTRUCTION;
-use crate::dsl::{InputType, OnFail, WorkflowDef, WorkflowNode};
+use crate::dsl::{OnFail, WorkflowDef, WorkflowNode};
 use crate::engine_error::{EngineError, Result};
 use crate::events::{EngineEvent, EventSink};
 use crate::extensions::{Extensions, LlmRunMetrics, PriorStepAttempt, RunFailureCause};
@@ -740,25 +740,11 @@ pub fn apply_workflow_input_defaults(
     workflow: &WorkflowDef,
     inputs: &mut HashMap<String, String>,
 ) -> Result<()> {
-    for input_decl in &workflow.inputs {
-        if input_decl.required && !inputs.contains_key(&input_decl.name) {
-            return Err(EngineError::Workflow(format!(
-                "Missing required input: '{}'. Use --input {}=<value>.",
-                input_decl.name, input_decl.name
-            )));
-        }
-        if let Some(ref default) = input_decl.default {
-            inputs
-                .entry(input_decl.name.clone())
-                .or_insert_with(|| default.clone());
-        }
-        if input_decl.input_type == InputType::Boolean {
-            inputs
-                .entry(input_decl.name.clone())
-                .or_insert_with(|| "false".to_string());
-        }
-    }
-    Ok(())
+    crate::dsl::fill_declared_inputs(&workflow.inputs, inputs).map_err(|name| {
+        EngineError::Workflow(format!(
+            "Missing required input: '{name}'. Use --input {name}=<value>."
+        ))
+    })
 }
 
 /// Shared orchestration: execute body → always block → build summary → finalize.
@@ -1109,21 +1095,7 @@ pub fn resolve_child_inputs(
             crate::prompt_builder::substitute_variables_keep_literal(v, vars),
         );
     }
-    for decl in input_decls {
-        if !child_inputs.contains_key(&decl.name) {
-            if decl.required {
-                return Err(decl.name.clone());
-            }
-            if let Some(ref default) = decl.default {
-                child_inputs.insert(decl.name.clone(), default.clone());
-            }
-            if decl.input_type == crate::dsl::InputType::Boolean {
-                child_inputs
-                    .entry(decl.name.clone())
-                    .or_insert_with(|| "false".to_string());
-            }
-        }
-    }
+    crate::dsl::fill_declared_inputs(input_decls, &mut child_inputs).map_err(str::to_string)?;
     Ok(child_inputs)
 }
 
