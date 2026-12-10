@@ -6,9 +6,9 @@ use super::lexer::{Lexer, Token};
 use super::types::{
     AgentRef, AlwaysNode, CallNode, CallWorkflowNode, Condition, DoNode, DoWhileNode, ForEachNode,
     GateNode, GateOptions, IfNode, InputDecl, InputType, OnChildFail, OnCycle, OnFail,
-    OnFailAction, OnMaxIter, OnTimeout, ParallelNode, QualityGateConfig, Schedule, ScheduleSpec,
-    ScriptNode, UnlessNode, WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger,
-    QUALITY_GATE_TYPE,
+    OnFailAction, OnMaxIter, OnReject, OnTimeout, ParallelNode, QualityGateConfig, Schedule,
+    ScheduleSpec, ScriptNode, UnlessNode, WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger,
+    ON_REJECT_GATE_TYPES, QUALITY_GATE_TYPE,
 };
 
 // ---------------------------------------------------------------------------
@@ -836,6 +836,9 @@ impl Parser {
             if kvs.contains_key("options") {
                 return Err("`options` is not valid on quality_gate gates".to_string());
             }
+            if kvs.contains_key("on_reject") {
+                return Err("`on_reject` is not valid on quality_gate gates".to_string());
+            }
 
             return Ok(GateNode {
                 name,
@@ -845,6 +848,7 @@ impl Parser {
                 approval_mode: Default::default(),
                 timeout_secs: 0,
                 on_timeout: OnTimeout::Fail,
+                on_reject: OnReject::Fail,
                 as_identity,
                 quality_gate: Some(QualityGateConfig {
                     source,
@@ -888,6 +892,18 @@ impl Parser {
             Some(other) => return Err(format!("Invalid on_timeout: {other}")),
         };
 
+        let on_reject = match kvs.get("on_reject").map(|s| s.as_str()) {
+            Some("continue") => OnReject::Continue,
+            Some("fail") | None => OnReject::Fail,
+            Some(other) => return Err(format!("Invalid on_reject: {other}")),
+        };
+        if on_reject == OnReject::Continue && !ON_REJECT_GATE_TYPES.contains(&gate_type.as_str()) {
+            return Err(format!(
+                "`on_reject = continue` is valid only on {} gates, not {gate_type}",
+                ON_REJECT_GATE_TYPES.join(" and ")
+            ));
+        }
+
         let as_identity = kvs.get("as").map(|v| v.as_str().to_string());
 
         let options = match kvs.get("options") {
@@ -921,6 +937,7 @@ impl Parser {
             approval_mode,
             timeout_secs,
             on_timeout,
+            on_reject,
             as_identity,
             quality_gate: None,
             options,
@@ -1307,7 +1324,8 @@ mod tests {
     use super::validate_cron;
     use super::{parse_duration_str, parse_workflow_str};
     use crate::dsl::{
-        AgentRef, Condition, InputType, ScheduleSpec, WorkflowDef, WorkflowNode, WorkflowTrigger,
+        AgentRef, Condition, GateNode, InputType, OnReject, ScheduleSpec, WorkflowDef,
+        WorkflowNode, WorkflowTrigger,
     };
 
     // ---- basic workflow structure ----
@@ -2011,6 +2029,87 @@ workflow wf {
             }
             other => panic!("expected Gate node, got {other:?}"),
         }
+    }
+
+    // ---- on_reject ----
+
+    fn gate_src(gate_type: &str, extra: &str) -> String {
+        format!("workflow wf {{\n    gate {gate_type} {{\n        prompt = \"ok?\"\n        {extra}\n    }}\n}}\n")
+    }
+
+    fn parsed_gate(src: &str) -> GateNode {
+        match parse_workflow_str(src, "t.wf")
+            .expect("gate must parse")
+            .body
+            .remove(0)
+        {
+            WorkflowNode::Gate(g) => g,
+            other => panic!("expected Gate node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_gate_on_reject_defaults_to_fail() {
+        assert_eq!(
+            parsed_gate(&gate_src("human_review", "")).on_reject,
+            OnReject::Fail
+        );
+    }
+
+    #[test]
+    fn parse_gate_on_reject_values() {
+        for gate_type in ["human_approval", "human_review"] {
+            let g = parsed_gate(&gate_src(gate_type, "on_reject = continue"));
+            assert_eq!(g.on_reject, OnReject::Continue, "{gate_type}");
+            let g = parsed_gate(&gate_src(gate_type, "on_reject = fail"));
+            assert_eq!(g.on_reject, OnReject::Fail, "{gate_type}");
+        }
+    }
+
+    #[test]
+    fn parse_gate_on_reject_invalid_value_is_an_error() {
+        let err = parse_workflow_str(&gate_src("human_review", "on_reject = retry"), "t.wf")
+            .expect_err("unknown on_reject must fail");
+        assert!(
+            err.contains("Invalid on_reject: retry"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_gate_on_reject_continue_only_on_human_gates() {
+        for gate_type in ["pr_approval", "pr_checks", "slack_reaction"] {
+            let err = parse_workflow_str(&gate_src(gate_type, "on_reject = continue"), "t.wf")
+                .expect_err("on_reject = continue must fail on a non-human gate");
+            assert!(
+                err.contains("valid only on human_approval and human_review gates"),
+                "{gate_type}: unexpected error: {err}"
+            );
+        }
+        // `fail` is today's behaviour, so it is accepted anywhere but a quality gate.
+        assert_eq!(
+            parsed_gate(&gate_src("pr_checks", "on_reject = fail")).on_reject,
+            OnReject::Fail
+        );
+    }
+
+    #[test]
+    fn parse_gate_quality_gate_rejects_on_reject() {
+        let src = r#"
+workflow wf {
+    gate quality_gate {
+        source = prior_step
+        threshold = 80
+        on_reject = fail
+    }
+}
+"#;
+        let err =
+            parse_workflow_str(src, "t.wf").expect_err("quality_gate with on_reject must fail");
+        assert!(
+            err.contains("`on_reject` is not valid on quality_gate gates"),
+            "unexpected error: {err}"
+        );
     }
 
     // ---- parse_duration_str ----

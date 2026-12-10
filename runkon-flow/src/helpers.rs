@@ -1091,6 +1091,7 @@ mod tests {
             approval_mode: Default::default(),
             timeout_secs: 0,
             on_timeout: crate::dsl::OnTimeout::Fail,
+            on_reject: crate::dsl::OnReject::Fail,
             as_identity: None,
             quality_gate: None,
             options: None,

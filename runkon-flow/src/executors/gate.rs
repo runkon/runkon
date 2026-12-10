@@ -2,7 +2,10 @@ use std::collections::HashMap;
 use std::thread;
 use std::time::Duration;
 
-use crate::dsl::{GateNode, GateOptions, OnFailAction, OnTimeout, QUALITY_GATE_TYPE};
+use crate::dsl::{
+    GateNode, GateOptions, OnFailAction, OnReject, OnTimeout, GATE_REJECTED_MARKER,
+    QUALITY_GATE_TYPE,
+};
 use crate::engine::{emit_event, ExecutionState};
 use crate::engine_error::{EngineError, Result};
 use crate::events::EngineEvent;
@@ -156,6 +159,97 @@ pub(crate) fn record_gate_feedback(
         .insert(gate_name.to_string(), value);
 }
 
+/// Record a gate step's final status, result text, markers and error, fenced by the run's
+/// lease generation. Every gate path that finishes its own row goes through here.
+fn update_gate_step(
+    state: &ExecutionState,
+    step_id: &str,
+    status: WorkflowStepStatus,
+    result_text: &str,
+    markers: &[String],
+    step_error: Option<String>,
+) -> Result<()> {
+    let markers_out = (!markers.is_empty())
+        .then(|| serde_json::to_string(markers).expect("Vec<String> serialization is infallible"));
+    state.persistence.update_step(
+        step_id,
+        StepUpdate {
+            generation: state.expect_lease_generation(),
+            status,
+            child_run_id: None,
+            result_text: Some(result_text.to_string()),
+            context_out: None,
+            markers_out,
+            retry_count: None,
+            structured_output: None,
+            step_error,
+            output_file: None,
+        },
+    )
+}
+
+/// For a gate with `on_reject = continue`, record its outcome for conditions: the
+/// `rejected` marker when rejected, none otherwise. In a loop this replaces an earlier
+/// iteration's outcome, so `if <gate>.rejected` reflects the latest decision.
+fn record_gate_outcome(
+    state: &mut ExecutionState,
+    node: &GateNode,
+    result_text: &str,
+    rejected: bool,
+) {
+    if node.on_reject != OnReject::Continue {
+        return;
+    }
+    let markers = if rejected {
+        vec![GATE_REJECTED_MARKER.to_string()]
+    } else {
+        Vec::new()
+    };
+    state.step_results.insert(
+        node.name.clone(),
+        crate::types::StepResult {
+            step_name: node.name.clone(),
+            status: WorkflowStepStatus::Completed,
+            result_text: Some(result_text.to_string()),
+            markers,
+            ..crate::types::StepResult::default()
+        },
+    );
+}
+
+const REJECTED_CONTINUING: &str = "gate rejected (continuing)";
+
+/// What every decided gate does once its row is settled: record the feedback and (for an
+/// `on_reject = continue` gate) the outcome, return the run to `Running`, and emit
+/// `GateResolved`. A rejection that fails the run records no outcome, as no later step runs.
+fn conclude_decision(
+    state: &mut ExecutionState,
+    node: &GateNode,
+    feedback: Option<String>,
+    approved: bool,
+) {
+    record_gate_feedback(state, &node.name, feedback);
+    let outcome = if approved {
+        "gate approved"
+    } else {
+        REJECTED_CONTINUING
+    };
+    record_gate_outcome(state, node, outcome, !approved);
+    let context = if approved {
+        "after approval"
+    } else {
+        "after rejection"
+    };
+    clear_run_waiting(state, &node.name, context);
+    emit_event(
+        state,
+        EngineEvent::GateResolved {
+            gate_name: node.name.clone(),
+            approved,
+        },
+    );
+}
+
 fn finish_approved(
     state: &mut ExecutionState,
     node: &GateNode,
@@ -163,36 +257,47 @@ fn finish_approved(
     selections: Option<Vec<String>>,
 ) -> Result<()> {
     tracing::info!("Gate '{}' approved", node.name);
-    record_gate_feedback(state, &node.name, gate_feedback_value(feedback, selections));
-    clear_run_waiting(state, &node.name, "after approval");
-    emit_event(
-        state,
-        EngineEvent::GateResolved {
-            gate_name: node.name.clone(),
-            approved: true,
-        },
-    );
+    conclude_decision(state, node, gate_feedback_value(feedback, selections), true);
     Ok(())
 }
 
 fn finish_rejected(
     state: &mut ExecutionState,
     node: &GateNode,
+    step_id: &str,
     feedback: Option<String>,
 ) -> Result<()> {
+    if node.on_reject == OnReject::Continue {
+        return finish_rejected_continue(state, node, step_id, feedback);
+    }
     tracing::warn!("Gate '{}' rejected", node.name);
     state.all_succeeded = false;
-    record_gate_feedback(state, &node.name, feedback.clone());
-    clear_run_waiting(state, &node.name, "after rejection");
-    emit_event(
-        state,
-        EngineEvent::GateResolved {
-            gate_name: node.name.clone(),
-            approved: false,
-        },
-    );
+    conclude_decision(state, node, feedback.clone(), false);
     let reason = feedback.unwrap_or_else(|| format!("Gate '{}' rejected", node.name));
     Err(EngineError::Workflow(reason))
+}
+
+/// A rejected gate with `on_reject = continue`: the step completes with the `rejected`
+/// marker, so resume skips it and `if <gate>.rejected` holds, and the workflow continues.
+/// The row keeps the rejection's `gate_approved_by` and feedback and has no
+/// `gate_approved_at`, which tells it from an approval.
+fn finish_rejected_continue(
+    state: &mut ExecutionState,
+    node: &GateNode,
+    step_id: &str,
+    feedback: Option<String>,
+) -> Result<()> {
+    tracing::info!("Gate '{}' rejected (continuing)", node.name);
+    update_gate_step(
+        state,
+        step_id,
+        WorkflowStepStatus::Completed,
+        REJECTED_CONTINUING,
+        &[GATE_REJECTED_MARKER.to_string()],
+        None,
+    )?;
+    conclude_decision(state, node, feedback, false);
+    Ok(())
 }
 
 /// Poll the resolver once. Returns the decision to act on (a manual decision that landed
@@ -299,6 +404,7 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
     if state.exec_config.dry_run {
         tracing::info!("gate '{}': dry-run auto-approved", node.name);
         record_gate_feedback(state, &node.name, None);
+        record_gate_outcome(state, node, "dry-run: auto-approved", false);
         super::insert_step_with_status(
             state,
             super::StepSpec {
@@ -444,7 +550,7 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
                 selections,
             } => return finish_approved(state, node, feedback, selections),
             GateApprovalState::Rejected { feedback } => {
-                return finish_rejected(state, node, feedback)
+                return finish_rejected(state, node, &step_id, feedback)
             }
             GateApprovalState::Pending => thread::sleep(state.exec_config.poll_interval),
         }
@@ -489,24 +595,9 @@ pub fn execute_quality_gate(
     let on_fail_action = qg.on_fail_action.clone();
 
     let step_id = super::insert_step_record(state, &node.name, "gate", pos, iteration, None)?;
-    let generation = state.expect_lease_generation();
 
     let set_step_status = |status: WorkflowStepStatus, context: &str| -> Result<()> {
-        state.persistence.update_step(
-            &step_id,
-            StepUpdate {
-                generation,
-                status,
-                child_run_id: None,
-                result_text: Some(context.to_string()),
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-            },
-        )
+        update_gate_step(state, &step_id, status, context, &[], None)
     };
 
     // Look up the source step's structured output
@@ -606,23 +697,15 @@ pub fn handle_gate_timeout(
     node: &GateNode,
 ) -> Result<()> {
     tracing::warn!("Gate '{}' timed out", node.name);
-    let generation = state.expect_lease_generation();
     match node.on_timeout {
         OnTimeout::Fail => {
-            state.persistence.update_step(
+            update_gate_step(
+                state,
                 step_id,
-                StepUpdate {
-                    generation,
-                    status: WorkflowStepStatus::Failed,
-                    child_run_id: None,
-                    result_text: Some("gate timed out".to_string()),
-                    context_out: None,
-                    markers_out: None,
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: Some(format!("Gate '{}' timed out", node.name)),
-                    output_file: None,
-                },
+                WorkflowStepStatus::Failed,
+                "gate timed out",
+                &[],
+                Some(format!("Gate '{}' timed out", node.name)),
             )?;
             state.all_succeeded = false;
             record_gate_feedback(state, &node.name, None);
@@ -633,22 +716,16 @@ pub fn handle_gate_timeout(
             )))
         }
         OnTimeout::Continue => {
-            state.persistence.update_step(
+            update_gate_step(
+                state,
                 step_id,
-                StepUpdate {
-                    generation,
-                    status: WorkflowStepStatus::TimedOut,
-                    child_run_id: None,
-                    result_text: Some("gate timed out (continuing)".to_string()),
-                    context_out: None,
-                    markers_out: None,
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: None,
-                    output_file: None,
-                },
+                WorkflowStepStatus::TimedOut,
+                "gate timed out (continuing)",
+                &[],
+                None,
             )?;
             record_gate_feedback(state, &node.name, None);
+            record_gate_outcome(state, node, "gate timed out (continuing)", false);
             clear_run_waiting(state, &node.name, "after timeout (continue)");
             Ok(())
         }
@@ -715,6 +792,7 @@ mod tests {
             approval_mode: ApprovalMode::default(),
             timeout_secs,
             on_timeout: OnTimeout::Fail,
+            on_reject: OnReject::Fail,
             as_identity: None,
             quality_gate: None,
             options,
@@ -753,6 +831,31 @@ mod tests {
 
     fn step_ref(s: &str) -> Option<GateOptions> {
         Some(GateOptions::StepRef(s.into()))
+    }
+
+    #[test]
+    fn later_decision_replaces_an_earlier_rejected_marker() {
+        // A gate in a loop: an approval or a continued timeout after a continued rejection
+        // must clear `rejected`, so `if <gate>.rejected` follows the latest decision.
+        let mut node = gate_node(None, 60);
+        node.on_reject = OnReject::Continue;
+        let markers = |state: &ExecutionState| state.step_results["approve"].markers.clone();
+
+        let (mut state, _cp, _run_id) = make_state(VecSink::new());
+        record_gate_outcome(&mut state, &node, REJECTED_CONTINUING, true);
+        assert_eq!(markers(&state), vec![GATE_REJECTED_MARKER.to_string()]);
+        finish_approved(&mut state, &node, None, None).unwrap();
+        assert!(markers(&state).is_empty());
+
+        record_gate_outcome(&mut state, &node, REJECTED_CONTINUING, true);
+        record_gate_outcome(&mut state, &node, "gate timed out (continuing)", false);
+        assert!(markers(&state).is_empty());
+
+        // A gate without on_reject = continue records no outcome.
+        node.on_reject = OnReject::Fail;
+        let (mut state, _cp, _run_id) = make_state(VecSink::new());
+        finish_approved(&mut state, &node, None, None).unwrap();
+        assert!(!state.step_results.contains_key("approve"));
     }
 
     #[test]

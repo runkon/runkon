@@ -1321,6 +1321,7 @@ mod tests {
             approval_mode: ApprovalMode::default(),
             timeout_secs: 0,
             on_timeout: OnTimeout::Fail,
+            on_reject: crate::dsl::OnReject::Fail,
             as_identity: None,
             quality_gate: None,
             options: None,
@@ -1516,6 +1517,7 @@ mod tests {
             approval_mode: ApprovalMode::default(),
             timeout_secs: 0,
             on_timeout: OnTimeout::Fail,
+            on_reject: crate::dsl::OnReject::Fail,
             as_identity: None,
             quality_gate: Some(QualityGateConfig {
                 source: "step1".to_string(),
@@ -3487,6 +3489,7 @@ mod tests {
                 approval_mode: ApprovalMode::default(),
                 timeout_secs: 1,
                 on_timeout: OnTimeout::Fail,
+                on_reject: crate::dsl::OnReject::Fail,
                 as_identity: None,
                 quality_gate: None,
                 options: None,

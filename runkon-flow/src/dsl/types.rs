@@ -623,6 +623,10 @@ pub struct GateNode {
     pub approval_mode: ApprovalMode,
     pub timeout_secs: u64,
     pub on_timeout: OnTimeout,
+    /// What a rejection does. Only `human_approval` and `human_review` gates accept
+    /// `on_reject = continue`; every other gate fails the run when rejected.
+    #[serde(default)]
+    pub on_reject: OnReject,
     /// Named GitHub App bot identity used for `gh` calls inside this gate.
     pub as_identity: Option<String>,
     /// Quality gate-specific configuration. Present only when `gate_type == QUALITY_GATE_TYPE`.
@@ -644,6 +648,24 @@ pub enum OnTimeout {
     Fail,
     Continue,
 }
+
+/// What a rejected gate does.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnReject {
+    /// The run fails with the feedback as its reason (the default).
+    #[default]
+    Fail,
+    /// The gate step completes with the `rejected` marker and the workflow continues.
+    Continue,
+}
+
+/// The marker a gate with `on_reject = continue` sets when it is rejected, read by
+/// `if <gate>.rejected`.
+pub const GATE_REJECTED_MARKER: &str = "rejected";
+
+/// Gate types that accept `on_reject = continue`.
+pub const ON_REJECT_GATE_TYPES: &[&str] = &["human_approval", "human_review"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlwaysNode {
