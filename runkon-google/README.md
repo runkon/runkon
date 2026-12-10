@@ -20,7 +20,7 @@ Auth is via the `x-goog-api-key` header. Pass `GEMINI_API_KEY` (or any env var y
 
 ```toml
 [dependencies]
-runkon-google = "0.13.0-alpha"
+runkon-google = "0.13.1-alpha"
 ```
 
 Optional features:

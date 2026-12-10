@@ -1,5 +1,15 @@
 # Changelog — runkon-flow
 
+## 0.13.1 — Fixed
+
+- **Fixed:** with `on_reject = continue`, a gate rejected through `reject_gate` (a person
+  in a host, or the engine recording a resolver's rejection) on `SqliteWorkflowPersistence`
+  stayed `failed` although the run went on: the terminal-update fence refused the engine's
+  `completed` write. That write may now replace a rejected gate row (`failed`, a rejecter
+  in `gate_approved_by`, no `gate_approved_at`), so the gate shows completed with the
+  `rejected` marker and a resume doesn't ask again. Any other terminal row is still
+  never overwritten.
+
 ## 0.13.0 — Breaking
 
 - **Added:** `InputDecl::value_when_absent` (the input's `default`, else `"false"` for a
