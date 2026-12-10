@@ -23,7 +23,7 @@ Vendor-specific executors (Anthropic API, OpenAI API, Codex CLI, etc.) live in s
 
 ```toml
 [dependencies]
-runkon-flow-executors = "0.12.0-alpha"
+runkon-flow-executors = "0.13.0-alpha"
 ```
 
 Optional features:
