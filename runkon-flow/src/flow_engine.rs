@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::cancellation::CancellationToken;
 use crate::cancellation_reason::CancellationReason;
+use crate::dsl::validation::{report_missing_target, CallTarget};
 use crate::dsl::{
     detect_workflow_cycles, ValidationError, ValidationReport, WorkflowDef, WorkflowLoadError,
     WorkflowNode, QUALITY_GATE_TYPE,
@@ -864,22 +865,19 @@ fn validate_nodes_impl(
         match node {
             WorkflowNode::Call(n) => {
                 let name = n.agent.label();
-                if n.optional && !ctx.action_registry.has_action(name) {
-                    // Skipped at run time, not an error; reported so a misspelt hook is visible.
-                    report
-                        .info
-                        .push(crate::dsl::validation::optional_agent_skip_note(name));
-                } else if !ctx.action_registry.has_action(name) {
-                    report.errors.push(ValidationError {
-                        message: format!(
-                            "call '{}': no registered ActionExecutor for '{}'",
-                            n.agent.step_key(),
-                            name
-                        ),
-                        hint: Some(format!(
-                            "register an executor named '{}' or add a fallback executor",
-                            name
-                        )),
+                if !ctx.action_registry.has_action(name) {
+                    report_missing_target(report, CallTarget::Agent, name, n.optional, || {
+                        ValidationError {
+                            message: format!(
+                                "call '{}': no registered ActionExecutor for '{}'",
+                                n.agent.step_key(),
+                                name
+                            ),
+                            hint: Some(format!(
+                                "register an executor named '{}' or add a fallback executor",
+                                name
+                            )),
+                        }
                     });
                 }
             }
@@ -958,24 +956,27 @@ fn validate_nodes_impl(
                                     });
                                 }
                             }
-                            // A missing optional sub-workflow is skipped at run time; report it.
-                            Err(EngineError::WorkflowNotFound(_)) if n.optional => {
-                                report.info.push(
-                                    crate::dsl::validation::optional_workflow_skip_note(
-                                        &n.workflow,
-                                    ),
-                                );
-                            }
                             Err(e) => {
                                 // Report every load failure so all missing sub-workflows
                                 // surface in one pass, not just the first one.
-                                report.errors.push(ValidationError {
+                                let load_error = || ValidationError {
                                     message: format!(
                                         "call workflow '{}': sub-workflow could not be loaded: {}",
                                         n.workflow, e
                                     ),
                                     hint: None,
-                                });
+                                };
+                                if matches!(e, EngineError::WorkflowNotFound(_)) {
+                                    report_missing_target(
+                                        report,
+                                        CallTarget::Workflow,
+                                        &n.workflow,
+                                        n.optional,
+                                        load_error,
+                                    );
+                                } else {
+                                    report.errors.push(load_error());
+                                }
                             }
                         }
                     }
@@ -1732,6 +1733,72 @@ mod tests {
         assert!(engine
             .validate(&make_def("root", vec![call_node("hook")]))
             .is_err());
+    }
+
+    #[test]
+    fn both_validators_report_missing_optional_targets_alike() {
+        // runkon#228: the DSL validator and the engine validator share one rule for
+        // missing call targets, so the same workflow gets the same notes from both.
+        use crate::dsl::validation::ValidationContext;
+        use crate::dsl::{validate_workflow_semantics, WorkflowLoadError};
+        use crate::traits::item_provider::ItemProviderRegistry;
+
+        let WorkflowNode::Call(mut agent) = call_node("agent-hook") else {
+            unreachable!()
+        };
+        agent.optional = true;
+        let def = make_def(
+            "root",
+            vec![WorkflowNode::Call(agent), call_wf_node("wf-hook", true)],
+        );
+
+        let engine = FlowEngineBuilder::new()
+            .workflow_resolver(Box::new(InMemoryWorkflowResolver::new(
+                [] as [(String, WorkflowDef); 0]
+            )))
+            .build()
+            .unwrap();
+        let engine_report = engine.validate_report(&def);
+
+        let registry = ItemProviderRegistry::new();
+        let agent_exists = |_: &str| -> Result<bool, String> { Ok(false) };
+        let ctx = ValidationContext {
+            registry: &registry,
+            valid_targets: &[],
+            agent_exists: Some(&agent_exists),
+        };
+        let loader = |name: &str| -> Result<WorkflowDef, WorkflowLoadError> {
+            Err(WorkflowLoadError::NotFound(format!(
+                "workflow '{name}' not found"
+            )))
+        };
+        let dsl_report = validate_workflow_semantics(&def, &loader, &ctx);
+
+        let expected = vec![
+            "optional agent 'agent-hook' not found; the call will be skipped".to_string(),
+            "optional workflow 'wf-hook' not found; the call will be skipped".to_string(),
+        ];
+        assert!(engine_report.is_ok(), "{:?}", engine_report.errors);
+        assert!(dsl_report.is_ok(), "{:?}", dsl_report.errors);
+        assert_eq!(engine_report.info, expected);
+        assert_eq!(dsl_report.info, expected);
+
+        // The same targets, required: both validators report an error and no note.
+        let required = make_def(
+            "root",
+            vec![call_node("agent-hook"), call_wf_node("wf-hook", false)],
+        );
+        let engine_report = engine.validate_report(&required);
+        let dsl_report = validate_workflow_semantics(&required, &loader, &ctx);
+        assert!(engine_report.info.is_empty() && dsl_report.info.is_empty());
+        assert!(engine_report
+            .errors
+            .iter()
+            .any(|e| e.message.contains("wf-hook")));
+        assert!(dsl_report
+            .errors
+            .iter()
+            .any(|e| e.message.contains("wf-hook")));
     }
 
     #[test]
