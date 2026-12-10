@@ -96,15 +96,13 @@ fn sqlite_persistence() -> Arc<SqliteWorkflowPersistence> {
     )))
 }
 
-fn run_workflow(
+/// A run record in `persistence` and an engine state for it, with mock executors for
+/// alpha, beta and gamma, and a fast gate poll.
+fn sqlite_run_state(
+    persistence: &Arc<SqliteWorkflowPersistence>,
     wf_name: &str,
-    body: Vec<WorkflowNode>,
     dry_run: bool,
-) -> (
-    runkon_flow::types::WorkflowResult,
-    Vec<runkon_flow::types::WorkflowRunStep>,
-) {
-    let persistence = sqlite_persistence();
+) -> runkon_flow::engine::ExecutionState {
     let run = persistence
         .create_run(NewRun {
             workflow_name: wf_name.to_string(),
@@ -116,7 +114,7 @@ fn run_workflow(
         })
         .unwrap();
     let mut state = runkon_flow::test_helpers::make_test_execution_state(
-        Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>,
+        Arc::clone(persistence) as Arc<dyn WorkflowPersistence>,
         run.id,
     );
     state.action_registry = Arc::new(ActionRegistry::from_executors(
@@ -129,8 +127,22 @@ fn run_workflow(
     state.workflow_name = wf_name.to_string();
     state.exec_config = WorkflowExecConfig {
         dry_run,
+        poll_interval: std::time::Duration::from_millis(1),
         ..WorkflowExecConfig::default()
     };
+    state
+}
+
+fn run_workflow(
+    wf_name: &str,
+    body: Vec<WorkflowNode>,
+    dry_run: bool,
+) -> (
+    runkon_flow::types::WorkflowResult,
+    Vec<runkon_flow::types::WorkflowRunStep>,
+) {
+    let persistence = sqlite_persistence();
+    let mut state = sqlite_run_state(&persistence, wf_name, dry_run);
 
     let engine = FlowEngineBuilder::new()
         .gate_resolver(ApprovingResolver)
@@ -218,38 +230,6 @@ impl GateResolver for FixedReviewResolver {
     }
 }
 
-fn reject_continue_state(
-    persistence: &Arc<SqliteWorkflowPersistence>,
-) -> runkon_flow::engine::ExecutionState {
-    let run = persistence
-        .create_run(NewRun {
-            workflow_name: "reject-continues".to_string(),
-            parent_run_id: String::new(),
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-            parent_workflow_run_id: None,
-        })
-        .unwrap();
-    let mut state = runkon_flow::test_helpers::make_test_execution_state(
-        Arc::clone(persistence) as Arc<dyn WorkflowPersistence>,
-        run.id,
-    );
-    state.action_registry = Arc::new(ActionRegistry::from_executors(
-        named_executors(
-            ["alpha", "beta"]
-                .map(|n| Box::new(MockExecutor::new(n)) as Box<dyn common::ActionExecutor>),
-        ),
-        None,
-    ));
-    state.workflow_name = "reject-continues".to_string();
-    state.exec_config = WorkflowExecConfig {
-        poll_interval: std::time::Duration::from_millis(1),
-        ..WorkflowExecConfig::default()
-    };
-    state
-}
-
 fn assert_rejected_and_continued(
     persistence: &SqliteWorkflowPersistence,
     run_id: &str,
@@ -289,7 +269,7 @@ fn assert_rejected_and_continued(
 fn resolver_rejection_with_on_reject_continue_completes_the_gate_on_sqlite() {
     let def = runkon_flow::dsl::parse_workflow_str(REJECT_CONTINUES_WF, "test.wf").unwrap();
     let persistence = sqlite_persistence();
-    let mut state = reject_continue_state(&persistence);
+    let mut state = sqlite_run_state(&persistence, "reject-continues", false);
     let run_id = state.workflow_run_id.clone();
     let engine = FlowEngineBuilder::new()
         .gate_resolver(FixedReviewResolver(Some("another round".to_string())))
@@ -307,7 +287,7 @@ fn manual_rejection_with_on_reject_continue_completes_the_gate_on_sqlite() {
 
     let def = runkon_flow::dsl::parse_workflow_str(REJECT_CONTINUES_WF, "test.wf").unwrap();
     let persistence = sqlite_persistence();
-    let mut state = reject_continue_state(&persistence);
+    let mut state = sqlite_run_state(&persistence, "reject-continues", false);
     let run_id = state.workflow_run_id.clone();
     let handle = std::thread::spawn(move || {
         let engine = FlowEngineBuilder::new()
