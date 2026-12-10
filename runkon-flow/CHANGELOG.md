@@ -1,5 +1,31 @@
 # Changelog — runkon-flow
 
+## 0.13.0 — Breaking
+
+- **Added:** `InputDecl::value_when_absent` (the input's `default`, else `"false"` for a
+  boolean, else none) and `dsl::fill_declared_inputs`, which applies a workflow's input
+  declarations to a run's values: a missing required input is an error, any other missing
+  input gets its absent value, supplied values are kept. `apply_workflow_input_defaults`
+  and `resolve_child_inputs` both use it, so a workflow's own inputs and a child call's
+  inputs follow one rule. No behaviour change.
+
+- **Added:** `on_reject` on `human_approval` and `human_review` gates, mirroring
+  `on_timeout`: `fail` (the default, today's behaviour) or `continue`. With `continue`, a
+  rejection completes the gate step with the `rejected` marker (`markers_out`
+  `["rejected"]`, result `gate rejected (continuing)`) instead of failing the run, and the
+  workflow goes on. The row keeps the rejection's `gate_approved_by` and `gate_feedback`
+  and has no `gate_approved_at`, which tells it from an approval; `GateResolved { approved:
+  false }` is emitted as before. The feedback is readable like an approval's
+  (`{{gate_feedback}}`, `{{<gate>.feedback}}`), `if <gate>.rejected` branches on it, and
+  resume restores it. In a loop, a later approval or continued timeout clears an earlier
+  `rejected`. `on_reject` is a parse error on quality gates, and `continue` is a parse and
+  validation error on every other gate type; `if <gate>.rejected` validates only on a gate
+  with `on_reject = continue`.
+- **Changed (breaking):** `GateNode` has a new `on_reject: OnReject` field
+  (`#[serde(default)]`, so stored definition snapshots still load). Code that builds a
+  `GateNode` must set it; `Default::default()` keeps today's behaviour. New exports:
+  `dsl::OnReject`, `dsl::GATE_REJECTED_MARKER`, `dsl::ON_REJECT_GATE_TYPES`.
+
 ## 0.12.0 — Breaking
 
 - **Fixed:** an engine whose lease was taken over can no longer insert a step row.
