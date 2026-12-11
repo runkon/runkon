@@ -473,7 +473,6 @@ fn migrate_v2_widen_step_role_check(conn: &Connection) -> Result<(), EngineError
         LEGACY_ROLE_CHECK,
         ROLE_CHECK,
         "the role CHECK (#169)",
-        Some((2, V2_DESCRIPTION)),
     )?;
     record_version(conn, 2, V2_DESCRIPTION)
 }
