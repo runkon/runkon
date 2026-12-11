@@ -186,7 +186,22 @@ const CALL_KEYS: &[&str] = &[
     "require_output",
 ];
 const CALL_WORKFLOW_KEYS: &[&str] = &["optional", "retries", "on_fail", "as", "on_child_stop"];
-const LOOP_KEYS: &[&str] = &["max_iterations", "stuck_after", "on_max_iter"];
+/// The options shared by `while` and `do … while`.
+struct LoopOptions {
+    max_iterations: u32,
+    stuck_after: Option<u32>,
+    on_max_iter: OnMaxIter,
+    max_cost_usd: Option<String>,
+    on_max_cost: Option<OnMaxIter>,
+}
+
+const LOOP_KEYS: &[&str] = &[
+    "max_iterations",
+    "stuck_after",
+    "on_max_iter",
+    "max_cost_usd",
+    "on_max_cost",
+];
 const PARALLEL_KEYS: &[&str] = &["fail_fast", "min_success", "output", "with"];
 const PARALLEL_CALL_KEYS: &[&str] = &["output", "with", "if", "retries", "require_output"];
 const QUALITY_GATE_KEYS: &[&str] = &["source", "threshold", "on_fail", "as"];
@@ -717,10 +732,23 @@ impl Parser {
         Ok(UnlessNode { condition, body })
     }
 
+    /// Parse a `continue` / `fail` loop key (`on_max_iter`, `on_max_cost`); `None` when absent.
+    fn parse_on_max(
+        kvs: &HashMap<String, KvValue>,
+        key: &str,
+    ) -> std::result::Result<Option<OnMaxIter>, String> {
+        match kvs.get(key).map(|s| s.as_str()) {
+            None => Ok(None),
+            Some("continue") => Ok(Some(OnMaxIter::Continue)),
+            Some("fail") => Ok(Some(OnMaxIter::Fail)),
+            Some(other) => Err(format!("Invalid {key}: {other}")),
+        }
+    }
+
     fn parse_loop_options(
         kvs: &HashMap<String, KvValue>,
         loop_kind: &str,
-    ) -> std::result::Result<(u32, Option<u32>, OnMaxIter), String> {
+    ) -> std::result::Result<LoopOptions, String> {
         let max_iterations = kvs
             .get("max_iterations")
             .ok_or(format!("{loop_kind} loop requires max_iterations"))?
@@ -734,13 +762,31 @@ impl Parser {
             .transpose()
             .map_err(|e| format!("Invalid stuck_after: {e}"))?;
 
-        let on_max_iter = match kvs.get("on_max_iter").map(|s| s.as_str()) {
-            Some("continue") => OnMaxIter::Continue,
-            Some("fail") | None => OnMaxIter::Fail,
-            Some(other) => return Err(format!("Invalid on_max_iter: {other}")),
+        let on_max_iter = Self::parse_on_max(kvs, "on_max_iter")?.unwrap_or(OnMaxIter::Fail);
+
+        let max_cost_usd = match kvs.get("max_cost_usd").map(|v| v.as_str().trim()) {
+            None => None,
+            Some(raw) if crate::dsl::types::is_cost_template(raw) => Some(raw.to_string()),
+            Some(raw) => {
+                crate::dsl::types::parse_cost_ceiling(raw)?;
+                Some(raw.to_string())
+            }
         };
 
-        Ok((max_iterations, stuck_after, on_max_iter))
+        let on_max_cost = Self::parse_on_max(kvs, "on_max_cost")?;
+        if on_max_cost.is_some() && max_cost_usd.is_none() {
+            return Err(format!(
+                "`on_max_cost` on a {loop_kind} loop needs `max_cost_usd`"
+            ));
+        }
+
+        Ok(LoopOptions {
+            max_iterations,
+            stuck_after,
+            on_max_iter,
+            max_cost_usd,
+            on_max_cost,
+        })
     }
 
     fn parse_while(&mut self) -> std::result::Result<WhileNode, String> {
@@ -758,16 +804,18 @@ impl Parser {
         let kvs = self.parse_kvs()?;
         Self::reject_optional(&kvs, "`while`")?;
         Self::reject_unknown(&kvs, LOOP_KEYS, "`while`")?;
-        let (max_iterations, stuck_after, on_max_iter) = Self::parse_loop_options(&kvs, "while")?;
+        let opts = Self::parse_loop_options(&kvs, "while")?;
 
         let body = self.parse_body()?;
 
         Ok(WhileNode {
             step,
             marker,
-            max_iterations,
-            stuck_after,
-            on_max_iter,
+            max_iterations: opts.max_iterations,
+            stuck_after: opts.stuck_after,
+            on_max_iter: opts.on_max_iter,
+            max_cost_usd: opts.max_cost_usd,
+            on_max_cost: opts.on_max_cost,
             body,
         })
     }
@@ -798,13 +846,15 @@ impl Parser {
             };
             Self::reject_optional(&kvs, "`do ... while`")?;
             Self::reject_unknown(&kvs, LOOP_KEYS, "`do ... while`")?;
-            let (max_iterations, stuck_after, on_max_iter) = Self::parse_loop_options(&kvs, "do")?;
+            let opts = Self::parse_loop_options(&kvs, "do")?;
             Ok(WorkflowNode::DoWhile(DoWhileNode {
                 step,
                 marker,
-                max_iterations,
-                stuck_after,
-                on_max_iter,
+                max_iterations: opts.max_iterations,
+                stuck_after: opts.stuck_after,
+                on_max_iter: opts.on_max_iter,
+                max_cost_usd: opts.max_cost_usd,
+                on_max_cost: opts.on_max_cost,
                 body,
             }))
         } else {
@@ -1447,8 +1497,8 @@ mod tests {
     use super::validate_cron;
     use super::{parse_duration_str, parse_workflow_str};
     use crate::dsl::{
-        AgentRef, Condition, GateNode, InputType, OnChildStop, OnReject, ScheduleSpec, WorkflowDef,
-        WorkflowNode, WorkflowTrigger,
+        AgentRef, Condition, GateNode, InputType, OnChildStop, OnMaxIter, OnReject, ScheduleSpec,
+        WorkflowDef, WorkflowNode, WorkflowTrigger,
     };
 
     // ---- basic workflow structure ----
@@ -1726,6 +1776,85 @@ workflow wf {
                 assert_eq!(w.body.len(), 1);
             }
             other => panic!("expected While node, got {other:?}"),
+        }
+    }
+
+    // ---- loop cost ceiling (#257) ----
+
+    fn loop_src(kind: &str, opts: &str) -> String {
+        match kind {
+            "while" => format!(
+                "workflow wf {{\n  call review\n  while review.blocking {{\n    max_iterations = 5\n    {opts}\n    call fix\n  }}\n}}\n"
+            ),
+            _ => format!(
+                "workflow wf {{\n  do {{\n    max_iterations = 5\n    {opts}\n    call review\n  }} while review.blocking\n}}\n"
+            ),
+        }
+    }
+
+    fn loop_cost_options(kind: &str, opts: &str) -> (Option<String>, Option<OnMaxIter>) {
+        let def = parse_workflow_str(&loop_src(kind, opts), "t.wf")
+            .unwrap_or_else(|e| panic!("{kind} with `{opts}` must parse: {e:?}"));
+        match def.body.last() {
+            Some(WorkflowNode::While(w)) => (w.max_cost_usd.clone(), w.on_max_cost.clone()),
+            Some(WorkflowNode::DoWhile(w)) => (w.max_cost_usd.clone(), w.on_max_cost.clone()),
+            other => panic!("expected a loop node, got {other:?}"),
+        }
+    }
+
+    fn loop_parse_error(kind: &str, opts: &str) -> String {
+        parse_workflow_str(&loop_src(kind, opts), "t.wf")
+            .expect_err(&format!("{kind} with `{opts}` must not parse"))
+    }
+
+    #[test]
+    fn loops_without_cost_keys_have_no_ceiling() {
+        for kind in ["while", "do"] {
+            assert_eq!(loop_cost_options(kind, ""), (None, None), "{kind}");
+        }
+    }
+
+    #[test]
+    fn loops_parse_max_cost_usd_and_on_max_cost() {
+        for kind in ["while", "do"] {
+            assert_eq!(
+                loop_cost_options(kind, "max_cost_usd = 8"),
+                (Some("8".to_string()), None),
+                "{kind}"
+            );
+            assert_eq!(
+                loop_cost_options(kind, "max_cost_usd = \"7.50\"\n on_max_cost = continue"),
+                (Some("7.50".to_string()), Some(OnMaxIter::Continue)),
+                "{kind}"
+            );
+            assert_eq!(
+                loop_cost_options(kind, "max_cost_usd = \"{{budget}}\"\n on_max_cost = fail"),
+                (Some("{{budget}}".to_string()), Some(OnMaxIter::Fail)),
+                "{kind}"
+            );
+        }
+    }
+
+    #[test]
+    fn loops_reject_bad_cost_options() {
+        for kind in ["while", "do"] {
+            for bad in [
+                "max_cost_usd = 0",
+                "max_cost_usd = \"-1\"",
+                "max_cost_usd = lots",
+                "max_cost_usd = \"NaN\"",
+                "max_cost_usd = \"inf\"",
+            ] {
+                let err = loop_parse_error(kind, bad);
+                assert!(
+                    err.contains("Invalid max_cost_usd"),
+                    "{kind} `{bad}`: {err}"
+                );
+            }
+            let err = loop_parse_error(kind, "max_cost_usd = 5\n on_max_cost = maybe");
+            assert!(err.contains("Invalid on_max_cost: maybe"), "{kind}: {err}");
+            let err = loop_parse_error(kind, "on_max_cost = continue");
+            assert!(err.contains("needs `max_cost_usd`"), "{kind}: {err}");
         }
     }
 

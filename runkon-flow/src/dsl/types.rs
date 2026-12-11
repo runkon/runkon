@@ -577,6 +577,22 @@ pub struct WhileNode {
     pub max_iterations: u32,
     pub stuck_after: Option<u32>,
     pub on_max_iter: OnMaxIter,
+    /// `max_cost_usd`: a cost ceiling in US dollars on what the loop spends, child runs
+    /// included. Kept as written, a number (`8`, `"7.50"`) or an `{{input}}` template
+    /// (`"{{budget}}"`), and resolved when the loop starts; a template that resolves
+    /// to an empty string means no ceiling. The spend is checked at each iteration
+    /// boundary, never mid-step, so the iteration that crosses the ceiling finishes
+    /// and the next one doesn't start. Steps that report no cost add nothing.
+    /// `None` means no ceiling.
+    #[serde(default)]
+    pub max_cost_usd: Option<String>,
+    /// `on_max_cost = fail | continue`: what happens when the spend reaches
+    /// `max_cost_usd`. `fail` ends the run with a reason giving the ceiling and the
+    /// spend; `continue` leaves the loop and adds [`LOOP_OVER_BUDGET_MARKER`] to the
+    /// loop's condition step (`if review.over_budget { … }`). `None` follows
+    /// `on_max_iter`.
+    #[serde(default)]
+    pub on_max_cost: Option<OnMaxIter>,
     pub body: Vec<WorkflowNode>,
 }
 
@@ -587,6 +603,22 @@ pub struct DoWhileNode {
     pub max_iterations: u32,
     pub stuck_after: Option<u32>,
     pub on_max_iter: OnMaxIter,
+    /// `max_cost_usd`: a cost ceiling in US dollars on what the loop spends, child runs
+    /// included. Kept as written, a number (`8`, `"7.50"`) or an `{{input}}` template
+    /// (`"{{budget}}"`), and resolved when the loop starts; a template that resolves
+    /// to an empty string means no ceiling. The spend is checked at each iteration
+    /// boundary, never mid-step, so the iteration that crosses the ceiling finishes
+    /// and the next one doesn't start. Steps that report no cost add nothing.
+    /// `None` means no ceiling.
+    #[serde(default)]
+    pub max_cost_usd: Option<String>,
+    /// `on_max_cost = fail | continue`: what happens when the spend reaches
+    /// `max_cost_usd`. `fail` ends the run with a reason giving the ceiling and the
+    /// spend; `continue` leaves the loop and adds [`LOOP_OVER_BUDGET_MARKER`] to the
+    /// loop's condition step (`if review.over_budget { … }`). `None` follows
+    /// `on_max_iter`.
+    #[serde(default)]
+    pub on_max_cost: Option<OnMaxIter>,
     pub body: Vec<WorkflowNode>,
 }
 
@@ -748,6 +780,27 @@ pub enum OnReject {
 /// The marker a gate with `on_reject = continue` sets when it is rejected, read by
 /// `if <gate>.rejected`.
 pub const GATE_REJECTED_MARKER: &str = "rejected";
+
+/// The marker a `while` / `do … while` loop adds to its condition step when it leaves
+/// on its cost ceiling with `on_max_cost = continue`, so `if review.over_budget { … }`
+/// can branch on it (#257).
+pub const LOOP_OVER_BUDGET_MARKER: &str = "over_budget";
+
+/// Parse a resolved `max_cost_usd` value: a finite number of dollars above zero.
+pub(crate) fn parse_cost_ceiling(raw: &str) -> std::result::Result<f64, String> {
+    let trimmed = raw.trim();
+    match trimmed.parse::<f64>() {
+        Ok(v) if v.is_finite() && v > 0.0 => Ok(v),
+        _ => Err(format!(
+            "Invalid max_cost_usd: '{raw}' (expected a number of dollars above 0)"
+        )),
+    }
+}
+
+/// True when a `max_cost_usd` value is an `{{input}}` template, resolved at run time.
+pub(crate) fn is_cost_template(raw: &str) -> bool {
+    raw.contains("{{")
+}
 
 /// Gate types that accept `on_reject = continue`.
 pub const ON_REJECT_GATE_TYPES: &[&str] = &["human_approval", "human_review"];
@@ -1170,6 +1223,8 @@ mod tests {
             max_iterations: max_iter,
             stuck_after: None,
             on_max_iter: OnMaxIter::Fail,
+            max_cost_usd: None,
+            on_max_cost: None,
             body,
         })
     }
@@ -1181,6 +1236,8 @@ mod tests {
             max_iterations: max_iter,
             stuck_after: None,
             on_max_iter: OnMaxIter::Fail,
+            max_cost_usd: None,
+            on_max_cost: None,
             body,
         })
     }

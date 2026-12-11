@@ -168,6 +168,10 @@ where
     validate_stop_nodes(&def.body, false, &mut report.errors);
     validate_stop_nodes(&def.always, true, &mut report.errors);
 
+    let declared_inputs: HashSet<&str> = def.inputs.iter().map(|i| i.name.as_str()).collect();
+    validate_loop_cost_ceilings(&def.body, &declared_inputs, &mut report.errors);
+    validate_loop_cost_ceilings(&def.always, &declared_inputs, &mut report.errors);
+
     if !ctx.valid_targets.is_empty() {
         for target in &def.targets {
             if !ctx.valid_targets.contains(&target.as_str()) {
@@ -541,6 +545,59 @@ fn validate_stop_nodes(nodes: &[WorkflowNode], in_always: bool, errors: &mut Vec
                     validate_stop_nodes(body, in_always, errors);
                 }
             }
+        }
+    }
+}
+
+/// Check every loop's `max_cost_usd` (#257): a template may reference only declared
+/// inputs, and a literal must be a number above 0. The parser checks literals too; a
+/// definition built in code skips it.
+fn validate_loop_cost_ceilings(
+    nodes: &[WorkflowNode],
+    declared_inputs: &HashSet<&str>,
+    errors: &mut Vec<ValidationError>,
+) {
+    for node in nodes {
+        let (step, marker, ceiling, on_max_cost) = match node {
+            WorkflowNode::While(n) => (&n.step, &n.marker, &n.max_cost_usd, &n.on_max_cost),
+            WorkflowNode::DoWhile(n) => (&n.step, &n.marker, &n.max_cost_usd, &n.on_max_cost),
+            _ => {
+                if let Some(body) = node.body() {
+                    validate_loop_cost_ceilings(body, declared_inputs, errors);
+                }
+                continue;
+            }
+        };
+        match ceiling.as_deref() {
+            None if on_max_cost.is_some() => errors.push(ValidationError {
+                message: format!("Loop {step}.{marker} has `on_max_cost` but no `max_cost_usd`"),
+                hint: Some("Add `max_cost_usd`, or remove `on_max_cost`".to_string()),
+            }),
+            None => {}
+            Some(raw) if super::types::is_cost_template(raw) => {
+                for var in crate::prompt_builder::placeholder_names(raw) {
+                    if !declared_inputs.contains(var) {
+                        errors.push(ValidationError {
+                            message: format!(
+                                "Loop {step}.{marker}: `max_cost_usd` references '{{{{{var}}}}}', \
+                                 which is not a declared input"
+                            ),
+                            hint: Some(format!("Declare it in the workflow inputs block: `{var}`")),
+                        });
+                    }
+                }
+            }
+            Some(raw) => {
+                if let Err(e) = super::types::parse_cost_ceiling(raw) {
+                    errors.push(ValidationError {
+                        message: format!("Loop {step}.{marker}: {e}"),
+                        hint: None,
+                    });
+                }
+            }
+        }
+        if let Some(body) = node.body() {
+            validate_loop_cost_ceilings(body, declared_inputs, errors);
         }
     }
 }
@@ -1151,6 +1208,68 @@ workflow wf {
             "error should mention ordered; errors: {:?}",
             report.errors
         );
+    }
+
+    // ---- loop cost ceiling (#257) ----
+
+    fn cost_report(inputs: &str, ceiling: &str) -> crate::dsl::ValidationReport {
+        let src = format!(
+            "workflow wf {{\n  inputs {{\n    {inputs}\n  }}\n  do {{\n    max_iterations = 3\n    max_cost_usd = \"{ceiling}\"\n    call review\n  }} while review.blocking\n}}\n"
+        );
+        let def = parse_workflow_str(&src, "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let ctx = empty_ctx(&registry);
+        validate_workflow_semantics(&def, &no_loader, &ctx)
+    }
+
+    #[test]
+    fn max_cost_usd_template_on_a_declared_input_is_valid() {
+        let report = cost_report("budget default = \"5\"", "{{budget}}");
+        assert!(report.is_ok(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn max_cost_usd_template_on_an_undeclared_input_is_an_error() {
+        let report = cost_report("other required", "{{ budget }}");
+        assert!(
+            report.errors.iter().any(|e| e
+                .message
+                .contains("`max_cost_usd` references '{{budget}}', which is not a declared input")),
+            "{:?}",
+            report.errors
+        );
+    }
+
+    #[test]
+    fn invalid_max_cost_usd_on_a_code_built_loop_is_an_error() {
+        use crate::dsl::{OnMaxIter, WhileNode, WorkflowNode};
+        let src = "workflow wf {\n  call review\n}\n";
+        let mut def = parse_workflow_str(src, "test.wf").unwrap();
+        let mk = |ceiling: Option<&str>, on_max_cost: Option<OnMaxIter>| {
+            WorkflowNode::While(WhileNode {
+                step: "review".to_string(),
+                marker: "blocking".to_string(),
+                max_iterations: 3,
+                stuck_after: None,
+                on_max_iter: OnMaxIter::Fail,
+                max_cost_usd: ceiling.map(str::to_string),
+                on_max_cost,
+                body: vec![],
+            })
+        };
+        def.body.push(mk(Some("-2"), None));
+        def.body.push(mk(None, Some(OnMaxIter::Continue)));
+        def.body.push(mk(Some("4.5"), Some(OnMaxIter::Continue)));
+        let registry = ItemProviderRegistry::new();
+        let ctx = empty_ctx(&registry);
+        let report = validate_workflow_semantics(&def, &no_loader, &ctx);
+        let messages: Vec<&str> = report.errors.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(
+            messages[0].contains("Invalid max_cost_usd: '-2'"),
+            "{messages:?}"
+        );
+        assert!(messages[1].contains("no `max_cost_usd`"), "{messages:?}");
     }
 
     // ---- gate rejected marker ----

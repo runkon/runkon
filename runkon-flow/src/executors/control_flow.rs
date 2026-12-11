@@ -1,9 +1,10 @@
 use std::collections::{HashSet, VecDeque};
 
 use crate::dsl::{Condition, DoNode, DoWhileNode, IfNode, StopNode, UnlessNode, WhileNode};
+use crate::dsl::{OnMaxIter, LOOP_OVER_BUDGET_MARKER};
 use crate::engine::{
-    check_max_iterations, check_stuck, execute_nodes, execute_single_node, ExecutionState,
-    LoopBudgetWindow, LoopSpec,
+    check_max_cost, check_max_iterations, check_stuck, execute_nodes, execute_single_node,
+    max_cost_reason, resolve_cost_ceiling, ExecutionState, LoopBudgetWindow, LoopSpec,
 };
 use crate::engine_error::{EngineError, Result};
 use crate::helpers::{advance_resume_past_while_iterations, find_max_completed_while_iteration};
@@ -61,6 +62,119 @@ pub fn execute_unless(state: &mut ExecutionState, node: &UnlessNode) -> Result<(
     Ok(())
 }
 
+/// A loop's cost ceiling (#257), resolved when the loop starts.
+struct CostCeiling<'a> {
+    /// The ceiling in dollars.
+    ceiling: f64,
+    /// `state.total_cost` when the loop started; the loop's spend is the difference.
+    cost_at_entry: f64,
+    on_max_cost: &'a OnMaxIter,
+    kind: &'a str,
+    step: &'a str,
+    marker: &'a str,
+}
+
+impl<'a> CostCeiling<'a> {
+    fn resolve(
+        state: &mut ExecutionState,
+        raw: Option<&str>,
+        on_max_cost: Option<&'a OnMaxIter>,
+        on_max_iter: &'a OnMaxIter,
+        kind: &'a str,
+        step: &'a str,
+        marker: &'a str,
+    ) -> Result<Option<Self>> {
+        let Some(ceiling) = resolve_cost_ceiling(state, raw, kind, step, marker)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            ceiling,
+            cost_at_entry: state.total_cost,
+            on_max_cost: on_max_cost.unwrap_or(on_max_iter),
+            kind,
+            step,
+            marker,
+        }))
+    }
+
+    /// The name of the row that records the loop leaving on its ceiling.
+    fn row_name(&self) -> String {
+        format!("{}.{}:{LOOP_OVER_BUDGET_MARKER}", self.step, self.marker)
+    }
+
+    /// At an iteration boundary: true when the loop must leave because of its ceiling.
+    /// On resume, a recorded over-budget row ends the loop again without running
+    /// another iteration. Otherwise the spend since the loop started is compared with
+    /// the ceiling: `fail` returns the error, and `continue` marks the condition step
+    /// and records the row.
+    fn reached(&self, state: &mut ExecutionState, iteration: u32) -> Result<bool> {
+        let row_name = self.row_name();
+        if crate::engine::claim_completed_step(state, &row_name, iteration).is_some() {
+            state.position += 1;
+            tracing::info!(
+                "resume: {} {}.{} left on max_cost_usd in a prior attempt; not entering it again",
+                self.kind,
+                self.step,
+                self.marker
+            );
+            add_over_budget_marker(state, self.step);
+            return Ok(true);
+        }
+        let spent = state.total_cost - self.cost_at_entry;
+        let Some(reason) = check_max_cost(state, spent, self.ceiling, self.on_max_cost, || {
+            max_cost_reason(spent, self.ceiling, self.step, self.marker, self.kind)
+        })?
+        else {
+            return Ok(false);
+        };
+        add_over_budget_marker(state, self.step);
+        record_over_budget_row(state, &row_name, iteration, reason)?;
+        Ok(true)
+    }
+}
+
+/// Add [`LOOP_OVER_BUDGET_MARKER`] to the loop's condition step, so a later
+/// `if <step>.over_budget` sees it.
+fn add_over_budget_marker(state: &mut ExecutionState, step: &str) {
+    if let Some(result) = state.step_results.get_mut(step) {
+        if !result.markers.iter().any(|m| m == LOOP_OVER_BUDGET_MARKER) {
+            result.markers.push(LOOP_OVER_BUDGET_MARKER.to_string());
+        }
+    }
+}
+
+/// Record the completed row of a loop that left on its cost ceiling.
+fn record_over_budget_row(
+    state: &mut ExecutionState,
+    row_name: &str,
+    iteration: u32,
+    reason: String,
+) -> Result<()> {
+    let pos = state.position;
+    state.position += 1;
+    let step_id = super::insert_step_record(
+        state,
+        row_name,
+        crate::constants::STEP_ROLE_LOOP,
+        pos,
+        iteration,
+        Some(0),
+    )?;
+    let markers = serde_json::to_string(&[LOOP_OVER_BUDGET_MARKER])
+        .map_err(|e| EngineError::Persistence(format!("serialize markers: {e}")))?;
+    super::persist_completed_step(
+        state,
+        &step_id,
+        None,
+        Some(reason),
+        None,
+        Some(markers),
+        0,
+        None,
+        None,
+    )
+}
+
 pub fn execute_while(state: &mut ExecutionState, node: &WhileNode) -> Result<()> {
     // On resume, determine the last completed iteration so we can fast-forward
     let start_iteration = if state.resume_ctx.is_some() {
@@ -74,6 +188,15 @@ pub fn execute_while(state: &mut ExecutionState, node: &WhileNode) -> Result<()>
     let mut iteration = start_iteration;
     let mut prev_marker_sets: VecDeque<HashSet<String>> = VecDeque::new();
     let mut window = LoopBudgetWindow::new(state);
+    let cost = CostCeiling::resolve(
+        state,
+        node.max_cost_usd.as_deref(),
+        node.on_max_cost.as_ref(),
+        &node.on_max_iter,
+        "while",
+        &node.step,
+        &node.marker,
+    )?;
 
     loop {
         // Check condition
@@ -119,6 +242,12 @@ pub fn execute_while(state: &mut ExecutionState, node: &WhileNode) -> Result<()>
             break;
         }
 
+        if let Some(cost) = &cost {
+            if cost.reached(state, iteration)? {
+                break;
+            }
+        }
+
         tracing::info!(
             "while {}.{} — iteration {}/{}",
             node.step,
@@ -158,6 +287,15 @@ pub fn execute_do_while(state: &mut ExecutionState, node: &DoWhileNode) -> Resul
     let mut iteration = 0u32;
     let mut prev_marker_sets: VecDeque<HashSet<String>> = VecDeque::new();
     let mut window = LoopBudgetWindow::new(state);
+    let cost = CostCeiling::resolve(
+        state,
+        node.max_cost_usd.as_deref(),
+        node.on_max_cost.as_ref(),
+        &node.on_max_iter,
+        "do",
+        &node.step,
+        &node.marker,
+    )?;
 
     loop {
         let relative = window.rebase_if_spent(
@@ -184,6 +322,13 @@ pub fn execute_do_while(state: &mut ExecutionState, node: &DoWhileNode) -> Resul
             "do",
         )? {
             break;
+        }
+
+        // Never before the first iteration: the condition step has no result yet.
+        if let (Some(cost), true) = (&cost, iteration > 0) {
+            if cost.reached(state, iteration)? {
+                break;
+            }
         }
 
         tracing::info!(

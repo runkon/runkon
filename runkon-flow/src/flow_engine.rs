@@ -3150,6 +3150,8 @@ mod tests {
             max_iterations: 3,
             stuck_after: None,
             on_max_iter: OnMaxIter::Continue,
+            max_cost_usd: None,
+            on_max_cost: None,
             body: vec![call_node("body_a"), call_node("body_b")],
         });
         let def = make_def("wf", vec![call_node("cond"), while_node]);
@@ -3280,6 +3282,8 @@ mod tests {
                 max_iterations: 2,
                 stuck_after,
                 on_max_iter,
+                max_cost_usd: None,
+                on_max_cost: None,
                 body,
             }),
             LoopShape::While => WorkflowNode::While(WhileNode {
@@ -3288,6 +3292,8 @@ mod tests {
                 max_iterations: 2,
                 stuck_after,
                 on_max_iter,
+                max_cost_usd: None,
+                on_max_cost: None,
                 body,
             }),
         };
@@ -3313,6 +3319,102 @@ mod tests {
             result.all_succeeded,
             recorded,
         )
+    }
+
+    /// #257: a do-while that left on its cost ceiling with `on_max_cost = continue`
+    /// recorded an `<step>.<marker>:over_budget` row. A resume doesn't enter the loop
+    /// again, and the `over_budget` marker is back for the `if` that follows it.
+    #[test]
+    fn resume_after_loop_left_over_budget_does_not_reenter_it() {
+        use crate::dsl::{Condition, DoWhileNode, IfNode, OnMaxIter, WorkflowNode};
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+        use crate::status::WorkflowStepStatus::Completed;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let persistence = Arc::new(InMemoryWorkflowPersistence::new());
+        let run = make_test_run(&persistence);
+        for i in 0..2 {
+            seed_step_at(
+                &persistence,
+                &run.id,
+                "alpha",
+                i,
+                i,
+                Completed,
+                r#"["blocking"]"#,
+                None,
+            );
+        }
+        seed_step_at(
+            &persistence,
+            &run.id,
+            "alpha.blocking:over_budget",
+            2,
+            2,
+            Completed,
+            r#"["over_budget"]"#,
+            None,
+        );
+        let alpha_count = Arc::new(AtomicUsize::new(0));
+        let beta_count = Arc::new(AtomicUsize::new(0));
+        let mut m = HashMap::new();
+        m.insert(
+            "alpha".to_string(),
+            Box::new(MarkerExecutor {
+                name: "alpha",
+                count: Arc::clone(&alpha_count),
+                emit_marker: true,
+            }) as Box<dyn crate::traits::action_executor::ActionExecutor>,
+        );
+        m.insert(
+            "beta".to_string(),
+            Box::new(CountingExecutor {
+                name: "beta",
+                count: Arc::clone(&beta_count),
+            }) as Box<dyn crate::traits::action_executor::ActionExecutor>,
+        );
+        let mut state = make_bare_state("wf");
+        state.persistence = persistence.clone();
+        state.action_registry = Arc::new(ActionRegistry::new(m, None));
+        state.workflow_run_id = run.id.clone();
+        let def = make_def(
+            "wf",
+            vec![
+                WorkflowNode::DoWhile(DoWhileNode {
+                    step: "alpha".to_string(),
+                    marker: "blocking".to_string(),
+                    max_iterations: 10,
+                    stuck_after: None,
+                    on_max_iter: OnMaxIter::Fail,
+                    max_cost_usd: Some("5".to_string()),
+                    on_max_cost: Some(OnMaxIter::Continue),
+                    body: vec![call_node("alpha")],
+                }),
+                WorkflowNode::If(IfNode {
+                    condition: Condition::StepMarker {
+                        step: "alpha".to_string(),
+                        marker: "over_budget".to_string(),
+                    },
+                    body: vec![call_node("beta")],
+                }),
+            ],
+        );
+        let result = FlowEngineBuilder::new()
+            .build()
+            .unwrap()
+            .resume(&def, &mut state)
+            .unwrap();
+        assert!(result.all_succeeded);
+        assert_eq!(
+            alpha_count.load(Ordering::SeqCst),
+            0,
+            "the loop is not re-entered"
+        );
+        assert_eq!(
+            beta_count.load(Ordering::SeqCst),
+            1,
+            "the marker is restored"
+        );
     }
 
     fn resume_exhausted_do_while(
@@ -3520,6 +3622,8 @@ mod tests {
                     max_iterations: 3,
                     stuck_after: None,
                     on_max_iter: OnMaxIter::Continue,
+                    max_cost_usd: None,
+                    on_max_cost: None,
                     body: vec![call_node("alpha"), call_node("alpha")],
                 }),
                 call_node("alpha"),
