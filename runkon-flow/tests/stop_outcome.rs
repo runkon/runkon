@@ -210,6 +210,13 @@ fn resume_top(
     runner: &ChildRunner,
     persistence: &Arc<InMemoryWorkflowPersistence>,
 ) -> WorkflowResult {
+    // The stopped run's lease is still held by the first run; let it lapse, as a host would.
+    persistence.expire_lease(run_id);
+    for step in persistence.get_steps(run_id).unwrap() {
+        if let Some(child_id) = step.child_run_id {
+            persistence.expire_lease(&child_id);
+        }
+    }
     let mut state = test_state(persistence, run_id, &top.name);
     state.child_runner = Some(Arc::new(runner.clone()));
     runner
