@@ -1,5 +1,24 @@
 # Changelog — runkon-flow
 
+## 0.14.0 — Breaking
+
+- **Added, runkon-flow-executors:** `correction::run_agent_step`, which runs an agent step through
+  `run_agent_resuming_prior` and builds its `ActionOutput`: the run's metrics plus the
+  correction, recovery and `FLOW_OUTPUT` warning metadata on success, an error with the
+  run's result text otherwise. The Claude (`runkon-anthropic`) and Gemini
+  (`runkon-google`) executors now both call it instead of carrying their own copy, with
+  no change in what they record.
+
+- **Changed (breaking):** a block key that its construct doesn't read is now a parse
+  error instead of being silently ignored: `meta`, `call`, `call workflow`, `script`,
+  gates (quality gates and the others have separate key sets), `parallel` and its calls,
+  `foreach`, `while` and `do … while`. The error names each unknown key, the construct
+  and the keys it allows, like plain `do`'s. A typo, or a key from a newer engine read by
+  an older one (conductor 0.27.5 dropped `on_reject = continue` this way), now fails at
+  parse and validate time. Audit of 111 workflows across conductor's registered repos and
+  the pipeline base: only creep's `cre_extract_tables.wf` (`inputs` on an agent `call`,
+  already ignored) is affected.
+
 ## 0.13.1 — Fixed
 
 - **Fixed:** with `on_reject = continue`, a gate rejected through `reject_gate` (a person
