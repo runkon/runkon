@@ -582,9 +582,7 @@ fn validate_loop_cost_ceilings(
                                 "Loop {step}.{marker}: `max_cost_usd` references '{{{{{var}}}}}', \
                                  which is not a declared input"
                             ),
-                            hint: Some(format!(
-                                "Declare it in the workflow inputs block: `{var}`"
-                            )),
+                            hint: Some(format!("Declare it in the workflow inputs block: `{var}`")),
                         });
                     }
                 }
@@ -1267,7 +1265,10 @@ workflow wf {
         let report = validate_workflow_semantics(&def, &no_loader, &ctx);
         let messages: Vec<&str> = report.errors.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(messages.len(), 2, "{messages:?}");
-        assert!(messages[0].contains("Invalid max_cost_usd: '-2'"), "{messages:?}");
+        assert!(
+            messages[0].contains("Invalid max_cost_usd: '-2'"),
+            "{messages:?}"
+        );
         assert!(messages[1].contains("no `max_cost_usd`"), "{messages:?}");
     }
 

@@ -3034,8 +3034,8 @@ mod tests {
         for raw in ["lots", "0", "-3"] {
             let mut state = cost_state();
             state.inputs.insert("budget".into(), raw.into());
-            let err = resolve_cost_ceiling(&mut state, Some("{{budget}}"), "do", "r", "b")
-                .unwrap_err();
+            let err =
+                resolve_cost_ceiling(&mut state, Some("{{budget}}"), "do", "r", "b").unwrap_err();
             let EngineError::Workflow(msg) = err else {
                 panic!("expected a workflow error, got {err:?}");
             };

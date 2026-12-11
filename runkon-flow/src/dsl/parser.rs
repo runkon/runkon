@@ -1842,7 +1842,10 @@ workflow wf {
                 "max_cost_usd = \"inf\"",
             ] {
                 let err = loop_parse_error(kind, bad);
-                assert!(err.contains("Invalid max_cost_usd"), "{kind} `{bad}`: {err}");
+                assert!(
+                    err.contains("Invalid max_cost_usd"),
+                    "{kind} `{bad}`: {err}"
+                );
             }
             let err = loop_parse_error(kind, "max_cost_usd = 5\n on_max_cost = maybe");
             assert!(err.contains("Invalid on_max_cost: maybe"), "{kind}: {err}");

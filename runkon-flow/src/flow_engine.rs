@@ -3405,8 +3405,16 @@ mod tests {
             .resume(&def, &mut state)
             .unwrap();
         assert!(result.all_succeeded);
-        assert_eq!(alpha_count.load(Ordering::SeqCst), 0, "the loop is not re-entered");
-        assert_eq!(beta_count.load(Ordering::SeqCst), 1, "the marker is restored");
+        assert_eq!(
+            alpha_count.load(Ordering::SeqCst),
+            0,
+            "the loop is not re-entered"
+        );
+        assert_eq!(
+            beta_count.load(Ordering::SeqCst),
+            1,
+            "the marker is restored"
+        );
     }
 
     fn resume_exhausted_do_while(

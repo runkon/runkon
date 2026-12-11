@@ -185,7 +185,11 @@ fn do_while_over_its_ceiling_fails_with_ceiling_and_spend() {
         "{}",
         out.error
     );
-    assert_eq!(agents.runs(), (2, 0, 0), "two iterations, then nothing after the loop");
+    assert_eq!(
+        agents.runs(),
+        (2, 0, 0),
+        "two iterations, then nothing after the loop"
+    );
 }
 
 #[test]
@@ -370,7 +374,11 @@ fn non_numeric_template_ceiling_fails_the_run() {
     let agents = Agents::new(Some(3.0));
     let (out, _) = run_with(&agents, TEMPLATE_WF, &[("budget", "lots")]);
     assert!(!out.ok);
-    assert!(out.error.contains("Invalid max_cost_usd: 'lots'"), "{}", out.error);
+    assert!(
+        out.error.contains("Invalid max_cost_usd: 'lots'"),
+        "{}",
+        out.error
+    );
     assert_eq!(agents.runs(), (0, 0, 0));
 }
 
@@ -463,7 +471,11 @@ fn child_run_cost_counts_toward_the_parent_loop() {
     let mut state = agents.state("parent", &persistence);
     state.child_runner = Some(Arc::clone(&runner) as Arc<dyn ChildWorkflowRunner>);
     let run_id = state.workflow_run_id.clone();
-    let out = finish(agents.engine().run(&parent_def, &mut state), &persistence, run_id);
+    let out = finish(
+        agents.engine().run(&parent_def, &mut state),
+        &persistence,
+        run_id,
+    );
 
     assert!(!out.ok);
     assert!(
