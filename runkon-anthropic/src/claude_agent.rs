@@ -2,16 +2,12 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use runkon_flow::constants::metadata_keys;
 use runkon_flow::output_schema::OutputSchema;
 use runkon_flow::traits::action_executor::ActionOutput;
-use runkon_runtimes::{RunEventSink, RunStatus, RunTracker, RuntimeRequest, RuntimeResolver};
+use runkon_runtimes::{RunEventSink, RunTracker, RuntimeRequest, RuntimeResolver};
 
 use runkon_flow_executors::agent_loader::{self, BuildPromptParams};
-use runkon_flow_executors::correction::{
-    record_correction_attempts, record_recovery, run_agent_resuming_prior, AgentRunOutcome,
-};
-use runkon_flow_executors::output::record_flow_output_warning;
+use runkon_flow_executors::correction::run_agent_step;
 use runkon_flow_executors::AgentError;
 
 use crate::anthropic_api::ApiCallExecutor;
@@ -204,77 +200,15 @@ impl ClaudeAgentExecutor {
             event_sink: ctx.event_sink.clone(),
         };
 
-        let AgentRunOutcome {
-            run: completed,
-            markers,
-            context,
-            structured_output,
-            correction_attempts,
-            recovered_from,
-        } = run_agent_resuming_prior(
+        run_agent_step(
             &*runtime,
             request,
             params.prior_run_id.filter(|_| !params.dry_run),
             ctx.shutdown.as_ref(),
             ctx.step_timeout,
             params.schema,
-        )?;
-
-        let succeeded = completed.status == RunStatus::Completed;
-
-        if succeeded {
-            let mut metadata = HashMap::new();
-            if let Some(v) = completed.cost_usd {
-                metadata.insert(metadata_keys::COST_USD.to_string(), v.to_string());
-            }
-            if let Some(v) = completed.num_turns {
-                metadata.insert(metadata_keys::NUM_TURNS.to_string(), v.to_string());
-            }
-            if let Some(v) = completed.duration_ms {
-                metadata.insert(metadata_keys::DURATION_MS.to_string(), v.to_string());
-            }
-            if let Some(v) = completed.input_tokens {
-                metadata.insert(metadata_keys::INPUT_TOKENS.to_string(), v.to_string());
-            }
-            if let Some(v) = completed.output_tokens {
-                metadata.insert(metadata_keys::OUTPUT_TOKENS.to_string(), v.to_string());
-            }
-            if let Some(v) = completed.cache_read_input_tokens {
-                metadata.insert(
-                    metadata_keys::CACHE_READ_INPUT_TOKENS.to_string(),
-                    v.to_string(),
-                );
-            }
-            if let Some(v) = completed.cache_creation_input_tokens {
-                metadata.insert(
-                    metadata_keys::CACHE_CREATION_INPUT_TOKENS.to_string(),
-                    v.to_string(),
-                );
-            }
-            record_correction_attempts(&mut metadata, correction_attempts);
-            record_recovery(&mut metadata, recovered_from);
-            record_flow_output_warning(
-                &mut metadata,
-                completed.result_text.as_deref(),
-                params.schema,
-            );
-            Ok(ActionOutput {
-                markers,
-                context: Some(context),
-                result_text: completed.result_text,
-                structured_output,
-                metadata,
-                child_run_id: None,
-            })
-        } else {
-            let detail = completed.result_text.unwrap_or_else(|| {
-                format!(
-                    "agent '{}' completed with status {:?} but no result text",
-                    params.name, completed.status
-                )
-            });
-            Err(detail.into())
-        }
+            params.name,
+        )
     }
 }
 
@@ -316,9 +250,11 @@ fn check_supported_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use runkon_flow::constants::metadata_keys;
     use runkon_flow::output_schema::{FieldDef, FieldType};
     use runkon_flow_executors::test_support::{scripted_handle, ScriptedResolver};
     use runkon_flow_executors::OutputError;
+    use runkon_runtimes::RunStatus;
     use runkon_runtimes::{Result as RkResult, RuntimeError};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;

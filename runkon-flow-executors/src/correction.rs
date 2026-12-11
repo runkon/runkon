@@ -16,7 +16,8 @@ use runkon_runtimes::{AgentRuntime, PollError, RunHandle, RunStatus, RuntimeRequ
 
 use crate::agent_loader::generate_prompt_instructions;
 use crate::error::AgentError;
-use crate::output::interpret_agent_output;
+use crate::output::{interpret_agent_output, record_flow_output_warning};
+use runkon_flow::traits::action_executor::ActionOutput;
 
 /// Maximum number of correction runs after the initial attempt.
 pub const MAX_OUTPUT_CORRECTION_ATTEMPTS: u32 = 2;
@@ -216,6 +217,94 @@ pub fn run_agent_resuming_prior(
         }
     }
     run_agent_with_output_correction(runtime, request, shutdown, step_timeout, schema)
+}
+
+/// Run an agent step through [`run_agent_resuming_prior`] and turn the outcome into the
+/// step's [`ActionOutput`]: on success, the run's metrics plus the correction, recovery
+/// and `FLOW_OUTPUT` warning metadata; otherwise an error carrying the run's result text.
+/// Shared by the Claude and Gemini executors so the two record the same metadata (#174).
+pub fn run_agent_step(
+    runtime: &dyn AgentRuntime,
+    request: RuntimeRequest,
+    prior_run_id: Option<&str>,
+    shutdown: Option<&Arc<AtomicBool>>,
+    step_timeout: Duration,
+    schema: Option<&OutputSchema>,
+    agent_name: &str,
+) -> Result<ActionOutput, AgentError> {
+    let AgentRunOutcome {
+        run: completed,
+        markers,
+        context,
+        structured_output,
+        correction_attempts,
+        recovered_from,
+    } = run_agent_resuming_prior(
+        runtime,
+        request,
+        prior_run_id,
+        shutdown,
+        step_timeout,
+        schema,
+    )?;
+
+    if completed.status != RunStatus::Completed {
+        let detail = completed.result_text.unwrap_or_else(|| {
+            format!(
+                "agent '{agent_name}' completed with status {:?} but no result text",
+                completed.status
+            )
+        });
+        return Err(detail.into());
+    }
+
+    let mut metadata = HashMap::new();
+    let metrics = [
+        (
+            metadata_keys::COST_USD,
+            completed.cost_usd.map(|v| v.to_string()),
+        ),
+        (
+            metadata_keys::NUM_TURNS,
+            completed.num_turns.map(|v| v.to_string()),
+        ),
+        (
+            metadata_keys::DURATION_MS,
+            completed.duration_ms.map(|v| v.to_string()),
+        ),
+        (
+            metadata_keys::INPUT_TOKENS,
+            completed.input_tokens.map(|v| v.to_string()),
+        ),
+        (
+            metadata_keys::OUTPUT_TOKENS,
+            completed.output_tokens.map(|v| v.to_string()),
+        ),
+        (
+            metadata_keys::CACHE_READ_INPUT_TOKENS,
+            completed.cache_read_input_tokens.map(|v| v.to_string()),
+        ),
+        (
+            metadata_keys::CACHE_CREATION_INPUT_TOKENS,
+            completed.cache_creation_input_tokens.map(|v| v.to_string()),
+        ),
+    ];
+    for (key, value) in metrics {
+        if let Some(v) = value {
+            metadata.insert(key.to_string(), v);
+        }
+    }
+    record_correction_attempts(&mut metadata, correction_attempts);
+    record_recovery(&mut metadata, recovered_from);
+    record_flow_output_warning(&mut metadata, completed.result_text.as_deref(), schema);
+    Ok(ActionOutput {
+        markers,
+        context: Some(context),
+        result_text: completed.result_text,
+        structured_output,
+        metadata,
+        child_run_id: None,
+    })
 }
 
 /// Interpret `run`'s output and, while it fails validation and the run has a session,
@@ -631,5 +720,85 @@ mod tests {
         assert!(p.contains("Missing required field: 'id'"));
         assert!(p.contains("<<<FLOW_OUTPUT>>>"));
         assert!(p.contains("\"tasks\""));
+    }
+
+    #[test]
+    fn run_agent_step_records_metrics_and_output_metadata() {
+        let rt = ScriptedRuntime::new(vec![
+            Ok(handle(BAD, Some("s1"), 1.0, 2)),
+            Ok(handle(GOOD, Some("s1"), 0.5, 1)),
+        ]);
+        let out = run_agent_step(
+            &rt,
+            request(),
+            None,
+            None,
+            Duration::from_secs(1),
+            Some(&schema()),
+            "planner",
+        )
+        .expect("corrected run succeeds");
+        assert_eq!(
+            out.metadata
+                .get(metadata_keys::COST_USD)
+                .map(String::as_str),
+            Some("1.5")
+        );
+        assert_eq!(
+            out.metadata
+                .get(metadata_keys::NUM_TURNS)
+                .map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            out.metadata
+                .get(metadata_keys::OUTPUT_CORRECTION_ATTEMPTS)
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(!out
+            .metadata
+            .contains_key(metadata_keys::OUTPUT_RECOVERED_FROM_RUN));
+        assert!(out.structured_output.is_some());
+        assert_eq!(out.result_text.as_deref(), Some(GOOD));
+        assert!(out.child_run_id.is_none());
+    }
+
+    #[test]
+    fn run_agent_step_fails_with_the_result_text_or_a_status_message() {
+        let failed = |text: Option<&str>| RunHandle {
+            status: RunStatus::Failed,
+            result_text: text.map(str::to_string),
+            ..handle("", None, 0.0, 0)
+        };
+        let rt = ScriptedRuntime::new(vec![Ok(failed(Some("boom")))]);
+        let err = run_agent_step(
+            &rt,
+            request(),
+            None,
+            None,
+            Duration::from_secs(1),
+            None,
+            "planner",
+        )
+        .expect_err("failed run");
+        assert!(err.to_string().contains("boom"), "unexpected error: {err}");
+
+        let rt = ScriptedRuntime::new(vec![Ok(failed(None))]);
+        let err = run_agent_step(
+            &rt,
+            request(),
+            None,
+            None,
+            Duration::from_secs(1),
+            None,
+            "planner",
+        )
+        .expect_err("failed run without text");
+        assert!(
+            err.to_string()
+                .contains("agent 'planner' completed with status Failed but no result text"),
+            "unexpected error: {err}"
+        );
     }
 }
