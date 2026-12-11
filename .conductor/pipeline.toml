@@ -1,3 +1,3 @@
 # The conductor pipeline base this repo runs on (devinrosen/conductor-ai pipeline/).
 # Workflows, scripts, agents, prompts and schemas not in this directory come from it.
-base = "0.27.5"
+base = "0.27.6"
