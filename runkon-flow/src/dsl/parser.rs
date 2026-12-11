@@ -628,21 +628,18 @@ impl Parser {
                 })?;
             }
             if let Some(v) = kvs.remove("on_child_stop") {
-                on_child_stop = match &v {
-                    KvValue::Quoted(s) | KvValue::Bare(s) if s == "stop" => OnChildStop::Stop,
-                    KvValue::Quoted(s) | KvValue::Bare(s) if s == "continue" => {
-                        OnChildStop::Continue
-                    }
-                    KvValue::Quoted(s) | KvValue::Bare(s) => {
+                let text = match &v {
+                    KvValue::Quoted(s) | KvValue::Bare(s) => Some(s.as_str()),
+                    KvValue::Array(_) | KvValue::Map(_) => None,
+                };
+                on_child_stop = match text {
+                    Some("stop") => OnChildStop::Stop,
+                    Some("continue") => OnChildStop::Continue,
+                    _ => {
                         return Err(format!(
-                            "call workflow '{workflow_name}': invalid on_child_stop value '{s}' \
-                             (expected: stop, continue)"
-                        ))
-                    }
-                    KvValue::Array(_) | KvValue::Map(_) => {
-                        return Err(format!(
-                            "call workflow '{workflow_name}': invalid on_child_stop value \
-                             (expected: stop, continue)"
+                            "call workflow '{workflow_name}': invalid on_child_stop value{} \
+                             (expected: stop, continue)",
+                            text.map(|s| format!(" '{s}'")).unwrap_or_default()
                         ))
                     }
                 };

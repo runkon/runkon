@@ -175,19 +175,13 @@ impl StepUpdate {
         attempt: u32,
         child_run_id: Option<String>,
     ) -> Self {
-        let err_msg = err_msg.into();
-        Self {
+        Self::terminal_with_error(
+            WorkflowStepStatus::Failed,
             generation,
-            status: WorkflowStepStatus::Failed,
+            err_msg.into(),
+            attempt,
             child_run_id,
-            result_text: Some(err_msg.clone()),
-            context_out: None,
-            markers_out: None,
-            retry_count: Some(attempt as i64),
-            structured_output: None,
-            step_error: Some(err_msg),
-            output_file: None,
-        }
+        )
     }
 
     /// Convenience constructor for a step that stopped the run on purpose. The reason
@@ -198,17 +192,33 @@ impl StepUpdate {
         attempt: u32,
         child_run_id: Option<String>,
     ) -> Self {
-        let reason = reason.into();
+        Self::terminal_with_error(
+            WorkflowStepStatus::Stopped,
+            generation,
+            reason.into(),
+            attempt,
+            child_run_id,
+        )
+    }
+
+    /// A terminal step update carrying `message` as both `result_text` and `step_error`.
+    fn terminal_with_error(
+        status: WorkflowStepStatus,
+        generation: i64,
+        message: String,
+        attempt: u32,
+        child_run_id: Option<String>,
+    ) -> Self {
         Self {
             generation,
-            status: WorkflowStepStatus::Stopped,
+            status,
             child_run_id,
-            result_text: Some(reason.clone()),
+            result_text: Some(message.clone()),
             context_out: None,
             markers_out: None,
             retry_count: Some(attempt as i64),
             structured_output: None,
-            step_error: Some(reason),
+            step_error: Some(message),
             output_file: None,
         }
     }

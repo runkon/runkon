@@ -488,7 +488,6 @@ fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> 
         LEGACY_RUN_STATUS_CHECK,
         RUN_STATUS_CHECK,
         "the status CHECK (#256)",
-        None,
     )?;
     widen_table_check(
         conn,
@@ -496,7 +495,6 @@ fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> 
         LEGACY_STEP_STATUS_CHECK,
         STEP_STATUS_CHECK,
         "the status CHECK (#256)",
-        Some((3, V3_DESCRIPTION)),
     )?;
     record_version(conn, 3, V3_DESCRIPTION)
 }
@@ -504,14 +502,13 @@ fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> 
 /// Rebuild `table` with `old_check` replaced by `new_check` when its stored CREATE SQL
 /// contains `old_check`; otherwise do nothing. The new table is made from the stored
 /// CREATE SQL with only the CHECK clause rewritten, so host-added columns, indexes and
-/// triggers survive. `version`, when given, is recorded in the rebuild's transaction.
+/// triggers survive. Callers record the schema version after the rebuild.
 fn widen_table_check(
     conn: &Connection,
     table: &str,
     old_check: &str,
     new_check: &str,
     what: &str,
-    version: Option<(i64, &str)>,
 ) -> Result<(), EngineError> {
     let stored: Option<String> = conn
         .query_row(
@@ -533,22 +530,28 @@ fn widen_table_check(
     let fk_was_on: bool = conn
         .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
         .map_err(db_err)?;
-    conn.execute_batch("PRAGMA foreign_keys = OFF;")
+    let legacy_was_on: bool = conn
+        .query_row("PRAGMA legacy_alter_table", [], |r| r.get(0))
         .map_err(db_err)?;
-    let result = rebuild_table(conn, table, &stored, old_check, new_check, version);
-    if fk_was_on {
-        let restored = conn
-            .execute_batch("PRAGMA foreign_keys = ON;")
-            .map_err(db_err);
-        match (result, restored) {
-            (Err(e), Err(r)) => Err(EngineError::Persistence(format!(
-                "{e}; additionally failed to re-enable foreign_keys: {r}"
-            ))),
-            (Err(e), Ok(())) => Err(e),
-            (Ok(()), r) => r,
-        }
-    } else {
-        result
+    // `legacy_alter_table` keeps the RENAME from re-parsing every view and trigger in
+    // the schema, so a host view or trigger on another table that mentions `table`
+    // does not fail it while `table` is briefly absent.
+    conn.execute_batch("PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON;")
+        .map_err(db_err)?;
+    let result = rebuild_table(conn, table, &stored, old_check, new_check);
+    let restored = conn
+        .execute_batch(&format!(
+            "PRAGMA legacy_alter_table = {}; PRAGMA foreign_keys = {};",
+            if legacy_was_on { "ON" } else { "OFF" },
+            if fk_was_on { "ON" } else { "OFF" },
+        ))
+        .map_err(db_err);
+    match (result, restored) {
+        (Err(e), Err(r)) => Err(EngineError::Persistence(format!(
+            "{e}; additionally failed to restore pragmas: {r}"
+        ))),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(()), r) => r,
     }
 }
 
@@ -558,7 +561,6 @@ fn rebuild_table(
     stored: &str,
     old_check: &str,
     new_check: &str,
-    version: Option<(i64, &str)>,
 ) -> Result<(), EngineError> {
     let new_table = format!("{table}_new");
     let header = stored.find(table).ok_or_else(|| {
@@ -572,6 +574,8 @@ fn rebuild_table(
     .replacen(old_check, new_check, 1);
 
     let tx = conn.unchecked_transaction().map_err(db_err)?;
+    // Violations that predate the rebuild belong to the host; only new ones fail it.
+    let violations_before = foreign_key_violations(&tx)?;
     let dependents: Vec<String> = {
         let mut stmt = tx
             .prepare(
@@ -597,20 +601,22 @@ fn rebuild_table(
     for sql in &dependents {
         tx.execute_batch(sql).map_err(db_err)?;
     }
-    let violations: i64 = tx
-        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
-            r.get(0)
-        })
-        .map_err(db_err)?;
-    if violations > 0 {
+    let violations = foreign_key_violations(&tx)?;
+    if violations > violations_before {
         return Err(EngineError::Persistence(format!(
-            "{table} rebuild left {violations} foreign key violation(s); rolled back"
+            "{table} rebuild added {} foreign key violation(s); rolled back",
+            violations - violations_before
         )));
     }
-    if let Some((v, description)) = version {
-        record_version(&tx, v, description)?;
-    }
     tx.commit().map_err(db_err)
+}
+
+/// Database-wide count of foreign key violations.
+fn foreign_key_violations(conn: &Connection) -> Result<i64, EngineError> {
+    conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+        r.get(0)
+    })
+    .map_err(db_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -1709,10 +1715,10 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_rolls_back_on_foreign_key_violation() {
+    fn rebuild_ignores_foreign_key_violations_that_predate_it() {
         let conn = legacy_db();
-        // An orphan fan-out item: foreign_keys is ON but the row was inserted before
-        // the constraint was enforced.
+        // An orphan fan-out item inserted while foreign keys were not enforced: the
+        // host's data, not something the rebuild caused.
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;
              INSERT INTO workflow_run_step_fan_out_items (id, step_run_id, item_type, item_id)
@@ -1720,46 +1726,48 @@ mod tests {
              PRAGMA foreign_keys = ON;",
         )
         .unwrap();
-        let err = create_canonical_schema(&conn).unwrap_err();
-        assert!(err.to_string().contains("foreign key violation"), "{err}");
-        assert!(steps_sql(&conn).contains(LEGACY_ROLE_CHECK), "rolled back");
+        create_canonical_schema(&conn).unwrap();
+        assert!(steps_sql(&conn).contains(ROLE_CHECK));
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workflow_run_step_fan_out_items WHERE id = 'orphan'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 1);
         let fk: i64 = conn
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(
-            fk, 1,
-            "foreign_keys must be restored after a failed rebuild"
-        );
-        assert_eq!(history_versions(&conn), vec![1]);
+        assert_eq!(fk, 1, "foreign_keys must be restored after the rebuild");
+        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
     }
 
     #[test]
-    fn create_canonical_schema_leaves_a_host_owned_steps_table_alone() {
-        // A conductor-shaped table: canonical columns, a different role CHECK and an
-        // extra host column.
-        let host_ddl = CANONICAL_SCHEMA_DDL
-            .replace(ROLE_CHECK, "CHECK (role IN ('actor','reviewer','gate'))")
-            .replace(
-                "step_error        TEXT\n",
-                "step_error        TEXT,\n    worktree_id       TEXT\n",
-            );
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(&host_ddl).unwrap();
+    fn rebuild_survives_a_host_view_and_trigger_on_another_table() {
+        let conn = pre_256_db();
         conn.execute_batch(
-            "INSERT INTO workflow_runs (id, workflow_name) VALUES ('r', 'wf');
-             INSERT INTO workflow_run_steps (id, workflow_run_id, role, worktree_id)
-                 VALUES ('s', 'r', 'actor', 'wt-1');",
+            "CREATE TABLE host_audit (run_id TEXT);
+             CREATE VIEW host_failed_runs AS
+                 SELECT id FROM workflow_runs WHERE status = 'failed';
+             CREATE TRIGGER host_audit_on_audit AFTER INSERT ON host_audit
+             BEGIN
+                 UPDATE workflow_runs SET worktree_id = worktree_id WHERE id = NEW.run_id;
+             END;",
         )
         .unwrap();
-        let before = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
-        assert_eq!(steps_sql(&conn), before);
-        let wt: String = conn
-            .query_row("SELECT worktree_id FROM workflow_run_steps", [], |r| {
-                r.get(0)
-            })
+        assert!(runs_sql(&conn).contains(RUN_STATUS_CHECK));
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM host_failed_runs", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(wt, "wt-1");
+        assert_eq!(n, 1);
+        conn.execute("INSERT INTO host_audit (run_id) VALUES ('r1')", [])
+            .unwrap();
+        let legacy: i64 = conn
+            .query_row("PRAGMA legacy_alter_table", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(legacy, 0, "legacy_alter_table must be restored");
     }
 
     fn runs_sql(conn: &rusqlite::Connection) -> String {
