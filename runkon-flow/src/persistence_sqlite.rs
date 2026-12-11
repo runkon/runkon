@@ -1479,7 +1479,8 @@ mod tests {
 
     use super::{
         create_canonical_schema, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL,
-        LEGACY_ROLE_CHECK, ROLE_CHECK,
+        LEGACY_ROLE_CHECK, LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, ROLE_CHECK,
+        RUN_STATUS_CHECK, STEP_STATUS_CHECK,
     };
     use crate::engine_error::EngineError;
     use crate::traits::persistence::WorkflowPersistence;
