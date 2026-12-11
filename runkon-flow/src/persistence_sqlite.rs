@@ -490,27 +490,30 @@ fn migrate_v2_widen_step_role_check(conn: &Connection) -> Result<(), EngineError
 /// touched. Each widening checks the stored SQL again, so a database already at v3
 /// is left as it is.
 fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> {
-    widen_table_check(
-        conn,
-        "workflow_runs",
-        LEGACY_RUN_STATUS_CHECK,
-        RUN_STATUS_CHECK,
-        "the status CHECK (#256)",
-    )?;
-    widen_table_check(
-        conn,
-        "workflow_run_steps",
-        LEGACY_STEP_STATUS_CHECK,
-        STEP_STATUS_CHECK,
-        "the status CHECK (#256)",
-    )?;
-    widen_table_check(
-        conn,
-        "workflow_run_steps",
-        PRE_257_ROLE_CHECK,
-        ROLE_CHECK,
-        "the role CHECK (#257)",
-    )?;
+    // (table, old CHECK text, new CHECK text, label)
+    let widenings = [
+        (
+            "workflow_runs",
+            LEGACY_RUN_STATUS_CHECK,
+            RUN_STATUS_CHECK,
+            "the status CHECK (#256)",
+        ),
+        (
+            "workflow_run_steps",
+            LEGACY_STEP_STATUS_CHECK,
+            STEP_STATUS_CHECK,
+            "the status CHECK (#256)",
+        ),
+        (
+            "workflow_run_steps",
+            PRE_257_ROLE_CHECK,
+            ROLE_CHECK,
+            "the role CHECK (#257)",
+        ),
+    ];
+    for (table, old_check, new_check, what) in widenings {
+        widen_table_check(conn, table, old_check, new_check, what)?;
+    }
     record_version(conn, 3, V3_DESCRIPTION)
 }
 

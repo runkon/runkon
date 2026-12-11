@@ -1792,29 +1792,28 @@ pub fn resolve_cost_ceiling(
 }
 
 /// Check whether a loop's spend has reached its `max_cost_usd` ceiling (#257).
-/// `spent` is what the loop has cost so far, child runs included. Returns `Ok(true)`
-/// when the loop must leave (`continue`), an [`EngineError::Workflow`] naming the
-/// ceiling and the spend when it must fail, and `Ok(false)` while under the ceiling.
+/// `spent` is what the loop has cost so far, child runs included. `describe` builds
+/// the reason, and is called only once the ceiling is reached. Returns `Ok(Some(reason))`
+/// when the loop must leave (`continue`), an [`EngineError::Workflow`] carrying the
+/// reason when it must fail, and `Ok(None)` while under the ceiling.
 pub fn check_max_cost(
     state: &mut ExecutionState,
     spent: f64,
     ceiling: f64,
     on_max_cost: &crate::dsl::OnMaxIter,
-    step: &str,
-    marker: &str,
-    loop_kind: &str,
-) -> Result<bool> {
+    describe: impl FnOnce() -> String,
+) -> Result<Option<String>> {
     if spent < ceiling {
-        return Ok(false);
+        return Ok(None);
     }
-    let reason = max_cost_reason(spent, ceiling, step, marker, loop_kind);
+    let reason = describe();
     tracing::warn!("{reason}");
     match on_max_cost {
         crate::dsl::OnMaxIter::Fail => {
             state.all_succeeded = false;
             Err(EngineError::Workflow(reason))
         }
-        crate::dsl::OnMaxIter::Continue => Ok(true),
+        crate::dsl::OnMaxIter::Continue => Ok(Some(reason)),
     }
 }
 
@@ -2975,7 +2974,9 @@ mod tests {
     fn check_max_cost_under_the_ceiling_goes_on() {
         let mut state = cost_state();
         for mode in [crate::dsl::OnMaxIter::Fail, crate::dsl::OnMaxIter::Continue] {
-            assert!(!check_max_cost(&mut state, 4.99, 5.0, &mode, "r", "b", "do").unwrap());
+            assert!(check_max_cost(&mut state, 4.99, 5.0, &mode, || "x".into())
+                .unwrap()
+                .is_none());
         }
         assert!(state.all_succeeded);
     }
@@ -2984,8 +2985,13 @@ mod tests {
     fn check_max_cost_at_or_over_the_ceiling_continues() {
         let mut state = cost_state();
         let mode = crate::dsl::OnMaxIter::Continue;
-        assert!(check_max_cost(&mut state, 5.0, 5.0, &mode, "r", "b", "do").unwrap());
-        assert!(check_max_cost(&mut state, 6.5, 5.0, &mode, "r", "b", "do").unwrap());
+        assert_eq!(
+            check_max_cost(&mut state, 5.0, 5.0, &mode, || "why".into()).unwrap(),
+            Some("why".to_string())
+        );
+        assert!(check_max_cost(&mut state, 6.5, 5.0, &mode, || "why".into())
+            .unwrap()
+            .is_some());
         assert!(state.all_succeeded);
     }
 
@@ -2993,15 +2999,9 @@ mod tests {
     fn check_max_cost_at_or_over_the_ceiling_fails_with_ceiling_and_spend() {
         for spent in [5.0, 6.004] {
             let mut state = cost_state();
-            let err = check_max_cost(
-                &mut state,
-                spent,
-                5.0,
-                &crate::dsl::OnMaxIter::Fail,
-                "review",
-                "blocking",
-                "while",
-            )
+            let err = check_max_cost(&mut state, spent, 5.0, &crate::dsl::OnMaxIter::Fail, || {
+                max_cost_reason(spent, 5.0, "review", "blocking", "while")
+            })
             .unwrap_err();
             let EngineError::Workflow(msg) = err else {
                 panic!("expected a workflow error, got {err:?}");

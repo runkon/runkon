@@ -121,19 +121,13 @@ impl<'a> CostCeiling<'a> {
             return Ok(true);
         }
         let spent = state.total_cost - self.cost_at_entry;
-        if !check_max_cost(
-            state,
-            spent,
-            self.ceiling,
-            self.on_max_cost,
-            self.step,
-            self.marker,
-            self.kind,
-        )? {
+        let Some(reason) = check_max_cost(state, spent, self.ceiling, &self.on_max_cost, || {
+            max_cost_reason(spent, self.ceiling, self.step, self.marker, self.kind)
+        })?
+        else {
             return Ok(false);
-        }
+        };
         add_over_budget_marker(state, self.step);
-        let reason = max_cost_reason(spent, self.ceiling, self.step, self.marker, self.kind);
         record_over_budget_row(state, &row_name, iteration, reason)?;
         Ok(true)
     }

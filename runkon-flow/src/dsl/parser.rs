@@ -732,6 +732,19 @@ impl Parser {
         Ok(UnlessNode { condition, body })
     }
 
+    /// Parse a `continue` / `fail` loop key (`on_max_iter`, `on_max_cost`); `None` when absent.
+    fn parse_on_max(
+        kvs: &HashMap<String, KvValue>,
+        key: &str,
+    ) -> std::result::Result<Option<OnMaxIter>, String> {
+        match kvs.get(key).map(|s| s.as_str()) {
+            None => Ok(None),
+            Some("continue") => Ok(Some(OnMaxIter::Continue)),
+            Some("fail") => Ok(Some(OnMaxIter::Fail)),
+            Some(other) => Err(format!("Invalid {key}: {other}")),
+        }
+    }
+
     fn parse_loop_options(
         kvs: &HashMap<String, KvValue>,
         loop_kind: &str,
@@ -749,11 +762,7 @@ impl Parser {
             .transpose()
             .map_err(|e| format!("Invalid stuck_after: {e}"))?;
 
-        let on_max_iter = match kvs.get("on_max_iter").map(|s| s.as_str()) {
-            Some("continue") => OnMaxIter::Continue,
-            Some("fail") | None => OnMaxIter::Fail,
-            Some(other) => return Err(format!("Invalid on_max_iter: {other}")),
-        };
+        let on_max_iter = Self::parse_on_max(kvs, "on_max_iter")?.unwrap_or(OnMaxIter::Fail);
 
         let max_cost_usd = match kvs.get("max_cost_usd").map(|v| v.as_str().trim()) {
             None => None,
@@ -764,12 +773,7 @@ impl Parser {
             }
         };
 
-        let on_max_cost = match kvs.get("on_max_cost").map(|s| s.as_str()) {
-            None => None,
-            Some("continue") => Some(OnMaxIter::Continue),
-            Some("fail") => Some(OnMaxIter::Fail),
-            Some(other) => return Err(format!("Invalid on_max_cost: {other}")),
-        };
+        let on_max_cost = Self::parse_on_max(kvs, "on_max_cost")?;
         if on_max_cost.is_some() && max_cost_usd.is_none() {
             return Err(format!(
                 "`on_max_cost` on a {loop_kind} loop needs `max_cost_usd`"
