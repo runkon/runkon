@@ -175,17 +175,50 @@ impl StepUpdate {
         attempt: u32,
         child_run_id: Option<String>,
     ) -> Self {
-        let err_msg = err_msg.into();
+        Self::terminal_with_error(
+            WorkflowStepStatus::Failed,
+            generation,
+            err_msg.into(),
+            attempt,
+            child_run_id,
+        )
+    }
+
+    /// Convenience constructor for a step that stopped the run on purpose. The reason
+    /// is stored as both `result_text` and `step_error`.
+    pub fn stopped(
+        generation: i64,
+        reason: impl Into<String>,
+        attempt: u32,
+        child_run_id: Option<String>,
+    ) -> Self {
+        Self::terminal_with_error(
+            WorkflowStepStatus::Stopped,
+            generation,
+            reason.into(),
+            attempt,
+            child_run_id,
+        )
+    }
+
+    /// A terminal step update carrying `message` as both `result_text` and `step_error`.
+    fn terminal_with_error(
+        status: WorkflowStepStatus,
+        generation: i64,
+        message: String,
+        attempt: u32,
+        child_run_id: Option<String>,
+    ) -> Self {
         Self {
             generation,
-            status: WorkflowStepStatus::Failed,
+            status,
             child_run_id,
-            result_text: Some(err_msg.clone()),
+            result_text: Some(message.clone()),
             context_out: None,
             markers_out: None,
             retry_count: Some(attempt as i64),
             structured_output: None,
-            step_error: Some(err_msg),
+            step_error: Some(message),
             output_file: None,
         }
     }
@@ -445,6 +478,20 @@ mod tests {
         assert!(update.markers_out.is_none());
         assert!(update.structured_output.is_none());
         assert_eq!(update.retry_count, Some(2));
+    }
+
+    #[test]
+    fn step_update_stopped_sets_correct_fields() {
+        let update = StepUpdate::stopped(4, "not ready", 0, Some("child-7".into()));
+        assert_eq!(update.generation, 4);
+        assert_eq!(update.status, WorkflowStepStatus::Stopped);
+        assert_eq!(update.result_text, Some("not ready".into()));
+        assert_eq!(update.step_error, Some("not ready".into()));
+        assert_eq!(update.child_run_id, Some("child-7".into()));
+        assert_eq!(update.retry_count, Some(0));
+        assert!(update.context_out.is_none());
+        assert!(update.markers_out.is_none());
+        assert!(update.structured_output.is_none());
     }
 
     #[test]

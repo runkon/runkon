@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::dsl::{InputDecl, ScriptNode, WorkflowDef};
-use crate::engine::{handle_on_fail, record_step_success, ExecutionState};
+use crate::engine::{handle_on_fail, record_step_stopped, record_step_success, ExecutionState};
 use crate::engine_error::Result;
 use crate::prompt_builder::build_variable_map;
 use crate::traits::persistence::StepUpdate;
@@ -134,6 +134,21 @@ enum ScriptAttempt {
         error: String,
         output: Option<CapturedOutput>,
     },
+    /// A non-zero exit whose last non-empty stderr line was the stop marker
+    /// ([`crate::constants::STOP_MARKER`]): the script stopped the run on purpose.
+    Stopped {
+        reason: String,
+        output: CapturedOutput,
+    },
+}
+
+/// The stop reason a script gave, if the last non-empty line of its stderr starts
+/// with [`crate::constants::STOP_MARKER`]. An empty reason returns `Some("")`; the
+/// caller supplies a default. Only meaningful on a non-zero exit.
+fn parse_stop_marker(stderr: &str) -> Option<String> {
+    let last = stderr.lines().map(str::trim).rfind(|l| !l.is_empty())?;
+    last.strip_prefix(crate::constants::STOP_MARKER)
+        .map(|reason| reason.trim().to_string())
 }
 
 impl ScriptAttempt {
@@ -497,6 +512,23 @@ fn run_script_once(
 
     if !status.success() {
         let exit_code = status.code().unwrap_or(-1);
+
+        // A script stops the run on purpose by ending its stderr with the stop marker.
+        // The capture keeps the newest stderr bytes, so the last line is always there.
+        if let Some(reason) = parse_stop_marker(&output.stderr) {
+            let reason = if reason.is_empty() {
+                format!("Script '{}' stopped", node.name)
+            } else {
+                reason
+            };
+            tracing::info!(
+                "script '{}': stopped (exit code {}): {}",
+                node.name,
+                exit_code,
+                reason
+            );
+            return ScriptAttempt::Stopped { reason, output };
+        }
 
         // The reason a script fails is usually at the end of its stderr.
         let captured_stderr = last_chars(output.stderr.trim(), STEP_ERROR_STDERR_CHARS);
@@ -899,6 +931,17 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                 mark_attempt_failed(state, &step_id, &err_msg, attempt, log_file)?;
                 last_error = err_msg;
             }
+            ScriptAttempt::Stopped { reason, output } => {
+                // A deliberate stop: no retry and no on_fail.
+                let log_file = write_attempt_log(log_path.as_deref(), Some(&output));
+                let generation = state.expect_lease_generation();
+                state.persistence.update_step(
+                    &step_id,
+                    StepUpdate::stopped(generation, reason.clone(), attempt, None)
+                        .with_output_file(log_file),
+                )?;
+                return record_step_stopped(state, node.name.clone(), &node.name, reason);
+            }
         }
     }
 
@@ -987,6 +1030,7 @@ mod tests {
     use super::*;
     use crate::dsl::{InputType, ScriptNode, WorkflowNode};
     use crate::engine::ExecutionState;
+    use crate::engine_error::EngineError;
     use crate::persistence_memory::InMemoryWorkflowPersistence;
     use crate::status::WorkflowStepStatus;
 
@@ -2298,5 +2342,115 @@ mod tests {
         ] {
             assert!(!looks_like_script_path(no), "{no}");
         }
+    }
+
+    #[test]
+    fn parse_stop_marker_reads_the_last_non_empty_stderr_line() {
+        assert_eq!(
+            parse_stop_marker("working\nFLOW_STOP: PR not ready\n"),
+            Some("PR not ready".to_string())
+        );
+        assert_eq!(
+            parse_stop_marker("FLOW_STOP:   spaced out  \n\n  \n"),
+            Some("spaced out".to_string())
+        );
+        assert_eq!(parse_stop_marker("FLOW_STOP:\n"), Some(String::new()));
+        assert_eq!(parse_stop_marker("FLOW_STOP: early\nthen a crash\n"), None);
+        assert_eq!(parse_stop_marker(""), None);
+        assert_eq!(parse_stop_marker("plain error\n"), None);
+    }
+
+    #[test]
+    fn script_with_stop_marker_stops_the_run() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let node = make_node("check", "echo 'FLOW_STOP: PR not ready' >&2; exit 1");
+
+        let err = execute_script(&mut state, &node, 0).unwrap_err();
+        match err {
+            EngineError::Stopped(cause) => {
+                assert_eq!(cause.reason, "PR not ready");
+                assert_eq!(cause.step_name.as_deref(), Some("check"));
+            }
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+        let steps = persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].status, WorkflowStepStatus::Stopped);
+        assert_eq!(steps[0].step_error.as_deref(), Some("PR not ready"));
+        assert_eq!(
+            state.step_results["check"].status,
+            WorkflowStepStatus::Stopped
+        );
+        assert!(state.all_succeeded, "a stop is not a failure");
+    }
+
+    #[test]
+    fn stop_marker_with_empty_reason_gets_a_default() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id);
+        let node = make_node("check", "echo 'FLOW_STOP:' >&2; exit 2");
+        match execute_script(&mut state, &node, 0).unwrap_err() {
+            EngineError::Stopped(cause) => assert_eq!(cause.reason, "Script 'check' stopped"),
+            other => panic!("expected Stopped, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stop_is_not_retried() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let mut node = make_node("check", "echo 'FLOW_STOP: no' >&2; exit 1");
+        node.retries = 2;
+        assert!(matches!(
+            execute_script(&mut state, &node, 0),
+            Err(EngineError::Stopped(_))
+        ));
+        assert_eq!(attempts(&persistence, &run_id).len(), 1);
+    }
+
+    #[test]
+    fn stop_ignores_on_fail_continue() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id);
+        let mut node = make_node("check", "echo 'FLOW_STOP: no' >&2; exit 1");
+        node.on_fail = Some(crate::dsl::OnFail::Continue);
+        assert!(matches!(
+            execute_script(&mut state, &node, 0),
+            Err(EngineError::Stopped(_))
+        ));
+    }
+
+    #[test]
+    fn stop_marker_on_zero_exit_succeeds() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let node = make_node("check", "echo 'FLOW_STOP: ignored' >&2; exit 0");
+        execute_script(&mut state, &node, 0).unwrap();
+        let steps = persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].status, WorkflowStepStatus::Completed);
+    }
+
+    #[test]
+    fn non_zero_exit_without_marker_still_fails() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let node = make_node(
+            "check",
+            "echo 'FLOW_STOP: not last' >&2; echo boom >&2; exit 1",
+        );
+        let err = execute_script(&mut state, &node, 0).unwrap_err();
+        assert!(matches!(err, EngineError::Workflow(_)), "got {err:?}");
+        let steps = persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+    }
+
+    #[test]
+    fn stop_marker_on_stdout_does_not_stop() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let node = make_node("check", "echo 'FLOW_STOP: stdout'; exit 1");
+        let err = execute_script(&mut state, &node, 0).unwrap_err();
+        assert!(matches!(err, EngineError::Workflow(_)), "got {err:?}");
     }
 }

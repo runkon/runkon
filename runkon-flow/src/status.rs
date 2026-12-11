@@ -11,6 +11,11 @@ pub enum WorkflowRunStatus {
     Failed,
     Cancelled,
     Waiting,
+    /// Terminal: the run ended on purpose, because a step stopped it (a script whose
+    /// last stderr line was `FLOW_STOP: <reason>`, a DSL `stop "reason"`, or a
+    /// `call workflow` whose child stopped). Not a failure: hosts should report it as
+    /// stopped. The reason is stored in the run's `error` field.
+    Stopped,
     /// Transient staging state: the classifier has determined this run is
     /// eligible for automatic resume. The watchdog picks it up on the next
     /// tick, CAS-flips it back to `failed`, and spawns a resume thread.
@@ -30,6 +35,7 @@ impl std::fmt::Display for WorkflowRunStatus {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::Waiting => "waiting",
+            Self::Stopped => "stopped",
             Self::NeedsResume => "needs_resume",
             Self::Cancelling => "cancelling",
         };
@@ -47,6 +53,7 @@ impl std::str::FromStr for WorkflowRunStatus {
             "failed" => Ok(Self::Failed),
             "cancelled" => Ok(Self::Cancelled),
             "waiting" => Ok(Self::Waiting),
+            "stopped" => Ok(Self::Stopped),
             "needs_resume" => Ok(Self::NeedsResume),
             "cancelling" => Ok(Self::Cancelling),
             _ => Err(format!("unknown WorkflowRunStatus: {s}")),
@@ -71,7 +78,10 @@ impl WorkflowRunStatus {
 
     /// Whether this status is terminal (no further transitions expected).
     pub fn is_terminal(&self) -> bool {
-        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+        matches!(
+            self,
+            Self::Completed | Self::Failed | Self::Cancelled | Self::Stopped
+        )
     }
 
     /// Whether this status is active (run is in progress or waiting).
@@ -93,6 +103,9 @@ pub enum WorkflowStepStatus {
     Skipped,
     Waiting,
     TimedOut,
+    /// Terminal: the step stopped the run on purpose (see [`WorkflowRunStatus::Stopped`]).
+    /// The reason is stored in the step's `step_error` and `result_text`.
+    Stopped,
 }
 
 impl std::fmt::Display for WorkflowStepStatus {
@@ -105,6 +118,7 @@ impl std::fmt::Display for WorkflowStepStatus {
             Self::Skipped => "skipped",
             Self::Waiting => "waiting",
             Self::TimedOut => "timed_out",
+            Self::Stopped => "stopped",
         };
         write!(f, "{s}")
     }
@@ -121,6 +135,7 @@ impl WorkflowStepStatus {
             Self::Pending => "-",
             Self::Waiting => "wait",
             Self::TimedOut => "tout",
+            Self::Stopped => "stop",
         }
     }
 
@@ -128,7 +143,7 @@ impl WorkflowStepStatus {
     pub fn is_terminal(&self) -> bool {
         matches!(
             self,
-            Self::Completed | Self::Failed | Self::Skipped | Self::TimedOut
+            Self::Completed | Self::Failed | Self::Skipped | Self::TimedOut | Self::Stopped
         )
     }
 
@@ -149,6 +164,7 @@ impl std::str::FromStr for WorkflowStepStatus {
             "skipped" => Ok(Self::Skipped),
             "waiting" => Ok(Self::Waiting),
             "timed_out" => Ok(Self::TimedOut),
+            "stopped" => Ok(Self::Stopped),
             _ => Err(format!("unknown WorkflowStepStatus: {s}")),
         }
     }
@@ -227,6 +243,8 @@ mod tests {
         assert!(WorkflowRunStatus::Completed.is_terminal());
         assert!(WorkflowRunStatus::Failed.is_terminal());
         assert!(WorkflowRunStatus::Cancelled.is_terminal());
+        assert!(WorkflowRunStatus::Stopped.is_terminal());
+        assert!(!WorkflowRunStatus::Stopped.is_active());
         assert!(!WorkflowRunStatus::Pending.is_terminal());
         assert!(!WorkflowRunStatus::Running.is_terminal());
         assert!(!WorkflowRunStatus::Waiting.is_terminal());
@@ -252,6 +270,8 @@ mod tests {
         assert!(WorkflowStepStatus::Failed.is_terminal());
         assert!(WorkflowStepStatus::Skipped.is_terminal());
         assert!(WorkflowStepStatus::TimedOut.is_terminal());
+        assert!(WorkflowStepStatus::Stopped.is_terminal());
+        assert!(!WorkflowStepStatus::Stopped.is_starting());
         assert!(!WorkflowStepStatus::Pending.is_terminal());
         assert!(!WorkflowStepStatus::Running.is_terminal());
         assert!(!WorkflowStepStatus::Waiting.is_terminal());
@@ -266,6 +286,22 @@ mod tests {
         assert!(!WorkflowStepStatus::Failed.is_starting());
         assert!(!WorkflowStepStatus::Skipped.is_starting());
         assert!(!WorkflowStepStatus::TimedOut.is_starting());
+    }
+
+    #[test]
+    fn stopped_round_trips_through_display_and_from_str() {
+        use std::str::FromStr;
+        assert_eq!(WorkflowRunStatus::Stopped.to_string(), "stopped");
+        assert_eq!(
+            WorkflowRunStatus::from_str("stopped"),
+            Ok(WorkflowRunStatus::Stopped)
+        );
+        assert_eq!(WorkflowStepStatus::Stopped.to_string(), "stopped");
+        assert_eq!(
+            WorkflowStepStatus::from_str("stopped"),
+            Ok(WorkflowStepStatus::Stopped)
+        );
+        assert_eq!(WorkflowStepStatus::Stopped.short_label(), "stop");
     }
 
     #[test]
@@ -287,6 +323,7 @@ mod tests {
             WorkflowRunStatus::Failed,
             WorkflowRunStatus::Cancelled,
             WorkflowRunStatus::Waiting,
+            WorkflowRunStatus::Stopped,
         ];
         for s in exactly_one {
             assert!(
@@ -349,6 +386,7 @@ mod tests {
                     WorkflowRunStatus::Failed,
                     WorkflowRunStatus::Cancelled,
                     WorkflowRunStatus::Waiting,
+                    WorkflowRunStatus::Stopped,
                     WorkflowRunStatus::NeedsResume,
                     WorkflowRunStatus::Cancelling,
                 ],
@@ -368,6 +406,7 @@ mod tests {
                     WorkflowStepStatus::Skipped,
                     WorkflowStepStatus::Waiting,
                     WorkflowStepStatus::TimedOut,
+                    WorkflowStepStatus::Stopped,
                 ],
             );
         }

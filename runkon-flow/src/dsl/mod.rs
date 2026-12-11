@@ -26,10 +26,11 @@ pub use types::QualityGateConfig;
 pub use types::{
     collect_agent_names, collect_optional_agent_names, collect_workflow_refs, fill_declared_inputs,
     AgentRef, AlwaysNode, ApprovalMode, CallNode, CallWorkflowNode, Condition, DoNode, DoWhileNode,
-    ForEachNode, GateNode, GateOptions, IfNode, InputDecl, InputType, OnChildFail, OnCycle, OnFail,
-    OnFailAction, OnMaxIter, OnReject, OnTimeout, ParallelNode, Schedule, ScheduleSpec, ScriptNode,
-    UnlessNode, WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger, WorkflowWarning,
-    GATE_REJECTED_MARKER, ON_REJECT_GATE_TYPES, QUALITY_GATE_TYPE,
+    ForEachNode, GateNode, GateOptions, IfNode, InputDecl, InputType, OnChildFail, OnChildStop,
+    OnCycle, OnFail, OnFailAction, OnMaxIter, OnReject, OnTimeout, ParallelNode, Schedule,
+    ScheduleSpec, ScriptNode, StopNode, UnlessNode, WhileNode, WorkflowDef, WorkflowNode,
+    WorkflowTrigger, WorkflowWarning, GATE_REJECTED_MARKER, ON_REJECT_GATE_TYPES,
+    QUALITY_GATE_TYPE,
 };
 pub use validation::{
     validate_script_steps, validate_workflow_semantics, ValidationContext, ValidationError,

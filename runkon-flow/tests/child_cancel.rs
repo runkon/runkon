@@ -356,6 +356,7 @@ fn user_cancelled_child_is_not_retried() {
             retries: 2,
             on_fail: None,
             as_identity: None,
+            on_child_stop: Default::default(),
         })],
         ..parse("workflow top {\n  call after\n}")
     };

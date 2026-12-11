@@ -289,6 +289,7 @@ pub enum WorkflowNode {
     Always(AlwaysNode),
     Script(ScriptNode),
     ForEach(ForEachNode),
+    Stop(StopNode),
 }
 
 impl WorkflowNode {
@@ -492,6 +493,59 @@ pub struct CallWorkflowNode {
     /// root, the step is recorded as `skipped` (no child run, no markers).
     #[serde(default)]
     pub optional: bool,
+    /// `on_child_stop = stop | continue`: what the parent does when the child run
+    /// stopped on purpose ([`crate::status::WorkflowRunStatus::Stopped`]). Defaults to
+    /// `stop`.
+    #[serde(default)]
+    pub on_child_stop: OnChildStop,
+}
+
+/// What a `call workflow` step does when its child run stopped on purpose.
+///
+/// - `Stop` (the default): the step is recorded `stopped` and the parent run stops
+///   with the child's reason. The parent's `always` block runs, with
+///   `workflow_status = "stopped"`.
+/// - `Continue`: the step is recorded `skipped`, with the child's reason in its
+///   `result_text`, and the parent goes on.
+///
+/// A stopped child is never retried and `on_fail` doesn't apply to it.
+///
+/// ```text
+/// call workflow verify-and-merge { on_child_stop = continue }
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnChildStop {
+    #[default]
+    Stop,
+    Continue,
+}
+
+/// A `stop "reason"` statement: ends the run on purpose.
+///
+/// The run unwinds (whatever `fail_fast` is set to), the `always` block runs with
+/// `workflow_status = "stopped"`, and the run ends
+/// [`crate::status::WorkflowRunStatus::Stopped`] with `reason` as its `error`.
+/// `{{var}}` placeholders in the reason are substituted. A stop isn't a failure, but
+/// when a step already failed earlier in the run, the run still ends failed.
+///
+/// Make it conditional by nesting it in `if` / `unless`:
+///
+/// ```text
+/// if check.not_ready {
+///   stop "PR {{pr_number}} isn't ready to merge"
+/// }
+/// ```
+///
+/// `stop` records no step row, and it isn't allowed inside `always`. A resume
+/// evaluates the enclosing condition again against the restored markers, so a stop
+/// whose condition comes from a completed step stops again on resume. To "fix the
+/// cause, then resume", stop from a script instead: a script step that exits non-zero
+/// with `FLOW_STOP: <reason>` ([`crate::constants::STOP_MARKER`]) as the last non-empty
+/// line of its stderr stops the run the same way and is re-run on resume.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopNode {
+    pub reason: String,
 }
 
 /// A condition in an `if`/`unless` block.
@@ -814,7 +868,10 @@ pub fn collect_workflow_refs(nodes: &[WorkflowNode]) -> Vec<String> {
     let mut refs = Vec::new();
     for node in nodes {
         match node {
-            WorkflowNode::Call(_) | WorkflowNode::Gate(_) | WorkflowNode::Script(_) => {}
+            WorkflowNode::Call(_)
+            | WorkflowNode::Gate(_)
+            | WorkflowNode::Script(_)
+            | WorkflowNode::Stop(_) => {}
             WorkflowNode::CallWorkflow(n) => refs.push(n.workflow.clone()),
             WorkflowNode::If(n) => refs.extend(collect_workflow_refs(&n.body)),
             WorkflowNode::Unless(n) => refs.extend(collect_workflow_refs(&n.body)),
@@ -1146,6 +1203,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            on_child_stop: Default::default(),
         })
     }
 

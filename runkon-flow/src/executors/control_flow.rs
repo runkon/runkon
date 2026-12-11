@@ -1,11 +1,11 @@
 use std::collections::{HashSet, VecDeque};
 
-use crate::dsl::{Condition, DoNode, DoWhileNode, IfNode, UnlessNode, WhileNode};
+use crate::dsl::{Condition, DoNode, DoWhileNode, IfNode, StopNode, UnlessNode, WhileNode};
 use crate::engine::{
     check_max_iterations, check_stuck, execute_nodes, execute_single_node, ExecutionState,
     LoopBudgetWindow, LoopSpec,
 };
-use crate::engine_error::Result;
+use crate::engine_error::{EngineError, Result};
 use crate::helpers::{advance_resume_past_while_iterations, find_max_completed_while_iteration};
 
 pub fn eval_condition(state: &ExecutionState, condition: &Condition) -> bool {
@@ -21,6 +21,18 @@ pub fn eval_condition(state: &ExecutionState, condition: &Condition) -> bool {
             .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false),
     }
+}
+
+/// Execute a `stop "reason"` statement: substitute `{{var}}` placeholders in the
+/// reason and stop the run. A dry run stops too. No step row is recorded.
+pub fn execute_stop(state: &ExecutionState, node: &StopNode) -> Result<()> {
+    let vars = crate::prompt_builder::build_variable_map(state);
+    let reason = crate::prompt_builder::substitute_variables(&node.reason, &vars);
+    tracing::info!("stop: {reason}");
+    Err(EngineError::Stopped(crate::extensions::RunStopCause {
+        step_name: None,
+        reason,
+    }))
 }
 
 pub fn execute_if(state: &mut ExecutionState, node: &IfNode) -> Result<()> {

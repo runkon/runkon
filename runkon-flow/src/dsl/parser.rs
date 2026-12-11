@@ -5,10 +5,10 @@ use std::path::Path;
 use super::lexer::{Lexer, Token};
 use super::types::{
     AgentRef, AlwaysNode, CallNode, CallWorkflowNode, Condition, DoNode, DoWhileNode, ForEachNode,
-    GateNode, GateOptions, IfNode, InputDecl, InputType, OnChildFail, OnCycle, OnFail,
+    GateNode, GateOptions, IfNode, InputDecl, InputType, OnChildFail, OnChildStop, OnCycle, OnFail,
     OnFailAction, OnMaxIter, OnReject, OnTimeout, ParallelNode, QualityGateConfig, Schedule,
-    ScheduleSpec, ScriptNode, UnlessNode, WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger,
-    ON_REJECT_GATE_TYPES, QUALITY_GATE_TYPE,
+    ScheduleSpec, ScriptNode, StopNode, UnlessNode, WhileNode, WorkflowDef, WorkflowNode,
+    WorkflowTrigger, ON_REJECT_GATE_TYPES, QUALITY_GATE_TYPE,
 };
 
 // ---------------------------------------------------------------------------
@@ -185,7 +185,7 @@ const CALL_KEYS: &[&str] = &[
     "max_turns",
     "require_output",
 ];
-const CALL_WORKFLOW_KEYS: &[&str] = &["optional", "retries", "on_fail", "as"];
+const CALL_WORKFLOW_KEYS: &[&str] = &["optional", "retries", "on_fail", "as", "on_child_stop"];
 const LOOP_KEYS: &[&str] = &["max_iterations", "stuck_after", "on_max_iter"];
 const PARALLEL_KEYS: &[&str] = &["fail_fast", "min_success", "output", "with"];
 const PARALLEL_CALL_KEYS: &[&str] = &["output", "with", "if", "retries", "require_output"];
@@ -456,8 +456,9 @@ impl Parser {
             Token::Always => self.parse_always().map(WorkflowNode::Always),
             Token::Script => self.parse_script().map(WorkflowNode::Script),
             Token::ForEach => self.parse_foreach().map(WorkflowNode::ForEach),
+            Token::Ident(s) if s == "stop" => self.parse_stop().map(WorkflowNode::Stop),
             other => Err(format!(
-                "Expected a workflow node (call, if, unless, while, do, parallel, gate, always, script, foreach), got {other:?}"
+                "Expected a workflow node (call, if, unless, while, do, parallel, gate, always, script, foreach, stop), got {other:?}"
             )),
         }
     }
@@ -600,6 +601,7 @@ impl Parser {
         let mut on_fail = None;
         let mut as_identity = None;
         let mut optional = false;
+        let mut on_child_stop = OnChildStop::default();
 
         if self.peek() == &Token::LBrace {
             self.advance();
@@ -625,6 +627,23 @@ impl Parser {
                     format!("call workflow '{workflow_name}': invalid optional: {e}")
                 })?;
             }
+            if let Some(v) = kvs.remove("on_child_stop") {
+                let text = match &v {
+                    KvValue::Quoted(s) | KvValue::Bare(s) => Some(s.as_str()),
+                    KvValue::Array(_) | KvValue::Map(_) => None,
+                };
+                on_child_stop = match text {
+                    Some("stop") => OnChildStop::Stop,
+                    Some("continue") => OnChildStop::Continue,
+                    _ => {
+                        return Err(format!(
+                            "call workflow '{workflow_name}': invalid on_child_stop value{} \
+                             (expected: stop, continue)",
+                            text.map(|s| format!(" '{s}'")).unwrap_or_default()
+                        ))
+                    }
+                };
+            }
             (retries, on_fail, as_identity) =
                 Self::extract_retries_on_fail_as_identity(&mut kvs, "")?;
         }
@@ -636,7 +655,20 @@ impl Parser {
             on_fail,
             as_identity,
             optional,
+            on_child_stop,
         })
+    }
+
+    /// `stop "reason"`. `stop` is a contextual keyword: it starts a node only where a
+    /// node is expected, so `stop` stays usable as a name elsewhere.
+    fn parse_stop(&mut self) -> std::result::Result<StopNode, String> {
+        self.advance(); // `stop`
+        match self.advance() {
+            Token::StringLit(reason) => Ok(StopNode { reason }),
+            other => Err(format!(
+                "`stop` expects a quoted reason, e.g. stop \"not ready\", got {other:?}"
+            )),
+        }
     }
 
     fn parse_condition(&mut self) -> std::result::Result<Condition, String> {
@@ -1415,7 +1447,7 @@ mod tests {
     use super::validate_cron;
     use super::{parse_duration_str, parse_workflow_str};
     use crate::dsl::{
-        AgentRef, Condition, GateNode, InputType, OnReject, ScheduleSpec, WorkflowDef,
+        AgentRef, Condition, GateNode, InputType, OnChildStop, OnReject, ScheduleSpec, WorkflowDef,
         WorkflowNode, WorkflowTrigger,
     };
 
@@ -1801,6 +1833,85 @@ workflow wf {
             }
             other => panic!("expected CallWorkflow node, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_call_workflow_on_child_stop() {
+        let of = |src: &str| match &parse_workflow_str(src, "t.wf").unwrap().body[0] {
+            WorkflowNode::CallWorkflow(cw) => cw.on_child_stop,
+            other => panic!("expected CallWorkflow node, got {other:?}"),
+        };
+        assert_eq!(of("workflow wf { call workflow c }"), OnChildStop::Stop);
+        assert_eq!(
+            of("workflow wf { call workflow c { on_child_stop = stop } }"),
+            OnChildStop::Stop
+        );
+        assert_eq!(
+            of("workflow wf { call workflow c { on_child_stop = continue } }"),
+            OnChildStop::Continue
+        );
+    }
+
+    #[test]
+    fn parse_call_workflow_rejects_unknown_on_child_stop() {
+        let src = "workflow wf { call workflow c { on_child_stop = fail } }";
+        let err = parse_workflow_str(src, "t.wf").unwrap_err().to_string();
+        assert!(err.contains("on_child_stop"), "{err}");
+        assert!(err.contains("stop, continue"), "{err}");
+        let src = r#"workflow wf { call workflow c { on_child_stop = ["stop"] } }"#;
+        let err = parse_workflow_str(src, "t.wf").unwrap_err().to_string();
+        assert!(err.contains("on_child_stop"), "{err}");
+    }
+
+    fn stop_reason(node: &WorkflowNode) -> &str {
+        match node {
+            WorkflowNode::Stop(s) => &s.reason,
+            other => panic!("expected Stop node, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_stop_at_top_level() {
+        let def = parse_workflow_str(r#"workflow wf { stop "not ready" }"#, "t.wf").unwrap();
+        assert_eq!(stop_reason(&def.body[0]), "not ready");
+    }
+
+    #[test]
+    fn parse_stop_inside_control_flow() {
+        let src = r#"
+workflow wf {
+    call check
+    if check.blocked { stop "blocked" }
+    unless check.ready { stop "not ready" }
+    while check.again { max_iterations = 2  stop "looped" }
+    do { max_iterations = 2  stop "in do" } while check.again
+}
+"#;
+        let def = parse_workflow_str(src, "t.wf").unwrap();
+        let reasons: Vec<&str> = def.body[1..]
+            .iter()
+            .map(|n| stop_reason(&n.body().expect("block node")[0]))
+            .collect();
+        assert_eq!(reasons, ["blocked", "not ready", "looped", "in do"]);
+    }
+
+    #[test]
+    fn parse_stop_requires_a_quoted_reason() {
+        for src in [
+            "workflow wf { stop }",
+            "workflow wf { stop not_ready }",
+            "workflow wf { stop 3 }",
+        ] {
+            let err = parse_workflow_str(src, "t.wf").unwrap_err().to_string();
+            assert!(err.contains("quoted reason"), "{src}: {err}");
+        }
+    }
+
+    #[test]
+    fn stop_stays_usable_as_a_name() {
+        let src = "workflow wf { call stop  if stop.done { call next } }";
+        let def = parse_workflow_str(src, "t.wf").unwrap();
+        assert!(matches!(&def.body[0], WorkflowNode::Call(_)));
     }
 
     #[test]

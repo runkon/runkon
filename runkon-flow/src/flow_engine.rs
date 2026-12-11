@@ -1632,6 +1632,7 @@ mod tests {
                 retries: 0,
                 on_fail: None,
                 as_identity: None,
+                on_child_stop: Default::default(),
             })],
         );
 
@@ -1663,6 +1664,7 @@ mod tests {
                 retries: 0,
                 on_fail: None,
                 as_identity: None,
+                on_child_stop: Default::default(),
             })],
         );
         let engine = FlowEngineBuilder::new()
@@ -1691,6 +1693,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            on_child_stop: Default::default(),
         })
     }
 
@@ -1868,6 +1871,7 @@ mod tests {
                 retries: 0,
                 on_fail: None,
                 as_identity: None,
+                on_child_stop: Default::default(),
             })],
         );
 
@@ -1900,6 +1904,7 @@ mod tests {
                 retries: 0,
                 on_fail: None,
                 as_identity: None,
+                on_child_stop: Default::default(),
             })],
         );
 
@@ -2229,6 +2234,7 @@ mod tests {
                 EngineEvent::RunCompleted { .. } => "RunCompleted",
                 EngineEvent::RunResumed { .. } => "RunResumed",
                 EngineEvent::RunCancelled { .. } => "RunCancelled",
+                EngineEvent::RunStopped { .. } => "RunStopped",
                 EngineEvent::StepStarted { .. } => "StepStarted",
                 EngineEvent::StepCompleted { .. } => "StepCompleted",
                 EngineEvent::StepRetrying { .. } => "StepRetrying",
@@ -2880,6 +2886,7 @@ mod tests {
                     retries: 0,
                     on_fail: None,
                     as_identity: None,
+                    on_child_stop: Default::default(),
                 }),
                 WorkflowNode::If(IfNode {
                     condition: Condition::StepMarker {
@@ -3624,6 +3631,7 @@ mod tests {
                 retries: 0,
                 on_fail: None,
                 as_identity: None,
+                on_child_stop: Default::default(),
             })
         };
         let def = make_def("wf", vec![call_wf(), call_wf()]);

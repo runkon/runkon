@@ -48,6 +48,11 @@ pub enum EngineEvent {
     RunCancelled {
         reason: CancellationReason,
     },
+    /// The run ended [`WorkflowRunStatus::Stopped`](crate::status::WorkflowRunStatus::Stopped):
+    /// a step stopped it on purpose. Emitted instead of `RunCompleted`.
+    RunStopped {
+        reason: String,
+    },
     // Step lifecycle
     StepStarted {
         step_name: String,
