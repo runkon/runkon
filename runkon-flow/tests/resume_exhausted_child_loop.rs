@@ -153,6 +153,8 @@ fn parent_resumed_after_child_exhausted_loop_reruns_it_and_continues() {
             max_iterations: 2,
             stuck_after: None,
             on_max_iter: OnMaxIter::Fail,
+            max_cost_usd: None,
+            on_max_cost: None,
             body: vec![call_node("analyze")],
         })],
     );

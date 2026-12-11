@@ -1758,6 +1758,77 @@ pub fn check_max_iterations(
     Ok(false)
 }
 
+/// Resolve a loop's `max_cost_usd` (#257) to dollars. `{{var}}` placeholders are
+/// substituted from the run's variables; a value that is empty after substitution
+/// means no ceiling, so an input with `default = ""` switches the ceiling off. A
+/// value that isn't a number above 0 is an [`EngineError::Workflow`] naming the loop.
+pub fn resolve_cost_ceiling(
+    state: &mut ExecutionState,
+    raw: Option<&str>,
+    loop_kind: &str,
+    step: &str,
+    marker: &str,
+) -> Result<Option<f64>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let resolved = if crate::dsl::is_cost_template(raw) {
+        crate::prompt_builder::substitute_variables(raw, &build_variable_map(state))
+    } else {
+        raw.to_string()
+    };
+    if resolved.trim().is_empty() {
+        return Ok(None);
+    }
+    match crate::dsl::parse_cost_ceiling(&resolved) {
+        Ok(ceiling) => Ok(Some(ceiling)),
+        Err(e) => {
+            state.all_succeeded = false;
+            Err(EngineError::Workflow(format!(
+                "{loop_kind} {step}.{marker}: {e}"
+            )))
+        }
+    }
+}
+
+/// Check whether a loop's spend has reached its `max_cost_usd` ceiling (#257).
+/// `spent` is what the loop has cost so far, child runs included. Returns `Ok(true)`
+/// when the loop must leave (`continue`), an [`EngineError::Workflow`] naming the
+/// ceiling and the spend when it must fail, and `Ok(false)` while under the ceiling.
+pub fn check_max_cost(
+    state: &mut ExecutionState,
+    spent: f64,
+    ceiling: f64,
+    on_max_cost: &crate::dsl::OnMaxIter,
+    step: &str,
+    marker: &str,
+    loop_kind: &str,
+) -> Result<bool> {
+    if spent < ceiling {
+        return Ok(false);
+    }
+    let reason = max_cost_reason(spent, ceiling, step, marker, loop_kind);
+    tracing::warn!("{reason}");
+    match on_max_cost {
+        crate::dsl::OnMaxIter::Fail => {
+            state.all_succeeded = false;
+            Err(EngineError::Workflow(reason))
+        }
+        crate::dsl::OnMaxIter::Continue => Ok(true),
+    }
+}
+
+/// The sentence a loop gives when it reaches its cost ceiling.
+pub(crate) fn max_cost_reason(
+    spent: f64,
+    ceiling: f64,
+    step: &str,
+    marker: &str,
+    loop_kind: &str,
+) -> String {
+    format!("{loop_kind} {step}.{marker} reached max_cost_usd (${ceiling:.2}): spent ${spent:.2}")
+}
+
 /// Build the variable map from execution state for substitution.
 pub fn build_variable_map(state: &ExecutionState) -> HashMap<String, String> {
     crate::prompt_builder::build_variable_map(state)
@@ -2889,5 +2960,87 @@ mod tests {
         );
         state.resume_ctx = None;
         assert!(claim_completed_step(&mut state, "a", 0).is_none());
+    }
+
+    // ---- loop cost ceiling (#257) ----
+
+    fn cost_state() -> ExecutionState {
+        crate::test_helpers::make_test_execution_state(
+            Arc::new(crate::persistence_memory::InMemoryWorkflowPersistence::new()),
+            "run".to_string(),
+        )
+    }
+
+    #[test]
+    fn check_max_cost_under_the_ceiling_goes_on() {
+        let mut state = cost_state();
+        for mode in [crate::dsl::OnMaxIter::Fail, crate::dsl::OnMaxIter::Continue] {
+            assert!(!check_max_cost(&mut state, 4.99, 5.0, &mode, "r", "b", "do").unwrap());
+        }
+        assert!(state.all_succeeded);
+    }
+
+    #[test]
+    fn check_max_cost_at_or_over_the_ceiling_continues() {
+        let mut state = cost_state();
+        let mode = crate::dsl::OnMaxIter::Continue;
+        assert!(check_max_cost(&mut state, 5.0, 5.0, &mode, "r", "b", "do").unwrap());
+        assert!(check_max_cost(&mut state, 6.5, 5.0, &mode, "r", "b", "do").unwrap());
+        assert!(state.all_succeeded);
+    }
+
+    #[test]
+    fn check_max_cost_at_or_over_the_ceiling_fails_with_ceiling_and_spend() {
+        for spent in [5.0, 6.004] {
+            let mut state = cost_state();
+            let err = check_max_cost(
+                &mut state,
+                spent,
+                5.0,
+                &crate::dsl::OnMaxIter::Fail,
+                "review",
+                "blocking",
+                "while",
+            )
+            .unwrap_err();
+            let EngineError::Workflow(msg) = err else {
+                panic!("expected a workflow error, got {err:?}");
+            };
+            assert_eq!(
+                msg,
+                format!("while review.blocking reached max_cost_usd ($5.00): spent ${spent:.2}")
+            );
+            assert!(!state.all_succeeded);
+        }
+    }
+
+    #[test]
+    fn resolve_cost_ceiling_reads_literals_and_templates() {
+        let mut state = cost_state();
+        state.inputs.insert("budget".into(), "7.5".into());
+        state.inputs.insert("off".into(), String::new());
+        let resolve = |state: &mut ExecutionState, raw: Option<&str>| {
+            resolve_cost_ceiling(state, raw, "do", "r", "b")
+        };
+        assert_eq!(resolve(&mut state, None).unwrap(), None);
+        assert_eq!(resolve(&mut state, Some("8")).unwrap(), Some(8.0));
+        assert_eq!(resolve(&mut state, Some("{{budget}}")).unwrap(), Some(7.5));
+        assert_eq!(resolve(&mut state, Some("{{off}}")).unwrap(), None);
+        assert!(state.all_succeeded);
+    }
+
+    #[test]
+    fn resolve_cost_ceiling_rejects_garbage() {
+        for raw in ["lots", "0", "-3"] {
+            let mut state = cost_state();
+            state.inputs.insert("budget".into(), raw.into());
+            let err = resolve_cost_ceiling(&mut state, Some("{{budget}}"), "do", "r", "b")
+                .unwrap_err();
+            let EngineError::Workflow(msg) = err else {
+                panic!("expected a workflow error, got {err:?}");
+            };
+            assert!(msg.starts_with("do r.b: Invalid max_cost_usd"), "{msg}");
+            assert!(!state.all_succeeded);
+        }
     }
 }

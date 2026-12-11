@@ -229,7 +229,7 @@ fn serialize_gate_selections(selections: Option<&[String]>) -> Result<Option<Str
 /// A macro, not a const, because `concat!` only accepts literals.
 macro_rules! step_roles {
     () => {
-        "'actor','reviewer','gate','workflow','script','foreach','agent'"
+        "'actor','reviewer','gate','workflow','script','foreach','agent','loop'"
     };
 }
 
@@ -264,8 +264,9 @@ macro_rules! step_status_check {
 /// allowed roles are listed once, in `step_roles!`, and this text is built from it:
 #[doc = concat!("`", step_roles!(), "`.")]
 ///
-/// `actor` is call and parallel agent steps, `reviewer` is dry-run gates, and
-/// `agent` is the legacy column default. Hosts that mirror this DDL in their own
+/// `actor` is call and parallel agent steps, `reviewer` is dry-run gates, `loop` is
+/// the row a loop writes when it leaves on its cost ceiling (#257), and `agent` is
+/// the legacy column default. Hosts that mirror this DDL in their own
 /// migrations must widen an older CHECK themselves; [`create_canonical_schema`]
 /// does it for tables it finds in the pre-0.9 form. The DDL does not include
 /// `runkon_flow_schema_versions`, which [`create_canonical_schema`] creates in
@@ -386,6 +387,11 @@ const ROLE_CHECK: &str = role_check!();
 /// statement verbatim, so this exact text identifies a legacy runkon-made table.
 const LEGACY_ROLE_CHECK: &str = "CHECK (role IN ('agent','gate','foreach','workflow'))";
 
+/// The role CHECK clause runkon's DDL wrote from #169 until #257 (without `'loop'`).
+/// This exact text identifies a runkon-made table to widen.
+const PRE_257_ROLE_CHECK: &str =
+    "CHECK (role IN ('actor','reviewer','gate','workflow','script','foreach','agent'))";
+
 /// The `workflow_runs.status` CHECK clause in [`CANONICAL_SCHEMA_DDL`].
 const RUN_STATUS_CHECK: &str = run_status_check!();
 
@@ -462,7 +468,8 @@ fn record_version(conn: &Connection, version: i64, description: &str) -> Result<
 
 const V2_DESCRIPTION: &str = "widen workflow_run_steps.role CHECK (#169)";
 const V3_DESCRIPTION: &str =
-    "widen workflow_runs.status and workflow_run_steps.status CHECKs for 'stopped' (#256)";
+    "widen workflow_runs.status and workflow_run_steps.status CHECKs for 'stopped' (#256) \
+     and workflow_run_steps.role CHECK for 'loop' (#257)";
 
 /// v2: rebuild a legacy runkon-made `workflow_run_steps` so its role CHECK admits
 /// the roles the engine writes. Tables without the legacy CHECK are not touched.
@@ -478,8 +485,10 @@ fn migrate_v2_widen_step_role_check(conn: &Connection) -> Result<(), EngineError
 }
 
 /// v3: rebuild runkon-made `workflow_runs` and `workflow_run_steps` so their status
-/// CHECKs admit `'stopped'`. Tables without runkon's exact pre-#256 CHECK (a host's
-/// own schema) are not touched.
+/// CHECKs admit `'stopped'` (#256), and so the steps role CHECK admits `'loop'` (#257).
+/// Tables without runkon's exact older CHECK text (a host's own schema) are not
+/// touched. Each widening checks the stored SQL again, so a database already at v3
+/// is left as it is.
 fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> {
     widen_table_check(
         conn,
@@ -494,6 +503,13 @@ fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> 
         LEGACY_STEP_STATUS_CHECK,
         STEP_STATUS_CHECK,
         "the status CHECK (#256)",
+    )?;
+    widen_table_check(
+        conn,
+        "workflow_run_steps",
+        PRE_257_ROLE_CHECK,
+        ROLE_CHECK,
+        "the role CHECK (#257)",
     )?;
     record_version(conn, 3, V3_DESCRIPTION)
 }
@@ -1784,11 +1800,13 @@ mod tests {
     fn pre_256_db() -> rusqlite::Connection {
         assert!(CANONICAL_SCHEMA_DDL.contains(RUN_STATUS_CHECK));
         assert!(CANONICAL_SCHEMA_DDL.contains(STEP_STATUS_CHECK));
+        assert!(CANONICAL_SCHEMA_DDL.contains(ROLE_CHECK));
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch(
             &CANONICAL_SCHEMA_DDL
                 .replace(RUN_STATUS_CHECK, LEGACY_RUN_STATUS_CHECK)
-                .replace(STEP_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK),
+                .replace(STEP_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK)
+                .replace(ROLE_CHECK, PRE_257_ROLE_CHECK),
         )
         .unwrap();
         conn.execute_batch(
@@ -1886,6 +1904,87 @@ mod tests {
             )
             .is_err());
         assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+    }
+
+    /// A v2-era database (runkon's DDL before #256 and #257: no `'stopped'`, no
+    /// `'loop'` role) migrates, keeps its rows, and accepts a `loop` step row.
+    #[test]
+    fn v2_era_db_migrates_and_accepts_a_loop_row() {
+        let conn = pre_256_db();
+        assert!(steps_sql(&conn).contains(PRE_257_ROLE_CHECK));
+        assert!(conn
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role) \
+                 VALUES ('l0', 'r1', 'review.blocking:over_budget', 'loop')",
+                [],
+            )
+            .is_err());
+
+        create_canonical_schema(&conn).unwrap();
+
+        let sql = steps_sql(&conn);
+        assert!(sql.contains(ROLE_CHECK), "{sql}");
+        assert!(!sql.contains(PRE_257_ROLE_CHECK), "{sql}");
+        let kept: String = conn
+            .query_row(
+                "SELECT step_name FROM workflow_run_steps WHERE id = 's1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, "check");
+        conn.execute(
+            "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status) \
+             VALUES ('l1', 'r1', 'review.blocking:over_budget', 'loop', 'completed')",
+            [],
+        )
+        .expect("a migrated table must admit role 'loop'");
+        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+    }
+
+    /// A database already at the current v3 is not rebuilt again.
+    #[test]
+    fn current_v3_db_is_a_no_op() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_canonical_schema(&conn).unwrap();
+        let (runs, steps) = (runs_sql(&conn), steps_sql(&conn));
+        assert!(steps.contains(ROLE_CHECK));
+        let applied_at: String = conn
+            .query_row(
+                "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "INSERT INTO workflow_runs (id, workflow_name) VALUES ('r', 'wf')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role) \
+             VALUES ('l', 'r', 'x.y:over_budget', 'loop')",
+            [],
+        )
+        .unwrap();
+
+        create_canonical_schema(&conn).unwrap();
+
+        assert_eq!(runs_sql(&conn), runs);
+        assert_eq!(steps_sql(&conn), steps);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+        let applied_again: String = conn
+            .query_row(
+                "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(applied_again, applied_at);
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM workflow_run_steps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
     }
 
     #[test]

@@ -1154,6 +1154,8 @@ mod tests {
             max_iterations: 5,
             stuck_after: None,
             on_max_iter: OnMaxIter::Fail,
+            max_cost_usd: None,
+            on_max_cost: None,
             body: vec![call_node("loop_agent")],
         });
         let keys = collect_leaf_step_keys(&node);

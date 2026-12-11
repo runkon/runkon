@@ -3,6 +3,10 @@ pub const STEP_ROLE_WORKFLOW: &str = "workflow";
 pub const STEP_ROLE_GATE: &str = "gate";
 pub const STEP_ROLE_AGENT: &str = "agent";
 pub const STEP_ROLE_SCRIPT: &str = "script";
+/// Role of the completed row a `while` / `do … while` loop records when it leaves on
+/// its cost ceiling with `on_max_cost = continue` (#257). Its step name is
+/// `<step>.<marker>:over_budget`, so a resumed run doesn't enter the loop again.
+pub const STEP_ROLE_LOOP: &str = "loop";
 
 /// Column list for `workflow_runs` SELECT queries (used by row mappers in both
 /// conductor-core and runkon-flow). Single source of truth — importers use

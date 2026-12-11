@@ -39,6 +39,50 @@ See [`examples/full_engine_minimal.rs`](examples/full_engine_minimal.rs) for an 
 cargo run --example full_engine_minimal --features test-utils
 ```
 
+## Loop limits
+
+`while step.marker { … }` and `do { … } while step.marker` take their options at the
+top of the block:
+
+```
+do {
+  max_iterations = 10        // required
+  stuck_after    = 3         // optional
+  on_max_iter    = fail      // fail (default) | continue
+  max_cost_usd   = 8         // optional; or "7.50", or "{{budget}}"
+  on_max_cost    = continue  // fail | continue; default: on_max_iter
+  call review
+} while review.blocking
+
+if review.over_budget {
+  gate human_review { prompt = "The review loop ran out of budget. Go on?" }
+}
+```
+
+- **`max_iterations`** caps the number of iterations. When the loop would start one
+  more, `on_max_iter = fail` ends the run, and `continue` leaves the loop and goes on.
+- **`stuck_after = N`** fails the run when the condition step has returned the same
+  markers for `N` iterations in a row.
+- **`max_cost_usd`** caps what the loop spends, in US dollars: the cost every step
+  inside it reports, child runs (`call workflow`) included. The spend is checked at
+  each iteration boundary, never in the middle of a step, so the iteration that crosses
+  the ceiling finishes and the next one doesn't start; a loop can overshoot the ceiling
+  by up to one iteration. Steps that report no cost add nothing, so on a host without
+  LLM metrics the ceiling never fires. A whole number can be written bare; quote a
+  decimal (`"7.50"`). The value can be an input template (`"{{budget}}"`), resolved
+  when the loop starts; a template that resolves to an empty string means no ceiling.
+- **`on_max_cost`** says what reaching the ceiling does, and follows `on_max_iter`
+  when absent. `fail` ends the run with a reason giving the ceiling and the spend, for
+  example `do review.blocking reached max_cost_usd ($8.00): spent $8.42`. `continue`
+  leaves the loop and adds the marker `over_budget` to the loop's condition step, so a
+  later `if review.over_budget` or gate can act on it. The engine records the stop as a
+  completed step row named `review.blocking:over_budget` with role `loop`, so a resumed
+  run doesn't enter the loop again.
+
+On resume, a loop that failed on `max_iterations` starts a fresh iteration budget once
+the cause is fixed. The cost ceiling works the same way: only steps that run again count
+toward it, so a resumed loop that failed on `max_cost_usd` gets a fresh cost budget.
+
 ## License
 
 Dual-licensed under either:
