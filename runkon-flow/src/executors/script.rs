@@ -1029,8 +1029,8 @@ mod tests {
     }
     use super::*;
     use crate::dsl::{InputType, ScriptNode, WorkflowNode};
-    use crate::engine_error::EngineError;
     use crate::engine::ExecutionState;
+    use crate::engine_error::EngineError;
     use crate::persistence_memory::InMemoryWorkflowPersistence;
     use crate::status::WorkflowStepStatus;
 
@@ -2435,7 +2435,10 @@ mod tests {
     fn non_zero_exit_without_marker_still_fails() {
         let (persistence, run_id) = make_persistence();
         let mut state = make_state(Arc::clone(&persistence), run_id.clone());
-        let node = make_node("check", "echo 'FLOW_STOP: not last' >&2; echo boom >&2; exit 1");
+        let node = make_node(
+            "check",
+            "echo 'FLOW_STOP: not last' >&2; echo boom >&2; exit 1",
+        );
         let err = execute_script(&mut state, &node, 0).unwrap_err();
         assert!(matches!(err, EngineError::Workflow(_)), "got {err:?}");
         let steps = persistence.get_steps(&run_id).unwrap();

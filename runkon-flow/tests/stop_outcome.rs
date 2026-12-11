@@ -389,7 +389,10 @@ fn stopped_child_stops_the_parent_and_parent_always_runs() {
     assert_eq!(run.error.as_deref(), Some("review predates head"));
     let cause = result.extensions.get::<RunStopCause>().unwrap();
     assert_eq!(cause.reason, "review predates head");
-    assert_eq!(cause.step_name.as_deref(), Some("workflow:verify-and-merge"));
+    assert_eq!(
+        cause.step_name.as_deref(),
+        Some("workflow:verify-and-merge")
+    );
     assert_eq!(line_count(&after), 0);
     assert_eq!(std::fs::read_to_string(&status_file).unwrap(), "stopped");
 
@@ -467,7 +470,11 @@ fn resume_re_runs_the_stopping_script_step() {
         run_of(&persistence, &run_id).status,
         WorkflowRunStatus::Completed
     );
-    assert_eq!(line_count(&before), 1, "completed steps are skipped on resume");
+    assert_eq!(
+        line_count(&before),
+        1,
+        "completed steps are skipped on resume"
+    );
     let checks: Vec<WorkflowStepStatus> = persistence
         .get_steps(&run_id)
         .unwrap()

@@ -901,11 +901,7 @@ pub fn run_workflow_engine(
             Some(&summary),
             Some(&cause.reason),
         )?;
-        tracing::info!(
-            "Workflow '{}' stopped: {}",
-            workflow.name,
-            cause.reason
-        );
+        tracing::info!("Workflow '{}' stopped: {}", workflow.name, cause.reason);
         emit_event(
             state,
             EngineEvent::RunStopped {

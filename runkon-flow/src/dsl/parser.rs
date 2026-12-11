@@ -5,10 +5,10 @@ use std::path::Path;
 use super::lexer::{Lexer, Token};
 use super::types::{
     AgentRef, AlwaysNode, CallNode, CallWorkflowNode, Condition, DoNode, DoWhileNode, ForEachNode,
-    GateNode, GateOptions, IfNode, InputDecl, InputType, OnChildFail, OnChildStop, OnCycle,
-    OnFail, OnFailAction, OnMaxIter, OnReject, OnTimeout, ParallelNode, QualityGateConfig,
-    Schedule, ScheduleSpec, ScriptNode, StopNode, UnlessNode, WhileNode, WorkflowDef, WorkflowNode, WorkflowTrigger,
-    ON_REJECT_GATE_TYPES, QUALITY_GATE_TYPE,
+    GateNode, GateOptions, IfNode, InputDecl, InputType, OnChildFail, OnChildStop, OnCycle, OnFail,
+    OnFailAction, OnMaxIter, OnReject, OnTimeout, ParallelNode, QualityGateConfig, Schedule,
+    ScheduleSpec, ScriptNode, StopNode, UnlessNode, WhileNode, WorkflowDef, WorkflowNode,
+    WorkflowTrigger, ON_REJECT_GATE_TYPES, QUALITY_GATE_TYPE,
 };
 
 // ---------------------------------------------------------------------------
@@ -1450,8 +1450,8 @@ mod tests {
     use super::validate_cron;
     use super::{parse_duration_str, parse_workflow_str};
     use crate::dsl::{
-        AgentRef, Condition, GateNode, InputType, OnChildStop, OnReject, ScheduleSpec,
-        WorkflowDef, WorkflowNode, WorkflowTrigger,
+        AgentRef, Condition, GateNode, InputType, OnChildStop, OnReject, ScheduleSpec, WorkflowDef,
+        WorkflowNode, WorkflowTrigger,
     };
 
     // ---- basic workflow structure ----

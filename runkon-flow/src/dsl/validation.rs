@@ -529,7 +529,9 @@ fn validate_stop_nodes(nodes: &[WorkflowNode], in_always: bool, errors: &mut Vec
                 if n.reason.trim().is_empty() {
                     errors.push(ValidationError {
                         message: "`stop` has an empty reason".to_string(),
-                        hint: Some("give the reason the run stops, e.g. stop \"PR not ready\"".to_string()),
+                        hint: Some(
+                            "give the reason the run stops, e.g. stop \"PR not ready\"".to_string(),
+                        ),
                     });
                 }
             }
@@ -814,7 +816,9 @@ workflow wf {
         let report = validate_workflow_semantics(&def, &no_loader, &empty_ctx(&registry));
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
         assert!(
-            report.errors[0].message.contains("not allowed inside `always`"),
+            report.errors[0]
+                .message
+                .contains("not allowed inside `always`"),
             "{}",
             report.errors[0].message
         );
