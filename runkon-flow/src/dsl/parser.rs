@@ -162,6 +162,57 @@ fn keyword_token_to_ident(tok: Token) -> std::result::Result<String, Token> {
     }
 }
 
+// Keys each construct reads; any other key is a parse error (#250).
+const META_KEYS: &[&str] = &[
+    "title",
+    "description",
+    "trigger",
+    "targets",
+    "group",
+    "every",
+    "cron",
+    "timezone",
+];
+const CALL_KEYS: &[&str] = &[
+    "optional",
+    "retries",
+    "on_fail",
+    "as",
+    "output",
+    "with",
+    "plugin_dirs",
+    "timeout",
+    "max_turns",
+    "require_output",
+];
+const CALL_WORKFLOW_KEYS: &[&str] = &["optional", "retries", "on_fail", "as"];
+const LOOP_KEYS: &[&str] = &["max_iterations", "stuck_after", "on_max_iter"];
+const PARALLEL_KEYS: &[&str] = &["fail_fast", "min_success", "output", "with"];
+const PARALLEL_CALL_KEYS: &[&str] = &["output", "with", "if", "retries", "require_output"];
+const QUALITY_GATE_KEYS: &[&str] = &["source", "threshold", "on_fail", "as"];
+const GATE_KEYS: &[&str] = &[
+    "prompt",
+    "min_approvals",
+    "mode",
+    "timeout",
+    "on_timeout",
+    "on_reject",
+    "as",
+    "options",
+];
+const SCRIPT_KEYS: &[&str] = &["run", "env", "timeout", "retries", "on_fail", "as"];
+const FOREACH_KEYS: &[&str] = &[
+    "over",
+    "max_parallel",
+    "workflow",
+    "scope",
+    "filter",
+    "inputs",
+    "ordered",
+    "on_cycle",
+    "on_child_fail",
+];
+
 impl Parser {
     fn expect_ident(&mut self) -> std::result::Result<String, String> {
         match self.advance() {
@@ -279,6 +330,7 @@ impl Parser {
                     let kvs = self.parse_kvs()?;
                     self.expect(&Token::RBrace)?;
                     Self::reject_optional(&kvs, "`meta`")?;
+                    Self::reject_unknown(&kvs, META_KEYS, "`meta`")?;
 
                     if let Some(t) = kvs.get("title") {
                         title = Some(t.as_str().to_string());
@@ -443,6 +495,34 @@ impl Parser {
         Ok(())
     }
 
+    /// Reject any key of a block that its construct doesn't read, instead of silently
+    /// ignoring it (#250): a typo, or a key from a newer engine, fails at parse time.
+    fn reject_unknown(
+        kvs: &HashMap<String, KvValue>,
+        allowed: &[&str],
+        construct: &str,
+    ) -> std::result::Result<(), String> {
+        let mut unknown: Vec<&str> = kvs
+            .keys()
+            .map(String::as_str)
+            .filter(|k| !allowed.contains(k))
+            .collect();
+        if unknown.is_empty() {
+            return Ok(());
+        }
+        unknown.sort_unstable();
+        let plural = if unknown.len() == 1 { "" } else { "s" };
+        Err(format!(
+            "unknown option{plural} {} on {construct} (allowed: {})",
+            unknown
+                .iter()
+                .map(|k| format!("`{k}`"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            allowed.join(", ")
+        ))
+    }
+
     fn parse_call(&mut self) -> std::result::Result<CallNode, String> {
         self.expect(&Token::Call)?;
         let agent = self.expect_agent_ref()?;
@@ -462,6 +542,7 @@ impl Parser {
             self.advance();
             let mut kvs = self.parse_kvs()?;
             self.expect(&Token::RBrace)?;
+            Self::reject_unknown(&kvs, CALL_KEYS, "`call`")?;
 
             if let Some(o) = kvs.remove("optional") {
                 optional = o
@@ -537,6 +618,7 @@ impl Parser {
 
             kvs.extend(self.parse_kvs()?);
             self.expect(&Token::RBrace)?;
+            Self::reject_unknown(&kvs, CALL_WORKFLOW_KEYS, "`call workflow`")?;
 
             if let Some(o) = kvs.remove("optional") {
                 optional = o.into_bool().map_err(|e| {
@@ -643,6 +725,7 @@ impl Parser {
 
         let kvs = self.parse_kvs()?;
         Self::reject_optional(&kvs, "`while`")?;
+        Self::reject_unknown(&kvs, LOOP_KEYS, "`while`")?;
         let (max_iterations, stuck_after, on_max_iter) = Self::parse_loop_options(&kvs, "while")?;
 
         let body = self.parse_body()?;
@@ -682,6 +765,7 @@ impl Parser {
                 }
             };
             Self::reject_optional(&kvs, "`do ... while`")?;
+            Self::reject_unknown(&kvs, LOOP_KEYS, "`do ... while`")?;
             let (max_iterations, stuck_after, on_max_iter) = Self::parse_loop_options(&kvs, "do")?;
             Ok(WorkflowNode::DoWhile(DoWhileNode {
                 step,
@@ -712,6 +796,7 @@ impl Parser {
 
         let mut kvs = self.parse_kvs()?;
         Self::reject_optional(&kvs, "`parallel`")?;
+        Self::reject_unknown(&kvs, PARALLEL_KEYS, "`parallel`")?;
 
         let fail_fast = kvs
             .get("fail_fast")
@@ -746,6 +831,7 @@ impl Parser {
                 let mut call_kvs = self.parse_kvs()?;
                 self.expect(&Token::RBrace)?;
                 Self::reject_optional(&call_kvs, "a `parallel` call")?;
+                Self::reject_unknown(&call_kvs, PARALLEL_CALL_KEYS, "a `parallel` call")?;
                 if let Some(o) = call_kvs.get("output") {
                     call_outputs.insert(idx.clone(), o.as_str().to_string());
                 }
@@ -839,6 +925,7 @@ impl Parser {
             if kvs.contains_key("on_reject") {
                 return Err("`on_reject` is not valid on quality_gate gates".to_string());
             }
+            Self::reject_unknown(&kvs, QUALITY_GATE_KEYS, "a quality_gate")?;
 
             return Ok(GateNode {
                 name,
@@ -859,6 +946,7 @@ impl Parser {
             });
         }
 
+        Self::reject_unknown(&kvs, GATE_KEYS, &format!("a {gate_type} gate"))?;
         let prompt = kvs.get("prompt").map(|v| v.as_str().to_string());
         let min_approvals = kvs
             .get("min_approvals")
@@ -967,6 +1055,8 @@ impl Parser {
             ));
         }
 
+        Self::reject_unknown(&kvs, SCRIPT_KEYS, &format!("script '{name}'"))?;
+
         let run = kvs
             .remove("run")
             .ok_or_else(|| format!("script '{name}' is missing required `run` field"))?
@@ -1011,6 +1101,7 @@ impl Parser {
         let mut kvs = self.parse_kvs()?;
         self.expect(&Token::RBrace)?;
         Self::reject_optional(&kvs, "`foreach`")?;
+        Self::reject_unknown(&kvs, FOREACH_KEYS, &format!("foreach '{name}'"))?;
 
         let over: String = match kvs.get("over").map(|v| v.as_str()) {
             Some(s) => s.to_string(),
@@ -2225,5 +2316,136 @@ workflow wf {
             err.contains("max_iterations") || err.contains("while") || err.contains("requires"),
             "error should mention max_iterations or while; got: {err}"
         );
+    }
+
+    // #250: a key a construct doesn't read is a parse error, never silently dropped.
+    #[test]
+    fn parse_unknown_option_rejected_everywhere() {
+        let cases = [
+            (
+                "meta",
+                "meta { trigger = \"manual\"\n bogus = 1 }\n call a",
+                "`meta`",
+            ),
+            ("call", "call a { bogus = 1 }", "`call`"),
+            (
+                "call workflow",
+                "call workflow w { inputs { k = \"v\" }\n bogus = 1 }",
+                "`call workflow`",
+            ),
+            (
+                "script",
+                "script s { run = \"x.sh\"\n bogus = 1 }",
+                "script 's'",
+            ),
+            (
+                "human gate",
+                "gate human_approval { prompt = \"ok?\"\n on_bogus = continue }",
+                "a human_approval gate",
+            ),
+            (
+                "quality gate",
+                "gate quality_gate { source = s\n threshold = 50\n bogus = 1 }",
+                "a quality_gate",
+            ),
+            (
+                "parallel block",
+                "parallel { bogus = 1\n call a\n call b }",
+                "`parallel`",
+            ),
+            (
+                "parallel call",
+                "parallel { call a { bogus = 1 }\n call b }",
+                "a `parallel` call",
+            ),
+            (
+                "foreach",
+                "foreach f { over = tickets\n max_parallel = 1\n workflow = w\n bogus = 1 }",
+                "foreach 'f'",
+            ),
+            (
+                "while",
+                "while a.b { max_iterations = 2\n bogus = 1\n call c }",
+                "`while`",
+            ),
+            (
+                "do-while",
+                "do { max_iterations = 2\n bogus = 1\n call c } while a.b",
+                "`do ... while`",
+            ),
+        ];
+        for (label, body, construct) in cases {
+            let src = format!("workflow wf {{\n{body}\n}}");
+            let err = parse_workflow_str(&src, "t.wf")
+                .expect_err(label)
+                .to_string();
+            let key = if label == "human gate" {
+                "on_bogus"
+            } else {
+                "bogus"
+            };
+            assert!(
+                err.contains(&format!("unknown option `{key}` on {construct}")),
+                "{label}: unexpected error: {err}"
+            );
+            assert!(
+                err.contains("(allowed: "),
+                "{label}: no allowed list: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_unknown_options_are_all_named_sorted() {
+        let err = parse_workflow_str("workflow wf {\n call a { zeta = 1\n alpha = 2 }\n}", "t.wf")
+            .expect_err("two unknown keys")
+            .to_string();
+        assert!(
+            err.contains("unknown options `alpha`, `zeta` on `call`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_gate_keys_follow_the_gate_kind() {
+        // A human gate doesn't read quality_gate's keys, and a quality gate doesn't read
+        // a human gate's.
+        let err = parse_workflow_str(&gate_src("human_review", "threshold = 50"), "t.wf")
+            .expect_err("threshold on a human gate");
+        assert!(
+            err.contains("unknown option `threshold` on a human_review gate"),
+            "unexpected error: {err}"
+        );
+        let err = parse_workflow_str(
+            "workflow wf {\n gate quality_gate { source = s\n threshold = 50\n prompt = \"x\" }\n}",
+            "t.wf",
+        )
+        .expect_err("prompt on a quality gate");
+        assert!(
+            err.contains("unknown option `prompt` on a quality_gate"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_known_options_still_parse() {
+        let src = r#"workflow wf {
+  meta { title = "T" description = "d" trigger = "manual" targets = ["worktree"] group = "g" }
+  call a { optional = true retries = 1 on_fail = continue as = "bot" output = "o" with = ["x"] plugin_dirs = ["p"] timeout = "1m" max_turns = 3 require_output = true }
+  call workflow w { inputs { k = "v" } optional = true retries = 1 on_fail = continue as = "bot" }
+  script s { run = "x.sh" env = { A = "1" } timeout = 30 retries = 1 on_fail = continue as = "bot" }
+  gate human_review { prompt = "ok?" timeout = "1h" on_timeout = continue on_reject = continue as = "bot" options = ["a"] }
+  gate pr_approval { min_approvals = 2 timeout = "1h" }
+  gate quality_gate { source = s threshold = 50 on_fail = continue as = "bot" }
+  parallel { fail_fast = false min_success = 1 output = "o" with = ["x"]
+    call b { output = "o" with = ["x"] if = s.m retries = 1 require_output = false }
+    call c }
+  foreach f { over = tickets max_parallel = 2 workflow = w scope = { k = "v" } filter = { k = "v" } inputs = { k = "v" } ordered = true on_cycle = warn on_child_fail = halt }
+  while s.m { max_iterations = 2 stuck_after = 1 on_max_iter = continue
+    call d }
+  do { max_iterations = 2 stuck_after = 1 on_max_iter = fail
+    call e } while s.m
+}"#;
+        parse_workflow_str(src, "t.wf").expect("every documented key must still parse");
     }
 }
