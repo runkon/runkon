@@ -1,5 +1,63 @@
 # Changelog — runkon-flow
 
+## 0.15.0 — Breaking
+
+- **Added:** a stop outcome, separate from failure, for a workflow that refuses to go on
+  on purpose. A script step stops its run by exiting non-zero with
+  `FLOW_STOP: <reason>` as the last non-empty line of its stderr
+  (`constants::STOP_MARKER`); a plain non-zero exit still fails. A workflow can also say
+  `stop "reason"` (with `{{var}}` substitution; nest it in `if` / `unless` to make it
+  conditional; not allowed inside `always`). The stopping step is recorded `stopped`, is
+  never retried and ignores `on_fail`, the `always` block runs with
+  `workflow_status = "stopped"`, and the run ends `WorkflowRunStatus::Stopped` with the
+  reason in its `error`. The engine emits `EngineEvent::RunStopped { reason }` instead of
+  `RunCompleted` and puts a `RunStopCause` in `WorkflowResult.extensions`;
+  `all_succeeded` is `false`. If a step had already failed earlier in the run, the run
+  still ends `failed`. A `call workflow` whose child stopped stops its parent with the
+  child's reason, unless the call says `on_child_stop = continue`, which records the
+  step `skipped` and goes on. Resuming a stopped run re-runs the stopping step, as for a
+  failed one. A DSL `stop` records no step row, so a resume re-evaluates its condition.
+- **Changed (breaking):** `WorkflowRunStatus`, `WorkflowStepStatus`, `EngineError` and
+  `dsl::WorkflowNode` gain `Stopped` / `Stopped` / `Stopped(RunStopCause)` / `Stop(StopNode)`
+  variants; exhaustive matches must handle them. `CallWorkflowNode` has a new
+  `on_child_stop: OnChildStop` field (serde default `stop`); add it to struct literals,
+  for example `on_child_stop: Default::default()`. `workflow_status` in an `always`
+  block can now be `"stopped"`, and `constants::TERMINAL_STATUSES_SQL` includes
+  `'stopped'`.
+- **Changed (breaking):** `create_canonical_schema` records schema version 3: it rebuilds
+  runkon-made `workflow_runs` and `workflow_run_steps` tables in place so their status
+  CHECKs admit `'stopped'` (keeping rows, host-added columns, indexes and triggers), and
+  like the v2 rebuild it must be called outside a transaction. `CANONICAL_SCHEMA_DDL`
+  has the wider CHECKs. Hosts with their own schema must widen both status CHECKs to
+  admit `'stopped'` themselves before upgrading, or a run that stops fails to write its
+  status. A host's `ChildWorkflowRunner::find_resumable_child` should treat a stopped
+  child as resumable so a resume reaches the stopping step inside it.
+
+- **Added:** a cost ceiling on `while` and `do … while` loops. `max_cost_usd = 8` (or
+  `"7.50"`, or an input template such as `"{{budget}}"`, where an empty value means no
+  ceiling) caps what the loop spends, child runs included, and `on_max_cost = fail |
+  continue` (default: the loop's `on_max_iter`) says what reaching it does. The spend is
+  checked at each iteration boundary, never mid-step, so one iteration can overshoot.
+  `fail` ends the run with a reason giving the ceiling and the spend; `continue` leaves
+  the loop and adds the `over_budget` marker (`dsl::LOOP_OVER_BUDGET_MARKER`) to the
+  loop's condition step, so `if review.over_budget { … }` can follow, and records a
+  completed step row `<step>.<marker>:over_budget` with the new role `loop`
+  (`constants::STEP_ROLE_LOOP`) so a resumed run doesn't enter the loop again. Steps
+  that report no cost add nothing, and a loop without the key behaves as before. Like
+  `max_iterations`, a resumed loop that failed on the ceiling starts a fresh cost budget,
+  because only steps that run again count. The workflow-level `max_cost_usd` header key
+  is not part of this change.
+- **Changed (breaking):** `dsl::WhileNode` and `dsl::DoWhileNode` have two new fields,
+  `max_cost_usd: Option<String>` and `on_max_cost: Option<OnMaxIter>` (serde default
+  `None`); add `max_cost_usd: None, on_max_cost: None` to struct literals.
+- **Changed (breaking):** the `workflow_run_steps.role` CHECK in `CANONICAL_SCHEMA_DDL`
+  admits `'loop'`, and `create_canonical_schema`'s schema version 3 rebuild also widens
+  a runkon-made steps table's role CHECK to admit it (only when the table holds
+  runkon's exact earlier CHECK text; like the rest of the v3 rebuild, call it outside a
+  transaction). Hosts with their own schema must also widen their role CHECK to admit
+  `'loop'`, or a loop that leaves on its cost ceiling with `on_max_cost = continue`
+  fails to write its step row.
+
 ## 0.14.0 — Breaking
 
 - **Added, runkon-flow-executors:** `correction::run_agent_step`, which runs an agent step through
