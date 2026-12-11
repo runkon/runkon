@@ -377,6 +377,8 @@ fn collect_leaf_step_keys_inner(node: &WorkflowNode, out: &mut Vec<String>) {
             }
         }
         WorkflowNode::ForEach(n) => out.push(format!("foreach:{}", n.name)),
+        // `stop` records no step row.
+        WorkflowNode::Stop(_) => {}
     }
 }
 
@@ -1055,6 +1057,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            on_child_stop: Default::default(),
         });
         let keys = collect_leaf_step_keys(&node);
         assert_eq!(keys, vec!["workflow:child-wf".to_string()]);

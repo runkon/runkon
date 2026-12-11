@@ -323,3 +323,39 @@ fn manual_rejection_with_on_reject_continue_completes_the_gate_on_sqlite() {
     assert!(result.all_succeeded);
     assert_rejected_and_continued(&persistence, &run_id, "fix the DRY finding");
 }
+
+// ---------------------------------------------------------------------------
+// Stop outcome on SQLite (#256)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn script_stop_ends_the_run_stopped_on_sqlite() {
+    let stopper = WorkflowNode::Script(ScriptNode {
+        name: "check".to_string(),
+        run: "echo 'FLOW_STOP: PR not ready' >&2; exit 1".to_string(),
+        env: HashMap::new(),
+        timeout: None,
+        retries: 0,
+        on_fail: None,
+        as_identity: None,
+    });
+    let persistence = sqlite_persistence();
+    let mut state = sqlite_run_state(&persistence, "canonical-stop", false);
+    let engine = FlowEngineBuilder::new()
+        .gate_resolver(ApprovingResolver)
+        .build()
+        .expect("engine build failed");
+    let def = make_def("canonical-stop", vec![stopper, call_node("alpha")]);
+    let result = engine.run(&def, &mut state).expect("run should return");
+    assert!(!result.all_succeeded);
+
+    let run = persistence
+        .get_run(&result.workflow_run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status, runkon_flow::status::WorkflowRunStatus::Stopped);
+    assert_eq!(run.error.as_deref(), Some("PR not ready"));
+    let steps = persistence.get_steps(&result.workflow_run_id).unwrap();
+    assert_eq!(steps.len(), 1, "alpha must not run: {steps:?}");
+    assert_eq!(steps[0].status, WorkflowStepStatus::Stopped);
+}

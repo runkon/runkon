@@ -240,6 +240,20 @@ macro_rules! role_check {
     };
 }
 
+/// The `workflow_runs.status` CHECK clause in [`CANONICAL_SCHEMA_DDL`].
+macro_rules! run_status_check {
+    () => {
+        "CHECK (status IN (\n                                              'pending','running','completed','failed',\n                                              'cancelled','waiting','needs_resume','cancelling',\n                                              'stopped'\n                                          ))"
+    };
+}
+
+/// The `workflow_run_steps.status` CHECK clause in [`CANONICAL_SCHEMA_DDL`].
+macro_rules! step_status_check {
+    () => {
+        "CHECK (status IN (\n                              'pending','running','completed','failed',\n                              'skipped','waiting','timed_out','stopped'\n                          ))"
+    };
+}
+
 /// Engine-essential DDL for the three canonical workflow tables and their
 /// indexes. Column set mirrors [`RUN_COLUMNS`] and [`STEP_COLUMNS`] exactly.
 /// Conductor-specific extension columns (`worktree_id`, `ticket_id`, etc.) and
@@ -267,10 +281,9 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     workflow_name                     TEXT    NOT NULL,
     parent_run_id                     TEXT,
     status                            TEXT    NOT NULL DEFAULT 'pending'
-                                          CHECK (status IN (
-                                              'pending','running','completed','failed',
-                                              'cancelled','waiting','needs_resume','cancelling'
-                                          )),
+                                          ",
+    run_status_check!(),
+    ",
     dry_run                           INTEGER NOT NULL DEFAULT 0,
     trigger                           TEXT    NOT NULL DEFAULT '',
     started_at                        TEXT    NOT NULL DEFAULT (datetime('now')),
@@ -301,10 +314,9 @@ CREATE TABLE IF NOT EXISTS workflow_run_steps (
     can_commit        INTEGER NOT NULL DEFAULT 0,
     condition_expr    TEXT,
     status            TEXT    NOT NULL DEFAULT 'pending'
-                          CHECK (status IN (
-                              'pending','running','completed','failed',
-                              'skipped','waiting','timed_out'
-                          )),
+                          ",
+    step_status_check!(),
+    ",
     child_run_id      TEXT,
     position          INTEGER NOT NULL DEFAULT 0,
     started_at        TEXT,
@@ -374,6 +386,20 @@ const ROLE_CHECK: &str = role_check!();
 /// statement verbatim, so this exact text identifies a legacy runkon-made table.
 const LEGACY_ROLE_CHECK: &str = "CHECK (role IN ('agent','gate','foreach','workflow'))";
 
+/// The `workflow_runs.status` CHECK clause in [`CANONICAL_SCHEMA_DDL`].
+const RUN_STATUS_CHECK: &str = run_status_check!();
+
+/// The `workflow_runs.status` CHECK clause runkon's DDL wrote before #256 (without
+/// `'stopped'`). This exact text identifies a runkon-made table to widen.
+const LEGACY_RUN_STATUS_CHECK: &str = "CHECK (status IN (\n                                              'pending','running','completed','failed',\n                                              'cancelled','waiting','needs_resume','cancelling'\n                                          ))";
+
+/// The `workflow_run_steps.status` CHECK clause in [`CANONICAL_SCHEMA_DDL`].
+const STEP_STATUS_CHECK: &str = step_status_check!();
+
+/// The `workflow_run_steps.status` CHECK clause runkon's DDL wrote before #256
+/// (without `'stopped'`).
+const LEGACY_STEP_STATUS_CHECK: &str = "CHECK (status IN (\n                              'pending','running','completed','failed',\n                              'skipped','waiting','timed_out'\n                          ))";
+
 /// Records which canonical schema changes have been applied. Kept out of
 /// [`CANONICAL_SCHEMA_DDL`] so hosts that mirror the public DDL don't get a table
 /// they never fill. A stopgap until #131 settles how canonical schema changes
@@ -421,7 +447,8 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
     conn.execute_batch(CANONICAL_SCHEMA_DDL).map_err(db_err)?;
     conn.execute_batch(SCHEMA_HISTORY_DDL).map_err(db_err)?;
     record_version(conn, 1, "canonical schema")?;
-    migrate_v2_widen_step_role_check(conn)
+    migrate_v2_widen_step_role_check(conn)?;
+    migrate_v3_widen_status_checks(conn)
 }
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
@@ -434,36 +461,81 @@ fn record_version(conn: &Connection, version: i64, description: &str) -> Result<
 }
 
 const V2_DESCRIPTION: &str = "widen workflow_run_steps.role CHECK (#169)";
+const V3_DESCRIPTION: &str =
+    "widen workflow_runs.status and workflow_run_steps.status CHECKs for 'stopped' (#256)";
 
 /// v2: rebuild a legacy runkon-made `workflow_run_steps` so its role CHECK admits
-/// the roles the engine writes. The new table is made from the stored CREATE SQL
-/// with only the CHECK clause rewritten, so host-added columns, indexes and
-/// triggers survive. Tables without the legacy CHECK are not touched.
+/// the roles the engine writes. Tables without the legacy CHECK are not touched.
 fn migrate_v2_widen_step_role_check(conn: &Connection) -> Result<(), EngineError> {
+    widen_table_check(
+        conn,
+        "workflow_run_steps",
+        LEGACY_ROLE_CHECK,
+        ROLE_CHECK,
+        "the role CHECK (#169)",
+        Some((2, V2_DESCRIPTION)),
+    )?;
+    record_version(conn, 2, V2_DESCRIPTION)
+}
+
+/// v3: rebuild runkon-made `workflow_runs` and `workflow_run_steps` so their status
+/// CHECKs admit `'stopped'`. Tables without runkon's exact pre-#256 CHECK (a host's
+/// own schema) are not touched.
+fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> {
+    widen_table_check(
+        conn,
+        "workflow_runs",
+        LEGACY_RUN_STATUS_CHECK,
+        RUN_STATUS_CHECK,
+        "the status CHECK (#256)",
+        None,
+    )?;
+    widen_table_check(
+        conn,
+        "workflow_run_steps",
+        LEGACY_STEP_STATUS_CHECK,
+        STEP_STATUS_CHECK,
+        "the status CHECK (#256)",
+        Some((3, V3_DESCRIPTION)),
+    )?;
+    record_version(conn, 3, V3_DESCRIPTION)
+}
+
+/// Rebuild `table` with `old_check` replaced by `new_check` when its stored CREATE SQL
+/// contains `old_check`; otherwise do nothing. The new table is made from the stored
+/// CREATE SQL with only the CHECK clause rewritten, so host-added columns, indexes and
+/// triggers survive. `version`, when given, is recorded in the rebuild's transaction.
+fn widen_table_check(
+    conn: &Connection,
+    table: &str,
+    old_check: &str,
+    new_check: &str,
+    what: &str,
+    version: Option<(i64, &str)>,
+) -> Result<(), EngineError> {
     let stored: Option<String> = conn
         .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'workflow_run_steps'",
-            [],
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            [table],
             |r| r.get(0),
         )
         .optional()
         .map_err(db_err)?;
-    let Some(stored) = stored.filter(|sql| sql.contains(LEGACY_ROLE_CHECK)) else {
-        return record_version(conn, 2, V2_DESCRIPTION);
+    let Some(stored) = stored.filter(|sql| sql.contains(old_check)) else {
+        return Ok(());
     };
     if !conn.is_autocommit() {
-        return Err(EngineError::Persistence(
-            "create_canonical_schema must rebuild workflow_run_steps to widen the role CHECK \
-             (#169), which cannot run inside a transaction; call it outside one"
-                .to_string(),
-        ));
+        return Err(EngineError::Persistence(format!(
+            "create_canonical_schema must rebuild {table} to widen {what}, which cannot run \
+             inside a transaction; call it outside one"
+        )));
     }
     let fk_was_on: bool = conn
         .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
         .map_err(db_err)?;
     conn.execute_batch("PRAGMA foreign_keys = OFF;")
         .map_err(db_err)?;
-    let result = rebuild_steps_table(conn, &stored);
+    let result = rebuild_table(conn, table, &stored, old_check, new_check, version);
     if fk_was_on {
         let restored = conn
             .execute_batch("PRAGMA foreign_keys = ON;")
@@ -480,39 +552,47 @@ fn migrate_v2_widen_step_role_check(conn: &Connection) -> Result<(), EngineError
     }
 }
 
-fn rebuild_steps_table(conn: &Connection, stored: &str) -> Result<(), EngineError> {
-    const TABLE: &str = "workflow_run_steps";
-    let header = stored.find(TABLE).ok_or_else(|| {
-        EngineError::Persistence("workflow_run_steps CREATE statement has no table name".into())
+fn rebuild_table(
+    conn: &Connection,
+    table: &str,
+    stored: &str,
+    old_check: &str,
+    new_check: &str,
+    version: Option<(i64, &str)>,
+) -> Result<(), EngineError> {
+    let new_table = format!("{table}_new");
+    let header = stored.find(table).ok_or_else(|| {
+        EngineError::Persistence(format!("{table} CREATE statement has no table name"))
     })?;
     let new_sql = format!(
-        "{}workflow_run_steps_new{}",
+        "{}{new_table}{}",
         &stored[..header],
-        &stored[header + TABLE.len()..]
+        &stored[header + table.len()..]
     )
-    .replacen(LEGACY_ROLE_CHECK, ROLE_CHECK, 1);
+    .replacen(old_check, new_check, 1);
 
     let tx = conn.unchecked_transaction().map_err(db_err)?;
     let dependents: Vec<String> = {
         let mut stmt = tx
             .prepare(
-                "SELECT sql FROM sqlite_master WHERE tbl_name = 'workflow_run_steps' \
+                "SELECT sql FROM sqlite_master WHERE tbl_name = ?1 \
                  AND type IN ('index','trigger') AND sql IS NOT NULL",
             )
             .map_err(db_err)?;
         let rows = stmt
-            .query_map([], |r| r.get(0))
+            .query_map([table], |r| r.get(0))
             .map_err(db_err)?
             .collect::<rusqlite::Result<Vec<String>>>()
             .map_err(db_err)?;
         rows
     };
     tx.execute_batch(&new_sql).map_err(db_err)?;
-    tx.execute_batch(
-        "INSERT INTO workflow_run_steps_new SELECT * FROM workflow_run_steps;
-         DROP TABLE workflow_run_steps;
-         ALTER TABLE workflow_run_steps_new RENAME TO workflow_run_steps;",
-    )
+    // Table names are the fixed canonical names above, never user input.
+    tx.execute_batch(&format!(
+        "INSERT INTO {new_table} SELECT * FROM {table};
+         DROP TABLE {table};
+         ALTER TABLE {new_table} RENAME TO {table};"
+    ))
     .map_err(db_err)?;
     for sql in &dependents {
         tx.execute_batch(sql).map_err(db_err)?;
@@ -524,10 +604,12 @@ fn rebuild_steps_table(conn: &Connection, stored: &str) -> Result<(), EngineErro
         .map_err(db_err)?;
     if violations > 0 {
         return Err(EngineError::Persistence(format!(
-            "workflow_run_steps rebuild left {violations} foreign key violation(s); rolled back"
+            "{table} rebuild left {violations} foreign key violation(s); rolled back"
         )));
     }
-    record_version(&tx, 2, V2_DESCRIPTION)?;
+    if let Some((v, description)) = version {
+        record_version(&tx, v, description)?;
+    }
     tx.commit().map_err(db_err)
 }
 
@@ -1555,7 +1637,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(violations, 0);
-        assert_eq!(history_versions(&conn), vec![1, 2]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
     }
 
     #[test]
@@ -1565,7 +1647,7 @@ mod tests {
         let sql = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
         assert_eq!(steps_sql(&conn), sql);
-        assert_eq!(history_versions(&conn), vec![1, 2]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
     }
 
     /// `legacy_db()` plus a host-added column and a trigger. `ALTER TABLE ADD COLUMN`
@@ -1677,6 +1759,161 @@ mod tests {
             })
             .unwrap();
         assert_eq!(wt, "wt-1");
+    }
+
+    fn runs_sql(conn: &rusqlite::Connection) -> String {
+        conn.query_row(
+            "SELECT sql FROM sqlite_master WHERE name = 'workflow_runs'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A DB holding the pre-#256 canonical tables (status CHECKs without `'stopped'`),
+    /// with a run, a step, a fan-out item, and a host column on `workflow_runs`.
+    /// Foreign keys are ON.
+    fn pre_256_db() -> rusqlite::Connection {
+        assert!(CANONICAL_SCHEMA_DDL.contains(RUN_STATUS_CHECK));
+        assert!(CANONICAL_SCHEMA_DDL.contains(STEP_STATUS_CHECK));
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            &CANONICAL_SCHEMA_DDL
+                .replace(RUN_STATUS_CHECK, LEGACY_RUN_STATUS_CHECK)
+                .replace(STEP_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK),
+        )
+        .unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             ALTER TABLE workflow_runs ADD COLUMN worktree_id TEXT;
+             INSERT INTO workflow_runs (id, workflow_name, status, worktree_id)
+                 VALUES ('r1', 'wf', 'failed', 'wt-1');
+             INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status)
+                 VALUES ('s1', 'r1', 'check', 'script', 'failed');
+             INSERT INTO workflow_run_step_fan_out_items (id, step_run_id, item_type, item_id)
+                 VALUES ('f1', 's1', 't', 'i');",
+        )
+        .unwrap();
+        assert!(conn
+            .execute(
+                "UPDATE workflow_runs SET status = 'stopped' WHERE id = 'r1'",
+                []
+            )
+            .is_err());
+        conn
+    }
+
+    #[test]
+    fn fresh_canonical_schema_admits_stopped_runs_and_steps() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_canonical_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO workflow_runs (id, workflow_name, status) VALUES ('r', 'wf', 'stopped');
+             INSERT INTO workflow_run_steps (id, workflow_run_id, role, status)
+                 VALUES ('s', 'r', 'script', 'stopped');",
+        )
+        .unwrap();
+        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn create_canonical_schema_widens_pre_256_status_checks() {
+        let conn = pre_256_db();
+        create_canonical_schema(&conn).unwrap();
+
+        assert!(runs_sql(&conn).contains(RUN_STATUS_CHECK));
+        assert!(steps_sql(&conn).contains(STEP_STATUS_CHECK));
+        let (status, wt): (String, String) = conn
+            .query_row(
+                "SELECT status, worktree_id FROM workflow_runs WHERE id = 'r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((status.as_str(), wt.as_str()), ("failed", "wt-1"));
+        let step_status: String = conn
+            .query_row(
+                "SELECT status FROM workflow_run_steps WHERE id = 's1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(step_status, "failed");
+        conn.execute_batch(
+            "UPDATE workflow_runs SET status = 'stopped' WHERE id = 'r1';
+             UPDATE workflow_run_steps SET status = 'stopped' WHERE id = 's1';",
+        )
+        .unwrap();
+        for idx in [
+            "idx_workflow_runs_status",
+            "idx_workflow_runs_parent_workflow_run_id",
+            "idx_workflow_run_steps_run",
+            "idx_steps_status_gate",
+        ] {
+            let n: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    [idx],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(n, 1, "index {idx} must survive the rebuild");
+        }
+        let fk: i64 = conn
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1, "foreign_keys must be restored");
+        let violations: i64 = conn
+            .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(violations, 0);
+        // The steps table still references workflow_runs, and the reference is enforced.
+        assert!(conn
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, role) \
+                 VALUES ('s2', 'missing', 'script')",
+                [],
+            )
+            .is_err());
+        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn status_check_widening_is_idempotent() {
+        let conn = pre_256_db();
+        create_canonical_schema(&conn).unwrap();
+        let (runs, steps) = (runs_sql(&conn), steps_sql(&conn));
+        create_canonical_schema(&conn).unwrap();
+        assert_eq!(runs_sql(&conn), runs);
+        assert_eq!(steps_sql(&conn), steps);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn create_canonical_schema_leaves_a_host_status_check_alone() {
+        let host_check = "CHECK (status IN ('pending','running','completed','failed'))";
+        let host_ddl = CANONICAL_SCHEMA_DDL
+            .replace(RUN_STATUS_CHECK, host_check)
+            .replace(STEP_STATUS_CHECK, host_check);
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&host_ddl).unwrap();
+        let (runs, steps) = (runs_sql(&conn), steps_sql(&conn));
+        create_canonical_schema(&conn).unwrap();
+        assert_eq!(runs_sql(&conn), runs);
+        assert_eq!(steps_sql(&conn), steps);
+    }
+
+    #[test]
+    fn create_canonical_schema_refuses_status_rebuild_inside_a_transaction() {
+        let conn = pre_256_db();
+        let before = runs_sql(&conn);
+        conn.execute_batch("BEGIN").unwrap();
+        let err = create_canonical_schema(&conn).unwrap_err();
+        assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(runs_sql(&conn), before);
     }
 
     #[test]
@@ -2208,6 +2445,29 @@ mod tests {
             ),
             "terminal branch should return LeaseLost on stale generation; got {result:?}"
         );
+    }
+
+    #[test]
+    fn update_step_does_not_overwrite_a_stopped_step() {
+        use crate::status::WorkflowStepStatus;
+        use crate::traits::persistence::StepUpdate;
+
+        let (p, _run_id, step_id) = make_step_db();
+        p.update_step(&step_id, StepUpdate::stopped(1, "not ready", 0, None))
+            .expect("stopping the step must succeed");
+        p.update_step(&step_id, StepUpdate::failed(1, "overwrite attempt", 0))
+            .expect("a write to a terminal row is a no-op, not an error");
+        let (status, error): (String, String) = p
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT status, step_error FROM workflow_run_steps WHERE id = ?",
+                rusqlite::params![step_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, WorkflowStepStatus::Stopped.to_string());
+        assert_eq!(error, "not ready");
     }
 
     #[test]

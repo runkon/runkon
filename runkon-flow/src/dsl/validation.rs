@@ -165,6 +165,9 @@ where
         ctx,
     );
 
+    validate_stop_nodes(&def.body, false, &mut report.errors);
+    validate_stop_nodes(&def.always, true, &mut report.errors);
+
     if !ctx.valid_targets.is_empty() {
         for target in &def.targets {
             if !ctx.valid_targets.contains(&target.as_str()) {
@@ -376,6 +379,8 @@ fn validate_nodes<F>(
                 validate_foreach_node(n, &mut report.errors, &mut report.warnings, loader, ctx);
                 produced.insert(format!("foreach:{}", n.name));
             }
+            // Checked by `validate_stop_nodes`, which knows whether it is inside `always`.
+            WorkflowNode::Stop(_) => {}
         }
     }
 }
@@ -501,6 +506,39 @@ fn validate_foreach_node<F>(
                 message: format!("foreach '{}': {e}", n.name),
                 hint: None,
             });
+        }
+    }
+}
+
+/// Check `stop` statements: the reason must not be empty, and `stop` is not allowed
+/// inside `always` (the run is already ending there).
+fn validate_stop_nodes(nodes: &[WorkflowNode], in_always: bool, errors: &mut Vec<ValidationError>) {
+    for node in nodes {
+        match node {
+            WorkflowNode::Stop(n) => {
+                if in_always {
+                    errors.push(ValidationError {
+                        message: format!("`stop \"{}\"` is not allowed inside `always`", n.reason),
+                        hint: Some(
+                            "move the `stop` into the workflow body; `always` runs after the \
+                             run has already ended"
+                                .to_string(),
+                        ),
+                    });
+                }
+                if n.reason.trim().is_empty() {
+                    errors.push(ValidationError {
+                        message: "`stop` has an empty reason".to_string(),
+                        hint: Some("give the reason the run stops, e.g. stop \"PR not ready\"".to_string()),
+                    });
+                }
+            }
+            WorkflowNode::Always(n) => validate_stop_nodes(&n.body, true, errors),
+            _ => {
+                if let Some(body) = node.body() {
+                    validate_stop_nodes(body, in_always, errors);
+                }
+            }
         }
     }
 }
@@ -672,7 +710,8 @@ pub(crate) fn collect_script_nodes(nodes: &[WorkflowNode]) -> Vec<&ScriptNode> {
             | WorkflowNode::CallWorkflow(_)
             | WorkflowNode::Gate(_)
             | WorkflowNode::Parallel(_)
-            | WorkflowNode::ForEach(_) => {}
+            | WorkflowNode::ForEach(_)
+            | WorkflowNode::Stop(_) => {}
         }
     }
     out
@@ -744,6 +783,50 @@ workflow simple {
             "expected no errors, got: {:?}",
             report.errors
         );
+    }
+
+    #[test]
+    fn stop_in_the_body_is_valid() {
+        let src = r#"
+workflow wf {
+    call check
+    if check.blocked { stop "blocked" }
+}
+"#;
+        let def = parse_workflow_str(src, "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let report = validate_workflow_semantics(&def, &no_loader, &empty_ctx(&registry));
+        assert!(report.is_ok(), "{:?}", report.errors);
+    }
+
+    #[test]
+    fn stop_inside_always_is_an_error() {
+        let src = r#"
+workflow wf {
+    call check
+    always {
+        if check.blocked { stop "too late" }
+    }
+}
+"#;
+        let def = parse_workflow_str(src, "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let report = validate_workflow_semantics(&def, &no_loader, &empty_ctx(&registry));
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].message.contains("not allowed inside `always`"),
+            "{}",
+            report.errors[0].message
+        );
+    }
+
+    #[test]
+    fn stop_with_an_empty_reason_is_an_error() {
+        let def = parse_workflow_str(r#"workflow wf { stop "  " }"#, "test.wf").unwrap();
+        let registry = ItemProviderRegistry::new();
+        let report = validate_workflow_semantics(&def, &no_loader, &empty_ctx(&registry));
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(report.errors[0].message.contains("empty reason"));
     }
 
     #[test]

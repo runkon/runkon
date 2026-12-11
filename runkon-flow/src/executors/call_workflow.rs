@@ -1,10 +1,12 @@
-use crate::dsl::CallWorkflowNode;
+use crate::dsl::{CallWorkflowNode, OnChildStop};
 use crate::engine::{
     child_failure_message, fetch_child_completion_data, find_run_failure_cause, handle_on_fail,
-    record_step_success, resolve_child_inputs, restore_call_workflow_step_row, ExecutionState,
+    record_step_skipped, record_step_stopped, record_step_success, resolve_child_inputs,
+    restore_call_workflow_step_row, ExecutionState,
 };
 use crate::engine_error::{EngineError, Result};
-use crate::extensions::{LlmRunMetrics, RunFailureCause};
+use crate::extensions::{LlmRunMetrics, RunFailureCause, RunStopCause};
+use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::prompt_builder::build_variable_map;
 use crate::traits::persistence::StepUpdate;
 
@@ -32,6 +34,98 @@ fn resolve_cause(
                 result.workflow_run_id
             );
             None
+        }
+    }
+}
+
+/// Why a child run stopped, if it did: the cause the child's engine attached to its
+/// result, else the child run's stored status (for host runners that rebuild the result
+/// without its extensions), with the run's `error` as the reason.
+fn child_stop_cause(
+    state: &ExecutionState,
+    result: &crate::types::WorkflowResult,
+    workflow: &str,
+) -> Option<RunStopCause> {
+    if let Some(c) = result.extensions.get::<RunStopCause>() {
+        return Some((*c).clone());
+    }
+    match state.persistence.get_run(&result.workflow_run_id) {
+        Ok(Some(run)) if run.status == WorkflowRunStatus::Stopped => Some(RunStopCause {
+            step_name: None,
+            reason: run
+                .error
+                .unwrap_or_else(|| format!("Sub-workflow '{workflow}' stopped")),
+        }),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(
+                "Failed to fetch child workflow run '{}' while checking whether it stopped: {e}",
+                result.workflow_run_id
+            );
+            None
+        }
+    }
+}
+
+/// When the child run stopped on purpose, apply the node's `on_child_stop`: `stop`
+/// records the step stopped and stops the parent with the child's reason; `continue`
+/// records the step skipped and goes on. A stopped child is never retried and
+/// `on_fail` doesn't apply. `None` means the child didn't stop.
+fn handle_child_stop(
+    state: &mut ExecutionState,
+    node: &CallWorkflowNode,
+    step_id: &str,
+    wf_step_name: &str,
+    attempt: u32,
+    result: &crate::types::WorkflowResult,
+) -> Option<Result<()>> {
+    if result.all_succeeded {
+        return None;
+    }
+    let cause = child_stop_cause(state, result, &node.workflow)?;
+    let generation = state.expect_lease_generation();
+    let child_run_id = Some(result.workflow_run_id.clone());
+    match node.on_child_stop {
+        OnChildStop::Stop => {
+            tracing::info!(
+                "Sub-workflow '{}' stopped; stopping the parent run: {}",
+                node.workflow,
+                cause.reason
+            );
+            if let Err(e) = state.persistence.update_step(
+                step_id,
+                StepUpdate::stopped(generation, cause.reason.clone(), attempt, child_run_id),
+            ) {
+                return Some(Err(e));
+            }
+            Some(record_step_stopped(
+                state,
+                node.workflow.clone(),
+                wf_step_name,
+                cause.reason,
+            ))
+        }
+        OnChildStop::Continue => {
+            tracing::info!(
+                "Sub-workflow '{}' stopped; continuing (on_child_stop = continue): {}",
+                node.workflow,
+                cause.reason
+            );
+            let update = StepUpdate {
+                status: WorkflowStepStatus::Skipped,
+                step_error: None,
+                ..StepUpdate::stopped(
+                    generation,
+                    format!("Sub-workflow '{}' stopped: {}", node.workflow, cause.reason),
+                    attempt,
+                    child_run_id,
+                )
+            };
+            if let Err(e) = state.persistence.update_step(step_id, update) {
+                return Some(Err(e));
+            }
+            record_step_skipped(state, node.workflow.clone(), &node.workflow);
+            Some(Ok(()))
         }
     }
 }
@@ -313,6 +407,11 @@ pub fn execute_call_workflow(
                     return Ok(());
                 }
                 Ok(result) => {
+                    if let Some(stopped) =
+                        handle_child_stop(state, node, &step_id, &wf_step_name, 0, &result)
+                    {
+                        return stopped;
+                    }
                     let cause = resolve_cause(state, &result);
                     let msg = child_failure_message(
                         &format!("Sub-workflow '{}' failed (resume)", node.workflow),
@@ -473,6 +572,11 @@ pub fn execute_call_workflow(
                     record_child_success(state, &step_id, &result, attempt)?;
                     return Ok(());
                 } else {
+                    if let Some(stopped) =
+                        handle_child_stop(state, node, &step_id, &wf_step_name, attempt, &result)
+                    {
+                        return stopped;
+                    }
                     let cause = resolve_cause(state, &result);
                     let msg = child_failure_message(
                         &format!("Sub-workflow '{}' failed", node.workflow),

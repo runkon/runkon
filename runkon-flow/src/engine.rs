@@ -8,7 +8,9 @@ use crate::constants::FLOW_OUTPUT_INSTRUCTION;
 use crate::dsl::{OnFail, WorkflowDef, WorkflowNode};
 use crate::engine_error::{EngineError, Result};
 use crate::events::{EngineEvent, EventSink};
-use crate::extensions::{Extensions, LlmRunMetrics, PriorStepAttempt, RunFailureCause};
+use crate::extensions::{
+    Extensions, LlmRunMetrics, PriorStepAttempt, RunFailureCause, RunStopCause,
+};
 use crate::output_schema::OutputSchema;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::action_executor::ActionRegistry;
@@ -771,8 +773,19 @@ pub fn run_workflow_engine(
 
     // Execute main body
     let mut body_error: Option<String> = None;
+    let mut stop_cause: Option<RunStopCause> = None;
     let body_result = execute_nodes(state, &workflow.body, true);
-    if let Err(ref e) = body_result {
+    if let Err(EngineError::Stopped(ref cause)) = body_result {
+        if state.all_succeeded {
+            // A deliberate stop: the run ends Stopped, not Failed.
+            stop_cause = Some(cause.clone());
+        } else {
+            // A step failed before the stop, so the run is still broken: it ends
+            // Failed, with the stop reason in its summary.
+            body_error = Some(format!("workflow stopped: {}", cause.reason));
+        }
+        state.all_succeeded = false;
+    } else if let Err(ref e) = body_result {
         let msg = e.to_string();
         tracing::error!("Body execution error: {msg}");
         state.all_succeeded = false;
@@ -794,6 +807,8 @@ pub fn run_workflow_engine(
     if !workflow.always.is_empty() {
         let workflow_status = if state.all_succeeded {
             "completed"
+        } else if stop_cause.is_some() {
+            "stopped"
         } else {
             "failed"
         };
@@ -813,6 +828,9 @@ pub fn run_workflow_engine(
     let mut summary = crate::helpers::build_workflow_summary(state);
     if let Some(ref err) = body_error {
         summary.push_str(&format!("\nError: {err}"));
+    }
+    if let Some(ref cause) = stop_cause {
+        summary.push_str(&format!("\nStopped: {}", cause.reason));
     }
 
     // Finalize run status via persistence
@@ -876,6 +894,24 @@ pub fn run_workflow_engine(
                 reason: cancel_reason,
             },
         );
+    } else if let Some(ref cause) = stop_cause {
+        state.persistence.update_run_status(
+            &wf_run_id,
+            WorkflowRunStatus::Stopped,
+            Some(&summary),
+            Some(&cause.reason),
+        )?;
+        tracing::info!(
+            "Workflow '{}' stopped: {}",
+            workflow.name,
+            cause.reason
+        );
+        emit_event(
+            state,
+            EngineEvent::RunStopped {
+                reason: cause.reason.clone(),
+            },
+        );
     } else {
         state.persistence.update_run_status(
             &wf_run_id,
@@ -906,6 +942,9 @@ pub fn run_workflow_engine(
         result_extensions.insert(cause);
     }
     if let Some(cause) = cancellation_cause {
+        result_extensions.insert(cause);
+    }
+    if let Some(cause) = stop_cause {
         result_extensions.insert(cause);
     }
     if state.has_llm_metrics {
@@ -970,6 +1009,7 @@ pub fn execute_single_node(
             // Nested always — just execute body
             execute_nodes(state, &n.body, false)?;
         }
+        WorkflowNode::Stop(n) => crate::executors::control_flow::execute_stop(state, n)?,
     }
     Ok(())
 }
@@ -1019,6 +1059,27 @@ pub fn record_step_failure(
     }
 
     Ok(())
+}
+
+/// Record a step that stopped the run on purpose and return the
+/// [`EngineError::Stopped`] that unwinds the run.
+///
+/// The caller writes the step row (`StepUpdate::stopped`) first. A stop isn't a
+/// failure: `all_succeeded` is left alone so the engine can tell a deliberate stop from
+/// a run where a step had already failed.
+pub fn record_step_stopped(
+    state: &mut ExecutionState,
+    step_key: String,
+    step_label: &str,
+    reason: String,
+) -> Result<()> {
+    tracing::info!("Step '{}' stopped the run: {}", step_label, reason);
+    let step_result = StepResult::stopped(step_label, reason.clone());
+    state.step_results.insert(step_key, step_result);
+    Err(EngineError::Stopped(RunStopCause {
+        step_name: Some(step_label.to_string()),
+        reason,
+    }))
 }
 
 /// Record a skipped step (on_fail = continue): insert StepResult with Skipped status.

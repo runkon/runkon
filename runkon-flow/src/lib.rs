@@ -44,6 +44,7 @@ pub use extensions::Extensions;
 pub use extensions::LlmRunMetrics;
 pub use extensions::RunCancellationCause;
 pub use extensions::RunFailureCause;
+pub use extensions::RunStopCause;
 pub use flow_engine::{ChildRunInput, FlowEngine, FlowEngineBuilder, RunInput};
 pub use lookup::{FallbackRoots, LayerOrigin, PipelineLayers, ResolvedFile};
 pub use traits::action_executor::ActionRegistry;

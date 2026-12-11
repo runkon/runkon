@@ -77,6 +77,20 @@ pub struct RunCancellationCause {
     pub reason: crate::cancellation_reason::CancellationReason,
 }
 
+/// Why a workflow run stopped, inserted into `WorkflowResult.extensions` by the engine
+/// when a run finishes [`WorkflowRunStatus::Stopped`]. A parent's `call workflow` reads
+/// it to stop the parent with the child's reason.
+///
+/// `step_name` is the step that stopped the run, or `None` for a DSL `stop` statement,
+/// which records no step row. The reason is also stored in the run's `error`.
+///
+/// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunStopCause {
+    pub step_name: Option<String>,
+    pub reason: String,
+}
+
 /// The failed earlier attempt of a step occurrence, inserted into
 /// `ActionParams.extensions` on attempt 0 of a resumed occurrence whose latest recorded
 /// row failed and has a `child_run_id`.

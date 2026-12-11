@@ -166,6 +166,7 @@ fn parent_resumed_after_child_exhausted_loop_reruns_it_and_continues() {
                 retries: 0,
                 on_fail: None,
                 as_identity: None,
+                on_child_stop: Default::default(),
             }),
             call_node("after"),
         ],

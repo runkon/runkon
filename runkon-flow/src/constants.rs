@@ -14,7 +14,19 @@ pub const RUN_COLUMNS: &str = "id, workflow_name, parent_run_id, status, dry_run
      error, dismissed, workflow_title, owner_token, lease_until, generation";
 
 /// SQL fragment listing every terminal step status, for use in `IN`/`NOT IN` clauses.
-pub const TERMINAL_STATUSES_SQL: &str = "'completed','failed','skipped','timed_out'";
+pub const TERMINAL_STATUSES_SQL: &str = "'completed','failed','skipped','timed_out','stopped'";
+
+/// Prefix of the line a script writes to stop its run on purpose.
+///
+/// A script step that exits **non-zero** with `FLOW_STOP: <reason>` as the last
+/// non-empty line of its stderr ends as `stopped` instead of `failed`: the step isn't
+/// retried, `on_fail` doesn't run, the `always` block runs with
+/// `workflow_status = "stopped"`, and the run ends [`WorkflowRunStatus::Stopped`] with
+/// `<reason>` as its `error`. The marker on stdout, on an earlier stderr line, or on a
+/// zero exit has no effect, and a plain non-zero exit still fails.
+///
+/// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
+pub const STOP_MARKER: &str = "FLOW_STOP:";
 
 /// Column list for `workflow_run_steps` SELECT queries (used by row mappers in both
 /// conductor-core and runkon-flow). Single source of truth — importers use

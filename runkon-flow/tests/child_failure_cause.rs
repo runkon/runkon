@@ -137,6 +137,7 @@ fn call_wf(name: &str) -> WorkflowNode {
         retries: 0,
         on_fail: None,
         as_identity: None,
+        on_child_stop: Default::default(),
     })
 }
 

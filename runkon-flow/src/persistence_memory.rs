@@ -336,10 +336,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             .get_mut(run_id)
             .ok_or_else(|| EngineError::Persistence(format!("run {run_id} not found")))?;
         let now = Utc::now().to_rfc3339();
-        let is_terminal = matches!(
-            status,
-            WorkflowRunStatus::Completed | WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled
-        );
+        let is_terminal = status.is_terminal();
         run.status = status;
         run.result_summary = result_summary.map(String::from);
         run.error = error.map(String::from);
@@ -464,13 +461,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         let now = Utc::now().to_rfc3339();
         let is_starting = update.status == WorkflowStepStatus::Running
             || update.status == WorkflowStepStatus::Waiting;
-        let is_terminal = matches!(
-            update.status,
-            WorkflowStepStatus::Completed
-                | WorkflowStepStatus::Failed
-                | WorkflowStepStatus::Skipped
-                | WorkflowStepStatus::TimedOut
-        );
+        let is_terminal = update.status.is_terminal();
         step.status = update.status;
         // Keep an earlier link when the update has none, like SQLite's COALESCE.
         if update.child_run_id.is_some() {

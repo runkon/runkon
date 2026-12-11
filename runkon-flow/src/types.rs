@@ -61,6 +61,10 @@ pub struct WorkflowRun {
     pub started_at: String,
     pub ended_at: Option<String>,
     pub result_summary: Option<String>,
+    /// Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it
+    /// stopped.
+    ///
+    /// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
     pub error: Option<String>,
     pub definition_snapshot: Option<String>,
     pub inputs: HashMap<String, String>,
@@ -312,6 +316,16 @@ impl StepResult {
             step_name: step_name.to_string(),
             status: WorkflowStepStatus::Failed,
             result_text: Some(result_text),
+            ..Self::default()
+        }
+    }
+
+    /// Create a stopped StepResult: the step stopped the run on purpose with `reason`.
+    pub fn stopped(step_name: &str, reason: String) -> Self {
+        Self {
+            step_name: step_name.to_string(),
+            status: WorkflowStepStatus::Stopped,
+            result_text: Some(reason),
             ..Self::default()
         }
     }

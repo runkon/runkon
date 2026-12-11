@@ -158,6 +158,7 @@ fn call_wf(name: &str, optional: bool, on_fail: Option<OnFail>) -> WorkflowNode 
         on_fail,
         as_identity: None,
         optional,
+        on_child_stop: Default::default(),
     })
 }
 

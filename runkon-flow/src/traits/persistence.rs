@@ -189,6 +189,29 @@ impl StepUpdate {
             output_file: None,
         }
     }
+
+    /// Convenience constructor for a step that stopped the run on purpose. The reason
+    /// is stored as both `result_text` and `step_error`.
+    pub fn stopped(
+        generation: i64,
+        reason: impl Into<String>,
+        attempt: u32,
+        child_run_id: Option<String>,
+    ) -> Self {
+        let reason = reason.into();
+        Self {
+            generation,
+            status: WorkflowStepStatus::Stopped,
+            child_run_id,
+            result_text: Some(reason.clone()),
+            context_out: None,
+            markers_out: None,
+            retry_count: Some(attempt as i64),
+            structured_output: None,
+            step_error: Some(reason),
+            output_file: None,
+        }
+    }
 }
 
 /// Status values for fan-out items, mirroring the string constants stored in the DB.
@@ -445,6 +468,20 @@ mod tests {
         assert!(update.markers_out.is_none());
         assert!(update.structured_output.is_none());
         assert_eq!(update.retry_count, Some(2));
+    }
+
+    #[test]
+    fn step_update_stopped_sets_correct_fields() {
+        let update = StepUpdate::stopped(4, "not ready", 0, Some("child-7".into()));
+        assert_eq!(update.generation, 4);
+        assert_eq!(update.status, WorkflowStepStatus::Stopped);
+        assert_eq!(update.result_text, Some("not ready".into()));
+        assert_eq!(update.step_error, Some("not ready".into()));
+        assert_eq!(update.child_run_id, Some("child-7".into()));
+        assert_eq!(update.retry_count, Some(0));
+        assert!(update.context_out.is_none());
+        assert!(update.markers_out.is_none());
+        assert!(update.structured_output.is_none());
     }
 
     #[test]
