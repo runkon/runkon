@@ -24,6 +24,7 @@ Goals:
 - A run that can't get its next resource lets go of its process and is resumed later, possibly by another process.
 - The queue library schedules items through the same pools; its "slot" is just the agent pool.
 - conductor moves onto the library without its CLI, MCP or `/api/queue` changing shape (conductor-ai#3915). switchboard can adopt it later.
+- Storage stays behind traits with a written contract, so a host can use a database other than SQLite (see *Storage boundary*).
 
 Non-goals for the first version:
 
@@ -48,6 +49,47 @@ host (conductor, switchboard)
 ```
 
 `runkon-pool` depends on nothing else in runkon. runkon-flow and runkon-queue both depend on it. runkon-queue depends on runkon-flow, to start, resume and read runs.
+
+## Storage boundary
+
+Each crate reaches storage only through its store traits, so that a host can use another database (Postgres, a hosted store) without changing the libraries. SQLite is the first backend, not an assumption.
+
+**The traits are the whole interface.**
+
+- `PoolStore`, `QueueStore` and runkon-flow's stores (`RunStore`, `StepStore`, `FanOutStore`, `LeaseStore`, `GateDecisionStore`) are the only way the libraries read or write state. No other code issues queries.
+- No backend types cross the boundary: no `rusqlite::Connection`, SQL strings, row types or `ToSql` in a trait, a public type or an error. Errors are each crate's own enum, with the backend's error as a boxed `source`. runkon-flow already keeps its `ToSql`/`FromSql` impls behind the `sqlite` feature (`status.rs`); the new crates do the same.
+- The traits are synchronous, as runkon-flow's are. A backend over an async driver, or an async host, wraps them (for example `spawn_blocking`); the sync `postgres` crate needs no wrapper.
+
+**The contract is written down, not left to SQLite's behaviour.** Each trait method's documentation states what every backend must guarantee:
+
+- **Atomicity:** each method is atomic on its own. `acquire` either takes a place or joins the waiters, never both, even with concurrent callers.
+- **Fencing:** writes by a holder are compare-and-set on `token` and `generation`. A stale holder's `renew` or `release` changes nothing and says so in its result.
+- **Ordering:** waiters are granted by priority, then by when they started waiting; ties break by holder id.
+- **Idempotency:** joining a pool's waiters twice, releasing twice, or re-running a migration changes nothing the second time.
+- **Time comes from the caller.** Methods take `now` where they compare times, and no backend reads the database's clock (no `strftime('now')`). Backends then agree with each other and with tests that use a fake clock.
+- **Ids and payloads are the crate's.** Ids are ULIDs made by the crate, not database sequences or `ROWID`. A queue item's payload is stored as JSON text, which every backend can hold.
+
+**No transactions across stores.** The pool, queue and run stores may live in different databases, so no operation needs a transaction that spans two of them. Where the runner changes several stores, it does it in a fixed order with idempotent, fenced steps, and recovers after a crash from what each store says. For example, a place granted to a run that never resumed returns to the pool when its lease runs out, and the reaper reports it. A host that keeps all three stores in one SQLite file can still use one connection, as conductor does today (`from_shared_connection`). That's an optimisation, not something the design relies on.
+
+**Each backend owns its schema and migrations.**
+
+- A backend is a module behind a feature (`sqlite` first, as in runkon-flow) that holds all of its SQL: table definitions, queries and migrations. Nothing outside it knows the tables exist.
+- Every store exposes the same schema calls, through a small trait each backend implements:
+
+  ```rust
+  pub trait SchemaStore {
+      /// The version this build's backend expects, and the one the database holds.
+      fn schema_version(&self) -> Result<SchemaVersions>;
+      /// Run forward migrations up to the expected version. Idempotent.
+      fn migrate(&self) -> Result<()>;
+  }
+  ```
+
+- Versions are per crate (`runkon_pool_schema_versions`, `runkon_queue_schema_versions`, as runkon-flow has `runkon_flow_schema_versions`), so the crates migrate independently and a host never copies their DDL. That avoids #131's two-definitions problem.
+- A store refuses to open a database whose schema is newer than its own, as conductor's binaries do, so an older build can't write a newer layout. The host calls `migrate` at startup, explicitly; opening a store never migrates by surprise.
+- The tables are also described in this doc in neutral terms (columns, keys, uniqueness, what each index is for), so that a new backend writes its own DDL from the description and not from SQLite's.
+
+**Conformance tests prove a backend.** `runkon-test-support` gets one test suite per store trait, written against the trait only: `pool_store_conformance!(make_store)`, `queue_store_conformance!(…)`, and one for runkon-flow's stores. The in-memory and SQLite stores both run it; a new backend is done when it passes. The suite covers the contract above: concurrent `acquire` on a full pool, stale-holder fencing, grant order, expired leases, idempotent migration, and refusing a newer schema.
 
 ## runkon-pool
 
@@ -97,7 +139,17 @@ pub trait PoolStore: Send + Sync {
 - **Capacity** comes from `PoolSpec`s the host passes in (decision 3). A key that matches a pattern (`merge:*`) gets that pattern's size.
 - **Fairness:** waiters are granted in priority order, then by when they started waiting. The queue passes its item order as the priority, so a pool never lets a later ticket overtake an earlier one.
 - **Leases and fencing** copy the model runkon-flow already uses for runs (`owner_token`, `lease_until`, `generation`, the #193 fence). A holder that dies stops renewing, its place returns to the pool by `reap_expired`, and a late `release` or `renew` from it does nothing.
-- **The SQLite store owns its tables** (`runkon_pool_places`, `runkon_pool_waiters`) and its migrations, with its own schema version, as #264 proposes for the queue. Synchronous, over rusqlite.
+- **The first backend is SQLite,** behind the `sqlite` feature, with its tables (`runkon_pool_places`, `runkon_pool_waiters`) and migrations inside it (see *Storage boundary*).
+
+### Tables (backend-neutral)
+
+| Table | Columns | Keys and rules |
+|---|---|---|
+| `runkon_pool_places` | `pool`, `holder_kind`, `holder_id`, `holder_part` (step or phase), `token`, `generation`, `lease_until`, `granted_at` | unique (`pool`, `holder_kind`, `holder_id`); at most `capacity` rows per `pool`, checked inside `acquire` |
+| `runkon_pool_waiters` | `pool`, `holder_kind`, `holder_id`, `holder_part`, `priority`, `waiting_since` | unique (`pool`, `holder_kind`, `holder_id`); index on (`pool`, `priority`, `waiting_since`) for grant order |
+| `runkon_pool_schema_versions` | `version`, `description`, `applied_at` | one row per applied migration |
+
+Capacity isn't stored: it comes from the host's `PoolSpec`s at open time (decision 3).
 
 ## runkon-flow changes
 
@@ -202,7 +254,7 @@ This answers two of #264's open questions: the optional finish phase and the rea
 | Parking with typed reasons, retry options, being-fixed marks, claims | Blocker lookups (a PR merged, a Jira issue done) |
 | The runner: lease, heartbeat, stop, grants from pools, starting and resuming runs, reaping dead ones | Admission for the agent pool (the usage check), and anything else that sizes a pool at run time |
 | `Wait` for each item, and the queue events | Delivering notifications; worktree and credential setup before a run |
-| `QueueStore` trait + SQLite store, with its own tables and migrations | CLI, MCP and API surfaces |
+| `QueueStore` trait + an in-memory and a SQLite backend, each with its own tables and migrations (see *Storage boundary*) | CLI, MCP and API surfaces |
 
 `QueueHost` carries no conductor types. Its methods take `&QueueItem<P>` and runkon-flow types, never `Repo`, `Worktree` or `Config`.
 
@@ -224,7 +276,7 @@ An item's `Wait` is worked out from its state, as conductor does today (`item_wa
 
 ## Schema and migration
 
-- `runkon-pool` and `runkon-queue` each own and migrate their tables, with prefixed names and their own schema version (#264 decision 2). A host calls their migrations; it doesn't copy them, which avoids #131's two-definitions problem.
+- `runkon-pool` and `runkon-queue` each own and migrate their tables through `SchemaStore`, with prefixed names and their own schema version (#264 decision 2, and *Storage boundary*). A host calls `migrate`; it doesn't copy the DDL, which avoids #131's two-definitions problem. runkon-queue's tables get the same backend-neutral description as the pool's, in its sub-ticket.
 - conductor moves its queue tables (`queue_items`, `queue_runner`, ticket checks) onto runkon-queue's schema in one migration, keeping every item, state, park reason and history row (conductor-ai#3915). That's a conductor minor release.
 
 ## Several machines, later
@@ -254,12 +306,13 @@ In dependency order. Engine items first, because both libraries build on them.
 1. **runkon-flow: run status fixes.** Write `Running`; fence run-status writes by generation and guard terminal statuses; settle gate rows on cancel and lease loss; `approve_gate`/`reject_gate` check the step is waiting. (#266 items 6, d)
 2. **runkon-flow: `WaitingOn` replaces `BlockedOn`,** with `Person`, `Automatic` and `Resource`; a child run's wait marks its parent. Breaking. (#266 items 1, 3)
 3. **runkon-flow: split `WorkflowPersistence`** into the five stores with a blanket trait; add `release_lease`; rename `RuntimeEventSink`; step events from every step kind. (#266 items 4, 5)
-4. **runkon-pool: the crate.** Types, `PoolStore`, an in-memory store for tests, the SQLite store and its migrations.
-5. **runkon-flow: `resource` on steps and the boundary check.** The DSL key, defaults, acquire and release at boundaries, holds across same-resource steps, suspend as a non-terminal exit (`RunOutcome::Suspended`).
-6. **runkon-queue: the core.** Items, phases, dependencies, `after` holds, parking and retry, claims, `Wait`; an in-memory `QueueStore`.
-7. **runkon-queue: the SQLite store and migrations.**
-8. **runkon-queue: the runner as scheduler.** Grants, resume of suspended runs, reaping, admission through the host.
-9. **Release:** one breaking runkon release with 1-8, and the changelog.
-10. **conductor-ai#3915:** conductor adopts runkon-queue and runkon-pool, migrates its queue tables, declares `resource = "simulator"` in its iOS pipeline steps, and keeps its CLI, MCP and API shapes.
+4. **Storage boundary groundwork.** `SchemaStore` and the newer-schema refusal; conformance suites in `runkon-test-support` for runkon-flow's stores, run against the in-memory and SQLite backends; make the contract (atomicity, fencing, ordering, caller-supplied time, crate-made ids) explicit in runkon-flow's trait docs, and fix anything the suite finds (for example a database-clock read).
+5. **runkon-pool: the crate.** Types, `PoolStore`, the in-memory store, the SQLite backend and its migrations, and its conformance suite.
+6. **runkon-flow: `resource` on steps and the boundary check.** The DSL key, defaults, acquire and release at boundaries, holds across same-resource steps, suspend as a non-terminal exit (`RunOutcome::Suspended`).
+7. **runkon-queue: the core.** Items, phases, dependencies, `after` holds, parking and retry, claims, `Wait`; an in-memory `QueueStore`.
+8. **runkon-queue: the SQLite backend, its migrations, its backend-neutral table description and its conformance suite.**
+9. **runkon-queue: the runner as scheduler.** Grants, resume of suspended runs, reaping, admission through the host.
+10. **Release:** one breaking runkon release with 1-9, and the changelog.
+11. **conductor-ai#3915:** conductor adopts runkon-queue and runkon-pool, migrates its queue tables, declares `resource = "simulator"` in its iOS pipeline steps, and keeps its CLI, MCP and API shapes.
 
-Items 1-3 can start before this design is fully settled; they fix what the read found and are needed whichever way the pools land.
+Items 1-4 can start before this design is fully settled; they fix what the read found, or set up the storage contract, and are needed whichever way the pools land.
