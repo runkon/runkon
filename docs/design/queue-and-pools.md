@@ -74,7 +74,7 @@ Each crate reaches storage only through its store traits, so that a host can use
 **Each backend owns its schema and migrations.**
 
 - A backend is a module behind a feature (`sqlite` first, as in runkon-flow) that holds all of its SQL: table definitions, queries and migrations. Nothing outside it knows the tables exist.
-- Every store exposes the same schema calls, through a small trait each backend implements:
+- Every store exposes the same schema calls, through a small `SchemaStore` trait. **Each crate defines its own `SchemaStore` with the same two methods, by convention,** rather than sharing one from a common crate, so that runkon-pool keeps depending on nothing; the shared part is the conformance helpers in `runkon-test-support`:
 
   ```rust
   pub trait SchemaStore {
@@ -306,7 +306,7 @@ In dependency order. Engine items first, because both libraries build on them.
 1. **runkon-flow: run status fixes.** Write `Running`; fence run-status writes by generation and guard terminal statuses; settle gate rows on cancel and lease loss; `approve_gate`/`reject_gate` check the step is waiting. (#266 items 6, d)
 2. **runkon-flow: `WaitingOn` replaces `BlockedOn`,** with `Person`, `Automatic` and `Resource`; a child run's wait marks its parent. Breaking. (#266 items 1, 3)
 3. **runkon-flow: split `WorkflowPersistence`** into the five stores with a blanket trait; add `release_lease`; rename `RuntimeEventSink`; step events from every step kind. (#266 items 4, 5)
-4. **Storage boundary groundwork.** `SchemaStore` and the newer-schema refusal; conformance suites in `runkon-test-support` for runkon-flow's stores, run against the in-memory and SQLite backends; make the contract (atomicity, fencing, ordering, caller-supplied time, crate-made ids) explicit in runkon-flow's trait docs, and fix anything the suite finds. One is known: the lease takeover check compares `lease_until` with SQLite's `datetime('now')` (`persistence_sqlite.rs:1412`), so a fencing decision depends on the database's clock. It should take `now` from the caller.
+4. **runkon-flow: storage boundary for workflow stores, #269.** After 3: the written contract in each store trait's docs, no database-clock reads (the lease takeover check at `persistence_sqlite.rs:1412` compares `lease_until` with SQLite's `datetime('now')`), `SchemaStore` with the newer-schema refusal, a conformance suite run against the in-memory and SQLite backends, and the workflow tables described in neutral terms. The new crates build the same boundary in from the start (5 and 8).
 5. **runkon-pool: the crate.** Types, `PoolStore`, the in-memory store, the SQLite backend and its migrations, and its conformance suite.
 6. **runkon-flow: `resource` on steps and the boundary check.** The DSL key, defaults, acquire and release at boundaries, holds across same-resource steps, suspend as a non-terminal exit (`RunOutcome::Suspended`).
 7. **runkon-queue: the core.** Items, phases, dependencies, `after` holds, parking and retry, claims, `Wait`; an in-memory `QueueStore`.
@@ -315,4 +315,4 @@ In dependency order. Engine items first, because both libraries build on them.
 10. **Release:** one breaking runkon release with 1-9, and the changelog.
 11. **conductor-ai#3915:** conductor adopts runkon-queue and runkon-pool, migrates its queue tables, declares `resource = "simulator"` in its iOS pipeline steps, and keeps its CLI, MCP and API shapes.
 
-Items 1-4 can start before this design is fully settled; they fix what the read found, or set up the storage contract, and are needed whichever way the pools land.
+Items 1-4 can start before this design is fully settled; they fix what the read found, or bring runkon-flow's storage up to the boundary, and are needed whichever way the pools land.
