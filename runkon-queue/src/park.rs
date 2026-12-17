@@ -243,7 +243,11 @@ impl<P> QueueItem<P> {
     /// Check that the item is parked and offers `option`.
     pub(crate) fn check_retry(&self, option: &RetryOption) -> Result<(), QueueError> {
         let Some(park) = &self.park else {
-            return Err(QueueError::transition(self.id, self.phase.describe(), "be retried"));
+            return Err(QueueError::transition(
+                self.id,
+                self.phase.describe(),
+                "be retried",
+            ));
         };
         if !park.options.iter().any(|o| o.admits(option)) {
             return Err(QueueError::transition(

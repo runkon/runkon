@@ -198,7 +198,11 @@ impl<P> QueueItem<P> {
     pub fn release_after(&mut self, now: DateTime<Utc>) -> Result<Vec<QueueEvent>, QueueError> {
         self.ensure_movable("be released from a hold")?;
         let Some(after) = self.after.clone() else {
-            return Err(QueueError::transition(self.id, "holding on nothing", "be released"));
+            return Err(QueueError::transition(
+                self.id,
+                "holding on nothing",
+                "be released",
+            ));
         };
         let events = match after.then {
             Some(option) => self.apply_retry(option, now)?,
@@ -220,7 +224,11 @@ impl<P> QueueItem<P> {
     ) -> Result<Vec<QueueEvent>, QueueError> {
         self.ensure_movable("end a hold")?;
         let Some(after) = self.after.take() else {
-            return Err(QueueError::transition(self.id, "holding on nothing", "end a hold"));
+            return Err(QueueError::transition(
+                self.id,
+                "holding on nothing",
+                "end a hold",
+            ));
         };
         self.park(
             ParkReason::AfterEnded {

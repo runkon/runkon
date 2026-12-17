@@ -210,8 +210,7 @@ impl<P: Serialize> QueueItem<P> {
     ///
     /// Errors: [`QueueError::Payload`] when the payload doesn't serialize.
     pub fn encode(&self) -> Result<StoredItem, QueueError> {
-        let payload =
-            serde_json::to_value(&self.payload).map_err(QueueError::payload(self.id))?;
+        let payload = serde_json::to_value(&self.payload).map_err(QueueError::payload(self.id))?;
         Ok(self.with_payload(payload))
     }
 }
@@ -221,8 +220,8 @@ impl StoredItem {
     ///
     /// Errors: [`QueueError::Payload`] when the JSON isn't a `P`.
     pub fn decode<P: DeserializeOwned>(&self) -> Result<QueueItem<P>, QueueError> {
-        let payload = serde_json::from_value(self.payload.clone())
-            .map_err(QueueError::payload(self.id))?;
+        let payload =
+            serde_json::from_value(self.payload.clone()).map_err(QueueError::payload(self.id))?;
         Ok(self.with_payload(payload))
     }
 }
@@ -324,8 +323,7 @@ impl<P: Serialize> NewItem<P> {
         Ok(NewItem {
             id: self.id,
             position: self.position,
-            payload: serde_json::to_value(&self.payload)
-                .map_err(QueueError::payload(self.id))?,
+            payload: serde_json::to_value(&self.payload).map_err(QueueError::payload(self.id))?,
             phases: self.phases,
             depends_on: self.depends_on,
             max_attempts: self.max_attempts,
