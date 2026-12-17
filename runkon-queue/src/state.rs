@@ -109,7 +109,7 @@ impl<P> QueueItem<P> {
         Ok(())
     }
 
-    fn refuse(&self, action: &'static str) -> QueueError {
+    pub(crate) fn refuse(&self, action: &'static str) -> QueueError {
         QueueError::transition(self.id, self.phase.describe(), action)
     }
 

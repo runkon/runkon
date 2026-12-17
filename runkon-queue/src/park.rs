@@ -243,11 +243,7 @@ impl<P> QueueItem<P> {
     /// Check that the item is parked and offers `option`.
     pub(crate) fn check_retry(&self, option: &RetryOption) -> Result<(), QueueError> {
         let Some(park) = &self.park else {
-            return Err(QueueError::transition(
-                self.id,
-                self.phase.describe(),
-                "be retried",
-            ));
+            return Err(self.refuse("be retried"));
         };
         if !park.options.iter().any(|o| o.admits(option)) {
             return Err(QueueError::transition(
@@ -259,11 +255,7 @@ impl<P> QueueItem<P> {
         if matches!(option, RetryOption::ResumeFrom { .. })
             && !matches!(self.phase, PhaseState::InPhase { .. })
         {
-            return Err(QueueError::transition(
-                self.id,
-                self.phase.describe(),
-                "resume a run",
-            ));
+            return Err(self.refuse("resume a run"));
         }
         Ok(())
     }
@@ -281,11 +273,7 @@ impl<P> QueueItem<P> {
         match option {
             RetryOption::ResumeFrom { run_id, step } => {
                 let PhaseState::InPhase { name, .. } = &self.phase else {
-                    return Err(QueueError::transition(
-                        self.id,
-                        self.phase.describe(),
-                        "resume a run",
-                    ));
+                    return Err(self.refuse("resume a run"));
                 };
                 self.phase = PhaseState::InPhase {
                     name: name.clone(),
@@ -360,11 +348,7 @@ impl<P> QueueItem<P> {
             ));
         }
         let Some(park) = &mut self.park else {
-            return Err(QueueError::transition(
-                self.id,
-                self.phase.describe(),
-                "be marked as being fixed",
-            ));
+            return Err(self.refuse("be marked as being fixed"));
         };
         park.being_fixed = Some(BeingFixed {
             note: note.into(),
