@@ -6,3 +6,89 @@ mod in_memory {
 
     runkon_test_support::queue_store_conformance!(InMemoryQueueStore::new);
 }
+
+// What `support/sqlite.rs` takes from the module that declares it.
+#[cfg(feature = "sqlite")]
+use runkon_queue::{SchemaStore, SqliteQueueStore, QUEUE_SCHEMA_VERSION};
+
+#[cfg(feature = "sqlite")]
+#[path = "support/sqlite.rs"]
+mod support;
+
+#[cfg(feature = "sqlite")]
+mod sqlite {
+    use std::sync::Arc;
+
+    use runkon_queue::{QueueError, SqliteQueueStore};
+
+    use crate::support::{in_memory, migrated, record_newer_version};
+
+    /// A migrated in-memory database, opened as a host does.
+    fn sqlite_store() -> SqliteQueueStore {
+        migrated(&in_memory())
+    }
+
+    /// A store opened on a migrated database, which a newer build then records its version
+    /// in; and the result of opening that database again the checked way.
+    fn sqlite_newer_schema() -> (Result<SqliteQueueStore, QueueError>, SqliteQueueStore) {
+        let conn = in_memory();
+        let raw = migrated(&conn);
+        record_newer_version(&conn.lock().expect("connection mutex"));
+        (SqliteQueueStore::open_checked(Arc::clone(&conn)), raw)
+    }
+
+    runkon_test_support::queue_store_conformance!(
+        sqlite_store,
+        newer_schema: sqlite_newer_schema
+    );
+
+    /// Two stores on one database file, each with its own connection: concurrent `claim`s
+    /// on one item through both grant exactly one, because each runs in a
+    /// `BEGIN IMMEDIATE` transaction.
+    #[test]
+    fn two_connections_grant_one_claim() {
+        use chrono::Duration;
+        use runkon_queue::{Claimant, NewItem, QueueStore, SchemaStore};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("queue.db");
+        let first = SqliteQueueStore::open(&path).expect("open");
+        first.migrate().expect("migrate");
+        let stores = [
+            Arc::new(first),
+            Arc::new(SqliteQueueStore::open(&path).expect("open")),
+        ];
+        let now = runkon_test_support::FakeClock::new().now();
+        let item = stores[0]
+            .enqueue(
+                NewItem::new(serde_json::json!({ "n": 1 }), vec!["run".into()]),
+                now,
+            )
+            .expect("enqueue");
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let store = Arc::clone(&stores[i % 2]);
+                let id = item.id;
+                std::thread::spawn(move || {
+                    store
+                        .claim(
+                            &id,
+                            &Claimant::agent(format!("runner-{i}")),
+                            Duration::seconds(60),
+                            now,
+                        )
+                        .expect("claim")
+                })
+            })
+            .collect();
+        let granted = handles
+            .into_iter()
+            .map(|h| h.join().expect("claim thread"))
+            .filter(|claimed| claimed.granted().is_some())
+            .count();
+        assert_eq!(granted, 1);
+        let stored = stores[1].get(&item.id).expect("get").expect("stored");
+        assert_eq!(stored.claim_generation, 1);
+    }
+}
