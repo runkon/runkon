@@ -495,7 +495,7 @@ impl RunStore for InMemoryWorkflowPersistence {
         store.write_run_status(run_id, status, result_summary, error, now)
     }
 
-    fn reopen_failed_run(
+    fn reopen_ended_run(
         &self,
         run_id: &str,
         token: &str,
@@ -505,7 +505,10 @@ impl RunStore for InMemoryWorkflowPersistence {
         let Some(run) = store.fenced_run(run_id, token, generation)? else {
             return Err(lease_lost());
         };
-        if run.status != WorkflowRunStatus::Failed {
+        if !matches!(
+            run.status,
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+        ) {
             return Ok(false);
         }
         run.status = WorkflowRunStatus::Running;

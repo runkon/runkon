@@ -326,9 +326,9 @@ fn child_user_cancel_inside_parallel_cancels_parent() {
     assert_parent_cancelled(&o);
 }
 
-fn assert_resumed_cancel_keeps_prior_child_id(mode: ResumeCancel) {
+fn assert_resumed_cancel_keeps_prior_child_id(mode: ResumeCancel, prior: WorkflowRunStatus) {
     let top = parse("workflow top {\n  call workflow child\n  call after\n}");
-    let o = run_top_with(&top, vec![], Some((mode, WorkflowRunStatus::Failed)));
+    let o = run_top_with(&top, vec![], Some((mode, prior)));
     assert_parent_cancelled(&o);
     assert_eq!(o.child_runs, 1, "the resume path ran once");
     let steps = o.persistence.get_steps(&o.result.workflow_run_id).unwrap();
@@ -345,21 +345,27 @@ fn assert_resumed_cancel_keeps_prior_child_id(mode: ResumeCancel) {
 
 #[test]
 fn resumed_child_user_cancel_err_cancels_parent_and_keeps_prior_child_id() {
-    assert_resumed_cancel_keeps_prior_child_id(ResumeCancel::Err);
+    assert_resumed_cancel_keeps_prior_child_id(ResumeCancel::Err, WorkflowRunStatus::Failed);
 }
 
 #[test]
 fn resumed_child_user_cancel_ok_result_cancels_parent_and_keeps_prior_child_id() {
-    assert_resumed_cancel_keeps_prior_child_id(ResumeCancel::OkWithCause);
+    assert_resumed_cancel_keeps_prior_child_id(
+        ResumeCancel::OkWithCause,
+        WorkflowRunStatus::Failed,
+    );
+}
+
+// A stopped prior child is resumable (#279), so it goes to `resume_child` like a failed
+// one, rather than being replaced by a new child run.
+#[test]
+fn a_stopped_prior_child_is_resumed() {
+    assert_resumed_cancel_keeps_prior_child_id(ResumeCancel::Err, WorkflowRunStatus::Stopped);
 }
 
 #[test]
 fn a_final_prior_child_is_not_resumed_and_a_new_child_runs() {
-    for status in [
-        WorkflowRunStatus::Completed,
-        WorkflowRunStatus::Cancelled,
-        WorkflowRunStatus::Stopped,
-    ] {
+    for status in [WorkflowRunStatus::Completed, WorkflowRunStatus::Cancelled] {
         let child = parse("workflow child {\n  call clean\n}");
         let top = parse("workflow top {\n  call workflow child\n  call after\n}");
         // `resume_child` would report a user cancel, so a resume would cancel the parent.

@@ -34,7 +34,8 @@
 /// reads its own clock.
 ///
 /// It covers: stale-writer fencing after a lease takeover, the lease-expiry boundary and
-/// refresh, an out-of-range TTL, release then takeover, run-status transitions and their guards, the
+/// refresh, an out-of-range TTL, release then takeover, run-status transitions and their guards, the fenced reopen of a
+/// failed or stopped run (and its refusal of completed and cancelled runs), the
 /// waiting/cleared contract with propagation to a parent, times taken from the caller,
 /// crate-made ULID ids, idempotent fan-out inserts, idempotent migration and, with
 /// `newer_schema`, refusing a newer schema.
@@ -273,7 +274,7 @@ macro_rules! flow_store_conformance {
                 }
                 assert!(!p.set_run_waiting(&id, "a", gen_a, &person_wait(&id, now)).unwrap());
                 assert!(!p.clear_run_waiting(&id, "a", gen_a).unwrap());
-                assert!(is_lease_lost(&p.reopen_failed_run(&id, "a", gen_a)));
+                assert!(is_lease_lost(&p.reopen_ended_run(&id, "a", gen_a)));
                 assert!(!p.release_lease(&id, "a", gen_a).unwrap());
                 // A's token at B's generation is no better.
                 assert!(is_lease_lost(&p.update_run_status_fenced(
@@ -472,19 +473,84 @@ macro_rules! flow_store_conformance {
                     p.update_run_status("missing", Running, None, None, clock.now()),
                     Err(EngineError::Persistence(_))
                 ));
+            }
 
-                // reopen_failed_run works only from failed.
-                assert!(!p.reopen_failed_run(&id, "tok", gen).unwrap(), "running");
-                assert_eq!(
-                    p.update_run_status_fenced(&id, "tok", gen, Failed, None, Some("boom"), clock.now())
+            /// `reopen_ended_run` is fenced and reopens only a `failed` or `stopped` run,
+            /// clearing what the ended run recorded; `completed` and `cancelled` are final.
+            #[test]
+            fn reopen_ended_run_reopens_failed_and_stopped_only() {
+                use WorkflowRunStatus::*;
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+
+                let (id, gen) = running_run(p, None, "tok", clock.now());
+                assert!(!p.reopen_ended_run(&id, "tok", gen).unwrap(), "running");
+                assert_eq!(run(p, &id).status, Running);
+
+                for ended in [Failed, Stopped] {
+                    let (id, gen) = running_run(p, None, "tok", clock.now());
+                    assert!(p.set_run_waiting(&id, "tok", gen, &person_wait(&id, clock.now())).unwrap());
+                    let at = clock.advance(5);
+                    assert_eq!(
+                        p.update_run_status_fenced(
+                            &id,
+                            "tok",
+                            gen,
+                            ended.clone(),
+                            Some("sum"),
+                            Some("boom"),
+                            at
+                        )
                         .unwrap(),
-                    RunStatusWrite::Applied
-                );
-                assert!(p.reopen_failed_run(&id, "tok", gen).unwrap());
-                let got = run(p, &id);
-                assert_eq!(got.status, Running);
-                assert!(got.ended_at.is_none());
-                assert!(got.error.is_none());
+                        RunStatusWrite::Applied
+                    );
+
+                    // A stale token or a stale generation is refused and changes nothing.
+                    assert!(is_lease_lost(&p.reopen_ended_run(&id, "other", gen)), "{ended}");
+                    assert!(is_lease_lost(&p.reopen_ended_run(&id, "tok", gen + 1)), "{ended}");
+                    let kept = run(p, &id);
+                    assert_eq!(kept.status, ended);
+                    assert_eq!(kept.error.as_deref(), Some("boom"));
+                    assert_eq!(kept.result_summary.as_deref(), Some("sum"));
+                    assert_time(kept.ended_at.as_deref(), at, "ended_at, kept");
+
+                    assert!(p.reopen_ended_run(&id, "tok", gen).unwrap(), "{ended}");
+                    let got = run(p, &id);
+                    assert_eq!(got.status, Running, "{ended}");
+                    assert!(got.ended_at.is_none(), "{ended}");
+                    assert!(got.error.is_none(), "{ended}");
+                    assert!(got.result_summary.is_none(), "{ended}");
+                    assert!(got.waiting_on.is_none(), "{ended}");
+                }
+
+                for terminal in [Completed, Cancelled] {
+                    let (id, gen) = running_run(p, None, "tok", clock.now());
+                    let at = clock.advance(5);
+                    assert_eq!(
+                        p.update_run_status_fenced(
+                            &id,
+                            "tok",
+                            gen,
+                            terminal.clone(),
+                            Some("sum"),
+                            None,
+                            at
+                        )
+                        .unwrap(),
+                        RunStatusWrite::Applied
+                    );
+                    assert!(!p.reopen_ended_run(&id, "tok", gen).unwrap(), "{terminal}");
+                    let got = run(p, &id);
+                    assert_eq!(got.status, terminal);
+                    assert_time(got.ended_at.as_deref(), at, "ended_at, unchanged");
+                    assert_eq!(got.result_summary.as_deref(), Some("sum"));
+                }
+
+                assert!(matches!(
+                    p.reopen_ended_run("missing", "tok", 1),
+                    Err(EngineError::Persistence(_))
+                ));
             }
 
             /// `set_run_waiting` is the way into `waiting` and is idempotent;

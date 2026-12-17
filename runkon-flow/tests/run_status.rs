@@ -1,7 +1,8 @@
 //! #270: run status a scheduler can trust, against both the in-memory and SQLite backends.
 //!
 //! The engine writes `Running`; a stale engine's run-status write changes nothing; a
-//! terminal status is kept (only `resume` reopens a `Failed` run); a `Cancelling` run
+//! terminal status is kept (only `resume` reopens a `Failed` or `Stopped` run, #279); a
+//! `Cancelling` run
 //! finishes `Cancelled`; a cancel at a gate leaves no `waiting` row; a takeover at a gate
 //! leaves one gate row; answering a gate that is not waiting changes nothing.
 
@@ -92,8 +93,10 @@ against_both_backends!(
     a_run_ended_mid_step_is_not_reported_as_completed,
     run_refuses_a_run_that_has_ended,
     a_resume_that_cannot_start_keeps_the_run_failed,
-    resume_refuses_completed_cancelled_and_stopped_runs,
+    a_resume_that_cannot_start_keeps_the_run_stopped,
+    resume_refuses_completed_and_cancelled_runs,
     resume_reopens_a_failed_run,
+    resume_reopens_a_stopped_run,
     a_cancelling_run_finishes_cancelled,
     a_run_cancelling_before_it_starts_finishes_cancelled,
     cancel_run_at_a_gate_leaves_no_waiting_row,
@@ -608,6 +611,33 @@ fn a_resume_that_cannot_start_keeps_the_run_failed(b: Backend) {
     assert_eq!(run.error.as_deref(), Some("why"));
 }
 
+fn a_resume_that_cannot_start_keeps_the_run_stopped(b: Backend) {
+    let run_id = new_run(&b);
+    assert_eq!(
+        b.p.update_run_status(
+            &run_id,
+            WorkflowRunStatus::Stopped,
+            Some("sum"),
+            Some("not ready"),
+            chrono::Utc::now()
+        )
+        .unwrap(),
+        RunStatusWrite::Applied
+    );
+    let ended_at = b.p.get_run(&run_id).unwrap().unwrap().ended_at;
+    assert!(ended_at.is_some());
+    // No executor is registered for `missing`, so validation refuses the definition.
+    let mut state = state_for(&b, &run_id, vec![], fast());
+    engine()
+        .resume(&make_def("wf", vec![call_node("missing")]), &mut state)
+        .expect_err("the definition does not validate");
+    let run = b.p.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Stopped);
+    assert_eq!(run.error.as_deref(), Some("not ready"));
+    assert_eq!(run.result_summary.as_deref(), Some("sum"));
+    assert_eq!(run.ended_at, ended_at);
+}
+
 #[test]
 fn a_resume_that_cannot_load_steps_keeps_the_run_failed() {
     let p = Arc::new(runkon_flow::test_helpers::CountingPersistence::new());
@@ -638,12 +668,8 @@ fn a_resume_that_cannot_load_steps_keeps_the_run_failed() {
     assert_eq!(run.error.as_deref(), Some("why"));
 }
 
-fn resume_refuses_completed_cancelled_and_stopped_runs(b: Backend) {
-    for terminal in [
-        WorkflowRunStatus::Completed,
-        WorkflowRunStatus::Cancelled,
-        WorkflowRunStatus::Stopped,
-    ] {
+fn resume_refuses_completed_and_cancelled_runs(b: Backend) {
+    for terminal in [WorkflowRunStatus::Completed, WorkflowRunStatus::Cancelled] {
         let run_id = new_run(&b);
         assert_eq!(
             b.p.update_run_status(
@@ -667,7 +693,10 @@ fn resume_refuses_completed_cancelled_and_stopped_runs(b: Backend) {
             .resume(&make_def("wf", vec![call_node("after")]), &mut state)
             .expect_err("a finished run cannot be resumed");
         assert!(
-            matches!(err, EngineError::Workflow(ref m) if m.contains(&terminal.to_string())),
+            matches!(err, EngineError::Workflow(ref m)
+                if m == &format!(
+                    "run {run_id} is {terminal}; only a failed or unfinished run can be resumed"
+                )),
             "{err}"
         );
         assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -958,4 +987,36 @@ fn answering_a_decided_or_timed_out_gate_changes_nothing(b: Backend) {
     let row = rows(&b, &run_id, "approval").remove(0);
     assert_eq!(row.status, WorkflowStepStatus::TimedOut);
     assert!(row.gate_approved_by.is_none());
+}
+
+fn resume_reopens_a_stopped_run(b: Backend) {
+    let run_id = new_run(&b);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let def = make_def("wf", vec![call_node("probe")]);
+    // The run stopped before `probe` ran, as a host or an earlier engine left it.
+    assert_eq!(
+        b.p.update_run_status(
+            &run_id,
+            WorkflowRunStatus::Stopped,
+            Some("sum"),
+            Some("not ready"),
+            chrono::Utc::now()
+        )
+        .unwrap(),
+        RunStatusWrite::Applied
+    );
+
+    let probe: Box<dyn ActionExecutor> = Box::new(StatusProbe {
+        p: Arc::clone(&b.p),
+        run_id: Arc::new(Mutex::new(run_id.clone())),
+        seen: Arc::clone(&seen),
+    });
+    let mut resumed = state_for(&b, &run_id, vec![probe], fast());
+    let result = engine().resume(&def, &mut resumed).unwrap();
+    assert!(result.all_succeeded);
+    assert_eq!(*seen.lock().unwrap(), vec![WorkflowRunStatus::Running]);
+    let run = b.p.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Completed);
+    assert!(run.error.is_none());
+    assert!(run.ended_at.is_some());
 }

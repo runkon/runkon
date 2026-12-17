@@ -40,7 +40,7 @@ One row per workflow run, child runs included.
 | `dry_run` | boolean | no | false | |
 | `trigger` | text | no | empty | What started the run. |
 | `started_at` | timestamp | no | | Set by `create_run` from its `now`. |
-| `ended_at` | timestamp | yes | | Set from `now` by a status write that applies a terminal status; cleared by `reopen_failed_run`. |
+| `ended_at` | timestamp | yes | | Set from `now` by a status write that applies a terminal status; cleared by `reopen_ended_run`. |
 | `result_summary` | text | yes | | |
 | `definition_snapshot` | text | yes | | The workflow definition the run was started from. |
 | `inputs` | json | yes | | An object of string inputs. Written by hosts. |
