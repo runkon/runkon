@@ -239,9 +239,11 @@ impl InMemoryStore {
             run.ended_at = Some(now.clone());
         }
         if settle {
-            for step in self.steps.values_mut().filter(|s| {
-                s.workflow_run_id == run_id && s.status == WorkflowStepStatus::Waiting
-            }) {
+            for step in self
+                .steps
+                .values_mut()
+                .filter(|s| s.workflow_run_id == run_id && s.status == WorkflowStepStatus::Waiting)
+            {
                 step.status = WorkflowStepStatus::Failed;
                 step.step_error = Some("cancelled".to_string());
                 step.ended_at = Some(now.clone());
@@ -1312,8 +1314,7 @@ mod tests {
         let step_id = insert_waiting_step(&p, &run.id);
 
         assert_eq!(
-            p.reject_gate(&step_id, "carol", Some("not ready"))
-                .unwrap(),
+            p.reject_gate(&step_id, "carol", Some("not ready")).unwrap(),
             GateAnswer::Recorded
         );
 

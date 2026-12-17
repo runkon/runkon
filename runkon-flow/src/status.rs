@@ -286,7 +286,10 @@ mod tests {
         ];
         for from in [Completed, Failed, Cancelled, Stopped] {
             for to in &all {
-                assert!(!from.can_transition_to(to), "{from} -> {to} must be refused");
+                assert!(
+                    !from.can_transition_to(to),
+                    "{from} -> {to} must be refused"
+                );
             }
         }
     }
@@ -319,7 +322,10 @@ mod tests {
             for to in [
                 Running, Completed, Failed, Cancelled, Stopped, Cancelling, Pending,
             ] {
-                assert!(from.can_transition_to(&to), "{from} -> {to} must be allowed");
+                assert!(
+                    from.can_transition_to(&to),
+                    "{from} -> {to} must be allowed"
+                );
             }
         }
     }

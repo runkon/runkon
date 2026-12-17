@@ -680,14 +680,13 @@ impl FlowEngine {
             .persistence
             .get_run(&state.workflow_run_id)?
             .ok_or_else(|| {
-                EngineError::Workflow(format!(
-                    "resume: run '{}' not found",
-                    state.workflow_run_id
-                ))
+                EngineError::Workflow(format!("resume: run '{}' not found", state.workflow_run_id))
             })?;
         if matches!(
             run.status,
-            WorkflowRunStatus::Completed | WorkflowRunStatus::Cancelled | WorkflowRunStatus::Stopped
+            WorkflowRunStatus::Completed
+                | WorkflowRunStatus::Cancelled
+                | WorkflowRunStatus::Stopped
         ) {
             return Err(EngineError::Workflow(format!(
                 "run {} is {}; only a failed or unfinished run can be resumed",

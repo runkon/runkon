@@ -231,8 +231,8 @@ fn assert_resume_refused(
     persistence: &Arc<InMemoryWorkflowPersistence>,
 ) {
     let steps_before = persistence.get_steps(run_id).unwrap().len();
-    let err = resume_top(top, run_id, runner, persistence)
-        .expect_err("a stopped run cannot be resumed");
+    let err =
+        resume_top(top, run_id, runner, persistence).expect_err("a stopped run cannot be resumed");
     assert!(
         matches!(err, EngineError::Workflow(ref m) if m.contains("stopped")),
         "{err}"

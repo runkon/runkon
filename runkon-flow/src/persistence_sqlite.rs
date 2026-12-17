@@ -20,8 +20,8 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
 };
 use crate::traits::persistence::{
-    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite,
-    StepUpdate, WorkflowPersistence,
+    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate,
+    WorkflowPersistence,
 };
 use crate::types::{extract_workflow_title, BlockedOn, WorkflowRun, WorkflowRunStep};
 
@@ -895,7 +895,11 @@ impl GateApprovalStore for SqliteWorkflowPersistence {
 
 /// The result of a gate answer that changed `changed` rows. On 0 changes, reads the
 /// step under the same lock: a missing step is an error, otherwise it was not waiting.
-fn gate_answer(conn: &Connection, step_id: &str, changed: usize) -> Result<GateAnswer, EngineError> {
+fn gate_answer(
+    conn: &Connection,
+    step_id: &str,
+    changed: usize,
+) -> Result<GateAnswer, EngineError> {
     if changed > 0 {
         return Ok(GateAnswer::Recorded);
     }
@@ -907,9 +911,12 @@ fn gate_answer(conn: &Connection, step_id: &str, changed: usize) -> Result<GateA
         )
         .optional()
         .map_err(db_err)?;
-    let status = status.ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?;
+    let status =
+        status.ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?;
     let status = status.parse::<WorkflowStepStatus>().map_err(|e| {
-        EngineError::Persistence(format!("step {step_id}: unrecognised status '{status}': {e}"))
+        EngineError::Persistence(format!(
+            "step {step_id}: unrecognised status '{status}': {e}"
+        ))
     })?;
     Ok(GateAnswer::NotWaiting { status })
 }

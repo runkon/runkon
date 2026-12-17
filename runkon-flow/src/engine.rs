@@ -1020,8 +1020,8 @@ pub fn run_workflow_engine(
                 },
             );
         } else {
-            failure_cause = find_run_failure_cause(state.persistence.as_ref(), &wf_run_id)
-                .or_else(|| {
+            failure_cause =
+                find_run_failure_cause(state.persistence.as_ref(), &wf_run_id).or_else(|| {
                     body_error.clone().map(|error| RunFailureCause {
                         step_name: None,
                         error,

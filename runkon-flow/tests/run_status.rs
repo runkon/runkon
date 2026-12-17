@@ -266,10 +266,8 @@ fn state_for(
     executors: Vec<Box<dyn ActionExecutor>>,
     poll_interval: Duration,
 ) -> ExecutionState {
-    let mut state = runkon_flow::test_helpers::make_test_execution_state(
-        Arc::clone(&b.p),
-        run_id.to_string(),
-    );
+    let mut state =
+        runkon_flow::test_helpers::make_test_execution_state(Arc::clone(&b.p), run_id.to_string());
     state.action_registry = Arc::new(ActionRegistry::from_executors(
         common::named_executors(executors),
         None,
@@ -407,7 +405,10 @@ fn a_stale_engines_writes_change_nothing_after_a_takeover(b: Backend) {
 
     // A host hands the run to engine B while A is mid-step.
     (b.release)(&run_id);
-    let gen_b = b.p.acquire_lease(&run_id, "engine-b", 3600).unwrap().unwrap();
+    let gen_b =
+        b.p.acquire_lease(&run_id, "engine-b", 3600)
+            .unwrap()
+            .unwrap();
     assert_ne!(gen_a, gen_b);
     proceed_tx.send(()).unwrap();
 
@@ -557,7 +558,10 @@ fn resume_reopens_a_failed_run(b: Backend) {
     let def = make_def("wf", vec![call_node("flaky"), call_node("probe")]);
     let mut first = state_for(&b, &run_id, executors(false), fast());
     let result = engine().run(&def, &mut first);
-    assert!(matches!(result, Ok(ref r) if !r.all_succeeded), "{result:?}");
+    assert!(
+        matches!(result, Ok(ref r) if !r.all_succeeded),
+        "{result:?}"
+    );
     let run = b.p.get_run(&run_id).unwrap().unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Failed);
     assert!(run.ended_at.is_some());

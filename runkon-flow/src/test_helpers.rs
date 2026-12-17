@@ -313,8 +313,7 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
         s: crate::status::WorkflowRunStatus,
         result_summary: Option<&str>,
         err: Option<&str>,
-    ) -> Result<crate::traits::persistence::RunStatusWrite, crate::engine_error::EngineError>
-    {
+    ) -> Result<crate::traits::persistence::RunStatusWrite, crate::engine_error::EngineError> {
         self.inner.update_run_status(id, s, result_summary, err)
     }
     fn update_run_status_fenced(
@@ -325,8 +324,7 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
         s: crate::status::WorkflowRunStatus,
         result_summary: Option<&str>,
         err: Option<&str>,
-    ) -> Result<crate::traits::persistence::RunStatusWrite, crate::engine_error::EngineError>
-    {
+    ) -> Result<crate::traits::persistence::RunStatusWrite, crate::engine_error::EngineError> {
         self.inner
             .update_run_status_fenced(id, token, generation, s, result_summary, err)
     }
@@ -562,7 +560,10 @@ pub(crate) mod run_status_contract {
     }
 
     fn is_lease_lost<T: std::fmt::Debug>(r: &Result<T, EngineError>) -> bool {
-        matches!(r, Err(EngineError::Cancelled(CancellationReason::LeaseLost)))
+        matches!(
+            r,
+            Err(EngineError::Cancelled(CancellationReason::LeaseLost))
+        )
     }
 
     pub(crate) fn terminal_statuses_are_kept(p: &dyn WorkflowPersistence) {
@@ -575,7 +576,9 @@ pub(crate) mod run_status_contract {
             );
             let before = run(p, &id);
             assert!(before.ended_at.is_some(), "{terminal} must set ended_at");
-            for next in [Pending, Running, Completed, Failed, Cancelled, Stopped, Cancelling] {
+            for next in [
+                Pending, Running, Completed, Failed, Cancelled, Stopped, Cancelling,
+            ] {
                 assert_eq!(
                     p.update_run_status(&id, next.clone(), None, None).unwrap(),
                     RunStatusWrite::Kept {
@@ -654,7 +657,9 @@ pub(crate) mod run_status_contract {
             p.reopen_failed_run("missing", "tok", 1),
             Err(EngineError::Persistence(_))
         ));
-        assert!(!p.set_run_waiting("missing", "tok", 1, &blocked_on()).unwrap());
+        assert!(!p
+            .set_run_waiting("missing", "tok", 1, &blocked_on())
+            .unwrap());
         assert!(!p.clear_run_waiting("missing", "tok", 1).unwrap());
     }
 
@@ -861,7 +866,9 @@ pub(crate) mod run_status_contract {
     pub(crate) fn run_waiting_writes_are_fenced(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "tok");
         assert!(!p.set_run_waiting(&id, "other", gen, &blocked_on()).unwrap());
-        assert!(!p.set_run_waiting(&id, "tok", gen + 1, &blocked_on()).unwrap());
+        assert!(!p
+            .set_run_waiting(&id, "tok", gen + 1, &blocked_on())
+            .unwrap());
         assert_eq!(run(p, &id).status, Pending);
 
         assert!(p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap());

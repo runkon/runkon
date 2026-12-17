@@ -55,10 +55,9 @@ fn clear_run_waiting(state: &ExecutionState, gate_name: &str, context: &str) {
             return;
         }
     };
-    if let Err(e) =
-        state
-            .persistence
-            .clear_run_waiting(&state.workflow_run_id, token, generation)
+    if let Err(e) = state
+        .persistence
+        .clear_run_waiting(&state.workflow_run_id, token, generation)
     {
         tracing::warn!("Gate '{gate_name}': failed to clear run waiting status {context}: {e}");
     }
@@ -403,11 +402,7 @@ fn poll_resolver(
 
 /// Whether a resolver's decision was recorded. When the step was no longer waiting, a
 /// manual decision (or a cancel) landed first: the next loop iteration reads it.
-fn resolver_decision_recorded(
-    node: &GateNode,
-    recorded: Result<GateAnswer>,
-    what: &str,
-) -> bool {
+fn resolver_decision_recorded(node: &GateNode, recorded: Result<GateAnswer>, what: &str) -> bool {
     match recorded {
         Ok(GateAnswer::Recorded) => true,
         Ok(GateAnswer::NotWaiting { status }) => {
