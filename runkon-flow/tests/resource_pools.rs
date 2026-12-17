@@ -80,6 +80,7 @@ against_both_backends!(
     a_suspended_run_resumes_from_its_waiting_step,
     a_child_that_suspends_suspends_its_parent_and_resumes_with_it,
     a_foreach_lets_running_children_finish_then_suspends,
+    a_resumed_foreach_starts_its_pending_items,
     a_resuming_root_gives_back_its_childs_place_when_its_own_pool_is_full,
 );
 
@@ -985,6 +986,47 @@ fn a_foreach_lets_running_children_finish_then_suspends(p: Arc<dyn WorkflowPersi
         .filter(|s| s.step_name == "foreach:items")
         .collect();
     assert_eq!(rows.len(), 1, "the waiting row is reused");
+    assert!(places(&store).is_empty());
+}
+
+fn a_resumed_foreach_starts_its_pending_items(p: Arc<dyn WorkflowPersistence>) {
+    // y is full, so both dispatched children suspend and the third item is never started.
+    // Every item needs y, so this holds whatever order the backend lists the items in.
+    let store = pool_store(&[("agent", 4), ("y", 3)]);
+    let blockers = ["other-1", "other-2", "other-3"].map(|h| occupy(&store, "y", h));
+    let child = make_def("child", vec![call("a", Some("y"))]);
+    let h =
+        Harness::new(p, &store, &[child]).with_items(vec![("i1", "a"), ("i2", "b"), ("i3", "c")]);
+    let def = make_def("wf", vec![foreach("child", 2, None)]);
+    let (run_id, result) = h.start(&def);
+
+    assert!(result.suspended.is_some(), "the foreach suspended");
+    let row = h
+        .steps(&run_id)
+        .into_iter()
+        .find(|s| s.step_name == "foreach:items")
+        .expect("foreach row");
+    let items = h.persistence.get_fan_out_items(&row.id, None).unwrap();
+    let pending: Vec<_> = items.iter().filter(|i| i.status == "pending").collect();
+    assert_eq!(pending.len(), 1, "{items:?}");
+    assert!(pending[0].child_run_id.is_none());
+    assert_eq!(items.iter().filter(|i| i.status == "running").count(), 2);
+    assert_eq!(h.child_starts.load(Ordering::SeqCst), 2);
+
+    for blocker in &blockers {
+        store.release(blocker).unwrap();
+    }
+    assert_eq!(grant(&store, "y").len(), 2, "both suspended children");
+    let resumed = h.resume(&def, &run_id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(
+        h.child_starts.load(Ordering::SeqCst),
+        3,
+        "only the pending item starts a new child"
+    );
+    assert_eq!(h.probe.seen("a").len(), 3);
+    let items = h.persistence.get_fan_out_items(&row.id, None).unwrap();
+    assert!(items.iter().all(|i| i.status == "completed"), "{items:?}");
     assert!(places(&store).is_empty());
 }
 
