@@ -2416,7 +2416,8 @@ workflow wf {
 
     #[test]
     fn parse_gate_timeout_none_only_on_human_gates() {
-        let quality_src = "workflow wf {\n gate quality_gate { source = s\n threshold = 50\n timeout = none }\n}";
+        let quality_src =
+            "workflow wf {\n gate quality_gate { source = s\n threshold = 50\n timeout = none }\n}";
         let mut cases: Vec<(&str, String)> = ["pr_approval", "pr_checks", "slack_reaction"]
             .into_iter()
             .map(|gate_type| (gate_type, gate_src(gate_type, "timeout = none")))
