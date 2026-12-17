@@ -468,9 +468,10 @@ pub trait ChildWorkflowRunner: Send + Sync {
 
     /// The prior child run of `parent_run_id` for `workflow_name` that a resumed parent
     /// should pick up with [`resume_child`](Self::resume_child), or `None` to start a new
-    /// one. Offer only a failed or unfinished run: the engine starts a new child run
-    /// instead of resuming one whose status is not
-    /// [resumable](crate::status::WorkflowRunStatus::is_resumable).
+    /// one. Offer a failed, stopped or unfinished run: a stopped child is resumed and
+    /// re-runs its stopping step. The engine starts a new child run instead of resuming
+    /// one whose status is not [resumable](crate::status::WorkflowRunStatus::is_resumable)
+    /// (a completed or cancelled run).
     fn find_resumable_child(
         &self,
         parent_run_id: &str,

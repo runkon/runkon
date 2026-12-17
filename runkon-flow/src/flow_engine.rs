@@ -398,7 +398,7 @@ impl FlowEngine {
         &self,
         def: &WorkflowDef,
         state: &mut ExecutionState,
-        reopen_failed: bool,
+        reopen_ended: bool,
     ) -> crate::engine_error::Result<WorkflowResult> {
         // Every run path (run, run_child, resume) goes through here, so gates always poll
         // the engine's resolvers.
@@ -460,18 +460,19 @@ impl FlowEngine {
         }
 
         // The run is running from here on, fenced by the lease just taken. `resume` reopens
-        // a failed run here, after every fallible setup step, so a resume that errors
-        // earlier keeps the run failed with its cause. Otherwise a run already cancelling
-        // carries on and finishes Cancelled at its first step boundary; a run that has
-        // ended cannot run again. A run that died at a gate may be `Waiting`: the `Running`
-        // write clears that, and a gate still pending sets it again.
+        // a failed or stopped run here, after every fallible setup step, so a resume that
+        // errors earlier keeps the run failed or stopped with its cause. Otherwise a run
+        // already cancelling carries on and finishes Cancelled at its first step boundary;
+        // a run that has ended cannot run again. A run that died at a gate may be
+        // `Waiting`: the `Running` write clears that, and a gate still pending sets it
+        // again.
         let (token, generation) = state.lease_fence()?;
-        if reopen_failed
+        if reopen_ended
             && state
                 .persistence
-                .reopen_failed_run(&state.workflow_run_id, token, generation)?
+                .reopen_ended_run(&state.workflow_run_id, token, generation)?
         {
-            tracing::info!("resume: reopened failed run '{}'", state.workflow_run_id);
+            tracing::info!("resume: reopened run '{}'", state.workflow_run_id);
         } else {
             match state.persistence.update_run_status_fenced(
                 &state.workflow_run_id,
@@ -677,7 +678,9 @@ impl FlowEngine {
     /// Resume a workflow from the post-reset DB state.
     ///
     /// Reads completed steps from persistence, builds the skip set internally, and
-    /// runs the workflow, reopening a `Failed` run once setup has succeeded. The
+    /// runs the workflow, reopening a `Failed` or `Stopped` run once setup has succeeded.
+    /// Resuming a stopped run re-runs the stopping step, as resuming a failed one re-runs
+    /// the failed step. `Completed` and `Cancelled` runs are final and are refused. The
     /// `state.resume_ctx` must be `None` on entry — this method owns skip-set construction
     /// so that it reads the *post-reset* DB state.
     pub fn resume(
@@ -691,8 +694,8 @@ impl FlowEngine {
             ));
         }
 
-        // Completed, cancelled and stopped runs are final. Terminal statuses never change,
-        // so reading before the lease is taken is race-free for these three.
+        // Completed and cancelled runs are final. Those statuses never change, so reading
+        // before the lease is taken is race-free for these two.
         let run = state
             .persistence
             .get_run(&state.workflow_run_id)?
