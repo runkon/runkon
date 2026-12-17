@@ -453,6 +453,76 @@ pub fn bare_step_update(
     }
 }
 
+/// Generate one `#[test]` per [`run_status_contract`] check. `$fresh` builds a fresh
+/// store; `$release` (`fn(&Store, &str)`) clears a run's lease owner so another token can
+/// take the run over at once.
+#[cfg(test)]
+macro_rules! run_status_contract_tests {
+    ($fresh:expr, $release:expr) => {
+        mod run_status_contract_tests {
+            #[allow(unused_imports)]
+            use super::*;
+            use crate::test_helpers::run_status_contract as c;
+
+            #[test]
+            fn terminal_statuses_are_kept() {
+                c::terminal_statuses_are_kept(&$fresh);
+            }
+            #[test]
+            fn fenced_terminal_statuses_are_kept() {
+                c::fenced_terminal_statuses_are_kept(&$fresh);
+            }
+            #[test]
+            fn cancelling_finishes_only_as_cancelled() {
+                c::cancelling_finishes_only_as_cancelled(&$fresh);
+            }
+            #[test]
+            fn missing_run_is_an_error() {
+                c::missing_run_is_an_error(&$fresh);
+            }
+            #[test]
+            fn waiting_status_is_refused() {
+                c::waiting_status_is_refused(&$fresh);
+            }
+            #[test]
+            fn stale_fenced_write_is_lease_lost() {
+                let p = $fresh;
+                c::stale_fenced_write_is_lease_lost(&p, &|id: &str| ($release)(&p, id));
+            }
+            #[test]
+            fn reopen_failed_run_reopens_only_failed() {
+                c::reopen_failed_run_reopens_only_failed(&$fresh);
+            }
+            #[test]
+            fn cancelled_settles_waiting_steps() {
+                c::cancelled_settles_waiting_steps(&$fresh);
+            }
+            #[test]
+            fn a_failed_run_keeps_its_waiting_steps() {
+                c::a_failed_run_keeps_its_waiting_steps(&$fresh);
+            }
+            #[test]
+            fn answering_a_gate_that_is_not_waiting_changes_nothing() {
+                c::answering_a_gate_that_is_not_waiting_changes_nothing(&$fresh);
+            }
+            #[test]
+            fn run_waiting_writes_are_fenced() {
+                c::run_waiting_writes_are_fenced(&$fresh);
+            }
+            #[test]
+            fn run_waiting_writes_leave_cancelling_and_terminal_runs() {
+                c::run_waiting_writes_leave_cancelling_and_terminal_runs(&$fresh);
+            }
+            #[test]
+            fn status_write_clears_blocked_on() {
+                c::status_write_clears_blocked_on(&$fresh);
+            }
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use run_status_contract_tests;
+
 /// Contract tests for run-status writes and gate answers (#270), shared by the
 /// in-memory and SQLite backends so both behave the same. Each backend's test module
 /// calls every function here with a fresh store.
@@ -921,73 +991,3 @@ pub(crate) mod run_status_contract {
         assert!(got.blocked_on.is_none());
     }
 }
-
-/// Generate one `#[test]` per [`run_status_contract`] check. `$fresh` builds a fresh
-/// store; `$release` (`fn(&Store, &str)`) clears a run's lease owner so another token can
-/// take the run over at once.
-#[cfg(test)]
-macro_rules! run_status_contract_tests {
-    ($fresh:expr, $release:expr) => {
-        mod run_status_contract_tests {
-            #[allow(unused_imports)]
-            use super::*;
-            use crate::test_helpers::run_status_contract as c;
-
-            #[test]
-            fn terminal_statuses_are_kept() {
-                c::terminal_statuses_are_kept(&$fresh);
-            }
-            #[test]
-            fn fenced_terminal_statuses_are_kept() {
-                c::fenced_terminal_statuses_are_kept(&$fresh);
-            }
-            #[test]
-            fn cancelling_finishes_only_as_cancelled() {
-                c::cancelling_finishes_only_as_cancelled(&$fresh);
-            }
-            #[test]
-            fn missing_run_is_an_error() {
-                c::missing_run_is_an_error(&$fresh);
-            }
-            #[test]
-            fn waiting_status_is_refused() {
-                c::waiting_status_is_refused(&$fresh);
-            }
-            #[test]
-            fn stale_fenced_write_is_lease_lost() {
-                let p = $fresh;
-                c::stale_fenced_write_is_lease_lost(&p, &|id: &str| ($release)(&p, id));
-            }
-            #[test]
-            fn reopen_failed_run_reopens_only_failed() {
-                c::reopen_failed_run_reopens_only_failed(&$fresh);
-            }
-            #[test]
-            fn cancelled_settles_waiting_steps() {
-                c::cancelled_settles_waiting_steps(&$fresh);
-            }
-            #[test]
-            fn a_failed_run_keeps_its_waiting_steps() {
-                c::a_failed_run_keeps_its_waiting_steps(&$fresh);
-            }
-            #[test]
-            fn answering_a_gate_that_is_not_waiting_changes_nothing() {
-                c::answering_a_gate_that_is_not_waiting_changes_nothing(&$fresh);
-            }
-            #[test]
-            fn run_waiting_writes_are_fenced() {
-                c::run_waiting_writes_are_fenced(&$fresh);
-            }
-            #[test]
-            fn run_waiting_writes_leave_cancelling_and_terminal_runs() {
-                c::run_waiting_writes_leave_cancelling_and_terminal_runs(&$fresh);
-            }
-            #[test]
-            fn status_write_clears_blocked_on() {
-                c::status_write_clears_blocked_on(&$fresh);
-            }
-        }
-    };
-}
-#[cfg(test)]
-pub(crate) use run_status_contract_tests;
