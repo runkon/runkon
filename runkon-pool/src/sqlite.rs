@@ -87,9 +87,8 @@ fn holder_from(kind: &str, id: String, part: String, row: &str) -> Result<Holder
 }
 
 fn generation_to_sql(generation: u64, op: &str) -> Result<i64, PoolError> {
-    i64::try_from(generation).map_err(|_| {
-        PoolError::backend(format!("{op}: generation {generation} is out of range"))
-    })
+    i64::try_from(generation)
+        .map_err(|_| PoolError::backend(format!("{op}: generation {generation} is out of range")))
 }
 
 type PlaceRow = (String, String, String, String, String, i64, String);
@@ -102,9 +101,8 @@ fn place_from(row: PlaceRow) -> Result<Place, PoolError> {
         holder: holder_from(&kind, id, part, &at)?,
         pool: PoolKey::new(pool),
         token,
-        generation: u64::try_from(generation).map_err(|_| {
-            PoolError::backend(format!("{at}: negative generation {generation}"))
-        })?,
+        generation: u64::try_from(generation)
+            .map_err(|_| PoolError::backend(format!("{at}: negative generation {generation}")))?,
         lease_until: parse_time(&lease_until, &at)?,
     })
 }
@@ -838,8 +836,14 @@ mod tests {
             )
             .unwrap();
         let msg = message(store.reap_expired(t0()));
-        assert!(msg.contains("place row of run \"a\" in pool agent"), "{msg}");
+        assert!(
+            msg.contains("place row of run \"a\" in pool agent"),
+            "{msg}"
+        );
         let msg = message(store.grantable(&PoolKey::new("agent")));
-        assert!(msg.contains("waiter row of run \"b\" in pool agent"), "{msg}");
+        assert!(
+            msg.contains("waiter row of run \"b\" in pool agent"),
+            "{msg}"
+        );
     }
 }
