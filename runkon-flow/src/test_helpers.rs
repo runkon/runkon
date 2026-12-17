@@ -1001,9 +1001,7 @@ pub(crate) mod run_status_contract {
         assert!(got.result_summary.is_none());
     }
 
-    pub(crate) fn reopen_ended_run_reopens_only_failed_and_stopped(
-        p: &dyn WorkflowPersistence,
-    ) {
+    pub(crate) fn reopen_ended_run_reopens_only_failed_and_stopped(p: &dyn WorkflowPersistence) {
         for ended in [Failed, Stopped] {
             let (id, gen) = leased_run(p, "tok");
             assert!(!p.reopen_ended_run(&id, "tok", gen).unwrap(), "pending");

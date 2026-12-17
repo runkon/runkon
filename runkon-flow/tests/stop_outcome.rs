@@ -126,11 +126,7 @@ fn test_engine(sink: Option<Arc<CollectingSink>>) -> Arc<FlowEngine> {
     Arc::new(builder.build().expect("engine build"))
 }
 
-fn new_run(
-    p: &dyn WorkflowPersistence,
-    workflow_name: &str,
-    parent: Option<&str>,
-) -> WorkflowRun {
+fn new_run(p: &dyn WorkflowPersistence, workflow_name: &str, parent: Option<&str>) -> WorkflowRun {
     p.create_run(
         NewRun {
             workflow_name: workflow_name.to_string(),
@@ -204,7 +200,10 @@ impl ChildWorkflowRunner for ChildRunner {
             .persistence
             .get_run(workflow_run_id)?
             .expect("the offered child run exists");
-        let def = self.defs.get(&run.workflow_name).expect("unknown child def");
+        let def = self
+            .defs
+            .get(&run.workflow_name)
+            .expect("unknown child def");
         let mut state = test_state(&self.persistence, workflow_run_id, &run.workflow_name);
         state.parent_run_id = parent_ctx.workflow_run_id.clone();
         state.child_runner = Some(Arc::new(self.clone()));
@@ -320,11 +319,7 @@ fn resume_top(
         .expect("resume returns a result")
 }
 
-fn step_statuses(
-    p: &dyn WorkflowPersistence,
-    run_id: &str,
-    name: &str,
-) -> Vec<WorkflowStepStatus> {
+fn step_statuses(p: &dyn WorkflowPersistence, run_id: &str, name: &str) -> Vec<WorkflowStepStatus> {
     p.get_steps(run_id)
         .unwrap()
         .into_iter()
@@ -582,10 +577,17 @@ fn resume_re_runs_the_stopping_script_step(b: Backend) {
     let run = run_of(b.p.as_ref(), &run_id);
     assert_eq!(run.status, WorkflowRunStatus::Completed);
     assert!(run.error.is_none());
-    assert_eq!(line_count(&before), 1, "completed steps are skipped on resume");
+    assert_eq!(
+        line_count(&before),
+        1,
+        "completed steps are skipped on resume"
+    );
     let checks = step_statuses(b.p.as_ref(), &run_id, "check");
     assert!(checks.contains(&WorkflowStepStatus::Stopped), "{checks:?}");
-    assert!(checks.contains(&WorkflowStepStatus::Completed), "{checks:?}");
+    assert!(
+        checks.contains(&WorkflowStepStatus::Completed),
+        "{checks:?}"
+    );
 }
 
 fn resume_re_runs_a_call_workflow_step_whose_child_stopped(b: Backend) {
@@ -644,7 +646,10 @@ fn resume_re_runs_a_call_workflow_step_whose_child_stopped(b: Backend) {
     assert!(child_run.error.is_none());
     let checks = step_statuses(b.p.as_ref(), &child_id, "check");
     assert!(checks.contains(&WorkflowStepStatus::Stopped), "{checks:?}");
-    assert!(checks.contains(&WorkflowStepStatus::Completed), "{checks:?}");
+    assert!(
+        checks.contains(&WorkflowStepStatus::Completed),
+        "{checks:?}"
+    );
 }
 
 /// A script that counts its runs into `file` and emits `marker`.

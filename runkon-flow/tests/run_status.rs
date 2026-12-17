@@ -694,9 +694,9 @@ fn resume_refuses_completed_and_cancelled_runs(b: Backend) {
             .expect_err("a finished run cannot be resumed");
         assert!(
             matches!(err, EngineError::Workflow(ref m)
-                if m == &format!(
-                    "run {run_id} is {terminal}; only a failed or unfinished run can be resumed"
-                )),
+            if m == &format!(
+                "run {run_id} is {terminal}; only a failed or unfinished run can be resumed"
+            )),
             "{err}"
         );
         assert_eq!(count.load(Ordering::SeqCst), 0);
