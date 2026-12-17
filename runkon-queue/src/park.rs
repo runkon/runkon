@@ -1,0 +1,671 @@
+//! Parking an item for a person, the retry options they get, and being-fixed marks.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::after::AfterEnd;
+use crate::claim::Attempt;
+use crate::error::QueueError;
+use crate::event::QueueEvent;
+use crate::item::{ItemId, QueueItem};
+use crate::phase::PhaseName;
+use crate::state::{PhaseState, PhaseStep, ResumeFrom};
+
+/// Why an item is parked and what a person may do about it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Park {
+    /// Why.
+    pub reason: ParkReason,
+    /// What a person may do, the recommended option first. Never empty.
+    pub options: Vec<RetryOption>,
+    /// When the item was parked.
+    pub since: DateTime<Utc>,
+    /// A mark that someone is fixing the cause, while it counts.
+    pub being_fixed: Option<BeingFixed>,
+}
+
+/// Why an item was parked. Neutral: a host's own reasons (a sign-off, "already fixed",
+/// "not ready") go in [`NeedsPerson`](Self::NeedsPerson) with the host's label as `kind`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ParkReason {
+    /// A phase's run failed.
+    Failed {
+        /// The phase, when the item was in one.
+        phase: Option<PhaseName>,
+        /// The run that failed, when there was one.
+        run_id: Option<String>,
+        /// What went wrong.
+        error: String,
+    },
+    /// The host wants a person to look: a sign-off, a question, a check that can't decide.
+    NeedsPerson {
+        /// The phase, when the item was in one.
+        phase: Option<PhaseName>,
+        /// The run that asked, when there was one.
+        run_id: Option<String>,
+        /// The host's label for the request, such as `sign_off`.
+        kind: String,
+        /// What the person is asked.
+        message: String,
+    },
+    /// Claims on the item failed or expired `max_attempts` times.
+    AttemptsExhausted {
+        /// Every attempt, oldest first: who claimed, the run, and why it ended.
+        attempts: Vec<Attempt>,
+    },
+    /// The item waited for another item that failed, left or needs a person.
+    AfterEnded {
+        /// The other item.
+        item: ItemId,
+        /// How its wait ended.
+        end: AfterEnd,
+    },
+    /// A person held the item.
+    Held {
+        /// Why.
+        note: String,
+    },
+}
+
+impl ParkReason {
+    /// The run the reason names, if any: the failed or asking run, or the last attempt's.
+    pub fn run_id(&self) -> Option<&str> {
+        match self {
+            Self::Failed { run_id, .. } | Self::NeedsPerson { run_id, .. } => run_id.as_deref(),
+            Self::AttemptsExhausted { attempts } => {
+                attempts.iter().rev().find_map(|a| a.run_id.as_deref())
+            }
+            Self::AfterEnded { .. } | Self::Held { .. } => None,
+        }
+    }
+}
+
+/// What a person may do with a parked item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "option", rename_all = "snake_case")]
+pub enum RetryOption {
+    /// Resume the phase's run, from `step` or from the step that stopped it.
+    ResumeFrom {
+        /// The run to resume.
+        run_id: String,
+        /// The step to resume from; `None` re-runs the step that stopped the run.
+        step: Option<String>,
+    },
+    /// Run the current phase again from its start, in a new run.
+    RunPhaseAgain,
+    /// Go back to the first planned phase.
+    StartOver,
+    /// Close the item as done.
+    CloseAsDone,
+}
+
+impl RetryOption {
+    /// Whether choosing `chosen` takes this offered option: the same option, or for
+    /// [`ResumeFrom`](Self::ResumeFrom) the same run from any step.
+    fn admits(&self, chosen: &RetryOption) -> bool {
+        match (self, chosen) {
+            (Self::ResumeFrom { run_id: a, .. }, Self::ResumeFrom { run_id: b, .. }) => a == b,
+            _ => self == chosen,
+        }
+    }
+}
+
+/// The retry options for an item parked for `reason` at `phase`, the recommended one
+/// first:
+///
+/// - in a phase with a run (named by the reason, else the phase's own): resume that run,
+///   then run the phase again, start over, close as done;
+/// - in a phase with no run: run the phase again, start over, close as done;
+/// - pending or done: start over, close as done.
+pub fn recommended_options(reason: &ParkReason, phase: &PhaseState) -> Vec<RetryOption> {
+    match phase {
+        PhaseState::InPhase { run_id, .. } => {
+            let run = reason
+                .run_id()
+                .map(str::to_string)
+                .or_else(|| run_id.clone());
+            let mut options = Vec::with_capacity(4);
+            if let Some(run_id) = run {
+                options.push(RetryOption::ResumeFrom { run_id, step: None });
+            }
+            options.extend([
+                RetryOption::RunPhaseAgain,
+                RetryOption::StartOver,
+                RetryOption::CloseAsDone,
+            ]);
+            options
+        }
+        PhaseState::Pending | PhaseState::Done { .. } => {
+            vec![RetryOption::StartOver, RetryOption::CloseAsDone]
+        }
+    }
+}
+
+/// A mark that someone is fixing what parked an item, until a time.
+///
+/// While it counts, the item's [`Wait`](crate::Wait) is
+/// [`BeingFixed`](crate::Wait::BeingFixed) rather than a person request, and it keeps
+/// holding the items waiting for it with `after` instead of ending their holds. Once it
+/// runs out the item is a person request again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeingFixed {
+    /// What is being done.
+    pub note: String,
+    /// Who is doing it, when known.
+    pub by: Option<String>,
+    /// When the mark was set.
+    pub since: DateTime<Utc>,
+    /// When it runs out.
+    pub until: DateTime<Utc>,
+}
+
+impl BeingFixed {
+    /// Whether the mark still counts at `now`: `until` is after `now`.
+    pub fn counts_at(&self, now: DateTime<Utc>) -> bool {
+        self.until > now
+    }
+}
+
+impl<P> QueueItem<P> {
+    /// Park the item for `reason` with the [recommended options](recommended_options).
+    ///
+    /// Returns [`QueueEvent::ItemParked`]. Errors: [`QueueError::InvalidTransition`] when
+    /// the item is done or already parked.
+    pub fn park(
+        &mut self,
+        reason: ParkReason,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
+        let options = recommended_options(&reason, &self.phase);
+        self.park_with_options(reason, options, now)
+    }
+
+    /// Park the item for `reason`, offering `options` (the recommended first) instead of
+    /// the default ones.
+    ///
+    /// Returns [`QueueEvent::ItemParked`]. Errors: [`QueueError::InvalidTransition`] when
+    /// the item is done or already parked, or `options` is empty.
+    pub fn park_with_options(
+        &mut self,
+        reason: ParkReason,
+        options: Vec<RetryOption>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
+        self.ensure_movable("be parked")?;
+        if options.is_empty() {
+            return Err(QueueError::transition(
+                self.id,
+                "offering no retry options",
+                "be parked",
+            ));
+        }
+        self.park = Some(Park {
+            reason: reason.clone(),
+            options: options.clone(),
+            since: now,
+            being_fixed: None,
+        });
+        Ok(vec![QueueEvent::ItemParked {
+            item: self.id,
+            reason,
+            options,
+        }])
+    }
+
+    /// A person retries the parked item with `option`, which the park must offer (for
+    /// [`ResumeFrom`](RetryOption::ResumeFrom), the same run from any step).
+    ///
+    /// The retry clears the park, the item's `after` hold and its attempts (a person's
+    /// retry gives fresh attempts), then:
+    ///
+    /// - resume: the current phase waits, set to resume the run;
+    /// - run again: the current phase waits, with no run (a pending item stays pending);
+    /// - start over: the first planned phase waits;
+    /// - close: the item is done, closed by a person.
+    ///
+    /// Returns [`QueueEvent::ItemRetried`], and [`QueueEvent::ItemDone`] for a close.
+    /// Errors: [`QueueError::InvalidTransition`] when the item isn't parked, the option
+    /// isn't offered, or a resume is asked of an item in no phase. Nothing changes on error.
+    pub fn retry(
+        &mut self,
+        option: RetryOption,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
+        self.check_retry(&option)?;
+        self.park = None;
+        self.after = None;
+        self.attempts.clear();
+        self.apply_retry(option, now)
+    }
+
+    /// Check that the item is parked and offers `option`.
+    pub(crate) fn check_retry(&self, option: &RetryOption) -> Result<(), QueueError> {
+        let Some(park) = &self.park else {
+            return Err(self.refuse("be retried"));
+        };
+        if !park.options.iter().any(|o| o.admits(option)) {
+            return Err(QueueError::transition(
+                self.id,
+                "parked without that retry option",
+                "be retried",
+            ));
+        }
+        if matches!(option, RetryOption::ResumeFrom { .. })
+            && !matches!(self.phase, PhaseState::InPhase { .. })
+        {
+            return Err(self.refuse("resume a run"));
+        }
+        Ok(())
+    }
+
+    /// Set the phase for `option`, on an item that is no longer parked.
+    pub(crate) fn apply_retry(
+        &mut self,
+        option: RetryOption,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
+        let mut events = vec![QueueEvent::ItemRetried {
+            item: self.id,
+            option: option.clone(),
+        }];
+        match option {
+            RetryOption::ResumeFrom { run_id, step } => {
+                let PhaseState::InPhase { name, .. } = &self.phase else {
+                    return Err(self.refuse("resume a run"));
+                };
+                self.phase = PhaseState::InPhase {
+                    name: name.clone(),
+                    step: PhaseStep::Waiting,
+                    run_id: None,
+                    resume: Some(ResumeFrom { run_id, step }),
+                };
+            }
+            RetryOption::RunPhaseAgain => {
+                if let PhaseState::InPhase { name, .. } = &self.phase {
+                    self.phase = PhaseState::in_phase(name.clone(), PhaseStep::Waiting);
+                }
+            }
+            RetryOption::StartOver => {
+                let first = self
+                    .phases
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| QueueError::InvalidItem("the phase plan is empty".into()))?;
+                self.phase = PhaseState::in_phase(first, PhaseStep::Waiting);
+            }
+            RetryOption::CloseAsDone => {
+                self.phase = PhaseState::Done {
+                    closed_by_person: true,
+                    at: now,
+                };
+                events.push(QueueEvent::ItemDone {
+                    item: self.id,
+                    closed_by_person: true,
+                });
+            }
+        }
+        Ok(events)
+    }
+
+    /// A person closes the item as done, parked or not. Clears any park and `after` hold.
+    ///
+    /// Returns [`QueueEvent::ItemDone`]. Errors: [`QueueError::InvalidTransition`] when the
+    /// item is already done.
+    pub fn close_as_done(&mut self, now: DateTime<Utc>) -> Result<Vec<QueueEvent>, QueueError> {
+        if self.is_done() {
+            return Err(QueueError::transition(self.id, "done", "be closed"));
+        }
+        self.park = None;
+        self.after = None;
+        self.phase = PhaseState::Done {
+            closed_by_person: true,
+            at: now,
+        };
+        Ok(vec![QueueEvent::ItemDone {
+            item: self.id,
+            closed_by_person: true,
+        }])
+    }
+
+    /// Mark the parked item as being fixed until `until`, replacing any earlier mark.
+    ///
+    /// Errors: [`QueueError::InvalidTransition`] when the item isn't parked or `until` is
+    /// not after `now`.
+    pub fn mark_being_fixed(
+        &mut self,
+        note: impl Into<String>,
+        by: Option<String>,
+        until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        if until <= now {
+            return Err(QueueError::transition(
+                self.id,
+                "given a mark that has already run out",
+                "be marked as being fixed",
+            ));
+        }
+        let Some(park) = &mut self.park else {
+            return Err(self.refuse("be marked as being fixed"));
+        };
+        park.being_fixed = Some(BeingFixed {
+            note: note.into(),
+            by,
+            since: now,
+            until,
+        });
+        Ok(())
+    }
+
+    /// Remove the item's being-fixed mark. Returns whether there was one.
+    pub fn clear_being_fixed(&mut self) -> bool {
+        self.park
+            .as_mut()
+            .and_then(|park| park.being_fixed.take())
+            .is_some()
+    }
+
+    /// The item's being-fixed mark, if it is parked with one that counts at `now`.
+    pub fn being_fixed_at(&self, now: DateTime<Utc>) -> Option<&BeingFixed> {
+        self.park
+            .as_ref()
+            .and_then(|park| park.being_fixed.as_ref())
+            .filter(|mark| mark.counts_at(now))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::after::After;
+    use crate::claim::{AttemptEnd, Claimant};
+    use crate::test_util::{item, t0};
+    use chrono::Duration;
+
+    fn failed(run: Option<&str>) -> ParkReason {
+        ParkReason::Failed {
+            phase: Some("run".into()),
+            run_id: run.map(str::to_string),
+            error: "boom".into(),
+        }
+    }
+
+    fn running_item() -> QueueItem<()> {
+        let mut it = item();
+        it.advance(t0()).unwrap();
+        it.phase_started("run-1", t0()).unwrap();
+        it
+    }
+
+    #[test]
+    fn a_failure_with_a_run_recommends_resume_first() {
+        let opts = recommended_options(
+            &failed(Some("run-1")),
+            &PhaseState::in_phase("run", PhaseStep::Running),
+        );
+        assert_eq!(
+            opts,
+            vec![
+                RetryOption::ResumeFrom {
+                    run_id: "run-1".into(),
+                    step: None
+                },
+                RetryOption::RunPhaseAgain,
+                RetryOption::StartOver,
+                RetryOption::CloseAsDone,
+            ]
+        );
+    }
+
+    #[test]
+    fn the_phase_run_is_used_when_the_reason_names_none() {
+        let phase = PhaseState::InPhase {
+            name: "run".into(),
+            step: PhaseStep::Running,
+            run_id: Some("phase-run".into()),
+            resume: None,
+        };
+        let opts = recommended_options(&ParkReason::Held { note: "n".into() }, &phase);
+        assert_eq!(
+            opts[0],
+            RetryOption::ResumeFrom {
+                run_id: "phase-run".into(),
+                step: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_failure_without_a_run_recommends_running_the_phase_again() {
+        let opts = recommended_options(
+            &failed(None),
+            &PhaseState::in_phase("run", PhaseStep::Waiting),
+        );
+        assert_eq!(opts[0], RetryOption::RunPhaseAgain);
+        assert_eq!(opts.len(), 3);
+    }
+
+    #[test]
+    fn a_pending_item_recommends_starting_over() {
+        let opts = recommended_options(&failed(None), &PhaseState::Pending);
+        assert_eq!(opts, vec![RetryOption::StartOver, RetryOption::CloseAsDone]);
+    }
+
+    #[test]
+    fn attempts_exhausted_resumes_the_last_attempts_run() {
+        let attempt = |run: Option<&str>| Attempt {
+            claimant: Claimant::agent("a"),
+            run_id: run.map(str::to_string),
+            started: t0(),
+            ended: t0(),
+            end: AttemptEnd::Expired,
+        };
+        let reason = ParkReason::AttemptsExhausted {
+            attempts: vec![
+                attempt(Some("first")),
+                attempt(Some("second")),
+                attempt(None),
+            ],
+        };
+        assert_eq!(reason.run_id(), Some("second"));
+    }
+
+    #[test]
+    fn parking_records_reason_options_and_time() {
+        let mut it = running_item();
+        let events = it.park(failed(Some("run-1")), t0()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].name(), "queue.item_parked");
+        let park = it.park.as_ref().unwrap();
+        assert_eq!(park.since, t0());
+        assert_eq!(park.reason, failed(Some("run-1")));
+        assert!(matches!(park.options[0], RetryOption::ResumeFrom { .. }));
+        // The phase is kept where it stopped.
+        assert!(matches!(
+            it.phase,
+            PhaseState::InPhase {
+                step: PhaseStep::Running,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parking_twice_or_a_done_item_is_refused() {
+        let mut it = running_item();
+        it.park(failed(None), t0()).unwrap();
+        assert!(it.park(failed(None), t0()).is_err());
+
+        let mut done = item();
+        done.close_as_done(t0()).unwrap();
+        assert!(done.park(failed(None), t0()).is_err());
+    }
+
+    #[test]
+    fn a_host_may_offer_its_own_options_but_not_none() {
+        let mut it = running_item();
+        assert!(it.park_with_options(failed(None), vec![], t0()).is_err());
+        it.park_with_options(failed(None), vec![RetryOption::CloseAsDone], t0())
+            .unwrap();
+        assert_eq!(it.park.unwrap().options, vec![RetryOption::CloseAsDone]);
+    }
+
+    #[test]
+    fn resume_waits_with_the_run_to_resume() {
+        let mut it = running_item();
+        it.park(failed(Some("run-1")), t0()).unwrap();
+        it.attempts.push(Attempt {
+            claimant: Claimant::agent("a"),
+            run_id: None,
+            started: t0(),
+            ended: t0(),
+            end: AttemptEnd::Expired,
+        });
+        it.after = Some(After {
+            item: ItemId::new(),
+            then: None,
+            since: t0(),
+        });
+        let chosen = RetryOption::ResumeFrom {
+            run_id: "run-1".into(),
+            step: Some("build".into()),
+        };
+        let events = it.retry(chosen.clone(), t0()).unwrap();
+        assert_eq!(
+            events,
+            vec![QueueEvent::ItemRetried {
+                item: it.id,
+                option: chosen
+            }]
+        );
+        assert!(it.park.is_none() && it.after.is_none() && it.attempts.is_empty());
+        assert_eq!(
+            it.phase,
+            PhaseState::InPhase {
+                name: "check".into(),
+                step: PhaseStep::Waiting,
+                run_id: None,
+                resume: Some(ResumeFrom {
+                    run_id: "run-1".into(),
+                    step: Some("build".into())
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn run_again_start_over_and_close() {
+        let mut it = running_item();
+        it.park(failed(Some("run-1")), t0()).unwrap();
+        it.retry(RetryOption::RunPhaseAgain, t0()).unwrap();
+        assert_eq!(it.phase, PhaseState::in_phase("check", PhaseStep::Waiting));
+
+        let mut it = running_item();
+        it.phase = PhaseState::in_phase("finish", PhaseStep::Running);
+        it.park(failed(None), t0()).unwrap();
+        it.retry(RetryOption::StartOver, t0()).unwrap();
+        assert_eq!(it.phase, PhaseState::in_phase("check", PhaseStep::Waiting));
+
+        let mut it = running_item();
+        it.park(failed(None), t0()).unwrap();
+        let events = it.retry(RetryOption::CloseAsDone, t0()).unwrap();
+        assert_eq!(events[1].name(), "queue.item_done");
+        assert_eq!(
+            it.phase,
+            PhaseState::Done {
+                closed_by_person: true,
+                at: t0()
+            }
+        );
+    }
+
+    #[test]
+    fn a_retry_not_offered_or_on_an_unparked_item_is_refused() {
+        let mut it = running_item();
+        assert!(it.retry(RetryOption::RunPhaseAgain, t0()).is_err());
+        it.park_with_options(failed(None), vec![RetryOption::CloseAsDone], t0())
+            .unwrap();
+        let before = it.clone();
+        assert!(it.retry(RetryOption::StartOver, t0()).is_err());
+        assert!(it
+            .retry(
+                RetryOption::ResumeFrom {
+                    run_id: "x".into(),
+                    step: None
+                },
+                t0()
+            )
+            .is_err());
+        assert_eq!(it, before);
+    }
+
+    #[test]
+    fn resume_of_another_run_is_refused() {
+        let mut it = running_item();
+        it.park(failed(Some("run-1")), t0()).unwrap();
+        assert!(it
+            .retry(
+                RetryOption::ResumeFrom {
+                    run_id: "run-2".into(),
+                    step: None
+                },
+                t0()
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn close_as_done_works_parked_or_not_but_not_twice() {
+        let mut it = item();
+        it.close_as_done(t0()).unwrap();
+        assert!(it.is_done());
+        assert!(it.close_as_done(t0()).is_err());
+
+        let mut it = running_item();
+        it.park(failed(None), t0()).unwrap();
+        it.close_as_done(t0()).unwrap();
+        assert!(it.is_done() && !it.is_parked());
+    }
+
+    #[test]
+    fn being_fixed_marks_count_until_they_run_out() {
+        let mut it = running_item();
+        let until = t0() + Duration::hours(1);
+        assert!(it.mark_being_fixed("fixing", None, until, t0()).is_err());
+        it.park(failed(None), t0()).unwrap();
+        assert!(it.mark_being_fixed("late", None, t0(), t0()).is_err());
+        it.mark_being_fixed("fixing CI", Some("dana".into()), until, t0())
+            .unwrap();
+        let mark = it.being_fixed_at(t0()).expect("counts");
+        assert_eq!(mark.by.as_deref(), Some("dana"));
+        assert!(mark.counts_at(until - Duration::seconds(1)));
+        assert!(!mark.counts_at(until));
+        assert!(it.being_fixed_at(until).is_none());
+        assert!(it.clear_being_fixed());
+        assert!(!it.clear_being_fixed());
+    }
+
+    #[test]
+    fn park_reasons_round_trip() {
+        for reason in [
+            failed(Some("r")),
+            ParkReason::NeedsPerson {
+                phase: None,
+                run_id: None,
+                kind: "sign_off".into(),
+                message: "please sign".into(),
+            },
+            ParkReason::AttemptsExhausted { attempts: vec![] },
+            ParkReason::AfterEnded {
+                item: ItemId::new(),
+                end: AfterEnd::OtherLeft,
+            },
+            ParkReason::Held { note: "n".into() },
+        ] {
+            let json = serde_json::to_string(&reason).unwrap();
+            assert_eq!(serde_json::from_str::<ParkReason>(&json).unwrap(), reason);
+        }
+    }
+}

@@ -1,0 +1,158 @@
+//! A queue of work items that move through host-defined phases, one workflow run per
+//! phase: the milestone queue as a library, with no host types.
+//!
+//! - **Items.** A [`QueueItem<P>`] carries the host's data `P` (stored as JSON), its
+//!   position, its own phase plan, where it is ([`PhaseState`]), what it depends on, an
+//!   optional [`After`] hold on another item, a [`Park`] when a person must act, and its
+//!   [`Claim`] and [`Attempt`]s.
+//! - **Phases.** The host defines its [`Phases`], each with a workflow and the pool its
+//!   start needs; an item may skip the optional ones. An item goes pending → each phase
+//!   (waiting, running, gated, done) → done, or is parked. The transition methods on
+//!   [`QueueItem`] take the caller's `now`, refuse illegal moves and return the
+//!   [`QueueEvent`]s they make (named `queue.*`).
+//! - **Parking.** A [`ParkReason`] and [`RetryOption`]s, the recommended first: resume
+//!   from a step, run the phase again, start over, close as done. A [`BeingFixed`] mark
+//!   says someone is on it, until it runs out.
+//! - **`after` holds.** An item waits until another is done; the hold ends with an
+//!   [`AfterEnd`] when the other item fails, leaves or needs a person.
+//! - **Claims.** One claimant per item, with a lease and fencing; a failed or expired claim
+//!   is an attempt, and at the item's cap (default 1) the item goes to a person with the
+//!   attempts listed. An agent's claim goes through the host's admission check
+//!   ([`claim_with_admission`]).
+//! - **Waits.** [`wait_for`] works out what an item waits for, in a fixed order, from plain
+//!   [`WaitFacts`].
+//! - **The host.** [`QueueHost`] is what the queue asks of the application that embeds it.
+//!
+//! # Storage boundary
+//!
+//! [`QueueStore`] (with [`SchemaStore`]) is the whole interface to a backend; its module
+//! documents the backend contract. Times come from the caller's `now`; ids and claim tokens
+//! are ULIDs the crate makes; payloads are JSON; no backend type appears in the trait, the
+//! types or [`QueueError`]. [`InMemoryQueueStore`] is always available, and
+//! `runkon_test_support::queue_store_conformance!` checks a backend.
+//!
+//! ```
+//! use chrono::{Duration, Utc};
+//! use runkon_queue::{
+//!     ClaimEnd, ClaimRefusal, Claimant, InMemoryQueueStore, NewItem, PhaseDef, Phases,
+//!     QueueStore,
+//! };
+//!
+//! # fn main() -> Result<(), runkon_queue::QueueError> {
+//! let phases = Phases::new(vec![
+//!     PhaseDef::new("run", "ticket-to-pr", "agent").running_agents(),
+//!     PhaseDef::new("finish", "verify-and-merge", "merge:repo/main"),
+//! ])?;
+//! let store = InMemoryQueueStore::new();
+//! let now = Utc::now();
+//!
+//! let item = store.enqueue(
+//!     NewItem::new(serde_json::json!({ "ticket": 42 }), phases.plan(&[])?),
+//!     now,
+//! )?;
+//! let claim = store
+//!     .claim(&item.id, &Claimant::agent("runner-1"), Duration::minutes(10), now)?
+//!     .into_granted()
+//!     .expect("the item is free");
+//!
+//! // One claimant per item: a second one is refused while the lease holds.
+//! let second = store.claim(&item.id, &Claimant::agent("runner-2"), Duration::minutes(10), now)?;
+//! assert!(matches!(second.refusal(), Some(ClaimRefusal::Held { .. })));
+//!
+//! assert!(store.end_claim(&claim, ClaimEnd::Succeeded, now)?.is_applied());
+//! # Ok(())
+//! # }
+//! ```
+
+pub mod after;
+pub mod claim;
+pub mod error;
+pub mod event;
+pub mod host;
+pub mod item;
+pub mod memory;
+pub mod park;
+pub mod phase;
+pub mod schema;
+pub mod state;
+pub mod store;
+pub mod wait;
+
+pub use after::{after_status, After, AfterEnd, AfterStatus, AfterTarget};
+pub use claim::{
+    claim_on, claim_with_admission, end_claim_on, expire_claim_on, holds_claim, lease_until,
+    Attempt, AttemptEnd, Claim, ClaimEnd, ClaimEnded, ClaimOutcome, ClaimRefusal, Claimant,
+    ClaimantKind, Claimed,
+};
+pub use error::QueueError;
+pub use event::QueueEvent;
+pub use host::{Admission, ItemLabel, PhaseLaunch, QueueHost};
+pub use item::{ItemId, ItemRef, NewItem, QueueItem, StoredItem, DEFAULT_MAX_ATTEMPTS};
+pub use memory::InMemoryQueueStore;
+pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
+pub use phase::{PhaseDef, PhaseName, Phases};
+pub use runkon_pool::{Fenced, PoolKey};
+pub use schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
+pub use state::{PhaseState, PhaseStep, ResumeFrom};
+pub use store::QueueStore;
+pub use wait::{
+    place_in_line, wait_for, Blocker, BlockerStatus, PersonRequest, PoolLine, RunnerState,
+    UsageHold, Wait, WaitFacts,
+};
+
+/// Fixtures for the unit tests: plain values, no host or store.
+#[cfg(test)]
+pub(crate) mod test_util {
+    use chrono::{DateTime, TimeZone, Utc};
+    use runkon_flow::dsl::GateKind;
+    use runkon_flow::types::GateWait;
+    use serde::{Deserialize, Serialize};
+
+    use crate::claim::{Claim, Claimant};
+    use crate::item::{NewItem, QueueItem};
+
+    /// A host payload.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct TestPayload {
+        pub title: String,
+        pub number: u32,
+    }
+
+    /// A fixed time far from the real clock.
+    pub fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2031, 1, 1, 0, 0, 0)
+            .single()
+            .expect("a valid, unambiguous UTC time")
+    }
+
+    /// A pending item planned through `check`, `run` and `finish`.
+    pub fn item() -> QueueItem<()> {
+        NewItem::new((), vec!["check".into(), "run".into(), "finish".into()]).into_item(0, t0())
+    }
+
+    /// A human approval gate in `run_id`.
+    pub fn gate(run_id: &str) -> GateWait {
+        GateWait {
+            run_id: run_id.into(),
+            gate_name: "approve".into(),
+            kind: GateKind::HumanApproval,
+            prompt: Some("ship it?".into()),
+            options: vec![],
+            approvals_needed: None,
+            since: "2031-01-01T00:00:00Z".into(),
+        }
+    }
+
+    /// A claim on `item` whose lease holds until `until`.
+    pub fn claim_until<P>(item: &QueueItem<P>, until: DateTime<Utc>) -> Claim {
+        Claim {
+            item: item.id,
+            claimant: Claimant::agent("a"),
+            token: ulid::Ulid::new().to_string(),
+            generation: 1,
+            lease_until: until,
+            since: t0(),
+            run_id: None,
+        }
+    }
+}

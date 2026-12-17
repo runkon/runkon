@@ -1,0 +1,82 @@
+//! Schema versioning for a queue store's backend.
+//!
+//! runkon-queue defines its own `SchemaStore`, by the same convention as runkon-flow's and
+//! runkon-pool's, so a database backend versions its queue tables on their own.
+
+use crate::error::QueueError;
+
+/// The queue schema version this build of runkon-queue expects: the highest version
+/// [`migrate`](SchemaStore::migrate) records for the queue's tables.
+pub const QUEUE_SCHEMA_VERSION: i64 = 1;
+
+/// The schema version a build expects and the one a store holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SchemaVersions {
+    /// The version this build expects ([`QUEUE_SCHEMA_VERSION`]).
+    pub expected: i64,
+    /// The highest version recorded in the store, or `None` when the store has never been
+    /// migrated (no version table).
+    pub stored: Option<i64>,
+}
+
+impl SchemaVersions {
+    /// Whether the store was migrated by a newer build. A store refuses to open such a
+    /// schema, and [`migrate`](SchemaStore::migrate) refuses to touch it.
+    pub fn is_newer(&self) -> bool {
+        self.stored.is_some_and(|stored| stored > self.expected)
+    }
+
+    /// Whether the store holds exactly the version this build expects, so
+    /// [`migrate`](SchemaStore::migrate) has nothing to do.
+    pub fn is_current(&self) -> bool {
+        self.stored == Some(self.expected)
+    }
+}
+
+/// A backend's schema version and its migrations.
+///
+/// Opening a store never migrates it: the host calls [`migrate`](Self::migrate)
+/// explicitly at startup. A store whose stored schema is newer than this build's is
+/// refused, both when it is opened and by `migrate`.
+pub trait SchemaStore: Send + Sync {
+    /// The version this build expects and the version the store holds.
+    fn schema_version(&self) -> Result<SchemaVersions, QueueError>;
+
+    /// Bring the store's schema up to [`QUEUE_SCHEMA_VERSION`]. Idempotent: running it on
+    /// a current schema changes nothing. Returns [`QueueError::NewerSchema`], and changes
+    /// nothing, when the stored schema is newer than this build's.
+    fn migrate(&self) -> Result<(), QueueError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn versions(stored: Option<i64>) -> SchemaVersions {
+        SchemaVersions {
+            expected: QUEUE_SCHEMA_VERSION,
+            stored,
+        }
+    }
+
+    #[test]
+    fn unmigrated_store_is_neither_newer_nor_current() {
+        let v = versions(None);
+        assert!(!v.is_newer());
+        assert!(!v.is_current());
+    }
+
+    #[test]
+    fn current_store_is_current() {
+        let v = versions(Some(QUEUE_SCHEMA_VERSION));
+        assert!(!v.is_newer());
+        assert!(v.is_current());
+    }
+
+    #[test]
+    fn newer_store_is_newer() {
+        let v = versions(Some(QUEUE_SCHEMA_VERSION + 1));
+        assert!(v.is_newer());
+        assert!(!v.is_current());
+    }
+}
