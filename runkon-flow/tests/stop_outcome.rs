@@ -364,7 +364,7 @@ fn script_stop_ends_the_run_stopped_and_runs_always() {
     assert_eq!(cause.step_name.as_deref(), Some("check"));
     assert!(result.extensions.get::<RunFailureCause>().is_none());
 
-    let run = run_of(&persistence, &result.workflow_run_id);
+    let run = run_of(persistence.as_ref(), &result.workflow_run_id);
     assert_eq!(run.status, WorkflowRunStatus::Stopped);
     assert_eq!(run.error.as_deref(), Some("PR not ready"));
     assert_eq!(line_count(&after), 0, "steps after the stop must not run");
@@ -390,7 +390,7 @@ fn plain_non_zero_exit_still_fails_the_run() {
     let (result, _) = run_top(&top, &[], &persistence, None);
     assert!(result.extensions.get::<RunStopCause>().is_none());
     assert_eq!(
-        run_of(&persistence, &result.workflow_run_id).status,
+        run_of(persistence.as_ref(), &result.workflow_run_id).status,
         WorkflowRunStatus::Failed
     );
 }
@@ -412,7 +412,7 @@ fn a_failure_before_the_stop_ends_the_run_failed() {
     state.exec_config.fail_fast = false;
     let result = engine.run(&top, &mut state).unwrap();
 
-    let run = run_of(&persistence, &result.workflow_run_id);
+    let run = run_of(persistence.as_ref(), &result.workflow_run_id);
     assert_eq!(run.status, WorkflowRunStatus::Failed);
     assert!(result.extensions.get::<RunStopCause>().is_none());
     assert!(
@@ -449,7 +449,7 @@ fn dsl_stop_ends_the_run_stopped_with_its_reason() {
         .insert("why".to_string(), "not today".to_string());
     let result = engine.run(&top, &mut state).unwrap();
 
-    let run = run_of(&persistence, &result.workflow_run_id);
+    let run = run_of(persistence.as_ref(), &result.workflow_run_id);
     assert_eq!(run.status, WorkflowRunStatus::Stopped);
     assert_eq!(run.error.as_deref(), Some("halted: not today"));
     let cause = result.extensions.get::<RunStopCause>().unwrap();
@@ -494,7 +494,7 @@ fn stopped_child_stops_the_parent_and_parent_always_runs() {
     let persistence = make_persistence();
     let (result, _) = run_top(&top, &[child], &persistence, None);
 
-    let run = run_of(&persistence, &result.workflow_run_id);
+    let run = run_of(persistence.as_ref(), &result.workflow_run_id);
     assert_eq!(run.status, WorkflowRunStatus::Stopped);
     assert_eq!(run.error.as_deref(), Some("review predates head"));
     let cause = result.extensions.get::<RunStopCause>().unwrap();
@@ -536,7 +536,7 @@ fn on_child_stop_continue_lets_the_parent_complete() {
 
     assert!(result.all_succeeded);
     assert_eq!(
-        run_of(&persistence, &result.workflow_run_id).status,
+        run_of(persistence.as_ref(), &result.workflow_run_id).status,
         WorkflowRunStatus::Completed
     );
     assert_eq!(line_count(&after), 1);
