@@ -42,6 +42,25 @@ fn claimed_item<'a>(
         .filter(|item| holds_claim(item, claim))
 }
 
+/// Apply `change` to the item's current claim and stamp the item's `updated_at`, when
+/// `claim` is still that claim.
+fn update_claim(
+    items: &mut BTreeMap<ItemId, StoredItem>,
+    claim: &Claim,
+    now: DateTime<Utc>,
+    change: impl FnOnce(&mut Claim),
+) -> Fenced<Claim> {
+    let Some(item) = claimed_item(items, claim) else {
+        return Fenced::Stale;
+    };
+    let Some(current) = item.claim.as_mut() else {
+        return Fenced::Stale;
+    };
+    change(current);
+    item.updated_at = truncate(now);
+    Fenced::Applied(current.clone())
+}
+
 impl QueueStore for InMemoryQueueStore {
     fn enqueue(
         &self,
@@ -124,17 +143,9 @@ impl QueueStore for InMemoryQueueStore {
     ) -> Result<Fenced<Claim>, QueueError> {
         let until = claim::lease_until(truncate(now), lease)?;
         let mut items = self.lock()?;
-        let Some(item) = claimed_item(&mut items, claim) else {
-            return Ok(Fenced::Stale);
-        };
-        item.updated_at = truncate(now);
-        Ok(match item.claim.as_mut() {
-            Some(current) => {
-                current.lease_until = until;
-                Fenced::Applied(current.clone())
-            }
-            None => Fenced::Stale,
-        })
+        Ok(update_claim(&mut items, claim, now, |current| {
+            current.lease_until = until;
+        }))
     }
 
     fn attach_run(
@@ -144,17 +155,9 @@ impl QueueStore for InMemoryQueueStore {
         now: DateTime<Utc>,
     ) -> Result<Fenced<Claim>, QueueError> {
         let mut items = self.lock()?;
-        let Some(item) = claimed_item(&mut items, claim) else {
-            return Ok(Fenced::Stale);
-        };
-        item.updated_at = truncate(now);
-        Ok(match item.claim.as_mut() {
-            Some(current) => {
-                current.run_id = Some(run_id.to_string());
-                Fenced::Applied(current.clone())
-            }
-            None => Fenced::Stale,
-        })
+        Ok(update_claim(&mut items, claim, now, |current| {
+            current.run_id = Some(run_id.to_string());
+        }))
     }
 
     fn end_claim(
@@ -251,6 +254,28 @@ mod tests {
         assert_eq!(stored.position, 7);
         assert_eq!(stored.revision, 2);
         assert_eq!(stored.updated_at, t0() + Duration::seconds(1));
+    }
+
+    #[test]
+    fn claim_writes_stamp_updated_at() {
+        let store = InMemoryQueueStore::new();
+        let item = store.enqueue(new_item(), t0()).unwrap();
+        let claim = store
+            .claim(&item.id, &Claimant::agent("a"), Duration::seconds(60), t0())
+            .unwrap()
+            .into_granted()
+            .unwrap();
+        let updated_at = || store.get(&item.id).unwrap().unwrap().updated_at;
+
+        let renewed_at = t0() + Duration::seconds(1);
+        let renewed = store.renew_claim(&claim, Duration::seconds(60), renewed_at);
+        assert!(renewed.unwrap().is_applied());
+        assert_eq!(updated_at(), renewed_at);
+
+        let attached_at = t0() + Duration::seconds(2);
+        let attached = store.attach_run(&claim, "run-1", attached_at);
+        assert!(attached.unwrap().is_applied());
+        assert_eq!(updated_at(), attached_at);
     }
 
     #[test]
