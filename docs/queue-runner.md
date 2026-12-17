@@ -116,7 +116,7 @@ left by a previous runner is resumed the same way.
 Each run tree is resumed at most `max_resumes` times (3 by default). The count is kept in
 the runner store, so it holds across runner restarts, and is cleared when the item's phase
 completes. Past the cap, the runner fails the runs and parks the item with
-`ParkReason::RunDied`.
+`ParkReason::RunDied`, whose `last_error` says why the host's last resume failed, if it did.
 
 A host that ran its own watchdog for dead runs, or resumed `NeedsResume` runs itself at
 startup, drops that code: two of them would resume a run twice.
@@ -124,8 +124,9 @@ startup, drops that code: two of them would resume a run twice.
 ## Reaping
 
 Each poll first reaps places and claims whose leases ran out (`PoolStore::reap_expired`,
-`QueueStore::reap_expired_claims`). A suspended run whose place was reaped joins the
-pool's waiters again, and the next waiter is granted.
+`QueueStore::reap_expired_claims`). A suspended run that no engine holds and that has
+neither a place nor a waiter row (its granted place was reaped, or putting it back failed)
+joins the pool's waiters again, and the next waiter is granted.
 
 ## Events
 

@@ -3,21 +3,26 @@
 //! it takes a run's lease (and its start place), completes, fails or suspends it, or lets
 //! its lease run out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Duration;
+use runkon_flow::dsl::GateKind;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::traits::persistence::NewRun;
-use runkon_flow::types::WaitingOn;
-use runkon_pool::{Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore};
+use runkon_flow::types::{GateWait, WaitingOn};
+use runkon_pool::{
+    Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSpec, PoolStatus, PoolStore,
+};
 use runkon_queue::{
-    Admission, AfterTarget, BlockerStatus, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem,
-    ParkReason, PhaseDef, PhaseLaunch, PhaseState, PhaseStep, Phases, PollReport, QueueError,
-    QueueEvent, QueueHost, QueueItem, QueueStore, ResumeReason, RetryOption, RunResume, RunStart,
-    Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StoredItem,
+    Admission, AfterTarget, BlockerStatus, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed,
+    InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, PhaseDef, PhaseLaunch,
+    PhaseState, PhaseStep, Phases, PollReport, QueueError, QueueEvent, QueueHost, QueueItem,
+    QueueStore, ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig, RunnerInfo,
+    RunnerStore, RunnerStores, StoredItem,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -38,6 +43,17 @@ struct FakeHost {
     events: Mutex<Vec<QueueEvent>>,
     admission: Mutex<HashMap<PoolKey, Admission>>,
     blockers: Mutex<HashMap<String, BlockerStatus>>,
+    /// The host methods that fail, by name.
+    failing: Mutex<HashSet<&'static str>>,
+}
+
+impl FakeHost {
+    fn check(&self, method: &'static str) -> Result<(), QueueError> {
+        match self.failing.lock().unwrap().contains(method) {
+            true => Err(QueueError::host(format!("{method} refused"))),
+            false => Ok(()),
+        }
+    }
 }
 
 impl QueueHost<Value> for FakeHost {
@@ -58,6 +74,7 @@ impl QueueHost<Value> for FakeHost {
         _phase: &PhaseDef,
         launch: &PhaseLaunch,
     ) -> Result<String, QueueError> {
+        self.check("create_run")?;
         self.runs
             .create_run(
                 NewRun {
@@ -81,6 +98,7 @@ impl QueueHost<Value> for FakeHost {
         run_id: &str,
         start: &RunStart,
     ) -> Result<(), QueueError> {
+        self.check("start_run")?;
         self.starts
             .lock()
             .unwrap()
@@ -89,11 +107,21 @@ impl QueueHost<Value> for FakeHost {
     }
 
     fn resume_run(&self, run_id: &str, resume: &RunResume) -> Result<(), QueueError> {
+        self.check("resume_run")?;
         self.resumes
             .lock()
             .unwrap()
             .push((run_id.to_string(), resume.clone()));
         Ok(())
+    }
+
+    fn prepare(
+        &self,
+        _item: &QueueItem<Value>,
+        _phase: &PhaseDef,
+    ) -> Result<HashMap<String, String>, QueueError> {
+        self.check("prepare")?;
+        Ok(HashMap::new())
     }
 
     fn admit(
@@ -199,6 +227,7 @@ fn world(agent_capacity: u32) -> World {
         events: Mutex::default(),
         admission: Mutex::default(),
         blockers: Mutex::default(),
+        failing: Mutex::default(),
     });
     World {
         clock,
@@ -229,6 +258,58 @@ impl World {
             pools: Arc::clone(&self.pools) as Arc<dyn PoolStore>,
             runs: Arc::clone(&self.runs) as Arc<dyn WorkflowPersistence>,
         }
+    }
+
+    fn fail_host(&self, method: &'static str) {
+        self.host.failing.lock().unwrap().insert(method);
+    }
+
+    fn heal_host(&self) {
+        self.host.failing.lock().unwrap().clear();
+    }
+
+    fn start_count(&self) -> usize {
+        self.host.starts.lock().unwrap().len()
+    }
+
+    fn refuse_admission(&self, pool: &str, seconds: i64) {
+        self.host.admission.lock().unwrap().insert(
+            PoolKey::new(pool),
+            Admission::Held {
+                until: Some(self.clock.now() + Duration::seconds(seconds)),
+                reason: "usage limit".into(),
+            },
+        );
+    }
+
+    /// A run made outside the queue.
+    fn manual_run(&self) -> String {
+        self.runs
+            .create_run(
+                NewRun {
+                    workflow_name: "manual".into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "cli".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                self.clock.now(),
+            )
+            .expect("create")
+            .id
+    }
+
+    /// An item whose `finish` run suspended at `review` on the full agent pool; returns
+    /// the run and the place that fills the pool.
+    fn suspended_item(&self, runner: &Runner<Value, FakeHost>) -> (String, Place) {
+        let other = self.occupy("agent", "outside-run");
+        let id = self.enqueue(&["finish"]);
+        self.poll(runner);
+        let run = self.run_of(id);
+        let engine = self.engine_takes(&run);
+        self.suspend(&run, &engine, "agent", "review");
+        (run, other)
     }
 
     fn runner(&self) -> Runner<Value, FakeHost> {
@@ -849,6 +930,7 @@ fn a_dead_run_is_resumed_up_to_the_limit_then_its_item_is_parked() {
             phase,
             run_id,
             resumes,
+            ..
         } => {
             assert_eq!(phase.as_str(), "run");
             assert_eq!(run_id, &run_a);
@@ -1281,4 +1363,578 @@ fn events_come_in_the_order_things_happen() {
             "queue.empty",
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Starting a run again
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_run_still_pending_after_the_start_grace_is_started_again() {
+    for fresh_runner in [false, true] {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let mut runner = w.runner();
+        w.poll(&runner);
+        let run_a = w.run_of(a);
+        let first = w.start_of(&run_a);
+        if fresh_runner {
+            // A new runner has only the run's `started_at` to go by.
+            runner.shutdown(w.clock.now()).expect("shutdown");
+            runner = w.runner();
+        }
+
+        w.clock.advance(5);
+        w.poll(&runner);
+        assert_eq!(w.start_count(), 1, "within the grace");
+
+        w.clock.advance(6);
+        w.poll(&runner);
+        assert_eq!(w.start_count(), 2);
+        let again = w.start_of(&run_a);
+        assert_eq!(again.start_place, first.start_place);
+        assert_eq!(again.agent_pool, Some(PoolKey::new("agent")));
+    }
+}
+
+#[test]
+fn a_pending_run_an_engine_holds_is_not_started_again() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let _ = w
+        .runs
+        .acquire_lease(&w.run_of(a), "engine", RUN_TTL, w.clock.now())
+        .expect("lease");
+    w.clock.advance(11);
+    w.poll(&runner);
+    assert_eq!(w.start_count(), 1);
+}
+
+#[test]
+fn a_restart_that_fails_still_renews_the_claim_and_place() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    w.fail_host("prepare");
+    // Past the claim's lease and the place's.
+    for _ in 0..11 {
+        w.clock.advance(61);
+        let report = w.poll(&runner);
+        assert_eq!((report.reaped_claims, report.reaped_places), (0, 0));
+    }
+    assert!(w.item(a).claim.expect("claimed").lease_until > w.clock.now());
+    assert!(is_item(&w.holders("merge:main")[0], a));
+}
+
+// ---------------------------------------------------------------------------
+// Runs out of line
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_run_whose_granted_place_ran_out_is_put_back_in_line() {
+    let w = world(1);
+    let runner = w.runner();
+    let (run, other) = w.suspended_item(&runner);
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    w.poll(&runner);
+    assert_eq!(w.resumes().len(), 1);
+
+    // No engine shows up: the place runs out.
+    w.clock.advance(61);
+    w.poll(&runner);
+    w.clock.advance(61);
+    let report = w.poll(&runner);
+    assert_eq!(report.reaped_places, 1);
+    assert_eq!(report.resumed, vec![run.clone()]);
+    assert_eq!(w.resumes().len(), 2);
+    assert!(is_run(&w.holders("agent")[0], &run));
+}
+
+#[test]
+fn a_suspended_run_with_no_place_or_waiter_row_is_put_back_in_line() {
+    let w = world(1);
+    let runner = w.runner();
+    let (run, _other) = w.suspended_item(&runner);
+    // As after a rejoin that failed.
+    assert!(w
+        .pools
+        .cancel_wait(&PoolKey::new("agent"), &Holder::run(&run, "review"))
+        .expect("cancel_wait"));
+    w.poll(&runner);
+    assert!(is_run(&w.waiters("agent")[0], &run));
+}
+
+// ---------------------------------------------------------------------------
+// Gates, claims and blockers
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_gate_moves_the_item_to_gated_and_back() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run = w.run_of(a);
+    let engine = w.engine_takes(&run);
+    let gate = GateWait {
+        run_id: run.clone(),
+        gate_name: "approve".into(),
+        kind: GateKind::HumanApproval,
+        prompt: None,
+        options: vec![],
+        approvals_needed: None,
+        since: w.clock.now().to_rfc3339(),
+    };
+    assert!(w
+        .runs
+        .set_run_waiting(
+            &run,
+            &engine.token,
+            engine.generation,
+            &WaitingOn::Person(gate)
+        )
+        .expect("set_run_waiting"));
+    w.poll(&runner);
+    assert!(matches!(w.step_of(a), Some(PhaseStep::Gated { .. })));
+    assert!(w.item(a).claim.is_some());
+
+    let _ = w
+        .runs
+        .update_run_status_fenced(
+            &run,
+            &engine.token,
+            engine.generation,
+            WorkflowRunStatus::Running,
+            None,
+            None,
+            w.clock.now(),
+        )
+        .expect("running");
+    w.poll(&runner);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+}
+
+#[test]
+fn an_item_another_claimant_holds_waits_for_its_claim_to_end() {
+    let w = world(1);
+    let a = w.enqueue_item(NewItem::new(Value::Null, plan(&["run"])).with_max_attempts(2));
+    let _ = w
+        .queue
+        .claim(
+            &a,
+            &Claimant::agent("other"),
+            Duration::seconds(60),
+            w.clock.now(),
+        )
+        .expect("claim");
+    let runner = w.runner();
+    assert!(w.poll(&runner).started.is_empty());
+    assert!(w.waiters("agent").is_empty());
+
+    w.clock.advance(61);
+    assert_eq!(w.poll(&runner).started.len(), 1);
+}
+
+#[test]
+fn an_item_blocked_on_another_item_starts_once_that_one_is_done() {
+    let w = world(2);
+    let first = w.enqueue(&["finish"]);
+    let second = w.enqueue_item(
+        NewItem::new(Value::Null, plan(&["run"])).depending_on(vec![ItemRef::Item(first)]),
+    );
+    let runner = w.runner();
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(first)]);
+    let run = w.run_of(first);
+    w.engine_takes(&run);
+    w.complete(&run);
+    w.poll(&runner);
+    w.poll(&runner);
+    assert_eq!(w.step_of(second), Some(PhaseStep::Running));
+}
+
+// ---------------------------------------------------------------------------
+// Admission of dead runs and runs outside the queue
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_refused_admission_holds_resuming_a_dead_run() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run = w.run_of(a);
+    w.engine_takes(&run);
+    run_dies(&w);
+    w.refuse_admission("agent", 100);
+
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    assert!(w.resumes().is_empty());
+    assert_eq!(w.queue.run_resumes(&run).unwrap(), 0);
+    assert_eq!(w.status(&run), WorkflowRunStatus::NeedsResume);
+
+    w.host.admission.lock().unwrap().clear();
+    w.clock.advance(101);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run]);
+    assert_eq!(w.resumes().len(), 1);
+}
+
+#[test]
+fn a_run_outside_the_queue_is_admitted_in_an_extra_agent_pool() {
+    let w = world(1);
+    let runner = w.runner_with(RunnerConfig {
+        extra_agent_pools: vec![PoolKey::new("merge:x")],
+        ..config()
+    });
+    let other = w.occupy("merge:x", "outside-run");
+    let run = w.manual_run();
+    let engine = w.engine_takes(&run);
+    w.suspend(&run, &engine, "merge:x", "review");
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    w.refuse_admission("merge:x", 30);
+
+    w.poll(&runner);
+    assert!(w.resumes().is_empty());
+    assert!(w.places("merge:x").is_empty());
+    assert_eq!(runner.holds()[0].pool, PoolKey::new("merge:x"));
+
+    w.host.admission.lock().unwrap().clear();
+    w.clock.advance(31);
+    assert_eq!(w.poll(&runner).resumed, vec![run]);
+    assert_eq!(w.resumes()[0].1.agent_pool, None);
+}
+
+// ---------------------------------------------------------------------------
+// Host failures
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_start_that_fails_before_the_run_is_recorded_is_a_failed_attempt() {
+    for method in ["prepare", "create_run"] {
+        let w = world(1);
+        let a = w.enqueue_item(NewItem::new(Value::Null, plan(&["run"])).with_max_attempts(2));
+        let runner = w.runner();
+        w.fail_host(method);
+        assert!(w.poll(&runner).started.is_empty(), "{method}");
+        assert!(w.places("agent").is_empty(), "{method}");
+        assert_eq!(w.item(a).attempts.len(), 1, "{method}");
+        assert_eq!(w.item(a).claim, None, "{method}");
+        assert_eq!(w.step_of(a), Some(PhaseStep::Waiting), "{method}");
+    }
+}
+
+#[test]
+fn a_failed_start_keeps_the_recorded_run_for_a_restart() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.fail_host("start_run");
+    let report = w.poll(&runner);
+    let run = w.run_of(a);
+    assert_eq!(report.started, vec![run.clone()]);
+    assert_eq!(w.places("agent").len(), 1);
+
+    w.heal_host();
+    w.clock.advance(11);
+    w.poll(&runner);
+    assert_eq!(w.run_of(a), run);
+    assert!(w.start_of(&run).start_place.is_some());
+    assert!(w.item(a).attempts.is_empty());
+}
+
+#[test]
+fn a_failed_resume_of_a_granted_run_puts_it_back_in_line() {
+    let w = world(1);
+    let runner = w.runner();
+    let (run, other) = w.suspended_item(&runner);
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    w.fail_host("resume_run");
+    assert!(w.poll(&runner).resumed.is_empty());
+    assert!(w.places("agent").is_empty());
+    assert!(is_run(&w.waiters("agent")[0], &run));
+
+    w.heal_host();
+    assert_eq!(w.poll(&runner).resumed, vec![run]);
+}
+
+#[test]
+fn a_failed_resume_of_a_retried_run_fails_the_attempt_with_the_hosts_error() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run = w.run_of(a);
+    w.engine_takes(&run);
+    w.fail(&run);
+    w.poll(&runner);
+    let mut retried = w.item(a);
+    retried
+        .retry(
+            RetryOption::ResumeFrom {
+                run_id: run,
+                step: None,
+            },
+            w.clock.now(),
+        )
+        .expect("retry");
+    w.update(&retried);
+    w.fail_host("resume_run");
+
+    assert!(w.poll(&runner).started.is_empty());
+    assert!(w.places("agent").is_empty());
+    let park = w.item(a).park.expect("parked");
+    assert!(format!("{:?}", park.reason).contains("resume_run refused"));
+}
+
+#[test]
+fn giving_up_after_failed_resumes_says_why_and_frees_the_merge_lane() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner_with(RunnerConfig {
+        max_resumes: 1,
+        ..config()
+    });
+    w.poll(&runner);
+    let run = w.run_of(a);
+    w.engine_takes(&run);
+    run_dies(&w);
+    w.fail_host("resume_run");
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+
+    w.clock.advance(11);
+    assert_eq!(w.poll(&runner).failed_dead, vec![run]);
+    assert!(w.places("merge:main").is_empty());
+    match w.item(a).park.expect("parked").reason {
+        ParkReason::RunDied { last_error, .. } => {
+            assert!(last_error.expect("error").contains("resume_run refused"));
+        }
+        other => panic!("parked for {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A park that doesn't apply, redundant writes and a lease taken over
+// ---------------------------------------------------------------------------
+
+/// The world's queue, whose `update` is stale while `stale` is set.
+struct StaleQueue {
+    inner: Arc<InMemoryQueueStore>,
+    stale: AtomicBool,
+}
+
+impl QueueStore for StaleQueue {
+    fn enqueue(
+        &self,
+        item: NewItem<Value>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<StoredItem, QueueError> {
+        self.inner.enqueue(item, now)
+    }
+    fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
+        self.inner.get(id)
+    }
+    fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.list()
+    }
+    fn update(
+        &self,
+        item: &StoredItem,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<StoredItem>, QueueError> {
+        match self.stale.load(Ordering::SeqCst) {
+            true => Ok(Fenced::Stale),
+            false => self.inner.update(item, now),
+        }
+    }
+    fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
+        self.inner.remove(id)
+    }
+    fn claim(
+        &self,
+        id: &ItemId,
+        claimant: &Claimant,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Claimed, QueueError> {
+        self.inner.claim(id, claimant, lease, now)
+    }
+    fn renew_claim(
+        &self,
+        claim: &Claim,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<Claim>, QueueError> {
+        self.inner.renew_claim(claim, lease, now)
+    }
+    fn attach_run(
+        &self,
+        claim: &Claim,
+        run_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<Claim>, QueueError> {
+        self.inner.attach_run(claim, run_id, now)
+    }
+    fn end_claim(
+        &self,
+        claim: &Claim,
+        end: ClaimEnd,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<ClaimEnded>, QueueError> {
+        self.inner.end_claim(claim, end, now)
+    }
+    fn reap_expired_claims(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<ClaimEnded>, QueueError> {
+        self.inner.reap_expired_claims(now)
+    }
+}
+
+#[test]
+fn a_park_that_does_not_apply_is_tried_again_before_the_run_is_failed() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let queue = Arc::new(StaleQueue {
+        inner: Arc::clone(&w.queue),
+        stale: AtomicBool::new(false),
+    });
+    let runner = Runner::start(
+        RunnerStores {
+            queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        RunnerConfig {
+            max_resumes: 0,
+            ..config()
+        },
+        w.clock.now(),
+    )
+    .expect("start");
+    w.poll(&runner);
+    let run = w.run_of(a);
+    w.engine_takes(&run);
+    run_dies(&w);
+
+    queue.stale.store(true, Ordering::SeqCst);
+    assert!(w.poll(&runner).failed_dead.is_empty());
+    assert_eq!(w.status(&run), WorkflowRunStatus::NeedsResume);
+
+    queue.stale.store(false, Ordering::SeqCst);
+    assert_eq!(w.poll(&runner).failed_dead, vec![run.clone()]);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Failed);
+    assert!(w.item(a).is_parked());
+}
+
+/// The world's pools, counting the calls that write the line.
+struct CountingPools {
+    inner: Arc<InMemoryPoolStore>,
+    line_writes: AtomicUsize,
+}
+
+impl PoolStore for CountingPools {
+    fn acquire(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<Place>, PoolError> {
+        self.inner.acquire(pool, holder, priority, lease, now)
+    }
+    fn renew(
+        &self,
+        place: &Place,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<Place>, PoolError> {
+        self.inner.renew(place, lease, now)
+    }
+    fn release(&self, place: &Place) -> Result<Fenced<()>, PoolError> {
+        self.inner.release(place)
+    }
+    fn join(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, PoolError> {
+        self.line_writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.join(pool, holder, priority, now)
+    }
+    fn transfer(
+        &self,
+        place: &Place,
+        to: &Holder,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<Place>, PoolError> {
+        self.inner.transfer(place, to, lease, now)
+    }
+    fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
+        self.line_writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.cancel_wait(pool, holder)
+    }
+    fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
+        self.inner.grantable(pool)
+    }
+    fn reap_expired(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<Place>, PoolError> {
+        self.inner.reap_expired(now)
+    }
+    fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
+        self.inner.status()
+    }
+}
+
+#[test]
+fn polls_that_change_nothing_do_not_write_the_line() {
+    let w = world(1);
+    w.occupy("agent", "outside-run");
+    w.enqueue(&["run"]);
+    w.enqueue_item(
+        NewItem::new(Value::Null, plan(&["run"])).depending_on(vec![ItemRef::external("pr", "1")]),
+    );
+    let pools = Arc::new(CountingPools {
+        inner: Arc::clone(&w.pools),
+        line_writes: AtomicUsize::new(0),
+    });
+    let runner = Runner::start(
+        RunnerStores {
+            pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        config(),
+        w.clock.now(),
+    )
+    .expect("start");
+    for _ in 0..3 {
+        w.poll(&runner);
+    }
+    assert_eq!(pools.line_writes.load(Ordering::SeqCst), 1, "one join");
+}
+
+#[test]
+fn a_runner_whose_lease_was_taken_over_schedules_nothing() {
+    let w = world(1);
+    let first = w.runner();
+    w.clock.advance(61);
+    let second = w.runner_with(config());
+    w.enqueue(&["run"]);
+
+    match first.poll_once(w.clock.now()) {
+        Err(QueueError::RunnerHeld { runner }) => assert_eq!(runner.runner_id, second.info().id),
+        other => panic!("expected RunnerHeld, got {other:?}"),
+    }
+    assert_eq!(w.start_count(), 0);
+    first.shutdown(w.clock.now()).expect("shutdown");
+    let record = w.queue.runner().unwrap().expect("record");
+    assert_eq!(record.runner_id, second.info().id);
+    assert!(record.is_live(w.clock.now()));
 }

@@ -5,17 +5,20 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::types::WorkflowRun;
-use runkon_pool::{Holder, Place};
+use runkon_pool::{Holder, PoolKey};
 use serde::de::DeserializeOwned;
 
-use super::{flow_err, item_place, lease_ran_out, own_resource_wait, pool_err, PollReport, Runner};
+use super::{
+    flow_err, is_waiting, item_of_root, item_place, lease_ran_out, own_resource_wait, pool_err,
+    PollReport, Runner,
+};
 use crate::claim::ClaimEnd;
 use crate::error::QueueError;
 use crate::event::QueueEvent;
-use crate::host::{Admission, QueueHost, ResumeReason, RunResume};
+use crate::host::{QueueHost, ResumeReason, RunResume};
 use crate::item::StoredItem;
 use crate::park::ParkReason;
-use crate::state::PhaseState;
+use crate::phase::PhaseDef;
 
 /// The statuses a run whose engine died may be found in.
 const LIVE_STATUSES: [WorkflowRunStatus; 4] = [
@@ -42,16 +45,13 @@ where
                         place.holder.id(),
                         place.pool
                     );
-                    if let Err(e) = self.rejoin_suspended(&place, now) {
-                        tracing::warn!(
-                            "runner: could not put run {} back in line for pool {}: {e}",
-                            place.holder.id(),
-                            place.pool
-                        );
-                    }
                 }
             }
             Err(e) => tracing::warn!("runner: could not reap expired places: {e}"),
+        }
+
+        if let Err(e) = self.rejoin_orphans(now) {
+            tracing::warn!("runner: could not look for runs out of line: {e}");
         }
 
         match self.stores.queue.reap_expired_claims(now) {
@@ -69,33 +69,61 @@ where
         }
     }
 
-    /// A place granted to a suspended run ran out before the run took it (its resume never
-    /// started): put the run back in line, so it is granted again.
-    fn rejoin_suspended(&self, place: &Place, now: DateTime<Utc>) -> Result<(), QueueError> {
-        let Holder::Run { run_id, .. } = &place.holder else {
-            return Ok(());
-        };
-        let Some(run) = self.get_run(run_id)? else {
-            return Ok(());
-        };
-        let Some((_, pool, step)) = own_resource_wait(&run) else {
-            return Ok(());
-        };
-        if pool != place.pool || (run.owner_token.is_some() && !lease_ran_out(&run, now)) {
+    /// Put back in line every suspended run that no engine holds and that has neither a
+    /// place nor a waiter row: its granted place ran out before it took it, or putting it
+    /// back failed. Without this nothing would ever resume it.
+    fn rejoin_orphans(&self, now: DateTime<Utc>) -> Result<(), QueueError> {
+        let waiting = self
+            .stores
+            .runs
+            .list_active_runs(&[WorkflowRunStatus::Waiting])
+            .map_err(flow_err)?;
+        let unowned: Vec<_> = waiting
+            .iter()
+            .filter(|run| run.owner_token.is_none())
+            .filter_map(own_resource_wait)
+            .collect();
+        if unowned.is_empty() {
             return Ok(());
         }
-        let root = self.root_of(run_id)?;
-        let item = self.item_of_root(&root)?;
-        let priority = item.as_ref().map_or(0, |i| i.position);
-        let holder = Holder::run(run_id.clone(), step);
+        let Some((items, statuses)) = self.snapshot() else {
+            return Ok(());
+        };
+        for (run_id, pool, step) in unowned {
+            let holder = Holder::run(run_id.clone(), step);
+            let holds_place = statuses
+                .iter()
+                .filter(|s| s.pool == pool)
+                .flat_map(|s| s.places.iter())
+                .any(|p| p.holder.same_as(&holder));
+            if holds_place || is_waiting(&statuses, &pool, &holder) {
+                continue;
+            }
+            if let Err(e) = self.rejoin(&run_id, &pool, holder, &items, now) {
+                tracing::warn!("runner: could not put run {run_id} back in line for {pool}: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    fn rejoin(
+        &self,
+        run_id: &str,
+        pool: &PoolKey,
+        holder: Holder,
+        items: &[StoredItem],
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let item = item_of_root(items, &self.root_of(run_id)?);
+        let priority = item.map_or(0, |i| i.position);
         if self
             .stores
             .pools
-            .join(&pool, &holder, priority, now)
+            .join(pool, &holder, priority, now)
             .map_err(pool_err)?
         {
             self.notify(vec![QueueEvent::PoolWaiting {
-                pool,
+                pool: pool.clone(),
                 holder,
                 item: item.map(|i| i.id),
             }]);
@@ -135,8 +163,13 @@ where
                 trees.entry(root).or_default().push(run);
             }
         }
+        if trees.is_empty() {
+            return Ok(());
+        }
+        let items = self.stores.queue.list()?;
         for (root, dead) in trees {
-            if let Err(e) = self.handle_dead_tree(&root, &dead, now, report) {
+            let item = item_of_root(&items, &root);
+            if let Err(e) = self.handle_dead_tree(&root, &dead, item, now, report) {
                 tracing::warn!("runner: could not resume dead run {root}: {e}");
             }
         }
@@ -147,6 +180,7 @@ where
         &self,
         root: &str,
         dead: &[WorkflowRun],
+        item: Option<&StoredItem>,
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<(), QueueError> {
@@ -164,47 +198,31 @@ where
             }
         }
 
-        let item = self.item_of_root(root)?;
-        let def = match &item {
-            Some(item) => match &item.phase {
-                PhaseState::InPhase { name, .. } => Some(self.phase_def(name)?),
-                _ => None,
-            },
+        let def = match item {
+            Some(item) => self.phase_def_of(item)?,
             None => None,
         };
-        let agent_pool = def
-            .as_ref()
-            .filter(|d| d.runs_agents)
-            .map(|d| d.pool.clone());
+        let agent_pool = def.as_ref().and_then(|d| d.agent_pool());
 
         let resumes = self.stores.runner.run_resumes(root)?;
         if resumes >= self.config.max_resumes {
-            return self.give_up(root, dead, item, def.map(|d| d.name), resumes, now, report);
+            return self.give_up(root, dead, item.zip(def), resumes, now, report);
         }
 
-        // Admission: a dead run of an agent-running phase resumes only when its pool isn't
-        // held; it stays `needs_resume` until then.
+        // Admission: a dead run of an agent-running phase resumes only when its pool
+        // admits it; it stays `needs_resume` until then.
         if let Some(pool) = &agent_pool {
-            if self.hold_active(pool, now) {
+            if !self.admit_resume(item, root, pool, now)? {
                 return Ok(());
-            }
-            if let Some(item) = &item {
-                if let Admission::Held { until, reason } =
-                    self.host.admit(&self.decode(item)?, pool, now)?
-                {
-                    self.set_hold(pool, until, reason);
-                    return Ok(());
-                }
             }
         }
 
         let count = self.stores.runner.record_resume(root, now)?;
-        let resume = RunResume {
-            reason: ResumeReason::Died,
-            pool_priority: item.as_ref().map_or(0, |i| i.position),
+        let resume = RunResume::new(
+            ResumeReason::Died,
+            item.map_or(0, |i| i.position),
             agent_pool,
-            start_place: None,
-        };
+        );
         tracing::info!(
             "runner: resuming run {root} after its engine died (resume {count} of at most {})",
             self.config.max_resumes
@@ -213,7 +231,24 @@ where
         for run in dead {
             self.mark_started(&run.id, now);
         }
-        self.host.resume_run(root, &resume)?;
+        if let Err(e) = self.host.resume_run(root, &resume) {
+            // Kept on the dead runs, so the park reason can say why resuming gave up.
+            let why = format!("resuming run {root} failed: {e}");
+            for run in dead {
+                let _ = self
+                    .stores
+                    .runs
+                    .update_run_status(
+                        &run.id,
+                        WorkflowRunStatus::NeedsResume,
+                        None,
+                        Some(&why),
+                        now,
+                    )
+                    .map_err(flow_err)?;
+            }
+            return Err(e);
+        }
         report.resumed_dead.push(root.to_string());
         self.notify(vec![QueueEvent::RunResumed {
             run_id: root.to_string(),
@@ -223,24 +258,56 @@ where
         Ok(())
     }
 
-    /// The run tree died more often than `max_resumes`: fail it, and park its item with
-    /// [`ParkReason::RunDied`].
-    #[allow(clippy::too_many_arguments)]
+    /// The run tree died more often than `max_resumes`: park its item with
+    /// [`ParkReason::RunDied`], then fail it. In that order: a failed run is not looked at
+    /// again, so failing it first would lose a park that didn't apply.
     fn give_up(
         &self,
         root: &str,
         dead: &[WorkflowRun],
-        item: Option<StoredItem>,
-        phase: Option<crate::phase::PhaseName>,
+        item: Option<(&StoredItem, PhaseDef)>,
         resumes: u32,
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<(), QueueError> {
-        let message = format!(
+        // Only a failed resume leaves an error on a `needs_resume` run.
+        let last_error = dead
+            .iter()
+            .filter(|run| run.status == WorkflowRunStatus::NeedsResume)
+            .find_map(|run| run.error.clone());
+        let mut message = format!(
             "the run's engine died after {resumes} resume(s); the queue runner stopped \
              resuming it"
         );
+        if let Some(error) = &last_error {
+            message = format!("{message} (last error: {error})");
+        }
         tracing::warn!("runner: run {root}: {message}");
+
+        if let Some((item, def)) = item {
+            let reason = ParkReason::RunDied {
+                phase: def.name.clone(),
+                run_id: root.to_string(),
+                resumes,
+                last_error,
+            };
+            let parked = if item.is_parked() {
+                item.clone()
+            } else {
+                match self.update_item(item, now, |it| it.park(reason.clone(), now))? {
+                    Some(parked) => parked,
+                    // Not applied: the runs stay live, so the next poll tries again.
+                    None => return Ok(()),
+                }
+            };
+            if !def.runs_agents {
+                let statuses = self.stores.pools.status().map_err(pool_err)?;
+                self.release_place(item_place(&statuses, &def.pool, &item.id).as_ref())?;
+            }
+            let why = message.clone();
+            self.end_claim(parked.claim.as_ref(), ClaimEnd::Failed { why }, now)?;
+        }
+
         let mut ids: Vec<&str> = dead.iter().map(|r| r.id.as_str()).collect();
         if !ids.contains(&root) {
             ids.push(root);
@@ -253,33 +320,6 @@ where
                 .map_err(flow_err)?;
         }
         report.failed_dead.push(root.to_string());
-
-        let (Some(item), Some(phase)) = (item, phase) else {
-            return Ok(());
-        };
-        let def = self.phase_def(&phase)?;
-        let reason = ParkReason::RunDied {
-            phase,
-            run_id: root.to_string(),
-            resumes,
-        };
-        let parked = self.update_item(&item, now, |it| it.park(reason.clone(), now))?;
-        if !def.runs_agents {
-            let statuses = self.stores.pools.status().map_err(pool_err)?;
-            if let Some(place) = item_place(&statuses, &def.pool, &item.id) {
-                let _ = self.stores.pools.release(&place).map_err(pool_err)?;
-            }
-        }
-        if let Some(claim) = parked.as_ref().and_then(|i| i.claim.clone()) {
-            if let Some(ended) = self
-                .stores
-                .queue
-                .end_claim(&claim, ClaimEnd::Failed { why: message }, now)?
-                .applied()
-            {
-                self.notify(ended.events());
-            }
-        }
         Ok(())
     }
 }

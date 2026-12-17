@@ -1,17 +1,19 @@
 //! Step 2 of a poll: put ready items in line, then grant free places in queue order.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::types::WaitingOn;
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
-use super::{item_place, pool_err, Next, PollReport, Runner};
+use super::{is_waiting, item_of_root, item_place, pool_err, Next, PollReport, Runner};
 use crate::after::{after_status, AfterStatus};
 use crate::claim::{claim_with_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
-use crate::host::{Admission, QueueHost, ResumeReason, RunResume, RunStart};
+use crate::host::{QueueHost, ResumeReason, RunResume, RunStart};
 use crate::item::{ItemId, ItemRef, StoredItem};
 use crate::phase::PhaseDef;
 use crate::state::{PhaseState, PhaseStep};
@@ -31,26 +33,23 @@ where
     /// Put ready items in line, then grant each pool's free places to the holders next in
     /// line. Each failure is logged.
     pub(super) fn grant(&self, now: DateTime<Utc>, report: &mut PollReport) {
-        let (items, statuses) = match (self.stores.queue.list(), self.stores.pools.status()) {
-            (Ok(items), Ok(statuses)) => (items, statuses),
-            (Err(e), _) => {
-                tracing::warn!("runner: could not list the queue: {e}");
-                return;
-            }
-            (_, Err(e)) => {
-                tracing::warn!("runner: could not read the pools: {e}");
-                return;
-            }
+        let Some((items, statuses)) = self.snapshot() else {
+            return;
         };
+        let by_id: HashMap<ItemId, &StoredItem> = items.iter().map(|i| (i.id, i)).collect();
 
         // Items that already hold their phase's place (a start interrupted before the run
         // was recorded) start without waiting for a free place.
         let mut held_starts: Vec<(StoredItem, PhaseDef, Place)> = Vec::new();
-        for item in items {
-            match self.line_up(item, &statuses, now) {
+        for item in &items {
+            match self.line_up(item.clone(), &by_id, &statuses, now) {
                 Ok(Some(start)) => held_starts.push(start),
                 Ok(None) => {}
-                Err(e) => tracing::warn!("runner: could not put an item in line: {e}"),
+                Err(e) => tracing::warn!(
+                    "runner: could not put item {} (phase {}) in line: {e}",
+                    item.id,
+                    item.next_phase().map_or("none", |p| p.as_str())
+                ),
             }
         }
         for (item, def, place) in held_starts {
@@ -63,12 +62,9 @@ where
             }
         }
 
-        let statuses = match self.stores.pools.status() {
-            Ok(statuses) => statuses,
-            Err(e) => {
-                tracing::warn!("runner: could not read the pools: {e}");
-                return;
-            }
+        // Lining up and the held starts changed the pools: read them again.
+        let Some(statuses) = self.pool_statuses() else {
+            return;
         };
         for status in statuses {
             let taken = u32::try_from(status.places.len()).unwrap_or(u32::MAX);
@@ -78,7 +74,7 @@ where
             if self.hold_active(&status.pool, now) {
                 continue;
             }
-            if let Err(e) = self.grant_pool(&status, now, report) {
+            if let Err(e) = self.grant_pool(&status, &items, now, report) {
                 tracing::warn!(
                     "runner: could not grant places in pool {}: {e}",
                     status.pool
@@ -94,6 +90,7 @@ where
     fn line_up(
         &self,
         item: StoredItem,
+        by_id: &HashMap<ItemId, &StoredItem>,
         statuses: &[PoolStatus],
         now: DateTime<Utc>,
     ) -> Result<Option<(StoredItem, PhaseDef, Place)>, QueueError> {
@@ -126,21 +123,26 @@ where
             .claim
             .as_ref()
             .is_some_and(|c| c.claimant != self.claimant() && c.lease_until >= now);
-        if claimed_by_other || !self.ready(&item, now)? {
-            self.stores
-                .pools
-                .cancel_wait(&def.pool, &holder)
-                .map_err(pool_err)?;
+        // Join and leave the line only on a change: each is a write on a database backend.
+        let waiting = is_waiting(statuses, &def.pool, &holder);
+        if claimed_by_other || !self.ready(&item, by_id, now)? {
+            if waiting {
+                self.stores
+                    .pools
+                    .cancel_wait(&def.pool, &holder)
+                    .map_err(pool_err)?;
+            }
             return Ok(None);
         }
         if let Some(place) = item_place(statuses, &def.pool, &item.id) {
             return Ok(Some((item, def, place)));
         }
-        if self
-            .stores
-            .pools
-            .join(&def.pool, &holder, item.position, now)
-            .map_err(pool_err)?
+        if !waiting
+            && self
+                .stores
+                .pools
+                .join(&def.pool, &holder, item.position, now)
+                .map_err(pool_err)?
         {
             self.notify(vec![QueueEvent::PoolWaiting {
                 pool: def.pool.clone(),
@@ -154,15 +156,16 @@ where
     /// Whether nothing holds `item` back: every blocker done, and no `after` hold. An
     /// `after` hold whose other item is done is released (applying its retry option), and
     /// one that ended parks the item; either way the item is looked at again next poll.
-    fn ready(&self, item: &StoredItem, now: DateTime<Utc>) -> Result<bool, QueueError> {
+    fn ready(
+        &self,
+        item: &StoredItem,
+        by_id: &HashMap<ItemId, &StoredItem>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, QueueError> {
         for blocker in &item.depends_on {
             let done = match blocker {
                 // An item that left the queue no longer blocks.
-                ItemRef::Item(id) => self
-                    .stores
-                    .queue
-                    .get(id)?
-                    .is_none_or(|other| other.is_done()),
+                ItemRef::Item(id) => by_id.get(id).is_none_or(|other| other.is_done()),
                 ItemRef::External { .. } => matches!(
                     self.host.blocker(&self.decode(item)?, blocker)?,
                     BlockerStatus::Done
@@ -175,8 +178,7 @@ where
         let Some(after) = &item.after else {
             return Ok(true);
         };
-        let other = self.stores.queue.get(&after.item)?;
-        match after_status(after, other.as_ref(), now) {
+        match after_status(after, by_id.get(&after.item).copied(), now) {
             AfterStatus::Holding => {}
             AfterStatus::Released => {
                 self.update_item(item, now, |it| it.release_after(now))?;
@@ -193,6 +195,7 @@ where
     fn grant_pool(
         &self,
         status: &PoolStatus,
+        items: &[StoredItem],
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<(), QueueError> {
@@ -209,7 +212,8 @@ where
                 .map_or(0, |w| w.priority);
             let next = match &holder {
                 Holder::Run { run_id, .. } => {
-                    self.grant_run(&status.pool, &holder, run_id, priority, now, report)?
+                    let waiter = (&status.pool, &holder, priority);
+                    self.grant_run(waiter, run_id, items, now, report)?
                 }
                 Holder::QueueItem { item_id, phase } => {
                     self.grant_item(&status.pool, &holder, item_id, phase, now, report)?
@@ -225,10 +229,9 @@ where
     /// Grant a suspended run its place and resume its root through the host.
     fn grant_run(
         &self,
-        pool: &PoolKey,
-        holder: &Holder,
+        (pool, holder, priority): (&PoolKey, &Holder, i64),
         run_id: &str,
-        priority: i64,
+        items: &[StoredItem],
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<Next, QueueError> {
@@ -247,16 +250,9 @@ where
             return Ok(Next::Continue);
         }
         let root = self.root_of(run_id)?;
-        let item = self.item_of_root(&root)?;
-        if self.is_agent_pool(pool) {
-            let admission = match &item {
-                Some(item) => self.host.admit(&self.decode(item)?, pool, now)?,
-                None => self.host.admit_run(run_id, pool, now)?,
-            };
-            if let Admission::Held { until, reason } = admission {
-                self.set_hold(pool, until, reason);
-                return Ok(Next::StopPool);
-            }
+        let item = item_of_root(items, &root);
+        if self.is_agent_pool(pool) && !self.admit_resume(item, run_id, pool, now)? {
+            return Ok(Next::StopPool);
         }
         let Some(place) = self
             .stores
@@ -266,27 +262,17 @@ where
         else {
             return Ok(Next::StopPool);
         };
-        let agent_pool = match &item {
-            Some(item) => match &item.phase {
-                PhaseState::InPhase { name, .. } => {
-                    let def = self.phase_def(name)?;
-                    def.runs_agents.then_some(def.pool)
-                }
-                _ => None,
-            },
+        let agent_pool = match item {
+            Some(item) => self.phase_def_of(item)?.and_then(|def| def.agent_pool()),
             None => None,
         };
         let reason = ResumeReason::Granted { pool: pool.clone() };
-        let resume = RunResume {
-            reason: reason.clone(),
-            pool_priority: priority,
-            agent_pool,
-            start_place: None,
-        };
+        let resume = RunResume::new(reason.clone(), priority, agent_pool);
         self.mark_started(&root, now);
         if let Err(e) = self.host.resume_run(&root, &resume) {
             tracing::warn!("runner: could not resume run {root} for pool {pool}: {e}");
-            let _ = self.stores.pools.release(&place).map_err(pool_err)?;
+            // Back in line. Should the join fail, `rejoin_orphans` does it next poll.
+            self.release_place(Some(&place))?;
             self.stores
                 .pools
                 .join(pool, holder, priority, now)
@@ -405,10 +391,7 @@ where
                 Some(place) => place,
                 None => {
                     // Someone ranks ahead after all: give the claim back, not as an attempt.
-                    let _ = self
-                        .stores
-                        .queue
-                        .end_claim(&claim, ClaimEnd::Succeeded, now)?;
+                    self.end_claim(Some(&claim), ClaimEnd::Succeeded, now)?;
                     return Ok(Next::StopPool);
                 }
             },
@@ -429,15 +412,7 @@ where
                     item.id,
                     def.name
                 );
-                let _ = self.stores.pools.release(&place).map_err(pool_err)?;
-                if let Some(ended) = self
-                    .stores
-                    .queue
-                    .end_claim(&claim, ClaimEnd::Failed { why: e.to_string() }, now)?
-                    .applied()
-                {
-                    self.notify(ended.events());
-                }
+                self.fail_phase(&item.id, Some(&claim), Some(&place), e.to_string(), now)?;
             }
         }
         Ok(Next::Continue)
@@ -445,8 +420,9 @@ where
 
     /// Create (or, for a person's resume, pick) the phase's run, record it on the item,
     /// then start it through the host. An error before the item records the run undoes
-    /// the start (the caller releases the place and fails the claim); once recorded, a
-    /// failed start is logged and the run is started again after `start_grace`.
+    /// the start, as does a failed resume (the caller releases the place and fails the
+    /// claim); a failed start of a recorded run is logged and the run is started again
+    /// after `start_grace`.
     fn launch_phase(
         &self,
         claim: &Claim,
@@ -465,17 +441,19 @@ where
             _ => None,
         };
         let start_place = def.runs_agents.then(|| place.clone());
-        let agent_pool = def.runs_agents.then(|| def.pool.clone());
+        let agent_pool = def.agent_pool();
 
         let extra = self.host.prepare(&item, def)?;
         let (run_id, start) = match resume_from {
             Some(from) => (
                 from.run_id,
                 Launch::Resume(RunResume {
-                    reason: ResumeReason::Retried { step: from.step },
-                    pool_priority: stored.position,
-                    agent_pool,
                     start_place,
+                    ..RunResume::new(
+                        ResumeReason::Retried { step: from.step },
+                        stored.position,
+                        agent_pool,
+                    )
                 }),
             ),
             None => {
@@ -527,15 +505,15 @@ where
                 }
             }
             Launch::Resume(resume) => {
+                self.host
+                    .resume_run(&run_id, &resume)
+                    .map_err(|e| QueueError::host(format!("resuming run {run_id} failed: {e}")))?;
                 self.mark_reopening(&run_id, now);
-                match self.host.resume_run(&run_id, &resume) {
-                    Ok(()) => self.notify(vec![QueueEvent::RunResumed {
-                        run_id: run_id.clone(),
-                        reason: resume.reason.clone(),
-                        item: Some(claim.item),
-                    }]),
-                    Err(e) => tracing::warn!("runner: resuming run {run_id} failed: {e}"),
-                }
+                self.notify(vec![QueueEvent::RunResumed {
+                    run_id: run_id.clone(),
+                    reason: resume.reason.clone(),
+                    item: Some(claim.item),
+                }]);
             }
         }
         Ok(run_id)

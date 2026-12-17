@@ -123,6 +123,48 @@ impl RunnerRecord {
     }
 }
 
+/// The fencing rule and state changes of the runner record, shared by the backends.
+impl RunnerRecord {
+    /// Whether `lease` still fences this record, whose token is `token`.
+    pub(crate) fn is_leased_by(&self, token: &str, lease: &RunnerLease) -> bool {
+        token == lease.token && self.generation == lease.generation && self.stopped_at.is_none()
+    }
+
+    /// Apply a heartbeat of `lease` at `now`, renewing it to `until`.
+    pub(crate) fn beat(
+        &mut self,
+        lease: &RunnerLease,
+        until: DateTime<Utc>,
+        now: DateTime<Utc>,
+        holds: &[PoolHold],
+    ) -> RunnerBeat {
+        self.lease_until = until;
+        self.heartbeat_at = now;
+        self.holds = holds.to_vec();
+        RunnerBeat {
+            lease: RunnerLease {
+                lease_until: until,
+                ..lease.clone()
+            },
+            stop_requested: self.stop_requested,
+        }
+    }
+
+    /// Ask the runner to stop, when it is live at `now`. Returns whether it was.
+    pub(crate) fn ask_stop(&mut self, now: DateTime<Utc>) -> bool {
+        let live = self.is_live(now);
+        self.stop_requested |= live;
+        live
+    }
+
+    /// Give the lease up at `now`.
+    pub(crate) fn release(&mut self, now: DateTime<Utc>) {
+        self.stopped_at = Some(now);
+        self.stop_requested = false;
+        self.holds.clear();
+    }
+}
+
 /// What [`acquire_runner`](RunnerStore::acquire_runner) did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -119,6 +119,20 @@ pub struct RunResume {
 }
 
 impl RunResume {
+    /// A resume with no start place.
+    pub(crate) fn new(
+        reason: ResumeReason,
+        pool_priority: i64,
+        agent_pool: Option<PoolKey>,
+    ) -> Self {
+        Self {
+            reason,
+            pool_priority,
+            agent_pool,
+            start_place: None,
+        }
+    }
+
     /// Set `start_place`, `agent_pool` and `pool_priority` on `config`.
     pub fn apply(&self, config: &mut WorkflowExecConfig) {
         config.start_place = self.start_place.clone();

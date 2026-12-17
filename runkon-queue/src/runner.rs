@@ -38,17 +38,17 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::WorkflowPersistence;
 use runkon_flow::types::{WaitingOn, WorkflowRun};
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore};
 use serde::de::DeserializeOwned;
 
-use crate::claim::Claimant;
+use crate::claim::{Claim, ClaimEnd, Claimant};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
-use crate::host::QueueHost;
+use crate::host::{Admission, QueueHost};
 use crate::item::{ItemId, QueueItem, StoredItem};
 use crate::phase::{PhaseDef, PhaseName};
 use crate::runner_store::{PoolHold, RunnerClaim, RunnerInfo, RunnerLease, RunnerStore};
@@ -541,14 +541,90 @@ where
         Ok(id)
     }
 
-    /// The item whose current phase run is `root`, if any.
-    fn item_of_root(&self, root: &str) -> Result<Option<StoredItem>, QueueError> {
-        Ok(self
+    /// The definition of the phase `item` is in, if it is in one.
+    fn phase_def_of(&self, item: &StoredItem) -> Result<Option<PhaseDef>, QueueError> {
+        item.current_phase()
+            .map(|name| self.phase_def(name))
+            .transpose()
+    }
+
+    /// Whether the run `run_id` (of `item`, when it has one) may be resumed into the
+    /// agent pool `pool` at `now`: no hold is active and the host admits it. A refusal is
+    /// recorded as a hold.
+    fn admit_resume(
+        &self,
+        item: Option<&StoredItem>,
+        run_id: &str,
+        pool: &PoolKey,
+        now: DateTime<Utc>,
+    ) -> Result<bool, QueueError> {
+        if self.hold_active(pool, now) {
+            return Ok(false);
+        }
+        let admission = match item {
+            Some(item) => self.host.admit(&self.decode(item)?, pool, now)?,
+            None => self.host.admit_run(run_id, pool, now)?,
+        };
+        match admission {
+            Admission::Held { until, reason } => {
+                self.set_hold(pool, until, reason);
+                Ok(false)
+            }
+            Admission::Admitted => Ok(true),
+        }
+    }
+
+    /// The pools' status, or `None` (logged) when it can't be read.
+    fn pool_statuses(&self) -> Option<Vec<PoolStatus>> {
+        self.stores
+            .pools
+            .status()
+            .map_err(|e| tracing::warn!("runner: could not read the pools: {e}"))
+            .ok()
+    }
+
+    /// The queue's items and the pools' status, or `None` (logged) when either can't be
+    /// read.
+    fn snapshot(&self) -> Option<(Vec<StoredItem>, Vec<PoolStatus>)> {
+        let items = self
             .stores
             .queue
-            .list()?
-            .into_iter()
-            .find(|item| phase_run(item) == Some(root)))
+            .list()
+            .map_err(|e| tracing::warn!("runner: could not list the queue: {e}"))
+            .ok()?;
+        Some((items, self.pool_statuses()?))
+    }
+
+    /// Give `place` back, if there is one. A place already gone is fine.
+    fn release_place(&self, place: Option<&Place>) -> Result<(), QueueError> {
+        if let Some(place) = place {
+            if self
+                .stores
+                .pools
+                .release(place)
+                .map_err(pool_err)?
+                .is_stale()
+            {
+                tracing::debug!("runner: a place in pool {} was already gone", place.pool);
+            }
+        }
+        Ok(())
+    }
+
+    /// End `claim`, if there is one, with `end`, and deliver the claim's events.
+    fn end_claim(
+        &self,
+        claim: Option<&Claim>,
+        end: ClaimEnd,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let Some(claim) = claim else {
+            return Ok(());
+        };
+        if let Some(ended) = self.stores.queue.end_claim(claim, end, now)?.applied() {
+            self.notify(ended.events());
+        }
+        Ok(())
     }
 
     /// The runs waiting on a pool themselves (not through a descendant), as
@@ -564,6 +640,20 @@ where
             .map(|(run_id, pool, step)| (run_id, pool.to_string(), step))
             .collect())
     }
+}
+
+/// The item whose current phase run is `root`, if any.
+fn item_of_root<'a>(items: &'a [StoredItem], root: &str) -> Option<&'a StoredItem> {
+    items.iter().find(|item| phase_run(item) == Some(root))
+}
+
+/// Whether `holder` waits in `pool`, from a `status()` read.
+fn is_waiting(statuses: &[PoolStatus], pool: &PoolKey, holder: &Holder) -> bool {
+    statuses
+        .iter()
+        .filter(|s| &s.pool == pool)
+        .flat_map(|s| s.waiters.iter())
+        .any(|w| w.holder.same_as(holder))
 }
 
 /// The run of the item's current phase, if it has started one.
@@ -610,37 +700,22 @@ fn pool_err(e: runkon_pool::PoolError) -> QueueError {
     QueueError::backend_source("pool store", e)
 }
 
-/// A time a workflow store wrote: RFC 3339 (in memory) or SQLite's `YYYY-MM-DD HH:MM:SS`.
-fn flow_time(s: &str) -> Option<DateTime<Utc>> {
-    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-        return Some(t.with_timezone(&Utc));
-    }
-    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"]
-        .iter()
-        .find_map(|format| NaiveDateTime::parse_from_str(s, format).ok())
-        .map(|t| t.and_utc())
-}
-
-/// Whether `run`'s lease ran out before `now`. A run with no readable lease counts as
-/// expired.
+/// Whether `run`'s lease ran out before `now`. A run with no lease counts as expired; one
+/// whose lease can't be read does not, so a live run is never taken for dead.
 fn lease_ran_out(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
-    run.lease_until
-        .as_deref()
-        .and_then(flow_time)
-        .is_none_or(|until| until < now)
+    run.lease_expired(now).unwrap_or_else(|| {
+        tracing::warn!(
+            "runner: can't read run {}'s lease {:?}; treating it as live",
+            run.id,
+            run.lease_until
+        );
+        false
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flow_times_in_both_store_formats_are_read() {
-        let t = flow_time("2031-01-01T00:00:30+00:00").unwrap();
-        assert_eq!(flow_time("2031-01-01 00:00:30"), Some(t));
-        assert_eq!(flow_time("2031-01-01 00:00:30.000"), Some(t));
-        assert_eq!(flow_time("soon"), None);
-    }
 
     #[test]
     fn a_stop_handle_is_shared() {

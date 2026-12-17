@@ -1118,18 +1118,37 @@ impl QueueStore for SqliteQueueStore {
     }
 }
 
-type RunnerRow = (
-    String,
-    String,
-    String,
-    i64,
-    String,
-    String,
-    String,
-    Option<String>,
-    bool,
-    String,
-);
+/// The record and token of a runner row, read by column name.
+fn record_from_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<(RunnerRecord, String), QueueError>> {
+    let runner_id: String = r.get("runner_id")?;
+    let label = r.get("label")?;
+    let token = r.get("token")?;
+    let generation = r.get("generation")?;
+    let started: String = r.get("started_at")?;
+    let beat: String = r.get("heartbeat_at")?;
+    let until: String = r.get("lease_until")?;
+    let stopped: Option<String> = r.get("stopped_at")?;
+    let stop_requested = r.get("stop_requested")?;
+    let holds: String = r.get("holds")?;
+    let parse = || {
+        let at = format!("runner row of {runner_id:?}");
+        let record = RunnerRecord {
+            generation: u64_from_sql(generation, &at)?,
+            started_at: parse_time(&started, &at)?,
+            heartbeat_at: parse_time(&beat, &at)?,
+            lease_until: parse_time(&until, &at)?,
+            stopped_at: stopped.map(|s| parse_time(&s, &at)).transpose()?,
+            stop_requested,
+            holds: from_json::<Vec<PoolHold>>(&holds, &at)?,
+            runner_id,
+            label,
+        };
+        Ok((record, token))
+    };
+    Ok(parse())
+}
 
 /// The runner record and its token, if a runner ever started.
 fn runner_row(conn: &Connection, op: &str) -> Result<Option<(RunnerRecord, String)>, QueueError> {
@@ -1139,38 +1158,9 @@ fn runner_row(conn: &Connection, op: &str) -> Result<Option<(RunnerRecord, Strin
         "read the runner",
         &format!("SELECT {RUNNER_COLUMNS} FROM runkon_queue_runner WHERE id = 'runner'"),
         [],
-        |r| -> rusqlite::Result<RunnerRow> {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-                r.get(8)?,
-                r.get(9)?,
-            ))
-        },
+        record_from_row,
     )?;
-    let Some(row) = rows.into_iter().next() else {
-        return Ok(None);
-    };
-    let (runner_id, label, token, generation, started, beat, until, stopped, stop, holds) = row;
-    let at = format!("runner row of {runner_id:?}");
-    let record = RunnerRecord {
-        generation: u64_from_sql(generation, &at)?,
-        started_at: parse_time(&started, &at)?,
-        heartbeat_at: parse_time(&beat, &at)?,
-        lease_until: parse_time(&until, &at)?,
-        stopped_at: stopped.map(|s| parse_time(&s, &at)).transpose()?,
-        stop_requested: stop,
-        holds: from_json::<Vec<PoolHold>>(&holds, &at)?,
-        runner_id,
-        label,
-    };
-    Ok(Some((record, token)))
+    rows.into_iter().next().transpose()
 }
 
 /// Write the runner record and its token over the one row.
@@ -1215,10 +1205,7 @@ impl SqliteQueueStore {
             let Some((mut record, token)) = runner_row(conn, op)? else {
                 return Ok(Fenced::Stale);
             };
-            if token != lease.token
-                || record.generation != lease.generation
-                || record.stopped_at.is_some()
-            {
+            if !record.is_leased_by(&token, lease) {
                 return Ok(Fenced::Stale);
             }
             let value = body(&mut record);
@@ -1260,16 +1247,7 @@ impl RunnerStore for SqliteQueueStore {
         let now = truncate(now);
         let until = claim::lease_until(now, ttl)?;
         self.fenced_runner("heartbeat", lease, |record| {
-            record.lease_until = until;
-            record.heartbeat_at = now;
-            record.holds = holds.to_vec();
-            RunnerBeat {
-                lease: RunnerLease {
-                    lease_until: until,
-                    ..lease.clone()
-                },
-                stop_requested: record.stop_requested,
-            }
+            record.beat(lease, until, now, holds)
         })
     }
 
@@ -1280,10 +1258,9 @@ impl RunnerStore for SqliteQueueStore {
             let Some((mut record, token)) = runner_row(conn, op)? else {
                 return Ok(false);
             };
-            if !record.is_live(now) {
+            if !record.ask_stop(now) {
                 return Ok(false);
             }
-            record.stop_requested = true;
             save_runner(conn, op, &record, &token)?;
             Ok(true)
         })
@@ -1296,9 +1273,7 @@ impl RunnerStore for SqliteQueueStore {
     ) -> Result<Fenced<()>, QueueError> {
         let now = truncate(now);
         self.fenced_runner("release_runner", lease, |record| {
-            record.stopped_at = Some(now);
-            record.stop_requested = false;
-            record.holds.clear();
+            record.release(now);
         })
     }
 

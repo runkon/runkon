@@ -54,13 +54,7 @@ impl InMemoryQueueStore {
 /// The record `lease` fences, when it is current and not released.
 fn leased<'a>(tables: &'a mut RunnerTables, lease: &RunnerLease) -> Option<&'a mut RunnerRecord> {
     match tables.record.as_mut() {
-        Some((record, token))
-            if *token == lease.token
-                && record.generation == lease.generation
-                && record.stopped_at.is_none() =>
-        {
-            Some(record)
-        }
+        Some((record, token)) if record.is_leased_by(token, lease) => Some(record),
         _ => None,
     }
 }
@@ -97,28 +91,16 @@ impl RunnerStore for InMemoryQueueStore {
         let Some(record) = leased(&mut tables, lease) else {
             return Ok(Fenced::Stale);
         };
-        record.lease_until = until;
-        record.heartbeat_at = now;
-        record.holds = holds.to_vec();
-        Ok(Fenced::Applied(RunnerBeat {
-            lease: RunnerLease {
-                lease_until: until,
-                ..lease.clone()
-            },
-            stop_requested: record.stop_requested,
-        }))
+        Ok(Fenced::Applied(record.beat(lease, until, now, holds)))
     }
 
     fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
         let now = truncate(now);
         let mut tables = self.lock_runner()?;
-        Ok(match tables.record.as_mut() {
-            Some((record, _)) if record.is_live(now) => {
-                record.stop_requested = true;
-                true
-            }
-            _ => false,
-        })
+        Ok(tables
+            .record
+            .as_mut()
+            .is_some_and(|(record, _)| record.ask_stop(now)))
     }
 
     fn release_runner(
@@ -130,9 +112,7 @@ impl RunnerStore for InMemoryQueueStore {
         let Some(record) = leased(&mut tables, lease) else {
             return Ok(Fenced::Stale);
         };
-        record.stopped_at = Some(truncate(now));
-        record.stop_requested = false;
-        record.holds.clear();
+        record.release(truncate(now));
         Ok(Fenced::Applied(()))
     }
 

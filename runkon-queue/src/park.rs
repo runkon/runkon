@@ -76,6 +76,9 @@ pub enum ParkReason {
         run_id: String,
         /// How many times the runner resumed it before giving up.
         resumes: u32,
+        /// Why the host's last attempt to resume it failed, if it did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_error: Option<String>,
     },
 }
 
@@ -490,6 +493,7 @@ mod tests {
             phase: "check".into(),
             run_id: "root-1".into(),
             resumes: 3,
+            last_error: None,
         };
         assert_eq!(reason.run_id(), Some("root-1"));
         let options = recommended_options(&reason, &it.phase);

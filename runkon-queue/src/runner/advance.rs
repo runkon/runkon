@@ -9,12 +9,12 @@ use runkon_flow::types::{WaitingOn, WorkflowRun};
 use runkon_pool::{Holder, Place, PoolStatus};
 use serde::de::DeserializeOwned;
 
-use super::{flow_err, flow_time, item_place, pool_err, PollReport, Runner};
-use crate::claim::ClaimEnd;
+use super::{flow_err, item_of_root, item_place, pool_err, PollReport, Runner};
+use crate::claim::{Claim, ClaimEnd};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{QueueHost, RunStart};
-use crate::item::StoredItem;
+use crate::item::{ItemId, StoredItem};
 use crate::park::ParkReason;
 use crate::phase::PhaseDef;
 use crate::state::{PhaseState, PhaseStep};
@@ -27,24 +27,16 @@ where
     /// Move every item whose phase run ended, report new suspensions, and fire
     /// `queue.empty` once nothing is left. Each failure is logged.
     pub(super) fn advance(&self, now: DateTime<Utc>, report: &mut PollReport) {
-        let (items, statuses) = match (self.stores.queue.list(), self.stores.pools.status()) {
-            (Ok(items), Ok(statuses)) => (items, statuses),
-            (Err(e), _) => {
-                tracing::warn!("runner: could not list the queue: {e}");
-                return;
-            }
-            (_, Err(e)) => {
-                tracing::warn!("runner: could not read the pools: {e}");
-                return;
-            }
+        let Some((items, statuses)) = self.snapshot() else {
+            return;
         };
-        for item in items {
+        for item in &items {
             let id = item.id;
-            if let Err(e) = self.advance_item(item, &statuses, now, report) {
+            if let Err(e) = self.advance_item(item.clone(), &statuses, now, report) {
                 tracing::warn!("runner: could not move item {id} on: {e}");
             }
         }
-        if let Err(e) = self.report_suspensions() {
+        if let Err(e) = self.report_suspensions(&items) {
             tracing::warn!("runner: could not read the runs that wait for pools: {e}");
         }
         if let Err(e) = self.check_empty() {
@@ -119,7 +111,15 @@ where
                 }
             }
             WorkflowRunStatus::Pending => {
-                self.restart_if_stuck(&item, &def, &run, statuses, now)?;
+                // A failure must not skip the renewals below.
+                if let Err(e) = self.restart_if_stuck(&item, &def, &run, statuses, now) {
+                    tracing::warn!(
+                        "runner: could not start item {}'s run {} (phase {}) again: {e}",
+                        item.id,
+                        run.id,
+                        def.name
+                    );
+                }
             }
         }
 
@@ -167,8 +167,8 @@ where
             events.extend(it.advance(now)?);
             Ok(events)
         })?;
-        self.release_place(place)?;
-        self.end_claim(item, ClaimEnd::Succeeded, now)?;
+        self.release_place(place.as_ref())?;
+        self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)?;
         self.stores.runner.clear_resumes(run_id)?;
         report.advanced += 1;
         Ok(())
@@ -185,14 +185,35 @@ where
         report: &mut PollReport,
     ) -> Result<(), QueueError> {
         tracing::info!("runner: item {}'s phase run failed: {why}", item.id);
+        self.fail_phase(&item.id, item.claim.as_ref(), place.as_ref(), why, now)?;
+        report.advanced += 1;
+        Ok(())
+    }
+
+    /// Count a failed attempt at the item's phase: give back its place and claim, and put
+    /// a phase that had started back to waiting, unless the attempt parked the item.
+    pub(super) fn fail_phase(
+        &self,
+        id: &ItemId,
+        claim: Option<&Claim>,
+        place: Option<&Place>,
+        why: String,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
         self.release_place(place)?;
-        self.end_claim(item, ClaimEnd::Failed { why }, now)?;
-        if let Some(fresh) = self.stores.queue.get(&item.id)? {
-            if !fresh.is_parked() && !fresh.is_done() {
+        self.end_claim(claim, ClaimEnd::Failed { why }, now)?;
+        if let Some(fresh) = self.stores.queue.get(id)? {
+            let started = matches!(
+                fresh.phase,
+                PhaseState::InPhase {
+                    step: PhaseStep::Running | PhaseStep::Gated { .. },
+                    ..
+                }
+            );
+            if started && !fresh.is_parked() {
                 self.update_item(&fresh, now, |it| it.phase_retry(now))?;
             }
         }
-        report.advanced += 1;
         Ok(())
     }
 
@@ -215,9 +236,9 @@ where
                 .unwrap_or_else(|| "the run stopped".to_string()),
         };
         self.update_item(item, now, |it| it.park(reason.clone(), now))?;
-        self.release_place(place)?;
+        self.release_place(place.as_ref())?;
         // A stop is not a failure: no attempt.
-        self.end_claim(item, ClaimEnd::Succeeded, now)
+        self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)
     }
 
     /// A run the runner started is still `pending` with no engine after `start_grace`
@@ -233,7 +254,7 @@ where
         if run.owner_token.is_some() || self.recently_started(&run.id, now) {
             return Ok(());
         }
-        let started = flow_time(&run.started_at);
+        let started = WorkflowRun::parse_stored_time(&run.started_at);
         if !self.memory().started_at.contains_key(&run.id)
             && started.is_some_and(|t| now - t < self.config.start_grace)
         {
@@ -250,7 +271,7 @@ where
             } else {
                 None
             },
-            agent_pool: def.runs_agents.then(|| def.pool.clone()),
+            agent_pool: def.agent_pool(),
             pool_priority: item.position,
         };
         tracing::info!("runner: run {} is still pending; starting it again", run.id);
@@ -259,7 +280,7 @@ where
     }
 
     /// Report each run that newly suspended on a full pool, once per suspension.
-    fn report_suspensions(&self) -> Result<(), QueueError> {
+    fn report_suspensions(&self, items: &[StoredItem]) -> Result<(), QueueError> {
         let runs = self
             .stores
             .runs
@@ -276,7 +297,7 @@ where
                 continue;
             }
             let root = self.root_of(&run_id)?;
-            let item = self.item_of_root(&root)?.map(|i| i.id);
+            let item = item_of_root(items, &root).map(|i| i.id);
             self.notify(vec![
                 QueueEvent::RunSuspended {
                     run_id: run_id.clone(),
@@ -314,38 +335,6 @@ where
         };
         if fire {
             self.notify(vec![QueueEvent::Empty]);
-        }
-        Ok(())
-    }
-
-    fn release_place(&self, place: Option<Place>) -> Result<(), QueueError> {
-        if let Some(place) = place {
-            if self
-                .stores
-                .pools
-                .release(&place)
-                .map_err(pool_err)?
-                .is_stale()
-            {
-                tracing::debug!("runner: a place in pool {} was already gone", place.pool);
-            }
-        }
-        Ok(())
-    }
-
-    /// End the item's current claim (as the item was read) with `end`, and deliver the
-    /// claim's events.
-    fn end_claim(
-        &self,
-        item: &StoredItem,
-        end: ClaimEnd,
-        now: DateTime<Utc>,
-    ) -> Result<(), QueueError> {
-        let Some(claim) = &item.claim else {
-            return Ok(());
-        };
-        if let Some(ended) = self.stores.queue.end_claim(claim, end, now)?.applied() {
-            self.notify(ended.events());
         }
         Ok(())
     }
