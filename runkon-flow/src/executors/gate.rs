@@ -1603,8 +1603,11 @@ mod tests {
             install_resolver_for(&mut state, GateKind::HumanApproval, move |n, params| {
                 advance_gate_clock(HOUR);
                 if n == 25 {
-                    cp2.approve_gate(&params.step_id, "alice", None, None, chrono::Utc::now())
-                        .unwrap();
+                    assert_eq!(
+                        cp2.approve_gate(&params.step_id, "alice", None, None, chrono::Utc::now())
+                            .unwrap(),
+                        GateAnswer::Recorded
+                    );
                 }
                 GatePoll::Pending
             });
