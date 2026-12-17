@@ -38,7 +38,8 @@
 /// refused while the lease holds (at exactly `lease_until` too); claim generations and
 /// ULID tokens; fencing of `renew_claim`, `attach_run` and `end_claim` by token and
 /// generation, and a second `end_claim` being stale; expiry through `reap_expired_claims`
-/// and through a later `claim`, each an attempt; the attempt cap parking the item with the
+/// and through a later `claim`, each an attempt; reaped claims ordered by item id; renewing
+/// an expired claim that hasn't been ended; the attempt cap parking the item with the
 /// attempts, their runs and why each ended; `update` fenced by revision, keeping the
 /// store's claim fields, and stale after an attempt; `after` holds over store reads;
 /// removing twice; times from the caller, truncated to microseconds; JSON payloads; item
@@ -326,6 +327,51 @@ macro_rules! queue_store_conformance {
                 let stored = get(p, &item.id);
                 assert_eq!(stored.claim, None);
                 assert_eq!(stored.attempts, vec![attempt]);
+            }
+
+            /// `reap_expired_claims` returns the claims it ends ordered by item id, not
+            /// by position or claim order.
+            #[test]
+            fn reaped_claims_are_ordered_by_item_id() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let mut lease_end = now;
+                for n in [2, 3, 1] {
+                    enqueue(p, new_item().with_id(id(n)), now);
+                    lease_end = granted(p, &id(n), "a", now).lease_until;
+                }
+
+                let order: Vec<ItemId> = p
+                    .reap_expired_claims(lease_end + micros(1))
+                    .expect("reap")
+                    .into_iter()
+                    .map(|ended| ended.claim.item)
+                    .collect();
+                assert_eq!(order, vec![id(1), id(2), id(3)]);
+            }
+
+            /// A claim whose lease ran out but that hasn't been ended can still be
+            /// renewed.
+            #[test]
+            fn an_expired_claim_that_has_not_been_ended_can_be_renewed() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let item = enqueue(p, new_item(), clock.now());
+                let held = granted(p, &item.id, "a", clock.now());
+
+                let after_lease = held.lease_until + micros(1);
+                let renewed = p
+                    .renew_claim(&held, lease(), after_lease)
+                    .expect("renew")
+                    .applied()
+                    .expect("not ended");
+                assert_eq!(renewed.lease_until, after_lease + lease());
+                assert!(p.reap_expired_claims(after_lease).expect("reap").is_empty());
+                let stored = get(p, &item.id);
+                assert_eq!(stored.claim, Some(renewed));
+                assert!(stored.attempts.is_empty());
             }
 
             /// A claim whose lease ran out is ended as an expired attempt by the next
