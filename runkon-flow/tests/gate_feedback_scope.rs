@@ -78,7 +78,7 @@ fn waiting_gate(name: &str) -> WorkflowNode {
     let WorkflowNode::Gate(mut g) = gate_node(name) else {
         unreachable!()
     };
-    g.timeout_secs = 60;
+    g.timeout_secs = Some(60);
     WorkflowNode::Gate(g)
 }
 
@@ -196,7 +196,7 @@ fn seed_decided_gate(
                 gate: Some(GateStepInfo {
                     gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
                     prompt: None,
-                    timeout_secs: 60,
+                    timeout_secs: Some(60),
                     options: vec![],
                 }),
             },
@@ -336,7 +336,7 @@ fn timeout_def(on_timeout: runkon_flow::dsl::OnTimeout) -> WorkflowDef {
     let WorkflowNode::Gate(mut g) = gate_node("second") else {
         unreachable!()
     };
-    g.timeout_secs = 0;
+    g.timeout_secs = Some(0);
     g.on_timeout = on_timeout;
     make_def(
         "wf",

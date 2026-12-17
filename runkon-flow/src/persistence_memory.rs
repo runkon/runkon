@@ -1078,7 +1078,7 @@ mod tests {
         ns.gate = Some(GateStepInfo {
             gate_type: "human".into(),
             prompt: Some("ok?".into()),
-            timeout_secs: 30,
+            timeout_secs: Some(30),
             options: vec![GateOption {
                 value: "a".into(),
                 label: "Alpha".into(),
@@ -1093,6 +1093,26 @@ mod tests {
             steps[0].gate_options.as_deref(),
             Some(r#"[{"label":"Alpha","value":"a"}]"#)
         );
+    }
+
+    #[test]
+    fn test_insert_gate_step_with_no_limit_has_no_gate_timeout() {
+        use crate::traits::persistence::GateStepInfo;
+        let p = InMemoryWorkflowPersistence::new();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let mut ns = make_new_step(&run.id, "g");
+        ns.gate = Some(GateStepInfo {
+            gate_type: "human_approval".into(),
+            prompt: None,
+            timeout_secs: None,
+            options: vec![],
+        });
+        p.insert_step(ns, chrono::Utc::now()).unwrap();
+        let steps = p.get_steps(&run.id).unwrap();
+        assert_eq!(steps[0].gate_type.as_deref(), Some("human_approval"));
+        assert_eq!(steps[0].gate_timeout, None);
     }
 
     #[test]

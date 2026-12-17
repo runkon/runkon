@@ -1016,7 +1016,7 @@ impl Parser {
                 prompt: None,
                 min_approvals: 1,
                 approval_mode: Default::default(),
-                timeout_secs: 0,
+                timeout_secs: Some(0),
                 on_timeout: OnTimeout::Fail,
                 on_reject: OnReject::Fail,
                 as_identity,
@@ -1051,11 +1051,27 @@ impl Parser {
             );
         }
 
-        let timeout_secs = kvs
-            .get("timeout")
-            .map(|v| parse_duration_str(v.as_str()))
-            .transpose()?
-            .unwrap_or(24 * 3600);
+        // No `timeout` key: 24 hours. `timeout = none` (bare or quoted): no limit, on
+        // human gates only. `"0s"` is a zero limit, not "no limit".
+        let timeout_secs = match kvs.get("timeout").map(|v| v.as_str()) {
+            None => Some(24 * 3600),
+            Some("none") => {
+                if !gate_type.accepts_timeout_none() {
+                    return Err(format!(
+                        "`timeout = none` is valid only on {} gates, not {gate_type}: other gates wait for a machine, where no answer within the limit usually means something is stuck",
+                        GateKind::timeout_none_kinds()
+                    ));
+                }
+                if kvs.contains_key("on_timeout") {
+                    return Err(
+                        "`timeout = none` cannot be combined with `on_timeout`: a gate with no time limit never times out"
+                            .to_string(),
+                    );
+                }
+                None
+            }
+            Some(raw) => Some(parse_duration_str(raw)?),
+        };
 
         let on_timeout = match kvs.get("on_timeout").map(|s| s.as_str()) {
             Some("continue") => OnTimeout::Continue,
@@ -1874,7 +1890,7 @@ workflow wf {
             WorkflowNode::Gate(g) => {
                 assert_eq!(g.gate_type, GateKind::HumanApproval);
                 assert_eq!(g.prompt.as_deref(), Some("Approve deployment?"));
-                assert_eq!(g.timeout_secs, 3600);
+                assert_eq!(g.timeout_secs, Some(3600));
             }
             other => panic!("expected Gate node, got {other:?}"),
         }
@@ -2360,6 +2376,76 @@ workflow wf {
                 assert!(g.options.is_some(), "options should be parsed");
             }
             other => panic!("expected Gate node, got {other:?}"),
+        }
+    }
+
+    // ---- timeout ----
+
+    #[test]
+    fn parse_gate_without_timeout_waits_24_hours() {
+        for gate_type in ["human_approval", "human_review", "pr_checks"] {
+            assert_eq!(
+                parsed_gate(&gate_src(gate_type, "")).timeout_secs,
+                Some(86_400),
+                "{gate_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_gate_timeout_zero_is_a_zero_limit_not_no_limit() {
+        assert_eq!(
+            parsed_gate(&gate_src("human_approval", "timeout = \"0s\"")).timeout_secs,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn parse_gate_timeout_none_on_human_gates() {
+        for gate_type in ["human_approval", "human_review"] {
+            for spelling in ["timeout = none", "timeout = \"none\""] {
+                let g = parsed_gate(&gate_src(gate_type, spelling));
+                assert_eq!(g.timeout_secs, None, "{gate_type} `{spelling}`");
+            }
+        }
+    }
+
+    #[test]
+    fn parse_gate_timeout_none_only_on_human_gates() {
+        for gate_type in ["pr_approval", "pr_checks", "slack_reaction"] {
+            let err = parse_workflow_str(&gate_src(gate_type, "timeout = none"), "t.wf")
+                .expect_err("timeout = none must fail on a non-human gate");
+            assert!(
+                err.contains(
+                    "`timeout = none` is valid only on human_approval and human_review gates"
+                ),
+                "{gate_type}: unexpected error: {err}"
+            );
+            assert!(
+                err.contains(&format!("not {gate_type}")),
+                "{gate_type}: unexpected error: {err}"
+            );
+            assert!(
+                err.contains("wait for a machine"),
+                "{gate_type}: unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_gate_timeout_none_with_on_timeout_is_an_error() {
+        for on_timeout in ["fail", "continue"] {
+            let extra = format!("timeout = none\n        on_timeout = {on_timeout}");
+            let err = parse_workflow_str(&gate_src("human_approval", &extra), "t.wf")
+                .expect_err("timeout = none with on_timeout must fail");
+            assert!(
+                err.contains("`timeout = none` cannot be combined with `on_timeout`"),
+                "{on_timeout}: unexpected error: {err}"
+            );
+            assert!(
+                err.contains("never times out"),
+                "{on_timeout}: unexpected error: {err}"
+            );
         }
     }
 

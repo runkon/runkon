@@ -741,7 +741,17 @@ pub struct GateNode {
     pub min_approvals: u32,
     #[serde(default)]
     pub approval_mode: ApprovalMode,
-    pub timeout_secs: u64,
+    /// The gate's time limit in seconds, after which `on_timeout` applies. The parser
+    /// sets `Some(86_400)` (24 hours) when the gate has no `timeout` key, and
+    /// `Some(0)` on quality gates, which never wait. `None` means no limit
+    /// (`timeout = none`): the gate waits until it is answered, the run is cancelled,
+    /// or its lease is lost. Only `human_approval` and `human_review` gates have
+    /// `None`. `Some(0)` is not "no limit".
+    ///
+    /// In a definition snapshot, `None` is `null`. The key itself is required: a
+    /// snapshot without it fails to load rather than meaning "no limit".
+    #[serde(deserialize_with = "deserialize_timeout_secs")]
+    pub timeout_secs: Option<u64>,
     pub on_timeout: OnTimeout,
     /// What a rejection does. Only `human_approval` and `human_review` gates accept
     /// `on_reject = continue`; every other gate fails the run when rejected.
@@ -759,6 +769,16 @@ pub struct GateNode {
 
 fn default_one() -> u32 {
     1
+}
+
+/// Read [`GateNode::timeout_secs`]: `null` is `None` and a number is `Some`. Using
+/// `deserialize_with` (with no `#[serde(default)]`) keeps a missing key an error,
+/// where serde's derive would otherwise read a missing `Option` field as `None`.
+fn deserialize_timeout_secs<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer)
 }
 
 /// The `.wf` spelling of a quality gate ([`GateKind::Quality`]).
@@ -829,11 +849,31 @@ impl GateKind {
     /// True for the kinds that accept `on_reject = continue`: `human_approval` and
     /// `human_review`.
     pub fn accepts_on_reject_continue(&self) -> bool {
-        matches!(self, Self::HumanApproval | Self::HumanReview)
+        self.is_human()
     }
 
     /// The kinds that accept `on_reject = continue`, for error messages.
     pub(crate) fn on_reject_continue_kinds() -> String {
+        Self::human_kinds()
+    }
+
+    /// True for the kinds that accept `timeout = none` (no time limit):
+    /// `human_approval` and `human_review`. Other gates wait for a machine, where no
+    /// answer within the limit usually means something is stuck.
+    pub fn accepts_timeout_none(&self) -> bool {
+        self.is_human()
+    }
+
+    /// The kinds that accept `timeout = none`, for error messages.
+    pub(crate) fn timeout_none_kinds() -> String {
+        Self::human_kinds()
+    }
+
+    fn is_human(&self) -> bool {
+        matches!(self, Self::HumanApproval | Self::HumanReview)
+    }
+
+    fn human_kinds() -> String {
         format!("{HUMAN_APPROVAL_GATE_TYPE} and {HUMAN_REVIEW_GATE_TYPE}")
     }
 
@@ -1183,6 +1223,13 @@ mod tests {
         assert!(!GateKind::PrChecks.accepts_on_reject_continue());
         assert!(!GateKind::Custom("slack".into()).accepts_on_reject_continue());
 
+        assert!(GateKind::HumanApproval.accepts_timeout_none());
+        assert!(GateKind::HumanReview.accepts_timeout_none());
+        assert!(!GateKind::PrApproval.accepts_timeout_none());
+        assert!(!GateKind::PrChecks.accepts_timeout_none());
+        assert!(!GateKind::Quality.accepts_timeout_none());
+        assert!(!GateKind::Custom("slack".into()).accepts_timeout_none());
+
         assert!(!GateKind::Quality.uses_resolver());
         assert!(GateKind::PrChecks.uses_resolver());
         assert!(GateKind::Custom("slack".into()).uses_resolver());
@@ -1217,7 +1264,43 @@ mod tests {
             assert_eq!(back["gate_type"], serde_json::json!(name));
             let again: GateNode = serde_json::from_value(back).unwrap();
             assert_eq!(again.gate_type, node.gate_type);
+            assert_eq!(node.timeout_secs, Some(60));
+            assert_eq!(again.timeout_secs, Some(60));
         }
+    }
+
+    fn stored_human_gate() -> serde_json::Value {
+        serde_json::json!({
+            "name": "g",
+            "gate_type": "human_approval",
+            "prompt": null,
+            "timeout_secs": null,
+            "on_timeout": "fail",
+            "as_identity": null,
+            "options": null,
+        })
+    }
+
+    /// A gate with no time limit (`timeout = none`) is written to a definition
+    /// snapshot as `null` and read back as `None`.
+    #[test]
+    fn gate_node_with_no_time_limit_round_trips_as_null() {
+        let node: GateNode = serde_json::from_value(stored_human_gate()).unwrap();
+        assert_eq!(node.timeout_secs, None);
+        let back = serde_json::to_value(&node).unwrap();
+        assert_eq!(back["timeout_secs"], serde_json::Value::Null);
+        let again: GateNode = serde_json::from_value(back).unwrap();
+        assert_eq!(again.timeout_secs, None);
+    }
+
+    /// A snapshot without a `timeout_secs` key fails to load: a missing key must not
+    /// silently mean "no limit".
+    #[test]
+    fn gate_node_snapshot_without_timeout_secs_is_an_error() {
+        let mut stored = stored_human_gate();
+        stored.as_object_mut().unwrap().remove("timeout_secs");
+        let err = serde_json::from_value::<GateNode>(stored).unwrap_err();
+        assert!(err.to_string().contains("timeout_secs"), "{err}");
     }
 
     #[test]

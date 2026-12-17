@@ -63,7 +63,7 @@ fn main() {
         min_approvals: 1,
         approval_mode: ApprovalMode::MinApprovals,
         options: HashMap::new(),
-        timeout_secs: 300,
+        timeout_secs: Some(300),
         as_identity: None,
         step_id: "gate-step-1".into(),
     };

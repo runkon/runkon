@@ -94,7 +94,7 @@ fn spawn_run(
             _ => unreachable!(),
         };
         gate.gate_type = runkon_flow::dsl::GateKind::HumanReview;
-        gate.timeout_secs = timeout_secs;
+        gate.timeout_secs = Some(timeout_secs);
         gate.on_timeout = on_timeout;
         gate.prompt = Some("looks good?".to_string());
         let def = make_def(
