@@ -1,0 +1,309 @@
+//! The pool types every backend shares.
+
+use std::fmt;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+/// The name of a pool, with an optional scope after the first `:`.
+///
+/// `agent`, `check` and `simulator` are plain names; `merge:conductor-ai/release/0.34.0`
+/// is the `merge` pool scoped to one target branch. In a [`PoolSpec`] the key may also be
+/// a pattern ending in `*`, such as `merge:*`, which sizes every concrete key it matches.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PoolKey(String);
+
+impl PoolKey {
+    /// A key from its full text, such as `agent` or `merge:repo/main`.
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    /// The key `name:scope`.
+    pub fn scoped(name: impl AsRef<str>, scope: impl AsRef<str>) -> Self {
+        Self(format!("{}:{}", name.as_ref(), scope.as_ref()))
+    }
+
+    /// The key's full text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The part before the first `:`, or the whole key when it has no scope.
+    pub fn name(&self) -> &str {
+        self.0.split_once(':').map_or(self.0.as_str(), |(name, _)| name)
+    }
+
+    /// The part after the first `:`, or `None` when the key has no scope.
+    pub fn scope(&self) -> Option<&str> {
+        self.0.split_once(':').map(|(_, scope)| scope)
+    }
+
+    /// Whether the key is a pattern (ends in `*`) rather than a concrete key.
+    pub fn is_pattern(&self) -> bool {
+        self.0.ends_with('*')
+    }
+}
+
+impl fmt::Display for PoolKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for PoolKey {
+    fn from(key: &str) -> Self {
+        Self::new(key)
+    }
+}
+
+impl From<String> for PoolKey {
+    fn from(key: String) -> Self {
+        Self::new(key)
+    }
+}
+
+/// How many places a pool has.
+///
+/// `key` is a concrete key (`agent`) or a pattern ending in `*` (`merge:*`). A pattern
+/// gives each concrete key it matches its own `capacity` places: `merge:a` and `merge:b`
+/// each get `capacity`, not a share of it. An exact key beats any pattern, and among
+/// patterns the longest wins. A capacity of 0 is allowed: every `acquire` waits.
+///
+/// Specs are passed to a store when it is opened and are not stored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolSpec {
+    /// A concrete key or a pattern ending in `*`.
+    pub key: PoolKey,
+    /// The number of places each matching pool has.
+    pub capacity: u32,
+}
+
+impl PoolSpec {
+    /// A spec for `key` with `capacity` places.
+    pub fn new(key: impl Into<PoolKey>, capacity: u32) -> Self {
+        Self {
+            key: key.into(),
+            capacity,
+        }
+    }
+}
+
+/// Who holds or waits for a place.
+///
+/// A holder's identity is its kind and id (`run` and `run_id`, or `queue_item` and
+/// `item_id`). The step or phase is carried with it but is not part of the identity, so a
+/// run holds at most one place in a pool whichever step asks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Holder {
+    /// A workflow run, at one of its steps.
+    Run {
+        /// The run's id.
+        run_id: String,
+        /// The step that asked for the place.
+        step: String,
+    },
+    /// A queue item, in one of its phases.
+    QueueItem {
+        /// The queue item's id.
+        item_id: String,
+        /// The phase that asked for the place.
+        phase: String,
+    },
+}
+
+impl Holder {
+    /// A run holder.
+    pub fn run(run_id: impl Into<String>, step: impl Into<String>) -> Self {
+        Self::Run {
+            run_id: run_id.into(),
+            step: step.into(),
+        }
+    }
+
+    /// A queue item holder.
+    pub fn queue_item(item_id: impl Into<String>, phase: impl Into<String>) -> Self {
+        Self::QueueItem {
+            item_id: item_id.into(),
+            phase: phase.into(),
+        }
+    }
+
+    /// `"run"` or `"queue_item"`, as stored in `holder_kind`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Run { .. } => "run",
+            Self::QueueItem { .. } => "queue_item",
+        }
+    }
+
+    /// The run id or item id, as stored in `holder_id`.
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Run { run_id, .. } => run_id,
+            Self::QueueItem { item_id, .. } => item_id,
+        }
+    }
+
+    /// The step or phase, as stored in `holder_part`.
+    pub fn part(&self) -> &str {
+        match self {
+            Self::Run { step, .. } => step,
+            Self::QueueItem { phase, .. } => phase,
+        }
+    }
+
+    /// Whether `other` is the same holder (same kind and id), whatever its step or phase.
+    pub fn same_as(&self, other: &Holder) -> bool {
+        self.kind() == other.kind() && self.id() == other.id()
+    }
+
+    /// A holder from its stored columns, or `None` for an unknown kind.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn from_parts(kind: &str, id: String, part: String) -> Option<Self> {
+        match kind {
+            "run" => Some(Self::Run {
+                run_id: id,
+                step: part,
+            }),
+            "queue_item" => Some(Self::QueueItem {
+                item_id: id,
+                phase: part,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A place a holder took in a pool.
+///
+/// `token` and `generation` fence it: [`renew`](crate::PoolStore::renew) and
+/// [`release`](crate::PoolStore::release) change it only when both still match, so a
+/// holder whose place was reaped and granted again can't touch the new one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Place {
+    /// The pool the place is in.
+    pub pool: PoolKey,
+    /// Who holds it, with the step or phase that took it.
+    pub holder: Holder,
+    /// A ULID made by the crate on every grant.
+    pub token: String,
+    /// One more than the highest generation among the pool's places when it was granted.
+    pub generation: u64,
+    /// The lease runs out after this time; [`reap_expired`](crate::PoolStore::reap_expired)
+    /// frees the place once `now` is past it.
+    pub lease_until: DateTime<Utc>,
+}
+
+/// A holder waiting for a place.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Waiter {
+    /// Who waits, with the step or phase that asked.
+    pub holder: Holder,
+    /// Lower values are granted first.
+    pub priority: i64,
+    /// The caller's `now` when the holder first joined the waiters.
+    pub waiting_since: DateTime<Utc>,
+}
+
+/// One pool's capacity, places and waiters.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolStatus {
+    /// The concrete pool key.
+    pub pool: PoolKey,
+    /// Its capacity, from the spec that matches it.
+    pub capacity: u32,
+    /// The places taken, expired ones not yet reaped included, ordered by holder.
+    pub places: Vec<Place>,
+    /// The waiters, in grant order.
+    pub waiters: Vec<Waiter>,
+}
+
+/// The outcome of a fenced call: it was applied, or the caller's place is stale (its
+/// token or generation no longer matches a current place) and nothing changed.
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Fenced<T> {
+    /// The call matched a current place and was applied.
+    Applied(T),
+    /// The place was released, reaped or granted again; nothing changed.
+    Stale,
+}
+
+impl<T> Fenced<T> {
+    /// Whether the call was applied.
+    pub fn is_applied(&self) -> bool {
+        matches!(self, Self::Applied(_))
+    }
+
+    /// Whether the caller's place was stale.
+    pub fn is_stale(&self) -> bool {
+        matches!(self, Self::Stale)
+    }
+
+    /// The applied value, or `None` when stale.
+    pub fn applied(self) -> Option<T> {
+        match self {
+            Self::Applied(v) => Some(v),
+            Self::Stale => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_name_and_scope() {
+        let k = PoolKey::new("agent");
+        assert_eq!(k.name(), "agent");
+        assert_eq!(k.scope(), None);
+
+        let k = PoolKey::scoped("merge", "conductor-ai/release/0.34.0");
+        assert_eq!(k.as_str(), "merge:conductor-ai/release/0.34.0");
+        assert_eq!(k.name(), "merge");
+        assert_eq!(k.scope(), Some("conductor-ai/release/0.34.0"));
+        assert_eq!(k.to_string(), "merge:conductor-ai/release/0.34.0");
+    }
+
+    #[test]
+    fn key_pattern() {
+        assert!(PoolKey::new("merge:*").is_pattern());
+        assert!(!PoolKey::new("merge:a").is_pattern());
+    }
+
+    #[test]
+    fn holder_kind_id_part() {
+        let h = Holder::run("r1", "build");
+        assert_eq!((h.kind(), h.id(), h.part()), ("run", "r1", "build"));
+        let h = Holder::queue_item("i1", "merge");
+        assert_eq!((h.kind(), h.id(), h.part()), ("queue_item", "i1", "merge"));
+    }
+
+    #[test]
+    fn holder_identity_ignores_part() {
+        assert!(Holder::run("r1", "a").same_as(&Holder::run("r1", "b")));
+        assert!(!Holder::run("r1", "a").same_as(&Holder::queue_item("r1", "a")));
+        assert!(!Holder::run("r1", "a").same_as(&Holder::run("r2", "a")));
+    }
+
+    #[test]
+    fn holder_from_parts_round_trips() {
+        for h in [Holder::run("r", "s"), Holder::queue_item("i", "p")] {
+            let back = Holder::from_parts(h.kind(), h.id().into(), h.part().into());
+            assert_eq!(back, Some(h));
+        }
+        assert_eq!(Holder::from_parts("other", "x".into(), "y".into()), None);
+    }
+
+    #[test]
+    fn fenced_helpers() {
+        assert!(Fenced::Applied(1).is_applied());
+        assert!(Fenced::<u8>::Stale.is_stale());
+        assert_eq!(Fenced::Applied(1).applied(), Some(1));
+        assert_eq!(Fenced::<u8>::Stale.applied(), None);
+    }
+}

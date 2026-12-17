@@ -1,0 +1,28 @@
+[package]
+name = "runkon-pool"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pools of places with leases and fencing, for limiting how many runs use an agent, simulator or merge lane at once"
+readme = "README.md"
+keywords = ["pool", "lease", "semaphore", "fencing", "runkon"]
+categories = ["concurrency", "database"]
+
+[features]
+sqlite = ["dep:rusqlite"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+ulid = "1"
+chrono = { version = "0.4", features = ["serde"] }
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+
+[dev-dependencies]
+# Path only, so `cargo publish` strips it (runkon-test-support is not published).
+runkon-test-support = { path = "../runkon-test-support" }
+tempfile = "3"
+
+[[test]]
+name = "pool_store_conformance"
