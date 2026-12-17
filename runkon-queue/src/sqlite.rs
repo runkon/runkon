@@ -961,7 +961,7 @@ impl QueueStore for SqliteQueueStore {
             }
         }
         tx.commit().map_err(db_err(op, "commit"))?;
-        reaped.sort_by(|a, b| a.item.cmp(&b.item));
+        reaped.sort_by_key(|ended| ended.item);
         Ok(reaped)
     }
 }
@@ -1075,6 +1075,8 @@ mod tests {
             .unwrap();
         store
             .end_claim(&claim, ClaimEnd::Failed { why: "boom".into() }, t0())
+            .unwrap()
+            .applied()
             .unwrap();
         store
             .claim(&item.id, &Claimant::agent("a"), Duration::seconds(60), t0())
