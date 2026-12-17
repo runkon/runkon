@@ -194,6 +194,26 @@ pub(super) fn suspend_step(
     Err(EngineError::Suspended(suspension))
 }
 
+/// A child run's outcome, with both shapes of a suspension (an `Ok` result whose
+/// `suspended` is set, and `Err(Suspended)`) folded into one `Err`: the child's run id,
+/// when the outcome carries one, and the suspension. Any other outcome is the `Ok` value.
+pub(super) fn child_suspension(
+    res: crate::engine_error::Result<crate::types::WorkflowResult>,
+) -> std::result::Result<
+    crate::engine_error::Result<crate::types::WorkflowResult>,
+    (Option<String>, crate::types::RunSuspension),
+> {
+    match res {
+        Ok(crate::types::WorkflowResult {
+            suspended: Some(suspension),
+            workflow_run_id,
+            ..
+        }) => Err((Some(workflow_run_id), suspension)),
+        Err(EngineError::Suspended(suspension)) => Err((None, suspension)),
+        other => Ok(other),
+    }
+}
+
 /// The waiting row a resumed `call workflow` or `foreach` reuses: peek it before the skip
 /// check claims the occurrence. Returns `(row id, child_run_id)`.
 pub(super) fn peek_waiting_row(

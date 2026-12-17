@@ -13,18 +13,21 @@ use std::time::Duration;
 
 use runkon_flow::cancellation::CancellationToken;
 use runkon_flow::dsl::{
-    AgentRef, CallNode, CallWorkflowNode, ForEachNode, OnChildFail, OnChildStop, OnCycle,
-    ParallelNode, ScriptNode, WorkflowDef, WorkflowNode,
+    AgentRef, CallNode, CallWorkflowNode, ForEachNode, GateKind, GateNode, OnChildFail,
+    OnChildStop, OnCycle, OnFail, ParallelNode, ScriptNode, WorkflowDef, WorkflowNode,
 };
 use runkon_flow::engine::{
     ChildWorkflowContext, ChildWorkflowInput, ChildWorkflowRunner, ExecutionState,
 };
 use runkon_flow::engine_error::{EngineError, Result as EngineResult};
+use runkon_flow::events::EngineEvent;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
+use runkon_flow::test_helpers::{CountingPersistence, WaitWriteFault};
 use runkon_flow::traits::action_executor::{
     ActionExecutor, ActionOutput, ActionParams, ActionRegistry, StepInfo,
 };
+use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::item_provider::{FanOutItem, ItemProvider, ProviderInfo};
 use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::traits::persistence::NewRun;
@@ -36,7 +39,7 @@ use runkon_flow::{
 };
 use runkon_pool::{Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore};
 
-use common::{make_def, make_def_with_always};
+use common::{gate_node, make_def, make_def_with_always, ForwardSink, VecSink};
 
 // ---------------------------------------------------------------------------
 // Backends
@@ -265,6 +268,11 @@ impl ActionExecutor for Probe {
                 runkon_flow::traits::persistence::RunStatusWrite::Applied
             );
         }
+        if params.name == "fail_i1"
+            && params.inputs.get("item.id").map(String::as_str) == Some("i1")
+        {
+            return Err(EngineError::Workflow("intentional failure".into()));
+        }
         if params.name == "fail" {
             return Err(EngineError::Workflow("intentional failure".into()));
         }
@@ -393,6 +401,24 @@ impl ItemProvider for Items {
     }
 }
 
+/// Lets a `human_review` gate validate; only a manual decision releases it.
+struct PendingReview;
+
+impl GateResolver for PendingReview {
+    fn gate_kind(&self) -> GateKind {
+        GateKind::HumanReview
+    }
+
+    fn poll(
+        &self,
+        _run_id: &str,
+        _params: &GateParams,
+        _ctx: &dyn RunContext,
+    ) -> Result<GatePoll, EngineError> {
+        Ok(GatePoll::Pending)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Harness: an engine with a pool store, and a child runner that uses it
 // ---------------------------------------------------------------------------
@@ -402,6 +428,7 @@ struct Harness {
     engine: Arc<FlowEngine>,
     persistence: Arc<dyn WorkflowPersistence>,
     probe: Probe,
+    events: Arc<VecSink>,
     defs: Arc<HashMap<String, WorkflowDef>>,
     items: Arc<Vec<(&'static str, &'static str)>>,
     exec: runkon_flow::types::WorkflowExecConfig,
@@ -420,15 +447,19 @@ impl Harness {
         let dyn_store: Arc<dyn PoolStore> = Arc::clone(store) as Arc<dyn PoolStore>;
         let probe = Probe::new(store);
         *probe.persistence.lock().unwrap() = Some(Arc::clone(&persistence));
+        let events = VecSink::new();
         Self {
             engine: Arc::new(
                 FlowEngineBuilder::new()
                     .pool_store(dyn_store)
+                    .gate_resolver(PendingReview)
+                    .event_sink(Box::new(ForwardSink(Arc::clone(&events))))
                     .build()
                     .expect("engine"),
             ),
             persistence,
             probe,
+            events,
             defs: Arc::new(defs.iter().map(|d| (d.name.clone(), d.clone())).collect()),
             items: Arc::new(vec![]),
             exec: runkon_flow::types::WorkflowExecConfig {
@@ -517,6 +548,20 @@ impl Harness {
             .get_run(run_id)
             .expect("get_run")
             .expect("run exists")
+    }
+
+    /// Every `RunSuspended` event, as `(run id, pool, step)`.
+    fn suspended_events(&self) -> Vec<(String, String, String)> {
+        self.events
+            .collected()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                EngineEvent::RunSuspended { run_id, pool, step } => {
+                    Some((run_id, pool.to_string(), step))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn steps(&self, run_id: &str) -> Vec<runkon_flow::types::WorkflowRunStep> {
@@ -964,6 +1009,15 @@ fn a_child_that_suspends_suspends_its_parent_and_resumes_with_it(p: Arc<dyn Work
             .collect::<Vec<_>>()
     };
     assert_eq!(wf_rows(&h)[0].status, WorkflowStepStatus::Waiting);
+    // The child and its parent both report the run that waits: the child. (A child run
+    // sends an event to an engine-wide sink once per merge of the sinks, so the count is
+    // not exact.)
+    let event = (child_id.clone(), "y".to_string(), "a".to_string());
+    let events = h.suspended_events();
+    assert!(
+        events.len() >= 2 && events.iter().all(|e| *e == event),
+        "{events:?}"
+    );
 
     // Grant y to the child and resume the root, which resumes the child.
     assert!(store.release(&blocker).unwrap().is_applied());
@@ -1214,6 +1268,272 @@ fn cancelling_a_run_waiting_in_always_ends_it_cancelled() {
         "the cancelled wait left the waiters"
     );
     assert!(h.probe.seen("a").is_empty());
+}
+
+#[test]
+fn a_child_workflow_in_always_waits_in_process_for_a_full_pool() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    let blocker = occupy(&store, "x", "other-run");
+    let child = make_def("child", vec![call("a", Some("x"))]);
+    let def = make_def_with_always(
+        "wf",
+        vec![script("s", "true", None)],
+        vec![call_wf("child", None)],
+    );
+    let h = Harness::new(memory(), &store, &[child]);
+    let freer = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(store.release(&blocker).unwrap().is_applied());
+        })
+    };
+    let (run_id, result) = h.start(&def);
+    freer.join().unwrap();
+    assert!(result.suspended.is_none(), "always never suspends");
+    assert!(result.all_succeeded);
+    assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Completed);
+    assert!(h.suspended_events().is_empty(), "the child never suspended");
+    assert_eq!(h.probe.seen("a").len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// on_fail, foreach halt, an unresumable child and gates
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_on_fail_agent_that_needs_a_full_pool_suspends_the_run() {
+    let store = pool_store(&[("agent", 1)]);
+    let blocker = occupy(&store, "agent", "other-run");
+    let WorkflowNode::Script(mut failing) = script("s", "false", None) else {
+        unreachable!()
+    };
+    failing.on_fail = Some(OnFail::Agent(AgentRef::Name("rescue".to_string())));
+    let def = make_def("wf", vec![WorkflowNode::Script(failing)]);
+    let h = Harness::new(memory(), &store, &[]);
+    let (run_id, result) = h.start(&def);
+
+    let suspension = result
+        .suspended
+        .expect("the on_fail agent suspended the run");
+    assert_eq!(suspension.pool.as_str(), "agent");
+    assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Waiting);
+    assert!(h.probe.seen("rescue").is_empty());
+
+    assert!(store.release(&blocker).unwrap().is_applied());
+    assert_eq!(grant(&store, "agent").len(), 1);
+    let resumed = h.resume(&def, &run_id);
+    assert!(resumed.suspended.is_none());
+    assert_eq!(h.probe.seen("rescue").len(), 1, "the on_fail agent ran");
+    assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Failed);
+    assert!(places(&store).is_empty());
+}
+
+#[test]
+fn a_resumed_halting_foreach_only_resumes_its_suspended_children() {
+    // i1 fails, i2 suspends on y, and i3 is never dispatched. The in-memory backend
+    // lists items in insertion order.
+    let store = pool_store(&[("agent", 4), ("y", 1), ("free:*", 1)]);
+    let blocker = occupy(&store, "y", "other-run");
+    let child = make_def(
+        "child",
+        vec![call("a", Some("{{item.ref}}")), call("fail_i1", None)],
+    );
+    let h = Harness::new(memory(), &store, &[child]).with_items(vec![
+        ("i1", "free:1"),
+        ("i2", "y"),
+        ("i3", "free:3"),
+    ]);
+    let WorkflowNode::ForEach(mut node) = foreach("child", 2, None) else {
+        unreachable!()
+    };
+    node.on_child_fail = OnChildFail::Halt;
+    let def = make_def("wf", vec![WorkflowNode::ForEach(node)]);
+    let (run_id, result) = h.start(&def);
+    assert!(result.suspended.is_some(), "the foreach suspended");
+
+    assert!(store.release(&blocker).unwrap().is_applied());
+    assert_eq!(grant(&store, "y").len(), 1);
+    let resumed = h.resume(&def, &run_id);
+    assert!(resumed.suspended.is_none() && !resumed.all_succeeded);
+    assert_eq!(
+        h.child_starts.load(Ordering::SeqCst),
+        2,
+        "i2 is resumed and i3 never starts"
+    );
+    let row = h
+        .steps(&run_id)
+        .into_iter()
+        .find(|s| s.step_name == "foreach:items")
+        .expect("foreach row");
+    assert_eq!(row.status, WorkflowStepStatus::Failed);
+    let items = h.persistence.get_fan_out_items(&row.id, None).unwrap();
+    let item = |id: &str| items.iter().find(|i| i.item_id == id).unwrap();
+    assert_eq!(item("i1").status, "failed");
+    assert_eq!(item("i2").status, "completed");
+    assert!(item("i3").child_run_id.is_none(), "{items:?}");
+}
+
+#[test]
+fn a_suspended_child_that_cannot_be_resumed_is_replaced_by_a_new_one() {
+    let store = pool_store(&[("agent", 1), ("y", 1)]);
+    let blocker = occupy(&store, "y", "other-run");
+    let child = make_def("child", vec![call("a", Some("y"))]);
+    let parent = make_def("wf", vec![call_wf("child", None)]);
+    let h = Harness::new(memory(), &store, &[child]);
+    let (run_id, result) = h.start(&parent);
+    let child_id = result.suspended.expect("suspended").run_id;
+
+    let write = h
+        .persistence
+        .update_run_status(
+            &child_id,
+            WorkflowRunStatus::Cancelled,
+            None,
+            None,
+            chrono::Utc::now(),
+        )
+        .expect("cancel the child");
+    assert_eq!(
+        write,
+        runkon_flow::traits::persistence::RunStatusWrite::Applied
+    );
+    store
+        .cancel_wait(&PoolKey::new("y"), &Holder::run(child_id.clone(), "a"))
+        .expect("cancel_wait");
+    assert!(store.release(&blocker).unwrap().is_applied());
+
+    let resumed = h.resume(&parent, &run_id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Completed);
+    assert_eq!(h.child_starts.load(Ordering::SeqCst), 2);
+    // Both rows have the same position, so the backend does not order them.
+    let rows: Vec<_> = h
+        .steps(&run_id)
+        .into_iter()
+        .filter(|s| s.step_name == "workflow:child")
+        .map(|s| (s.child_run_id.as_ref() == Some(&child_id), s.status))
+        .collect();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.contains(&(true, WorkflowStepStatus::Failed)),
+        "{rows:?}"
+    );
+    assert!(
+        rows.contains(&(false, WorkflowStepStatus::Completed)),
+        "{rows:?}"
+    );
+    assert!(places(&store).is_empty());
+}
+
+#[test]
+fn a_gate_gives_the_runs_place_back_while_it_waits() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    let WorkflowNode::Gate(gate) = gate_node("review") else {
+        unreachable!()
+    };
+    let gate = GateNode {
+        gate_type: GateKind::HumanReview,
+        timeout_secs: Some(10),
+        ..gate
+    };
+    let def = make_def("wf", vec![call("a", Some("x")), WorkflowNode::Gate(gate)]);
+    let h = Harness::new(memory(), &store, &[]);
+    let run = h.new_run("wf", None);
+    let approver = {
+        let (store, p, id) = (
+            Arc::clone(&store),
+            Arc::clone(&h.persistence),
+            run.id.clone(),
+        );
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                let waiting =
+                    p.get_steps(&id).expect("steps").into_iter().find(|s| {
+                        s.step_name == "review" && s.status == WorkflowStepStatus::Waiting
+                    });
+                if let Some(step) = waiting {
+                    let held = places(&store);
+                    let answer = p
+                        .approve_gate(&step.id, "tester", None, None, chrono::Utc::now())
+                        .expect("approve");
+                    assert_eq!(
+                        answer,
+                        runkon_flow::traits::persistence::GateAnswer::Recorded
+                    );
+                    return held;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the gate never waited"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+    let mut state = h.state(&run.id, "wf");
+    let result = h.engine.run(&def, &mut state).expect("run");
+    let held = approver.join().unwrap();
+    assert!(result.all_succeeded);
+    assert_eq!(holders_of(&h.probe.seen("a")[0], "x"), vec![run.id]);
+    assert!(held.is_empty(), "no place is held at the gate: {held:?}");
+}
+
+// ---------------------------------------------------------------------------
+// A suspension that cannot be written
+// ---------------------------------------------------------------------------
+
+/// Run a workflow whose only step needs a full pool, with the wait write failing as
+/// `fault` says. Nothing may report the run as suspended.
+fn run_with_wait_write_fault(
+    fault: WaitWriteFault,
+) -> (Harness, String, EngineResult<WorkflowResult>) {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    occupy(&store, "x", "other-run");
+    let persistence = Arc::new(CountingPersistence::new());
+    persistence.set_wait_write_fault(fault);
+    let def = make_def("wf", vec![call("a", Some("x"))]);
+    let h = Harness::new(persistence, &store, &[]);
+    let run = h.new_run("wf", None);
+    let mut state = h.state(&run.id, "wf");
+    let result = h.engine.run(&def, &mut state);
+    assert!(h.suspended_events().is_empty());
+    assert_eq!(
+        places(&store),
+        vec![("x".to_string(), "other-run".to_string())]
+    );
+    (h, run.id, result)
+}
+
+#[test]
+fn a_failed_wait_write_is_an_error_not_a_suspension() {
+    let (_, _, result) = run_with_wait_write_fault(WaitWriteFault::Error);
+    let message = result.expect_err("the write failed").to_string();
+    assert!(
+        message.contains("waiting on pool x at step 'a'")
+            && message.contains("injected wait write failure"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_wait_write_refused_by_a_cancel_ends_the_run_cancelled() {
+    let (h, run_id, result) = run_with_wait_write_fault(WaitWriteFault::Cancelled);
+    assert!(result.expect("the run ends").suspended.is_none());
+    assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Cancelled);
+}
+
+#[test]
+fn a_wait_write_refused_for_a_lost_lease_reports_the_loss() {
+    let (_, _, result) = run_with_wait_write_fault(WaitWriteFault::Refused);
+    assert!(
+        matches!(
+            result,
+            Err(EngineError::Cancelled(CancellationReason::LeaseLost))
+        ),
+        "{result:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------

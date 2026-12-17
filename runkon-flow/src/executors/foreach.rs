@@ -184,17 +184,26 @@ fn child_outcome(
         Some(token) => super::child_user_cancel(&res, token),
         None => super::child_user_cancel(&res, &crate::cancellation::CancellationToken::new()),
     };
+    let res = match super::child_suspension(res) {
+        Ok(res) => res,
+        // A user cancel of the child wins over its suspension.
+        Err((run_id, s)) => {
+            let outcome = match cancel {
+                Some(reason) => ChildOutcome::Cancelled(reason),
+                None => ChildOutcome::Suspended(s),
+            };
+            return (outcome, run_id);
+        }
+    };
     match res {
         Ok(r) => {
-            let outcome = match (cancel, r.suspended) {
-                (Some(reason), _) => ChildOutcome::Cancelled(reason),
-                (None, Some(s)) => ChildOutcome::Suspended(s),
-                (None, None) if r.all_succeeded => ChildOutcome::Succeeded,
-                (None, None) => ChildOutcome::Failed,
+            let outcome = match cancel {
+                Some(reason) => ChildOutcome::Cancelled(reason),
+                None if r.all_succeeded => ChildOutcome::Succeeded,
+                None => ChildOutcome::Failed,
             };
             (outcome, Some(r.workflow_run_id))
         }
-        Err(EngineError::Suspended(s)) => (ChildOutcome::Suspended(s), None),
         Err(e) => match cancel {
             Some(reason) => (ChildOutcome::Cancelled(reason), None),
             None => {

@@ -421,23 +421,15 @@ pub fn execute_call_workflow(
             ) {
                 return cancelled;
             }
-            let msg = match resume_outcome {
+            let resume_outcome = match super::child_suspension(resume_outcome) {
+                Ok(outcome) => outcome,
                 // The child suspended again: this run suspends with it.
-                Ok(crate::types::WorkflowResult {
-                    suspended: Some(suspension),
-                    workflow_run_id,
-                    ..
-                }) => {
-                    return super::suspend_step(state, &step_id, Some(workflow_run_id), suspension);
+                Err((run_id, suspension)) => {
+                    let run_id = run_id.unwrap_or_else(|| prior_child.id.clone());
+                    return super::suspend_step(state, &step_id, Some(run_id), suspension);
                 }
-                Err(EngineError::Suspended(suspension)) => {
-                    return super::suspend_step(
-                        state,
-                        &step_id,
-                        Some(prior_child.id.clone()),
-                        suspension,
-                    );
-                }
+            };
+            let msg = match resume_outcome {
                 Ok(result) if result.all_succeeded => {
                     {
                         let llm = result.extensions.get::<LlmRunMetrics>();
@@ -645,19 +637,15 @@ pub fn execute_call_workflow(
         ) {
             return cancelled;
         }
-        match outcome {
+        let outcome = match super::child_suspension(outcome) {
+            Ok(outcome) => outcome,
             // The child suspended on a pool: this run suspends with it, leaving the step
             // row waiting so the resumed run reuses it and resumes the child.
-            Ok(crate::types::WorkflowResult {
-                suspended: Some(suspension),
-                workflow_run_id,
-                ..
-            }) => {
-                return super::suspend_step(state, &step_id, Some(workflow_run_id), suspension);
+            Err((run_id, suspension)) => {
+                return super::suspend_step(state, &step_id, run_id, suspension);
             }
-            Err(EngineError::Suspended(suspension)) => {
-                return super::suspend_step(state, &step_id, None, suspension);
-            }
+        };
+        match outcome {
             Ok(result) => {
                 if result.all_succeeded {
                     {

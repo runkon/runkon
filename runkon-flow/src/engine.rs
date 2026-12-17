@@ -932,15 +932,20 @@ pub fn run_workflow_engine(
                     );
                     false
                 });
-        if !cancelled {
-            let suspension = suspension.clone();
-            return Ok(suspend_run(state, workflow, suspension));
+        if cancelled {
+            let reason = state
+                .cancellation
+                .reason()
+                .unwrap_or(crate::cancellation_reason::CancellationReason::UserRequested(None));
+            body_result = Err(EngineError::Cancelled(reason));
+        } else {
+            match suspend_run(state, workflow, suspension.clone()) {
+                Ok(result) => return Ok(result),
+                // Cancelled or taken over while suspending: end as any such run does.
+                Err(e @ EngineError::Cancelled(_)) => body_result = Err(e),
+                Err(e) => return Err(e),
+            }
         }
-        let reason = state
-            .cancellation
-            .reason()
-            .unwrap_or(crate::cancellation_reason::CancellationReason::UserRequested(None));
-        body_result = Err(EngineError::Cancelled(reason));
     }
     if let Err(EngineError::Stopped(ref cause)) = body_result {
         if state.all_succeeded {
@@ -1159,40 +1164,47 @@ fn with_never_suspend<R>(
 /// Leave a run that must wait for a pool place `waiting` on the resource, and build its
 /// suspended result. The engine (`FlowEngine::run_inner`) releases the run's places and
 /// lease after the lease-refresh thread has stopped.
+///
+/// The run is reported suspended only once the wait is written. A failed write is an
+/// error; a write that changed no row is `Cancelled`, with `UserRequested` when the run
+/// was cancelled and `LeaseLost` otherwise.
 fn suspend_run(
     state: &mut ExecutionState,
     workflow: &WorkflowDef,
     suspension: crate::types::RunSuspension,
-) -> WorkflowResult {
+) -> Result<WorkflowResult> {
     let wait = crate::types::WaitingOn::from(&suspension);
-    match state.lease_fence() {
-        Ok((token, generation)) => {
-            match state.persistence.set_run_waiting(
-                &state.workflow_run_id,
-                token,
-                generation,
-                &wait,
-            ) {
-                Ok(true) => {}
-                Ok(false) => tracing::warn!(
-                    "Workflow '{}': run {} was not set waiting on pool {} (cancelled, ended \
-                     or taken over)",
-                    workflow.name,
-                    state.workflow_run_id,
-                    suspension.pool
-                ),
-                Err(e) => tracing::warn!(
-                    "Workflow '{}': could not set run {} waiting on pool {}: {e}",
-                    workflow.name,
-                    state.workflow_run_id,
-                    suspension.pool
-                ),
+    let context = |e: EngineError| {
+        EngineError::Persistence(format!(
+            "run {}: could not set it waiting on pool {} at step '{}': {e}",
+            state.workflow_run_id, suspension.pool, suspension.step
+        ))
+    };
+    let (token, generation) = state.lease_fence().map_err(context)?;
+    if !state
+        .persistence
+        .set_run_waiting(&state.workflow_run_id, token, generation, &wait)
+        .map_err(context)?
+    {
+        use crate::cancellation_reason::CancellationReason;
+        let run = state
+            .persistence
+            .get_run(&state.workflow_run_id)
+            .map_err(context)?;
+        let reason = match run.map(|r| r.status) {
+            Some(WorkflowRunStatus::Cancelling | WorkflowRunStatus::Cancelled) => {
+                CancellationReason::UserRequested(None)
             }
-        }
-        Err(e) => tracing::warn!(
-            "Workflow '{}': not setting the run waiting: {e}",
-            workflow.name
-        ),
+            _ => CancellationReason::LeaseLost,
+        };
+        tracing::warn!(
+            "Workflow '{}': run {} was not set waiting on pool {}: {reason:?}",
+            workflow.name,
+            state.workflow_run_id,
+            suspension.pool
+        );
+        state.cancellation.cancel(reason.clone());
+        return Err(EngineError::Cancelled(reason));
     }
     tracing::info!(
         "Workflow '{}' suspended: run {} waits for pool {} at step '{}'",
@@ -1221,14 +1233,14 @@ fn suspend_run(
     if let Some(metrics) = llm_run_metrics(state) {
         extensions.insert(metrics);
     }
-    WorkflowResult {
+    Ok(WorkflowResult {
         workflow_run_id: state.workflow_run_id.clone(),
         workflow_name: workflow.name.clone(),
         all_succeeded: false,
         total_duration_ms: state.total_duration_ms,
         extensions,
         suspended: Some(suspension),
-    }
+    })
 }
 
 /// The run's LLM metrics, when it recorded any.
