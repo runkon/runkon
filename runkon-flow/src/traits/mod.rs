@@ -7,4 +7,4 @@ pub mod run_context;
 pub mod script_env_provider;
 pub mod workflow_resolver;
 
-pub use gate_approval_store::{GateApprovalState, GateApprovalStore};
+pub use gate_approval_store::{GateAnswer, GateApprovalState, GateApprovalStore};

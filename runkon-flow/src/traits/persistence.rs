@@ -1,13 +1,57 @@
 use std::collections::HashMap;
 
+use crate::cancellation_reason::CancellationReason;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::types::{BlockedOn, WorkflowRun, WorkflowRunStep};
 
 pub use crate::traits::gate_approval_store::{
-    gate_approval_state_from_fields, GateApprovalState, GateApprovalStore,
+    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
 };
 pub use crate::types::FanOutItemRow;
+
+/// Outcome of a guarded run-status write
+/// ([`update_run_status`](WorkflowPersistence::update_run_status) and
+/// [`update_run_status_fenced`](WorkflowPersistence::update_run_status_fenced)).
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunStatusWrite {
+    /// The run now has the requested status.
+    Applied,
+    /// The transition guard ([`WorkflowRunStatus::can_transition_to`]) refused the
+    /// write; nothing changed and the run keeps `status`.
+    Kept { status: WorkflowRunStatus },
+}
+
+/// The error for a write whose lease fence (owner token and generation) no longer holds.
+pub(crate) fn lease_lost() -> EngineError {
+    EngineError::Cancelled(CancellationReason::LeaseLost)
+}
+
+/// The error for a run-row write or read that names a missing run.
+pub(crate) fn run_not_found(run_id: &str) -> EngineError {
+    EngineError::Persistence(format!("run {run_id} not found"))
+}
+
+/// Whether a run held by `owner` at `generation` is held by `token` at `expected_generation`.
+pub(crate) fn fence_holds(
+    owner: Option<&str>,
+    generation: i64,
+    token: &str,
+    expected_generation: i64,
+) -> bool {
+    owner == Some(token) && generation == expected_generation
+}
+
+/// Run-status writes never set `Waiting`; `set_run_waiting` does, with its `blocked_on`.
+pub(crate) fn refuse_waiting_status(status: &WorkflowRunStatus) -> Result<(), EngineError> {
+    if matches!(status, WorkflowRunStatus::Waiting) {
+        return Err(EngineError::Persistence(
+            "Use set_run_waiting() to transition a workflow run to Waiting status".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Parameters for creating a new workflow run.
 pub struct NewRun {
@@ -283,29 +327,88 @@ pub trait WorkflowPersistence: GateApprovalStore + Send + Sync {
         &self,
         statuses: &[WorkflowRunStatus],
     ) -> Result<Vec<WorkflowRun>, EngineError>;
-    /// Update run status.
+    /// Update a run's status without a lease fence, for hosts and
+    /// `FlowEngine::cancel_run`. The engine itself uses
+    /// [`update_run_status_fenced`](Self::update_run_status_fenced).
+    ///
+    /// The write is guarded by [`WorkflowRunStatus::can_transition_to`]: nothing leaves
+    /// a terminal status (`completed`, `failed`, `cancelled`, `stopped`), and a
+    /// `cancelling` run can only become `cancelled`. A refused write changes nothing and
+    /// returns [`RunStatusWrite::Kept`] with the status the run keeps. A missing run is
+    /// an `EngineError::Persistence`.
+    ///
+    /// An applied write always clears `blocked_on`, and sets `ended_at` when `status` is
+    /// terminal. When it applies `Cancelled`, the run's `waiting` step rows become
+    /// `failed` with `step_error = "cancelled"` in the same write, so a cancelled run
+    /// never leaves a gate waiting.
     ///
     /// NOTE: must not be called with `WorkflowRunStatus::Waiting` — use
-    /// [`set_run_waiting`](Self::set_run_waiting) instead. Always clears `blocked_on`.
+    /// [`set_run_waiting`](Self::set_run_waiting) instead.
     fn update_run_status(
         &self,
         run_id: &str,
         status: WorkflowRunStatus,
         result_summary: Option<&str>,
         error: Option<&str>,
-    ) -> Result<(), EngineError>;
+    ) -> Result<RunStatusWrite, EngineError>;
+    /// [`update_run_status`](Self::update_run_status), fenced by the lease: the engine's
+    /// run-status writes.
+    ///
+    /// The checks run atomically, in this order:
+    /// 1. the run is missing: `EngineError::Persistence`;
+    /// 2. the run's `owner_token` is not `token` or its `generation` is not `generation`
+    ///    (another engine took the run over): `EngineError::Cancelled(LeaseLost)`,
+    ///    writing nothing;
+    /// 3. the transition guard refuses: `Ok(RunStatusWrite::Kept { .. })`;
+    /// 4. otherwise the write applies as for `update_run_status`, including the
+    ///    settle of waiting steps on `Cancelled`.
+    fn update_run_status_fenced(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        status: WorkflowRunStatus,
+        result_summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<RunStatusWrite, EngineError>;
+    /// Reopen a `failed` run for `FlowEngine::resume`, fenced like
+    /// [`update_run_status_fenced`](Self::update_run_status_fenced) (missing run: error;
+    /// fence mismatch: `LeaseLost`).
+    ///
+    /// The only way out of a terminal status. Changes the run only when its status is
+    /// `failed`: it becomes `running` and `ended_at`, `error`, `result_summary` and
+    /// `blocked_on` are cleared. Returns whether the run was reopened.
+    fn reopen_failed_run(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, EngineError>;
     /// Move a run to `Waiting` and record what it is blocked on.
     ///
-    /// This is the only way into `Waiting`. It changes the run only when its status is
-    /// `pending`, `running` or `waiting`, so it never overwrites a cancel or a terminal
-    /// status. Returns `Ok(false)` when no row changed (run missing, `cancelling` or
-    /// terminal).
-    fn set_run_waiting(&self, run_id: &str, blocked_on: &BlockedOn) -> Result<bool, EngineError>;
+    /// This is the only way into `Waiting`. Fenced by the lease: it changes the run only
+    /// when its `owner_token` is `token`, its `generation` is `generation`, and its status
+    /// is `pending`, `running` or `waiting`, so it never overwrites a cancel, a terminal
+    /// status or another engine's run. Returns `Ok(false)` when no row changed (run
+    /// missing, fence mismatch, `cancelling` or terminal); callers treat it as best effort.
+    fn set_run_waiting(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        blocked_on: &BlockedOn,
+    ) -> Result<bool, EngineError>;
     /// Move a `Waiting` run back to `Running` and clear `blocked_on`.
     ///
-    /// Changes the run only when its status is `waiting`; a `cancelling` written while a
-    /// gate waited is left alone. Returns whether a row changed.
-    fn clear_run_waiting(&self, run_id: &str) -> Result<bool, EngineError>;
+    /// Fenced like [`set_run_waiting`](Self::set_run_waiting), and changes the run only
+    /// when its status is `waiting`; a `cancelling` written while a gate waited is left
+    /// alone. Returns whether a row changed.
+    fn clear_run_waiting(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, EngineError>;
 
     // --- Steps ---
 

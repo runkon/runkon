@@ -17,7 +17,9 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::action_executor::{ActionExecutor, ActionOutput, ActionParams, StepInfo};
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
-use runkon_flow::traits::persistence::{GateStepInfo, NewStep, WorkflowPersistence};
+use runkon_flow::traits::persistence::{
+    GateAnswer, GateStepInfo, NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
+};
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::traits::GateApprovalStore;
 use runkon_flow::types::WorkflowExecConfig;
@@ -187,9 +189,12 @@ fn approval_while_polling_runs_next_step_once() {
     let (run_id, handle) = spawn_engine_a(&persistence, &count, Duration::from_millis(1));
 
     let gate_id = wait_for_waiting_gate(&persistence, &run_id);
-    persistence
-        .approve_gate(&gate_id, "tester", None, None)
-        .unwrap();
+    assert_eq!(
+        persistence
+            .approve_gate(&gate_id, "tester", None, None)
+            .unwrap(),
+        GateAnswer::Recorded
+    );
 
     let result = handle.join().unwrap().expect("run should succeed");
     assert!(result.all_succeeded);
@@ -225,11 +230,34 @@ fn approval_then_resume_runs_next_step_once() {
         })
         .unwrap();
     persistence
-        .approve_gate(&gate_id, "tester", None, None)
+        .update_step(
+            &gate_id,
+            StepUpdate {
+                generation: 0,
+                status: WorkflowStepStatus::Waiting,
+                child_run_id: None,
+                result_text: None,
+                context_out: None,
+                markers_out: None,
+                retry_count: None,
+                structured_output: None,
+                step_error: None,
+                output_file: None,
+            },
+        )
         .unwrap();
-    persistence
-        .update_run_status(&run_id, WorkflowRunStatus::Running, None, None)
-        .unwrap();
+    assert_eq!(
+        persistence
+            .approve_gate(&gate_id, "tester", None, None)
+            .unwrap(),
+        GateAnswer::Recorded
+    );
+    assert_eq!(
+        persistence
+            .update_run_status(&run_id, WorkflowRunStatus::Running, None, None)
+            .unwrap(),
+        RunStatusWrite::Applied
+    );
 
     let result = engine
         .resume(&def(), &mut state)
@@ -258,9 +286,12 @@ fn resume_while_another_engine_polls_is_refused() {
         "resume must be refused while the lease is held: {refused:?}"
     );
 
-    persistence
-        .approve_gate(&gate_id, "tester", None, None)
-        .unwrap();
+    assert_eq!(
+        persistence
+            .approve_gate(&gate_id, "tester", None, None)
+            .unwrap(),
+        GateAnswer::Recorded
+    );
     handle.join().unwrap().expect("run should succeed");
     assert_ran_once(&persistence, &run_id, &count);
 }
@@ -277,9 +308,12 @@ fn resume_after_lease_owner_cleared_runs_next_step_once() {
     let (run_id, handle_a) = spawn_engine_a(&persistence, &count, Duration::from_millis(500));
     let gate_id = wait_for_waiting_gate(&persistence, &run_id);
 
-    persistence
-        .approve_gate(&gate_id, "tester", None, None)
-        .unwrap();
+    assert_eq!(
+        persistence
+            .approve_gate(&gate_id, "tester", None, None)
+            .unwrap(),
+        GateAnswer::Recorded
+    );
     persistence.clear_lease_owner(&run_id, 60);
 
     let engine_b = build_engine(&count);
@@ -303,6 +337,16 @@ fn resume_after_lease_owner_cleared_runs_next_step_once() {
         "engine A lost the lease and must abort: {result_a:?}"
     );
     assert_ran_once(&persistence, &run_id, &count);
+    let steps = persistence.get_steps(&run_id).unwrap();
+    let gate_rows: Vec<_> = steps.iter().filter(|s| s.step_name == GATE).collect();
+    assert_eq!(gate_rows.len(), 1, "exactly one gate row: {gate_rows:?}");
+    assert_eq!(gate_rows[0].id, gate_id);
+    assert!(
+        !steps
+            .iter()
+            .any(|s| s.status == WorkflowStepStatus::Waiting),
+        "no waiting row is left: {steps:?}"
+    );
 }
 
 /// A persistence error while verifying the lease is not a confirmed loss: nobody else owns
@@ -316,9 +360,12 @@ fn lease_verification_error_fails_the_run_and_skips_next_step() {
     let gate_id = wait_for_waiting_gate(&persistence, &run_id);
 
     persistence.set_fail_acquire_lease(true);
-    persistence
-        .approve_gate(&gate_id, "tester", None, None)
-        .unwrap();
+    assert_eq!(
+        persistence
+            .approve_gate(&gate_id, "tester", None, None)
+            .unwrap(),
+        GateAnswer::Recorded
+    );
 
     // The engine reports a failed run as `Ok` with `all_succeeded == false`; what matters is
     // that it is not a `LeaseLost` abort and the run reaches a terminal status.

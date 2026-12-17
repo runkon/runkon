@@ -16,7 +16,7 @@ use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::action_executor::ActionRegistry;
 use crate::traits::gate_resolver::GateResolverRegistry;
 use crate::traits::item_provider::ItemProviderRegistry;
-use crate::traits::persistence::WorkflowPersistence;
+use crate::traits::persistence::{RunStatusWrite, WorkflowPersistence};
 use crate::traits::run_context::RunContext;
 use crate::traits::script_env_provider::ScriptEnvProvider;
 use crate::types::{
@@ -31,6 +31,9 @@ struct Occurrence {
     /// The latest failed row that has a `child_run_id`, kept only when the occurrence
     /// did not complete.
     last_failed: Option<PriorStepAttempt>,
+    /// The latest `waiting` gate row (one that carries a `gate_type`), kept only when the
+    /// occurrence did not complete. A gate resumed after a takeover reuses it.
+    waiting: Option<WorkflowRunStep>,
 }
 
 impl Occurrence {
@@ -89,6 +92,16 @@ impl ResumeContext {
                             .into_values()
                             .map(|rows| {
                                 let last_failed = latest_failed_attempt(&rows);
+                                let waiting = rows
+                                    .iter()
+                                    .filter(|r| {
+                                        r.status == WorkflowStepStatus::Waiting
+                                            && r.gate_type.is_some()
+                                    })
+                                    .max_by(|a, b| {
+                                        (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id))
+                                    })
+                                    .cloned();
                                 let mut done: Vec<WorkflowRunStep> = rows
                                     .into_iter()
                                     .filter(|r| r.status == WorkflowStepStatus::Completed)
@@ -104,14 +117,15 @@ impl ResumeContext {
                                     (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id))
                                 });
                                 let completed = done.pop();
-                                let last_failed = if completed.is_some() {
-                                    None
+                                let (last_failed, waiting) = if completed.is_some() {
+                                    (None, None)
                                 } else {
-                                    last_failed
+                                    (last_failed, waiting)
                                 };
                                 Occurrence {
                                     completed,
                                     last_failed,
+                                    waiting,
                                 }
                             })
                             .collect();
@@ -151,6 +165,12 @@ impl ResumeContext {
         self.any_occurrence(|o| o.last_failed.is_some())
     }
 
+    /// True when any recorded occurrence is a gate still waiting (its run stopped, or its
+    /// engine lost the lease, at the gate).
+    pub(crate) fn has_waiting(&self) -> bool {
+        self.any_occurrence(|o| o.waiting.is_some())
+    }
+
     /// True when `pred` holds for any recorded occurrence of any step.
     fn any_occurrence(&self, pred: impl Fn(&Occurrence) -> bool) -> bool {
         self.occurrences
@@ -187,6 +207,12 @@ impl ResumeContext {
         iteration: u32,
     ) -> Option<&PriorStepAttempt> {
         self.next_slot(name, iteration)?.last_failed.as_ref()
+    }
+
+    /// The waiting gate row of the next unclaimed occurrence (one that did not complete),
+    /// without claiming it. A resumed gate reuses this row instead of inserting another.
+    pub(crate) fn next_waiting(&self, name: &str, iteration: u32) -> Option<&WorkflowRunStep> {
+        self.next_slot(name, iteration)?.waiting.as_ref()
     }
 
     /// Claim the next occurrence of `(name, iteration)`, returning its completed row
@@ -439,6 +465,11 @@ pub trait ChildWorkflowRunner: Send + Sync {
         parent_ctx: &ChildWorkflowContext,
     ) -> Result<WorkflowResult>;
 
+    /// The prior child run of `parent_run_id` for `workflow_name` that a resumed parent
+    /// should pick up with [`resume_child`](Self::resume_child), or `None` to start a new
+    /// one. Offer only a failed or unfinished run: the engine starts a new child run
+    /// instead of resuming one whose status is not
+    /// [resumable](crate::status::WorkflowRunStatus::is_resumable).
     fn find_resumable_child(
         &self,
         parent_run_id: &str,
@@ -504,6 +535,18 @@ impl ExecutionState {
     pub fn expect_lease_generation(&self) -> i64 {
         self.lease_generation
             .expect("lease_generation must be set after FlowEngine::run/resume entry")
+    }
+
+    /// The lease this engine holds on the run, as `(owner_token, generation)`, for
+    /// fenced run-status writes. An error, not a panic, when no lease was acquired.
+    pub fn lease_fence(&self) -> Result<(&str, i64)> {
+        match (self.owner_token.as_deref(), self.lease_generation) {
+            (Some(token), Some(generation)) => Ok((token, generation)),
+            _ => Err(EngineError::Workflow(format!(
+                "run {}: no lease held; a run-status write needs the engine's lease",
+                self.workflow_run_id
+            ))),
+        }
     }
 
     /// Confirm this engine still holds the run's lease.
@@ -749,6 +792,59 @@ pub fn apply_workflow_input_defaults(
     })
 }
 
+/// How [`write_final_status`] left the run.
+#[derive(Debug, PartialEq, Eq)]
+enum FinalWrite {
+    /// The run has the requested status.
+    Written,
+    /// The run was `Cancelling`, so it was finished `Cancelled` instead.
+    Cancelled,
+}
+
+/// Write the run's final status, fenced by this engine's lease. A `LeaseLost` error
+/// propagates. When the guard keeps `Cancelling` (a cancel landed while the run
+/// finished), the run is finished `Cancelled` instead, as a cancelling run must be.
+/// A run that already ended with another status (a host or reaper wrote it mid-run) is
+/// an error, so the engine never reports an outcome the store doesn't hold.
+fn write_final_status(
+    state: &ExecutionState,
+    status: WorkflowRunStatus,
+    summary: Option<&str>,
+    error: Option<&str>,
+) -> Result<FinalWrite> {
+    let (token, generation) = state.lease_fence()?;
+    let run_id = state.workflow_run_id.as_str();
+    let write = |status: WorkflowRunStatus| {
+        state
+            .persistence
+            .update_run_status_fenced(run_id, token, generation, status, summary, error)
+    };
+    let mut requested = status.clone();
+    let mut outcome = FinalWrite::Written;
+    let mut written = write(requested.clone())?;
+    let cancelling = RunStatusWrite::Kept {
+        status: WorkflowRunStatus::Cancelling,
+    };
+    if written == cancelling && status != WorkflowRunStatus::Cancelled {
+        tracing::warn!(
+            "run {run_id}: cancelled while finishing as {status}; finishing it cancelled"
+        );
+        requested = WorkflowRunStatus::Cancelled;
+        outcome = FinalWrite::Cancelled;
+        written = write(requested.clone())?;
+    }
+    match written {
+        RunStatusWrite::Applied => Ok(outcome),
+        RunStatusWrite::Kept { status: kept } if kept == requested => {
+            tracing::debug!("run {run_id}: already {kept}");
+            Ok(outcome)
+        }
+        RunStatusWrite::Kept { status: kept } => Err(EngineError::Workflow(format!(
+            "run {run_id} is {kept}; it could not be finished as {requested}"
+        ))),
+    }
+}
+
 /// Shared orchestration: execute body → always block → build summary → finalize.
 pub fn run_workflow_engine(
     state: &mut ExecutionState,
@@ -835,7 +931,20 @@ pub fn run_workflow_engine(
 
     // Finalize run status via persistence
     let wf_run_id = state.workflow_run_id.clone();
-    let is_cancelled = matches!(&body_result, Err(EngineError::Cancelled(_)));
+    let body_cancelled = matches!(&body_result, Err(EngineError::Cancelled(_)));
+    // A run marked cancelling while it ran (by a host, or by cancel_run racing the last
+    // step) can only finish Cancelled, even when every step succeeded.
+    let db_cancelled = !body_cancelled
+        && match state.persistence.is_run_cancelled(&wf_run_id) {
+            Ok(cancelled) => cancelled,
+            Err(e) => {
+                tracing::warn!(
+                    "Workflow '{}': could not check for a cancel before finishing: {e}",
+                    workflow.name
+                );
+                false
+            }
+        };
 
     let mut failure_cause: Option<RunFailureCause> = None;
     let mut cancellation_cause: Option<crate::extensions::RunCancellationCause> = None;
@@ -849,16 +958,9 @@ pub fn run_workflow_engine(
         },
     );
 
-    if state.all_succeeded {
-        state.persistence.update_run_status(
-            &wf_run_id,
-            WorkflowRunStatus::Completed,
-            Some(&summary),
-            None,
-        )?;
-        tracing::info!("Workflow '{}' completed successfully", workflow.name);
-        emit_event(state, EngineEvent::RunCompleted { succeeded: true });
-    } else if is_cancelled {
+    if body_cancelled || db_cancelled {
+        state.all_succeeded = false;
+        stop_cause = None;
         // The token's reason wins; otherwise the body's own cancel reason (a step
         // timeout cancels the body without cancelling the run token).
         let cancel_reason = state
@@ -880,8 +982,8 @@ pub fn run_workflow_engine(
                 workflow.name
             );
         } else {
-            state.persistence.update_run_status(
-                &wf_run_id,
+            write_final_status(
+                state,
                 WorkflowRunStatus::Cancelled,
                 Some(&summary),
                 body_error.as_deref(),
@@ -894,36 +996,47 @@ pub fn run_workflow_engine(
                 reason: cancel_reason,
             },
         );
-    } else if let Some(ref cause) = stop_cause {
-        state.persistence.update_run_status(
-            &wf_run_id,
-            WorkflowRunStatus::Stopped,
-            Some(&summary),
-            Some(&cause.reason),
-        )?;
-        tracing::info!("Workflow '{}' stopped: {}", workflow.name, cause.reason);
-        emit_event(
-            state,
-            EngineEvent::RunStopped {
-                reason: cause.reason.clone(),
-            },
-        );
     } else {
-        state.persistence.update_run_status(
-            &wf_run_id,
-            WorkflowRunStatus::Failed,
-            Some(&summary),
-            body_error.as_deref(),
-        )?;
-        failure_cause =
-            find_run_failure_cause(state.persistence.as_ref(), &wf_run_id).or_else(|| {
-                body_error.clone().map(|error| RunFailureCause {
-                    step_name: None,
-                    error,
-                })
+        let (status, error) = if state.all_succeeded {
+            (WorkflowRunStatus::Completed, None)
+        } else if let Some(ref cause) = stop_cause {
+            (WorkflowRunStatus::Stopped, Some(cause.reason.as_str()))
+        } else {
+            (WorkflowRunStatus::Failed, body_error.as_deref())
+        };
+        let written = write_final_status(state, status.clone(), Some(&summary), error)?;
+        if written == FinalWrite::Cancelled {
+            // Cancelled between the check above and the write.
+            state.all_succeeded = false;
+            stop_cause = None;
+            let reason = crate::cancellation_reason::CancellationReason::UserRequested(None);
+            cancellation_cause = Some(crate::extensions::RunCancellationCause {
+                reason: reason.clone(),
             });
-        tracing::warn!("Workflow '{}' finished with failures", workflow.name);
-        emit_event(state, EngineEvent::RunCompleted { succeeded: false });
+            tracing::warn!("Workflow '{}' was cancelled", workflow.name);
+            emit_event(state, EngineEvent::RunCancelled { reason });
+        } else if status == WorkflowRunStatus::Completed {
+            tracing::info!("Workflow '{}' completed successfully", workflow.name);
+            emit_event(state, EngineEvent::RunCompleted { succeeded: true });
+        } else if let Some(ref cause) = stop_cause {
+            tracing::info!("Workflow '{}' stopped: {}", workflow.name, cause.reason);
+            emit_event(
+                state,
+                EngineEvent::RunStopped {
+                    reason: cause.reason.clone(),
+                },
+            );
+        } else {
+            failure_cause =
+                find_run_failure_cause(state.persistence.as_ref(), &wf_run_id).or_else(|| {
+                    body_error.clone().map(|error| RunFailureCause {
+                        step_name: None,
+                        error,
+                    })
+                });
+            tracing::warn!("Workflow '{}' finished with failures", workflow.name);
+            emit_event(state, EngineEvent::RunCompleted { succeeded: false });
+        }
     }
 
     tracing::info!(
