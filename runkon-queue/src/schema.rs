@@ -48,6 +48,15 @@ pub trait SchemaStore: Send + Sync {
     fn migrate(&self) -> Result<(), QueueError>;
 }
 
+/// The error for a store whose schema is newer than this build's.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+pub(crate) fn newer_schema_error(versions: SchemaVersions) -> QueueError {
+    QueueError::NewerSchema {
+        stored: versions.stored.unwrap_or_default(),
+        expected: versions.expected,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,5 +87,15 @@ mod tests {
         let v = versions(Some(QUEUE_SCHEMA_VERSION + 1));
         assert!(v.is_newer());
         assert!(!v.is_current());
+    }
+
+    #[test]
+    fn newer_schema_error_names_both_versions() {
+        let err = newer_schema_error(versions(Some(QUEUE_SCHEMA_VERSION + 1)));
+        assert!(matches!(
+            err,
+            QueueError::NewerSchema { stored, expected }
+                if stored == QUEUE_SCHEMA_VERSION + 1 && expected == QUEUE_SCHEMA_VERSION
+        ));
     }
 }

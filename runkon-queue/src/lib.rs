@@ -31,6 +31,13 @@
 //! types or [`QueueError`]. [`InMemoryQueueStore`] is always available, and
 //! `runkon_test_support::queue_store_conformance!` checks a backend.
 //!
+//! With the `sqlite` feature, `SqliteQueueStore` keeps the queue in SQLite tables prefixed
+//! `runkon_queue_` (`QUEUE_SCHEMA_DDL`). It opens with `open(path)`, or with
+//! `open_checked` on a connection the host shares with runkon-flow's and runkon-pool's
+//! SQLite stores; opening refuses a newer schema and never migrates, and the host calls
+//! [`SchemaStore::migrate`] at startup. `docs/storage/queue-tables.md` describes the
+//! tables in neutral terms, for a backend that writes its own DDL.
+//!
 //! ```
 //! use chrono::{Duration, Utc};
 //! use runkon_queue::{
@@ -74,6 +81,8 @@ pub mod memory;
 pub mod park;
 pub mod phase;
 pub mod schema;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
 pub mod state;
 pub mod store;
 pub mod wait;
@@ -93,6 +102,8 @@ pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
 pub use phase::{PhaseDef, PhaseName, Phases};
 pub use runkon_pool::{Fenced, PoolKey};
 pub use schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
+#[cfg(feature = "sqlite")]
+pub use sqlite::{SqliteQueueStore, QUEUE_SCHEMA_DDL};
 pub use state::{PhaseState, PhaseStep, ResumeFrom};
 pub use store::QueueStore;
 pub use wait::{
