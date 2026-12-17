@@ -1,9 +1,11 @@
 //! Queue events, named `queue.*`.
 
 use runkon_flow::types::GateWait;
+use runkon_pool::{Holder, PoolKey};
 use serde::{Deserialize, Serialize};
 
 use crate::claim::{Attempt, Claimant};
+use crate::host::ResumeReason;
 use crate::item::ItemId;
 use crate::park::{ParkReason, RetryOption};
 use crate::phase::PhaseName;
@@ -13,7 +15,8 @@ use crate::phase::PhaseName;
 ///
 /// The transition methods on [`QueueItem`](crate::QueueItem) return the events their move
 /// makes; a store records none. Each event serializes with its [`name`](Self::name) in the
-/// `event` field.
+/// `event` field. Items' events are named `queue.*` (conductor's names); the
+/// [runner](crate::Runner)'s pool and run events are `pool.*` and `run.*`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event")]
 #[non_exhaustive]
@@ -111,6 +114,62 @@ pub enum QueueEvent {
     /// The queue has nothing left to run.
     #[serde(rename = "queue.empty")]
     Empty,
+    /// The runner granted a place in a pool to a holder: a queue item starting a phase, or
+    /// a suspended run it then resumes.
+    #[serde(rename = "pool.granted")]
+    PoolGranted {
+        /// The pool.
+        pool: PoolKey,
+        /// Who got the place.
+        holder: Holder,
+        /// The queue item the holder is or whose phase run it belongs to, if any.
+        item: Option<ItemId>,
+    },
+    /// A holder joined a pool's line: a queue item ready to start a phase, or a run that
+    /// suspended on a full pool.
+    #[serde(rename = "pool.waiting")]
+    PoolWaiting {
+        /// The pool.
+        pool: PoolKey,
+        /// Who waits.
+        holder: Holder,
+        /// The queue item the holder is or whose phase run it belongs to, if any.
+        item: Option<ItemId>,
+    },
+    /// A run suspended because the pool its next step needs was full.
+    #[serde(rename = "run.suspended")]
+    RunSuspended {
+        /// The run that waits (a descendant of the item's run, in a run tree).
+        run_id: String,
+        /// The pool.
+        pool: PoolKey,
+        /// The step that waits.
+        step: String,
+        /// The queue item whose phase run it belongs to, if any.
+        item: Option<ItemId>,
+    },
+    /// The runner resumed a run (the root of its run tree) through the host.
+    #[serde(rename = "run.resumed")]
+    RunResumed {
+        /// The run resumed.
+        run_id: String,
+        /// Why.
+        reason: ResumeReason,
+        /// The queue item whose phase run it is, if any.
+        item: Option<ItemId>,
+    },
+    /// A runner started on the queue's database.
+    #[serde(rename = "queue.runner_started")]
+    RunnerStarted {
+        /// The runner's id.
+        runner: String,
+    },
+    /// A runner stopped. Runs it started go on.
+    #[serde(rename = "queue.runner_stopped")]
+    RunnerStopped {
+        /// The runner's id.
+        runner: String,
+    },
 }
 
 impl QueueEvent {
@@ -129,6 +188,12 @@ impl QueueEvent {
             Self::ClaimEnded { .. } => "queue.claim_ended",
             Self::ItemsNotReady { .. } => "queue.items_not_ready",
             Self::Empty => "queue.empty",
+            Self::PoolGranted { .. } => "pool.granted",
+            Self::PoolWaiting { .. } => "pool.waiting",
+            Self::RunSuspended { .. } => "run.suspended",
+            Self::RunResumed { .. } => "run.resumed",
+            Self::RunnerStarted { .. } => "queue.runner_started",
+            Self::RunnerStopped { .. } => "queue.runner_stopped",
         }
     }
 
@@ -145,7 +210,14 @@ impl QueueEvent {
             | Self::ItemRemoved { item }
             | Self::ClaimStarted { item, .. }
             | Self::ClaimEnded { item, .. } => Some(item),
-            Self::ItemsNotReady { .. } | Self::Empty => None,
+            Self::PoolGranted { item, .. }
+            | Self::PoolWaiting { item, .. }
+            | Self::RunSuspended { item, .. }
+            | Self::RunResumed { item, .. } => item.as_ref(),
+            Self::ItemsNotReady { .. }
+            | Self::Empty
+            | Self::RunnerStarted { .. }
+            | Self::RunnerStopped { .. } => None,
         }
     }
 }
@@ -198,16 +270,51 @@ mod tests {
             },
             QueueEvent::ItemsNotReady { items: vec![item] },
             QueueEvent::Empty,
+            QueueEvent::PoolGranted {
+                pool: PoolKey::new("agent"),
+                holder: Holder::queue_item(item.to_string(), "run"),
+                item: Some(item),
+            },
+            QueueEvent::PoolWaiting {
+                pool: PoolKey::new("agent"),
+                holder: Holder::run("r", "build"),
+                item: None,
+            },
+            QueueEvent::RunSuspended {
+                run_id: "r".into(),
+                pool: PoolKey::new("agent"),
+                step: "build".into(),
+                item: Some(item),
+            },
+            QueueEvent::RunResumed {
+                run_id: "r".into(),
+                reason: ResumeReason::Granted {
+                    pool: PoolKey::new("agent"),
+                },
+                item: None,
+            },
+            QueueEvent::RunnerStarted {
+                runner: "runner-1".into(),
+            },
+            QueueEvent::RunnerStopped {
+                runner: "runner-1".into(),
+            },
         ]
     }
 
     #[test]
-    fn every_event_is_named_queue_something_and_serializes_its_name() {
+    fn every_event_is_named_and_serializes_its_name() {
         let events = every_event();
         let names: std::collections::HashSet<_> = events.iter().map(QueueEvent::name).collect();
         assert_eq!(names.len(), events.len(), "names are unique");
         for event in events {
-            assert!(event.name().starts_with("queue."), "{}", event.name());
+            assert!(
+                ["queue.", "pool.", "run."]
+                    .iter()
+                    .any(|prefix| event.name().starts_with(prefix)),
+                "{}",
+                event.name()
+            );
             let json = serde_json::to_value(&event).unwrap();
             assert_eq!(json["event"], event.name());
             let back: QueueEvent = serde_json::from_value(json).unwrap();
@@ -239,5 +346,42 @@ mod tests {
         let item = ItemId::new();
         assert_eq!(QueueEvent::ItemAdded { item }.item(), Some(&item));
         assert_eq!(QueueEvent::Empty.item(), None);
+        assert_eq!(
+            QueueEvent::RunResumed {
+                run_id: "r".into(),
+                reason: ResumeReason::Died,
+                item: Some(item),
+            }
+            .item(),
+            Some(&item)
+        );
+        assert_eq!(
+            QueueEvent::RunnerStopped { runner: "r".into() }.item(),
+            None
+        );
+    }
+
+    #[test]
+    fn pool_and_run_events_use_the_design_names() {
+        let pool = PoolKey::new("agent");
+        let holder = Holder::run("r", "s");
+        assert_eq!(
+            QueueEvent::PoolGranted {
+                pool: pool.clone(),
+                holder: holder.clone(),
+                item: None
+            }
+            .name(),
+            "pool.granted"
+        );
+        assert_eq!(
+            QueueEvent::PoolWaiting {
+                pool,
+                holder,
+                item: None
+            }
+            .name(),
+            "pool.waiting"
+        );
     }
 }

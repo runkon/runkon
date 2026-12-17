@@ -18,6 +18,7 @@ runkon-pool = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tracing = "0.1"
 ulid = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 # The same version as runkon-flow's and runkon-pool's, so the three stores share one
@@ -38,3 +39,6 @@ name = "queue_store_conformance"
 
 [[test]]
 name = "shared_sqlite_connection"
+
+[[test]]
+name = "runner"

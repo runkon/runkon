@@ -60,6 +60,23 @@ let engine = FlowEngineBuilder::new()
   config. runkon-queue sets it from the item's position.
 - A place's lease is the run's `lease_ttl_secs`.
 
+## Starting a run with a place
+
+Two `WorkflowExecConfig` fields let a scheduler hand a run what it needs at start.
+runkon-queue's runner sets both (see `docs/queue-runner.md`).
+
+- **`start_place: Option<Place>`.** Once the run's lease is taken and before its first
+  step, the engine hands the place to the run with the pool store's fenced `transfer`
+  (as `Holder::Run { run_id, step: "<start>" }`) and makes it the run's own place. The
+  first step that needs that pool keeps it, so the run never waits behind the place its
+  own queue item held. A stale place (released or reaped meanwhile) or a store error is
+  logged and the run goes on, taking places as usual. Only the run it is given to adopts
+  it: children never do. Without a pool store it is ignored.
+- **`agent_pool: Option<PoolKey>`.** Overrides the engine's agent pool for this run and
+  its children: a `call` or `parallel` with no `resource` takes its place there. A
+  queue's `check` phase sets it to `check`, so a check's agent steps never wait for the
+  `agent` pool.
+
 ## The step boundary
 
 Before a step runs (after its resume skip check, so a completed step takes nothing), the

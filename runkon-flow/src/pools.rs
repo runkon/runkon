@@ -239,7 +239,13 @@ pub(crate) fn enter_step(
         StepPool::Declared(Some(raw)) | StepPool::DeclaredOrAgent(Some(raw)) => {
             Some(resolve_key(state, step_name, raw)?)
         }
-        StepPool::DeclaredOrAgent(None) => Some(config.agent_pool.clone()),
+        StepPool::DeclaredOrAgent(None) => Some(
+            state
+                .exec_config
+                .agent_pool
+                .clone()
+                .unwrap_or_else(|| config.agent_pool.clone()),
+        ),
     };
     let held = state.pools.current_place().map(|place| place.pool);
     match pool {
@@ -380,6 +386,63 @@ fn wait_in_process(
             *lock(&state.pools.current) = Some(place);
             return Ok(());
         }
+    }
+}
+
+/// The step part of the holder a run adopts its start place as, before any step runs.
+pub(crate) const START_PLACE_PART: &str = "<start>";
+
+/// Take over the place the run was given to start with
+/// ([`WorkflowExecConfig::start_place`](crate::types::WorkflowExecConfig::start_place)),
+/// with a fenced `transfer` to the run, and make it the run's own place. Call it once the
+/// run's lease is taken and before its first step, so the first step that needs the pool
+/// keeps the place instead of waiting behind it.
+///
+/// The field is cleared whatever happens, so children (which copy the config) never adopt
+/// it. A stale place or a store error is logged and the run goes on, taking places as
+/// usual: a place left behind expires with its lease. A no-op without a pool store.
+pub(crate) fn adopt_start_place(state: &mut ExecutionState) {
+    let Some(place) = state.exec_config.start_place.take() else {
+        return;
+    };
+    let Some(config) = state.pools.config.clone() else {
+        tracing::warn!(
+            "run {}: given a place in pool {} to start with, but the engine has no pool \
+             store; ignoring it",
+            state.workflow_run_id,
+            place.pool
+        );
+        return;
+    };
+    let holder = Holder::run(state.workflow_run_id.clone(), START_PLACE_PART);
+    let lease = place_lease(state.exec_config.lease_ttl_secs);
+    match config
+        .store
+        .transfer(&place, &holder, lease, chrono::Utc::now())
+    {
+        Ok(Fenced::Applied(adopted)) => {
+            release_current(state);
+            tracing::debug!(
+                "run {}: took over a place in pool {} from {} {:?}",
+                state.workflow_run_id,
+                adopted.pool,
+                place.holder.kind(),
+                place.holder.id()
+            );
+            *lock(&state.pools.current) = Some(adopted);
+        }
+        Ok(Fenced::Stale) => tracing::warn!(
+            "run {}: the place in pool {} it was given to start with is gone; its steps \
+             take places as usual",
+            state.workflow_run_id,
+            place.pool
+        ),
+        Err(e) => tracing::warn!(
+            "run {}: could not take over the place in pool {} it was given to start with: \
+             {e}; its steps take places as usual",
+            state.workflow_run_id,
+            place.pool
+        ),
     }
 }
 

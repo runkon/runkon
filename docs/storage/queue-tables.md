@@ -70,7 +70,7 @@ Why an item is parked and what a person may do. A row exists exactly while the i
 | Column | Type | Meaning |
 |---|---|---|
 | `item_id` | id | The item. |
-| `reason_kind` | text | The `reason` tag of `reason`: `failed`, `needs_person`, `attempts_exhausted`, `after_ended` or `held`, and any reason a later build adds. Written from `reason`, for queries; never read back. |
+| `reason_kind` | text | The `reason` tag of `reason`: `failed`, `needs_person`, `attempts_exhausted`, `after_ended`, `held` or `run_died`, and any reason a later build adds. Written from `reason`, for queries; never read back. |
 | `reason` | JSON | The whole `ParkReason`. |
 | `options` | JSON | An array of `RetryOption`s, the recommended first. Never empty. |
 | `since` | timestamp | When the item was parked. |
@@ -146,6 +146,38 @@ The JSON columns hold the serde form of the crate's types, so their rustdoc (on 
 
 A backend stores these documents as the crate gives them. It needn't understand them.
 
+## Runner tables
+
+These two tables belong to `runkon_queue::RunnerStore`, which the runner (`runkon_queue::Runner`) uses and a host that only uses the queue core needn't implement. They came with schema version 2. A backend implements `RunnerStore` on them and checks it with `runkon_test_support::runner_store_conformance!`. Each `RunnerStore` method is one atomic step, like a `QueueStore` method.
+
+### `runkon_queue_runner`
+
+The one runner allowed per database: its lease, its stop flag and its pool holds. The table holds at most one row, keyed `id = 'runner'`. A row stays after its runner stops, so `RunnerStore::runner` can report the last runner.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | text | Always `runner`. Primary key. |
+| `runner_id` | id | The runner that holds or last held the lease. |
+| `label` | text | The host's label for it (for example a host name and process id), for messages naming the live runner. |
+| `token` | id | The lease token, fresh each time the lease is acquired. Every heartbeat and release is fenced on `token` and `generation`. |
+| `generation` | integer | Bumped each time a runner acquires the lease. |
+| `started_at` | timestamp | When this runner acquired the lease. |
+| `heartbeat_at` | timestamp | Its last heartbeat. |
+| `lease_until` | timestamp | When its lease runs out. A runner is live while `stopped_at` is null and `lease_until` is after `now`; another runner may take over once it isn't. |
+| `stopped_at` | timestamp, nullable | When the runner released the lease. |
+| `stop_requested` | boolean (integer 0 or 1) | Set by `request_stop` from any process; the runner sees it at its next heartbeat and stops. Cleared on release and on acquire. |
+| `holds` | JSON | An array of `PoolHold`s, `{"pool": …, "until": …, "reason": …}`: the pools whose grants the runner holds after a refused admission, written with each heartbeat so another process (a status command) can show why a pool waits. A runner starts with none and asks admission again. |
+
+### `runkon_queue_run_resumes`
+
+How many times the runner has resumed a run it found dead (its process gone, its lease run out). The count survives a runner restart, so the cap (`RunnerConfig::max_resumes`) holds across restarts, including for runs started outside the queue. A row is keyed by the root run of a run tree. The runner deletes it when a queue item's phase run completes; a run outside the queue keeps its row, which a host may clear with `clear_resumes`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `run_id` | text | The run's id in the runkon-flow run store. Primary key. Not a reference: the run tables are another crate's. |
+| `resumes` | integer | Resumes so far. Never negative. |
+| `last_resumed_at` | timestamp | The latest. |
+
 ## `runkon_queue_schema_versions`
 
 One row per schema migration applied to the store.
@@ -156,6 +188,6 @@ One row per schema migration applied to the store.
 | `description` | text | |
 | `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
 
-The store's queue schema version is the highest `version`. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
 These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.

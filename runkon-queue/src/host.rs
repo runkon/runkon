@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use runkon_pool::PoolKey;
+use runkon_flow::types::WorkflowExecConfig;
+use runkon_pool::{Place, PoolKey};
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueueError;
@@ -43,6 +44,101 @@ pub enum Admission {
         /// Why, in the host's words (a usage limit, a budget).
         reason: String,
     },
+}
+
+/// How the runner starts a phase's run: what a host passes to the engine.
+///
+/// [`apply`](Self::apply) sets the engine's fields on the run's
+/// [`WorkflowExecConfig`], so a host's [`QueueHost::start_run`] is: build the run's
+/// execution state, call `start.apply(&mut state.exec_config)`, and run it with
+/// `FlowEngine::run` in a new process or thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunStart {
+    /// The workflow and inputs (the host's [`launch`](QueueHost::launch) with
+    /// [`prepare`](QueueHost::prepare)'s inputs merged over them).
+    pub launch: PhaseLaunch,
+    /// The item's place, which the run takes over when it starts
+    /// ([`WorkflowExecConfig::start_place`]): set for a phase that
+    /// [runs agents](PhaseDef::runs_agents), so the run holds the item's place.
+    pub start_place: Option<Place>,
+    /// The pool the run's agent steps use ([`WorkflowExecConfig::agent_pool`]): the
+    /// phase's pool for a phase that runs agents (`check` for a check), else `None`.
+    pub agent_pool: Option<PoolKey>,
+    /// The priority the run's pool waits rank by ([`WorkflowExecConfig::pool_priority`]):
+    /// the item's position.
+    pub pool_priority: i64,
+}
+
+impl RunStart {
+    /// Set `start_place`, `agent_pool` and `pool_priority` on `config`.
+    pub fn apply(&self, config: &mut WorkflowExecConfig) {
+        config.start_place = self.start_place.clone();
+        config.agent_pool = self.agent_pool.clone();
+        config.pool_priority = self.pool_priority;
+    }
+}
+
+/// Why the runner resumes a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "reason", rename_all = "snake_case")]
+pub enum ResumeReason {
+    /// The run suspended on a full pool, and the runner granted it a place there; the run
+    /// takes it at its waiting step.
+    Granted {
+        /// The pool.
+        pool: PoolKey,
+    },
+    /// The run's engine died (its lease ran out while it was running); the run was marked
+    /// `needs_resume`.
+    Died,
+    /// A person retried the item's phase choosing to resume its run, from `step` or from
+    /// the step that stopped it.
+    Retried {
+        /// The step to resume from; `None` re-runs the step that stopped the run.
+        step: Option<String>,
+    },
+}
+
+/// How the runner resumes a run: what a host passes to the engine.
+///
+/// The runner always names the **root** of a run tree: resume it with
+/// `FlowEngine::resume`, which resumes the suspended or dead descendant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunResume {
+    /// Why.
+    pub reason: ResumeReason,
+    /// The priority the run's pool waits rank by: its item's position, or the priority it
+    /// waited with.
+    pub pool_priority: i64,
+    /// The pool the run's agent steps use, as at its start: set for a run of a phase that
+    /// runs agents.
+    pub agent_pool: Option<PoolKey>,
+    /// A place the run takes over when it resumes: the item's place, when a person
+    /// retried a phase that runs agents by resuming its run.
+    pub start_place: Option<Place>,
+}
+
+impl RunResume {
+    /// A resume with no start place.
+    pub(crate) fn new(
+        reason: ResumeReason,
+        pool_priority: i64,
+        agent_pool: Option<PoolKey>,
+    ) -> Self {
+        Self {
+            reason,
+            pool_priority,
+            agent_pool,
+            start_place: None,
+        }
+    }
+
+    /// Set `start_place`, `agent_pool` and `pool_priority` on `config`.
+    pub fn apply(&self, config: &mut WorkflowExecConfig) {
+        config.start_place = self.start_place.clone();
+        config.agent_pool = self.agent_pool.clone();
+        config.pool_priority = self.pool_priority;
+    }
 }
 
 /// What the queue needs from the application that embeds it. `P` is the host's item data.
@@ -114,6 +210,60 @@ pub trait QueueHost<P>: Send + Sync {
         Ok(())
     }
 
+    /// Create the run `item` runs in `phase`, from `launch`, and return its id. Called by
+    /// the runner while it holds the item's claim and place, before the item records the
+    /// run as started.
+    ///
+    /// Create the run record only (`RunStore::create_run`, `pending`): no process yet. The
+    /// runner records the run on the item, then calls [`start_run`](Self::start_run). So a
+    /// crash between the two leaves a pending run that the runner starts again, never a
+    /// second run for one phase.
+    fn create_run(
+        &self,
+        item: &QueueItem<P>,
+        phase: &PhaseDef,
+        launch: &PhaseLaunch,
+    ) -> Result<String, QueueError>;
+
+    /// Start the run `run_id` (made by [`create_run`](Self::create_run)) in a new process
+    /// or thread, and return without waiting for it. Call
+    /// [`RunStart::apply`] on the run's `WorkflowExecConfig` so it takes over the item's
+    /// place and uses the phase's agent pool.
+    ///
+    /// The runner calls it again for a run still `pending` and unleased after its
+    /// `start_grace`, so it must be idempotent per run id: starting a run that a process
+    /// already runs must do nothing (the engine refuses a run another engine owns).
+    fn start_run(
+        &self,
+        item: &QueueItem<P>,
+        phase: &PhaseDef,
+        run_id: &str,
+        start: &RunStart,
+    ) -> Result<(), QueueError>;
+
+    /// Resume the run `run_id`, the root of its run tree, with `FlowEngine::resume` in a
+    /// new process or thread, and return without waiting for it. Call
+    /// [`RunResume::apply`] on its `WorkflowExecConfig`.
+    ///
+    /// The runner calls it for a run that suspended on a full pool once it has granted the
+    /// place ([`ResumeReason::Granted`]), for a run whose engine died
+    /// ([`ResumeReason::Died`]), including runs started outside the queue, and for a
+    /// person's retry that resumes a run ([`ResumeReason::Retried`]).
+    fn resume_run(&self, run_id: &str, resume: &RunResume) -> Result<(), QueueError>;
+
+    /// Whether the run `run_id`, which belongs to no queue item, may resume in `pool`,
+    /// which runs agents (a usage limit, a budget). A run that belongs to an item is asked
+    /// about through [`admit`](Self::admit). The default admits everything.
+    fn admit_run(
+        &self,
+        run_id: &str,
+        pool: &PoolKey,
+        now: DateTime<Utc>,
+    ) -> Result<Admission, QueueError> {
+        let _ = (run_id, pool, now);
+        Ok(Admission::Admitted)
+    }
+
     /// Set up before `item` starts a run in `phase` (check out a branch, create a
     /// worktree), and return extra inputs for the run, merged over
     /// [`launch`](Self::launch)'s.
@@ -149,6 +299,29 @@ mod tests {
         fn phases(&self) -> &Phases {
             &self.0
         }
+
+        fn create_run(
+            &self,
+            _item: &QueueItem<()>,
+            _phase: &PhaseDef,
+            _launch: &PhaseLaunch,
+        ) -> Result<String, QueueError> {
+            Ok("run-1".into())
+        }
+
+        fn start_run(
+            &self,
+            _item: &QueueItem<()>,
+            _phase: &PhaseDef,
+            _run_id: &str,
+            _start: &RunStart,
+        ) -> Result<(), QueueError> {
+            Ok(())
+        }
+
+        fn resume_run(&self, _run_id: &str, _resume: &RunResume) -> Result<(), QueueError> {
+            Ok(())
+        }
     }
 
     fn host() -> Minimal {
@@ -174,6 +347,47 @@ mod tests {
             BlockerStatus::Unknown
         );
         assert!(host.describe(&it).title.starts_with("item "));
+        assert_eq!(
+            host.admit_run("r", &def.pool, crate::test_util::t0())
+                .unwrap(),
+            Admission::Admitted
+        );
+    }
+
+    #[test]
+    fn run_start_and_resume_set_the_engine_fields() {
+        let place = Place {
+            pool: PoolKey::new("agent"),
+            holder: runkon_pool::Holder::queue_item("i", "run"),
+            token: "t".into(),
+            generation: 1,
+            lease_until: crate::test_util::t0(),
+        };
+        let start = RunStart {
+            launch: PhaseLaunch {
+                workflow: "wf".into(),
+                inputs: HashMap::new(),
+            },
+            start_place: Some(place.clone()),
+            agent_pool: Some(PoolKey::new("check")),
+            pool_priority: 7,
+        };
+        let mut config = WorkflowExecConfig::default();
+        start.apply(&mut config);
+        assert_eq!(config.start_place, Some(place));
+        assert_eq!(config.agent_pool, Some(PoolKey::new("check")));
+        assert_eq!(config.pool_priority, 7);
+
+        let resume = RunResume {
+            reason: ResumeReason::Died,
+            pool_priority: 3,
+            agent_pool: None,
+            start_place: None,
+        };
+        resume.apply(&mut config);
+        assert_eq!(config.start_place, None);
+        assert_eq!(config.agent_pool, None);
+        assert_eq!(config.pool_priority, 3);
     }
 
     #[test]
