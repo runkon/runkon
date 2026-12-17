@@ -488,6 +488,17 @@ macro_rules! flow_store_conformance {
                 assert!(!p.reopen_ended_run(&id, "tok", gen).unwrap(), "running");
                 assert_eq!(run(p, &id).status, Running);
 
+                let pending = new_run(p, None, clock.now());
+                let pending_gen = p
+                    .acquire_lease(&pending, "tok", TTL, clock.now())
+                    .unwrap()
+                    .expect("a new run's lease is free");
+                assert!(
+                    !p.reopen_ended_run(&pending, "tok", pending_gen).unwrap(),
+                    "pending"
+                );
+                assert_eq!(run(p, &pending).status, Pending);
+
                 for ended in [Failed, Stopped] {
                     let (id, gen) = running_run(p, None, "tok", clock.now());
                     assert!(p.set_run_waiting(&id, "tok", gen, &person_wait(&id, clock.now())).unwrap());

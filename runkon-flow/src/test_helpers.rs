@@ -551,10 +551,6 @@ macro_rules! run_status_contract_tests {
                 c::stale_fenced_write_is_lease_lost(&p, &|id: &str| ($release)(&p, id));
             }
             #[test]
-            fn reopen_ended_run_reopens_only_failed_and_stopped() {
-                c::reopen_ended_run_reopens_only_failed_and_stopped(&$fresh);
-            }
-            #[test]
             fn cancelled_settles_waiting_steps() {
                 c::cancelled_settles_waiting_steps(&$fresh);
             }
@@ -999,51 +995,6 @@ pub(crate) mod run_status_contract {
         assert_eq!(got.status, Running);
         assert!(got.ended_at.is_none());
         assert!(got.result_summary.is_none());
-    }
-
-    pub(crate) fn reopen_ended_run_reopens_only_failed_and_stopped(p: &dyn WorkflowPersistence) {
-        for ended in [Failed, Stopped] {
-            let (id, gen) = leased_run(p, "tok");
-            assert!(!p.reopen_ended_run(&id, "tok", gen).unwrap(), "pending");
-            p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
-                .unwrap();
-            assert_eq!(
-                p.update_run_status_fenced(
-                    &id,
-                    "tok",
-                    gen,
-                    ended.clone(),
-                    Some("sum"),
-                    Some("boom"),
-                    chrono::Utc::now()
-                )
-                .unwrap(),
-                RunStatusWrite::Applied
-            );
-            assert!(is_lease_lost(&p.reopen_ended_run(&id, "other", gen)));
-            assert!(is_lease_lost(&p.reopen_ended_run(&id, "tok", gen + 1)));
-            let kept = run(p, &id);
-            assert_eq!(kept.status, ended);
-            assert_eq!(kept.error.as_deref(), Some("boom"));
-            assert!(kept.ended_at.is_some());
-
-            assert!(p.reopen_ended_run(&id, "tok", gen).unwrap(), "{ended}");
-            let got = run(p, &id);
-            assert_eq!(got.status, Running);
-            assert!(got.ended_at.is_none());
-            assert!(got.error.is_none());
-            assert!(got.result_summary.is_none());
-            assert!(got.waiting_on.is_none());
-        }
-
-        for terminal in [Completed, Cancelled] {
-            let (id, gen) = leased_run(p, "tok");
-            host_write(p, &id, terminal.clone());
-            assert!(!p.reopen_ended_run(&id, "tok", gen).unwrap());
-            let got = run(p, &id);
-            assert_eq!(got.status, terminal);
-            assert!(got.ended_at.is_some());
-        }
     }
 
     pub(crate) fn cancelled_settles_waiting_steps(p: &dyn WorkflowPersistence) {
