@@ -88,6 +88,9 @@ against_both_backends!(
     a_run_without_a_gate_reads_running_while_it_runs,
     a_stale_engines_writes_change_nothing_after_a_takeover,
     a_terminal_status_is_kept_against_hosts_and_cancel_run,
+    a_run_ended_mid_step_is_not_reported_as_completed,
+    run_refuses_a_run_that_has_ended,
+    a_resume_that_cannot_start_keeps_the_run_failed,
     resume_refuses_completed_cancelled_and_stopped_runs,
     resume_reopens_a_failed_run,
     a_cancelling_run_finishes_cancelled,
@@ -175,16 +178,17 @@ impl ActionExecutor for Blocking {
     }
 }
 
-/// Writes `Cancelling` to the run through the store, as another process cancelling the run
-/// while this step runs, then succeeds.
-struct CancelsMidStep {
+/// Writes `status` to the run through the store, as another process ending or cancelling
+/// the run while this step runs, then succeeds.
+struct WritesMidStep {
     p: Arc<dyn WorkflowPersistence>,
     run_id: Arc<Mutex<String>>,
+    status: WorkflowRunStatus,
 }
 
-impl ActionExecutor for CancelsMidStep {
+impl ActionExecutor for WritesMidStep {
     fn name(&self) -> &str {
-        "cancels"
+        "writes"
     }
     fn execute(
         &self,
@@ -195,7 +199,7 @@ impl ActionExecutor for CancelsMidStep {
         let id = self.run_id.lock().unwrap().clone();
         let write = self
             .p
-            .update_run_status(&id, WorkflowRunStatus::Cancelling, None, None)?;
+            .update_run_status(&id, self.status.clone(), None, None)?;
         assert_eq!(write, RunStatusWrite::Applied);
         Ok(ActionOutput::default())
     }
@@ -484,7 +488,12 @@ fn a_terminal_status_is_kept_against_hosts_and_cancel_run(b: Backend) {
         .unwrap();
     assert_eq!(status(&b, &run_id), WorkflowRunStatus::Failed);
     proceed_tx.send(()).unwrap();
-    let _ = handle.join().unwrap();
+    // The engine reports the status the run kept, not the one it tried to write.
+    let result = handle.join().unwrap();
+    assert!(
+        matches!(result, Err(EngineError::Workflow(ref m)) if m.contains("is failed")),
+        "{result:?}"
+    );
 
     // Neither cancel_run nor the engine's own final write replaced it.
     let run = b.p.get_run(&run_id).unwrap().unwrap();
@@ -503,6 +512,99 @@ fn a_terminal_status_is_kept_against_hosts_and_cancel_run(b: Backend) {
             }
         );
     }
+}
+
+fn a_run_ended_mid_step_is_not_reported_as_completed(b: Backend) {
+    let run_id = new_run(&b);
+    let fails = WritesMidStep {
+        p: Arc::clone(&b.p),
+        run_id: Arc::new(Mutex::new(run_id.clone())),
+        status: WorkflowRunStatus::Failed,
+    };
+    let mut state = state_for(&b, &run_id, vec![Box::new(fails)], fast());
+    let result = engine().run(&make_def("wf", vec![call_node("writes")]), &mut state);
+    assert!(
+        matches!(result, Err(EngineError::Workflow(ref m))
+            if m.contains("is failed") && m.contains("completed")),
+        "{result:?}"
+    );
+    assert_eq!(status(&b, &run_id), WorkflowRunStatus::Failed);
+}
+
+fn run_refuses_a_run_that_has_ended(b: Backend) {
+    for terminal in [
+        WorkflowRunStatus::Completed,
+        WorkflowRunStatus::Failed,
+        WorkflowRunStatus::Cancelled,
+        WorkflowRunStatus::Stopped,
+    ] {
+        let run_id = new_run(&b);
+        assert_eq!(
+            b.p.update_run_status(&run_id, terminal.clone(), Some("sum"), Some("why"))
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut state = state_for(
+            &b,
+            &run_id,
+            vec![Box::new(Counting(Arc::clone(&count)))],
+            fast(),
+        );
+        let err = engine()
+            .run(&make_def("wf", vec![call_node("after")]), &mut state)
+            .expect_err("an ended run cannot be run");
+        assert!(
+            matches!(err, EngineError::Workflow(ref m) if m.contains("cannot be run")),
+            "{err}"
+        );
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+        let run = b.p.get_run(&run_id).unwrap().unwrap();
+        assert_eq!(run.status, terminal);
+        assert_eq!(run.error.as_deref(), Some("why"));
+        assert!(b.p.get_steps(&run_id).unwrap().is_empty());
+    }
+}
+
+fn a_resume_that_cannot_start_keeps_the_run_failed(b: Backend) {
+    let run_id = new_run(&b);
+    assert_eq!(
+        b.p.update_run_status(&run_id, WorkflowRunStatus::Failed, None, Some("why"))
+            .unwrap(),
+        RunStatusWrite::Applied
+    );
+    // No executor is registered for `missing`, so validation refuses the definition.
+    let mut state = state_for(&b, &run_id, vec![], fast());
+    engine()
+        .resume(&make_def("wf", vec![call_node("missing")]), &mut state)
+        .expect_err("the definition does not validate");
+    let run = b.p.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Failed);
+    assert_eq!(run.error.as_deref(), Some("why"));
+}
+
+#[test]
+fn a_resume_that_cannot_load_steps_keeps_the_run_failed() {
+    let p = Arc::new(runkon_flow::test_helpers::CountingPersistence::new());
+    let b = Backend {
+        p: Arc::clone(&p) as Arc<dyn WorkflowPersistence>,
+        release: Box::new(|_| {}),
+    };
+    let run_id = new_run(&b);
+    assert_eq!(
+        b.p.update_run_status(&run_id, WorkflowRunStatus::Failed, None, Some("why"))
+            .unwrap(),
+        RunStatusWrite::Applied
+    );
+    p.set_step_reads_failing(true);
+    let mut state = state_for(&b, &run_id, vec![], fast());
+    let err = engine()
+        .resume(&make_def("wf", vec![]), &mut state)
+        .expect_err("the step read fails");
+    assert!(err.to_string().contains("failed to load steps"), "{err}");
+    let run = b.p.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Failed);
+    assert_eq!(run.error.as_deref(), Some("why"));
 }
 
 fn resume_refuses_completed_cancelled_and_stopped_runs(b: Backend) {
@@ -582,13 +684,14 @@ fn resume_reopens_a_failed_run(b: Backend) {
 fn a_cancelling_run_finishes_cancelled(b: Backend) {
     // Every step succeeds, but the run was cancelled while its last step ran.
     let run_id = new_run(&b);
-    let cancels = CancelsMidStep {
+    let cancels = WritesMidStep {
         p: Arc::clone(&b.p),
         run_id: Arc::new(Mutex::new(run_id.clone())),
+        status: WorkflowRunStatus::Cancelling,
     };
     let mut state = state_for(&b, &run_id, vec![Box::new(cancels)], fast());
     let result = engine()
-        .run(&make_def("wf", vec![call_node("cancels")]), &mut state)
+        .run(&make_def("wf", vec![call_node("writes")]), &mut state)
         .unwrap();
     assert!(!result.all_succeeded);
     let run = b.p.get_run(&run_id).unwrap().unwrap();

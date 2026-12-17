@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use crate::cancellation_reason::CancellationReason;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::types::{BlockedOn, WorkflowRun, WorkflowRunStep};
@@ -20,6 +21,36 @@ pub enum RunStatusWrite {
     /// The transition guard ([`WorkflowRunStatus::can_transition_to`]) refused the
     /// write; nothing changed and the run keeps `status`.
     Kept { status: WorkflowRunStatus },
+}
+
+/// The error for a write whose lease fence (owner token and generation) no longer holds.
+pub(crate) fn lease_lost() -> EngineError {
+    EngineError::Cancelled(CancellationReason::LeaseLost)
+}
+
+/// The error for a run-row write or read that names a missing run.
+pub(crate) fn run_not_found(run_id: &str) -> EngineError {
+    EngineError::Persistence(format!("run {run_id} not found"))
+}
+
+/// Whether a run held by `owner` at `generation` is held by `token` at `expected_generation`.
+pub(crate) fn fence_holds(
+    owner: Option<&str>,
+    generation: i64,
+    token: &str,
+    expected_generation: i64,
+) -> bool {
+    owner == Some(token) && generation == expected_generation
+}
+
+/// Run-status writes never set `Waiting`; `set_run_waiting` does, with its `blocked_on`.
+pub(crate) fn refuse_waiting_status(status: &WorkflowRunStatus) -> Result<(), EngineError> {
+    if matches!(status, WorkflowRunStatus::Waiting) {
+        return Err(EngineError::Persistence(
+            "Use set_run_waiting() to transition a workflow run to Waiting status".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parameters for creating a new workflow run.

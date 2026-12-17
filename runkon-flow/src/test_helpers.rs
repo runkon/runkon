@@ -182,6 +182,7 @@ pub struct CountingPersistence {
     cancelled: std::sync::atomic::AtomicBool,
     failing_gate_writes: std::sync::atomic::AtomicUsize,
     failing_gate_reads: std::sync::atomic::AtomicBool,
+    failing_step_reads: std::sync::atomic::AtomicBool,
 }
 
 impl Default for CountingPersistence {
@@ -197,6 +198,7 @@ impl CountingPersistence {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             failing_gate_writes: std::sync::atomic::AtomicUsize::new(0),
             failing_gate_reads: std::sync::atomic::AtomicBool::new(false),
+            failing_step_reads: std::sync::atomic::AtomicBool::new(false),
         }
     }
     /// Make the next `n` `approve_gate` / `reject_gate` calls return an error.
@@ -217,6 +219,11 @@ impl CountingPersistence {
                 |n| n.checked_sub(1),
             )
             .is_ok()
+    }
+    /// While `v` is true, `get_steps` returns an error.
+    pub fn set_step_reads_failing(&self, v: bool) {
+        self.failing_step_reads
+            .store(v, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn set_cancelled(&self, v: bool) {
         self.cancelled
@@ -370,6 +377,14 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
         &self,
         run_id: &str,
     ) -> Result<Vec<crate::types::WorkflowRunStep>, crate::engine_error::EngineError> {
+        if self
+            .failing_step_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(crate::engine_error::EngineError::Persistence(
+                "injected step read failure".to_string(),
+            ));
+        }
         self.inner.get_steps(run_id)
     }
     fn insert_fan_out_item(
@@ -581,7 +596,7 @@ pub(crate) mod run_status_contract {
         }
     }
 
-    fn status_only(generation: i64, status: WorkflowStepStatus) -> StepUpdate {
+    pub(crate) fn status_only(generation: i64, status: WorkflowStepStatus) -> StepUpdate {
         StepUpdate {
             generation,
             status,
@@ -597,7 +612,11 @@ pub(crate) mod run_status_contract {
     }
 
     /// Insert a gate step row at `generation` and move it to `waiting`.
-    fn waiting_gate(p: &dyn WorkflowPersistence, run_id: &str, generation: i64) -> String {
+    pub(crate) fn waiting_gate(
+        p: &dyn WorkflowPersistence,
+        run_id: &str,
+        generation: i64,
+    ) -> String {
         let id = p
             .insert_step(NewStep {
                 generation,

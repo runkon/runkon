@@ -84,6 +84,12 @@ impl WorkflowRunStatus {
         )
     }
 
+    /// Whether a run with this status can be resumed: `Completed`, `Cancelled` and
+    /// `Stopped` runs are final, while a `Failed` or unfinished run can be resumed.
+    pub fn is_resumable(&self) -> bool {
+        !matches!(self, Self::Completed | Self::Cancelled | Self::Stopped)
+    }
+
     /// Whether this status is active (run is in progress or waiting).
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Pending | Self::Running | Self::Waiting)

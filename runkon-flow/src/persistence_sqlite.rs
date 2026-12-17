@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
-use crate::cancellation_reason::CancellationReason;
 use crate::constants::{RUN_COLUMNS, STEP_COLUMNS, TERMINAL_STATUSES_SQL};
 use crate::engine_error::EngineError;
 use crate::extensions::Extensions;
@@ -20,8 +19,8 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
 };
 use crate::traits::persistence::{
-    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate,
-    WorkflowPersistence,
+    fence_holds, lease_lost, refuse_waiting_status, run_not_found, FanOutItemRow, FanOutItemStatus,
+    FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
 };
 use crate::types::{extract_workflow_title, BlockedOn, WorkflowRun, WorkflowRunStep};
 
@@ -928,15 +927,6 @@ const RUN_TRANSITION_GUARD_SQL: &str =
 /// SQL predicate fencing a run row by `:token` and `:generation`.
 const RUN_FENCE_SQL: &str = "owner_token = :token AND generation = :generation";
 
-fn refuse_waiting_status(status: &WorkflowRunStatus) -> Result<(), EngineError> {
-    if matches!(status, WorkflowRunStatus::Waiting) {
-        return Err(EngineError::Persistence(
-            "Use set_run_waiting() to transition a workflow run to Waiting status".into(),
-        ));
-    }
-    Ok(())
-}
-
 /// A run's status, owner token and generation, or `None` when the run is missing.
 fn run_status_and_fence(
     conn: &Connection,
@@ -974,22 +964,19 @@ fn write_run_status(
     refuse_waiting_status(&status)?;
     let now = Utc::now().to_rfc3339();
     let ended_at = status.is_terminal().then_some(now.as_str());
-    let fence_sql = if fence.is_some() {
-        format!(" AND {RUN_FENCE_SQL}")
-    } else {
-        String::new()
-    };
+    // `:fenced = 0` switches the fence off for an unfenced write, so one statement and one
+    // parameter list serve both.
     let sql = format!(
         "UPDATE workflow_runs SET status = :status, result_summary = :result_summary, \
          ended_at = :ended_at, blocked_on = NULL, error = :error \
-         WHERE id = :id{fence_sql} AND {RUN_TRANSITION_GUARD_SQL}"
+         WHERE id = :id AND (:fenced = 0 OR ({RUN_FENCE_SQL})) AND {RUN_TRANSITION_GUARD_SQL}"
     );
     let (token, generation) = fence.unwrap_or_default();
     // A savepoint, so a host that shares the connection inside its own transaction can
     // still write a status.
     let tx = conn.savepoint().map_err(db_err)?;
-    let changed = if fence.is_some() {
-        tx.execute(
+    let changed = tx
+        .execute(
             &sql,
             named_params![
                 ":status": status,
@@ -997,29 +984,18 @@ fn write_run_status(
                 ":ended_at": ended_at,
                 ":error": error,
                 ":id": run_id,
+                ":fenced": fence.is_some(),
                 ":token": token,
                 ":generation": generation,
             ],
         )
-    } else {
-        tx.execute(
-            &sql,
-            named_params![
-                ":status": status,
-                ":result_summary": result_summary,
-                ":ended_at": ended_at,
-                ":error": error,
-                ":id": run_id,
-            ],
-        )
-    }
-    .map_err(db_err)?;
+        .map_err(db_err)?;
     if changed == 0 {
-        let (current, owner, run_generation) = run_status_and_fence(&tx, run_id)?
-            .ok_or_else(|| EngineError::Persistence(format!("run {run_id} not found")))?;
+        let (current, owner, run_generation) =
+            run_status_and_fence(&tx, run_id)?.ok_or_else(|| run_not_found(run_id))?;
         if let Some((token, generation)) = fence {
-            if owner.as_deref() != Some(token) || run_generation != generation {
-                return Err(EngineError::Cancelled(CancellationReason::LeaseLost));
+            if !fence_holds(owner.as_deref(), run_generation, token, generation) {
+                return Err(lease_lost());
             }
         }
         return Ok(RunStatusWrite::Kept { status: current });
@@ -1188,10 +1164,10 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
         if changed > 0 {
             return Ok(true);
         }
-        let (_, owner, run_generation) = run_status_and_fence(&conn, run_id)?
-            .ok_or_else(|| EngineError::Persistence(format!("run {run_id} not found")))?;
-        if owner.as_deref() != Some(token) || run_generation != generation {
-            return Err(EngineError::Cancelled(CancellationReason::LeaseLost));
+        let (_, owner, run_generation) =
+            run_status_and_fence(&conn, run_id)?.ok_or_else(|| run_not_found(run_id))?;
+        if !fence_holds(owner.as_deref(), run_generation, token, generation) {
+            return Err(lease_lost());
         }
         Ok(false)
     }
@@ -1290,7 +1266,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
                 )
                 .map_err(db_err)?;
             return Err(if exists {
-                EngineError::Cancelled(CancellationReason::LeaseLost)
+                lease_lost()
             } else {
                 EngineError::Persistence(format!(
                     "workflow run {} not found",
@@ -1395,7 +1371,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
                     }
                     return Ok(());
                 }
-                return Err(EngineError::Cancelled(CancellationReason::LeaseLost));
+                return Err(lease_lost());
             }
             n
         } else {
@@ -1412,7 +1388,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
             .map_err(db_err)?
         };
         if affected == 0 {
-            return Err(EngineError::Cancelled(CancellationReason::LeaseLost));
+            return Err(lease_lost());
         }
         Ok(())
     }

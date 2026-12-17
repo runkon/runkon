@@ -358,7 +358,7 @@ pub fn execute_call_workflow(
 
     // Check for resumable child run first
     match child_runner.find_resumable_child(&state.workflow_run_id, &node.workflow) {
-        Ok(Some(prior_child)) => {
+        Ok(Some(prior_child)) if prior_child.status.is_resumable() => {
             // Resume the prior child run
             let step_id = super::insert_step_record(
                 state,
@@ -465,6 +465,13 @@ pub fn execute_call_workflow(
                 1,
             );
         }
+        Ok(Some(prior_child)) => tracing::info!(
+            "Step 'workflow:{}': prior child run '{}' is {} and cannot be resumed; \
+             starting a new child run",
+            node.workflow,
+            prior_child.id,
+            prior_child.status,
+        ),
         Ok(None) => {}
         Err(e) => {
             last_error = format!("failed to find resumable child run: {e}");

@@ -465,6 +465,11 @@ pub trait ChildWorkflowRunner: Send + Sync {
         parent_ctx: &ChildWorkflowContext,
     ) -> Result<WorkflowResult>;
 
+    /// The prior child run of `parent_run_id` for `workflow_name` that a resumed parent
+    /// should pick up with [`resume_child`](Self::resume_child), or `None` to start a new
+    /// one. Offer only a failed or unfinished run: the engine starts a new child run
+    /// instead of resuming one whose status is not
+    /// [resumable](crate::status::WorkflowRunStatus::is_resumable).
     fn find_resumable_child(
         &self,
         parent_run_id: &str,
@@ -794,13 +799,13 @@ enum FinalWrite {
     Written,
     /// The run was `Cancelling`, so it was finished `Cancelled` instead.
     Cancelled,
-    /// The guard kept the run's status (it had already ended); nothing was written.
-    Kept,
 }
 
 /// Write the run's final status, fenced by this engine's lease. A `LeaseLost` error
 /// propagates. When the guard keeps `Cancelling` (a cancel landed while the run
 /// finished), the run is finished `Cancelled` instead, as a cancelling run must be.
+/// A run that already ended with another status (a host or reaper wrote it mid-run) is
+/// an error, so the engine never reports an outcome the store doesn't hold.
 fn write_final_status(
     state: &ExecutionState,
     status: WorkflowRunStatus,
@@ -814,28 +819,30 @@ fn write_final_status(
             .persistence
             .update_run_status_fenced(run_id, token, generation, status, summary, error)
     };
-    let kept = match write(status.clone())? {
-        RunStatusWrite::Applied => return Ok(FinalWrite::Written),
-        RunStatusWrite::Kept { status: kept } => kept,
+    let mut requested = status.clone();
+    let mut outcome = FinalWrite::Written;
+    let mut written = write(requested.clone())?;
+    let cancelling = RunStatusWrite::Kept {
+        status: WorkflowRunStatus::Cancelling,
     };
-    if kept == WorkflowRunStatus::Cancelling && status != WorkflowRunStatus::Cancelled {
+    if written == cancelling && status != WorkflowRunStatus::Cancelled {
         tracing::warn!(
             "run {run_id}: cancelled while finishing as {status}; finishing it cancelled"
         );
-        return match write(WorkflowRunStatus::Cancelled)? {
-            RunStatusWrite::Applied => Ok(FinalWrite::Cancelled),
-            RunStatusWrite::Kept { status: kept } => {
-                tracing::warn!("run {run_id}: kept status {kept}; not finished cancelled");
-                Ok(FinalWrite::Kept)
-            }
-        };
+        requested = WorkflowRunStatus::Cancelled;
+        outcome = FinalWrite::Cancelled;
+        written = write(requested.clone())?;
     }
-    if kept == status {
-        tracing::debug!("run {run_id}: already {kept}");
-    } else {
-        tracing::warn!("run {run_id}: kept status {kept}; not overwritten with {status}");
+    match written {
+        RunStatusWrite::Applied => Ok(outcome),
+        RunStatusWrite::Kept { status: kept } if kept == requested => {
+            tracing::debug!("run {run_id}: already {kept}");
+            Ok(outcome)
+        }
+        RunStatusWrite::Kept { status: kept } => Err(EngineError::Workflow(format!(
+            "run {run_id} is {kept}; it could not be finished as {requested}"
+        ))),
     }
-    Ok(FinalWrite::Kept)
 }
 
 /// Shared orchestration: execute body → always block → build summary → finalize.

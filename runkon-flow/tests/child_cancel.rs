@@ -229,7 +229,7 @@ fn run_top(top: &WorkflowDef, children: Vec<WorkflowDef>) -> Outcome {
 fn run_top_with(
     top: &WorkflowDef,
     children: Vec<WorkflowDef>,
-    resumable: Option<ResumeCancel>,
+    resumable: Option<(ResumeCancel, WorkflowRunStatus)>,
 ) -> Outcome {
     let counters = Counters {
         stopper: Arc::new(AtomicUsize::new(0)),
@@ -237,7 +237,11 @@ fn run_top_with(
     };
     let persistence = make_persistence();
     let child_runs = Arc::new(AtomicUsize::new(0));
-    let resumable = resumable.map(|mode| (new_run(&persistence, "child", None), mode));
+    let resumable = resumable.map(|(mode, status)| {
+        let mut run = new_run(&persistence, "child", None);
+        run.status = status;
+        (run, mode)
+    });
     let prior_child_id = resumable.as_ref().map(|(run, _)| run.id.clone());
     let runner = ChildRunner {
         engine: engine(&counters),
@@ -320,7 +324,7 @@ fn child_user_cancel_inside_parallel_cancels_parent() {
 
 fn assert_resumed_cancel_keeps_prior_child_id(mode: ResumeCancel) {
     let top = parse("workflow top {\n  call workflow child\n  call after\n}");
-    let o = run_top_with(&top, vec![], Some(mode));
+    let o = run_top_with(&top, vec![], Some((mode, WorkflowRunStatus::Failed)));
     assert_parent_cancelled(&o);
     assert_eq!(o.child_runs, 1, "the resume path ran once");
     let steps = o.persistence.get_steps(&o.result.workflow_run_id).unwrap();
@@ -343,6 +347,35 @@ fn resumed_child_user_cancel_err_cancels_parent_and_keeps_prior_child_id() {
 #[test]
 fn resumed_child_user_cancel_ok_result_cancels_parent_and_keeps_prior_child_id() {
     assert_resumed_cancel_keeps_prior_child_id(ResumeCancel::OkWithCause);
+}
+
+#[test]
+fn a_final_prior_child_is_not_resumed_and_a_new_child_runs() {
+    for status in [
+        WorkflowRunStatus::Completed,
+        WorkflowRunStatus::Cancelled,
+        WorkflowRunStatus::Stopped,
+    ] {
+        let child = parse("workflow child {\n  call clean\n}");
+        let top = parse("workflow top {\n  call workflow child\n  call after\n}");
+        // `resume_child` would report a user cancel, so a resume would cancel the parent.
+        let o = run_top_with(&top, vec![child], Some((ResumeCancel::Err, status.clone())));
+        assert_eq!(
+            run_status(&o, &o.result.workflow_run_id),
+            WorkflowRunStatus::Completed,
+            "prior child {status}"
+        );
+        assert_eq!(o.child_runs, 1, "one new child run for prior {status}");
+        let steps = o.persistence.get_steps(&o.result.workflow_run_id).unwrap();
+        let wf_step = steps
+            .iter()
+            .find(|s| s.step_name == "workflow:child")
+            .expect("workflow:child step row");
+        assert_ne!(
+            wf_step.child_run_id, o.prior_child_id,
+            "prior child {status}"
+        );
+    }
 }
 
 #[test]
