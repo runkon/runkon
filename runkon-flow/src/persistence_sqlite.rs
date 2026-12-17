@@ -22,8 +22,8 @@ use crate::traits::gate_approval_store::{
 use crate::traits::persistence::{
     fence_holds, lease_lost, recompute_ancestor_waits, refuse_waiting_status, run_not_found,
     waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
-    FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep,
-    RunStatusWrite, RunStore, StepStore, StepUpdate,
+    FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite,
+    RunStore, StepStore, StepUpdate,
 };
 use crate::types::{extract_workflow_title, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 

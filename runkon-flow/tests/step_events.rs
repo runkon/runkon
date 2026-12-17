@@ -90,7 +90,10 @@ fn assert_paired(events: &[Ev]) {
             Ev::Retrying(..) => {}
         }
     }
-    assert!(open.is_empty(), "StepStarted without StepCompleted: {open:?}");
+    assert!(
+        open.is_empty(),
+        "StepStarted without StepCompleted: {open:?}"
+    );
 }
 
 fn script(name: &str, run: &str, retries: u32) -> WorkflowNode {
@@ -329,7 +332,10 @@ fn failed_call_emits_completed_with_failed_status() {
     let _ = engine.run(&def, &mut state);
 
     let events = step_events(&sink, &run_id);
-    assert_eq!(events, vec![started("failing"), completed("failing", Failed)]);
+    assert_eq!(
+        events,
+        vec![started("failing"), completed("failing", Failed)]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -395,9 +401,8 @@ fn human_gate_emits_started_while_waiting_and_completed_when_approved() {
 
 #[test]
 fn quality_gate_emits_started_and_completed() {
-    let (engine, sink, _p, mut state) = setup("qg", || {
-        vec![Box::new(Scored) as Box<dyn ActionExecutor>]
-    });
+    let (engine, sink, _p, mut state) =
+        setup("qg", || vec![Box::new(Scored) as Box<dyn ActionExecutor>]);
     let def = make_def(
         "qg",
         vec![
@@ -595,7 +600,10 @@ fn foreach_emits_for_the_block_row_and_each_items_child_steps() {
 
     assert_eq!(
         step_events(&sink, &run_id),
-        vec![started("foreach:each"), completed("foreach:each", Completed)]
+        vec![
+            started("foreach:each"),
+            completed("foreach:each", Completed)
+        ]
     );
     let children = other_runs(&sink, &run_id);
     assert_eq!(children.len(), 2, "one child run per item: {children:?}");

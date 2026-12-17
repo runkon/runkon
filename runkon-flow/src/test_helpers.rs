@@ -1274,9 +1274,7 @@ pub(crate) mod run_status_contract {
 
     /// `release_lease` by the holder clears the owner and leaves status and generation;
     /// another token then takes the run over at the next generation.
-    pub(crate) fn released_lease_is_taken_over_at_the_next_generation(
-        p: &dyn WorkflowPersistence,
-    ) {
+    pub(crate) fn released_lease_is_taken_over_at_the_next_generation(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "a");
         host_write(p, &id, Running);
         assert!(p.release_lease(&id, "a", gen).unwrap());
