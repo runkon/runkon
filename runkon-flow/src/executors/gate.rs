@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::dsl::{
     GateKind, GateNode, GateOptions, OnFailAction, OnReject, OnTimeout, GATE_REJECTED_MARKER,
@@ -14,6 +14,32 @@ use crate::traits::persistence::{
     GateAnswer, GateApprovalState, GateOption, GateStepInfo, StepUpdate,
 };
 use crate::types::{GateWait, WaitingOn};
+
+/// The gate poll loop's clock. Tests add a thread-local offset (see
+/// [`advance_gate_clock`]) so a gate can wait past its limit, or past 24 hours with no
+/// limit, without really waiting.
+fn gate_now() -> Instant {
+    #[cfg(test)]
+    {
+        Instant::now() + GATE_CLOCK_OFFSET.with(|o| o.get())
+    }
+    #[cfg(not(test))]
+    {
+        Instant::now()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static GATE_CLOCK_OFFSET: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// Move this thread's gate clock forward by `by`, for tests.
+#[cfg(test)]
+fn advance_gate_clock(by: Duration) {
+    GATE_CLOCK_OFFSET.with(|o| o.set(o.get() + by));
+}
 
 /// The wait recorded on the run while this gate waits: `Person` or `Automatic` by the
 /// gate's kind. `since` is when the gate began waiting (the reused row's start on resume).
@@ -425,6 +451,8 @@ fn resolver_decision_recorded(node: &GateNode, recorded: Result<GateAnswer>, wha
 /// Execute a gate node, blocking until it is approved, rejected, cancelled or timed out.
 ///
 /// While waiting, the registered `GateResolver` is polled synchronously on this thread.
+/// A gate with `timeout_secs: None` (`timeout = none`) has no time limit: it waits until
+/// it is answered, the run is cancelled, or its lease is lost.
 /// `timeout_secs` and run cancellation are checked only between polls, so a resolver call
 /// that blocks overshoots both by however long it runs. The engine does not bound the call;
 /// resolvers must bound their own I/O (see `GateResolver::poll`).
@@ -583,18 +611,21 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
             node.gate_type
         );
     }
-    let mut last_resolver_poll: Option<std::time::Instant> = None;
+    let mut last_resolver_poll: Option<Instant> = None;
 
     // Poll/timeout loop. A recorded manual decision (persistence.get_gate_approval()) always
     // wins; otherwise the node's resolver is polled, throttled by its poll interval.
-    let start = std::time::Instant::now();
+    let start = gate_now();
     loop {
         // The refresh thread flags a lost lease on the token; stop polling rather than
-        // act on a decision for a run another engine now owns.
+        // act on a decision for a run another engine now owns. This and the cancel checks
+        // below also end a wait that has no time limit.
         state.cancellation.error_if_cancelled()?;
 
-        if start.elapsed() > Duration::from_secs(node.timeout_secs) {
-            return handle_gate_timeout(state, &step_id, node);
+        if let Some(limit) = node.timeout_secs {
+            if gate_now().duration_since(start) > Duration::from_secs(limit) {
+                return handle_gate_timeout(state, &step_id, node);
+            }
         }
 
         let mut approval = match state.persistence.get_gate_approval(&step_id) {
@@ -610,9 +641,10 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
                 let interval = resolver
                     .poll_interval()
                     .unwrap_or(state.exec_config.poll_interval);
-                let due = last_resolver_poll.is_none_or(|t| t.elapsed() >= interval);
+                let due =
+                    last_resolver_poll.is_none_or(|t| gate_now().duration_since(t) >= interval);
                 if due {
-                    last_resolver_poll = Some(std::time::Instant::now());
+                    last_resolver_poll = Some(gate_now());
                     if let Some(decided) =
                         poll_resolver(state, node, &step_id, resolver.as_ref(), &params)
                     {
@@ -877,7 +909,7 @@ mod tests {
             prompt: Some("ship it?".into()),
             min_approvals: 1,
             approval_mode: ApprovalMode::default(),
-            timeout_secs,
+            timeout_secs: Some(timeout_secs),
             on_timeout: OnTimeout::Fail,
             on_reject: OnReject::Fail,
             as_identity: None,
@@ -1195,6 +1227,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
+    use crate::cancellation_reason::CancellationReason;
     use crate::engine_error::EngineError;
     use crate::traits::gate_resolver::GateResolverRegistry;
     use crate::traits::run_context::RunContext;
@@ -1203,7 +1236,7 @@ mod tests {
         String,
         Option<String>,
         u32,
-        u64,
+        Option<u64>,
         Option<String>,
         HashMap<String, String>,
     );
@@ -1213,6 +1246,7 @@ mod tests {
     type OnPoll = Box<dyn Fn(usize, &GateParams) -> GatePoll + Send + Sync>;
 
     struct HookResolver {
+        kind: GateKind,
         polls: Arc<AtomicUsize>,
         seen: Arc<Mutex<Vec<SeenParams>>>,
         on_poll: OnPoll,
@@ -1220,7 +1254,7 @@ mod tests {
 
     impl GateResolver for HookResolver {
         fn gate_kind(&self) -> GateKind {
-            GateKind::PrChecks
+            self.kind.clone()
         }
         fn poll(
             &self,
@@ -1245,10 +1279,20 @@ mod tests {
         state: &mut ExecutionState,
         on_poll: impl Fn(usize, &GateParams) -> GatePoll + Send + Sync + 'static,
     ) -> (Arc<AtomicUsize>, Seen) {
+        install_resolver_for(state, GateKind::PrChecks, on_poll)
+    }
+
+    /// [`install_resolver`] for a gate kind other than `pr_checks`.
+    fn install_resolver_for(
+        state: &mut ExecutionState,
+        kind: GateKind,
+        on_poll: impl Fn(usize, &GateParams) -> GatePoll + Send + Sync + 'static,
+    ) -> (Arc<AtomicUsize>, Seen) {
         let polls = Arc::new(AtomicUsize::new(0));
         let seen: Seen = Arc::default();
         let mut registry = GateResolverRegistry::new();
         registry.register(HookResolver {
+            kind,
             polls: Arc::clone(&polls),
             seen: Arc::clone(&seen),
             on_poll: Box::new(on_poll),
@@ -1374,7 +1418,7 @@ mod tests {
         let (mut state, cp, run_id) = make_state(VecSink::new());
         let (_polls, _seen) = install_resolver(&mut state, |_, _| GatePoll::Pending);
         let mut node = pr_checks_node();
-        node.timeout_secs = 0;
+        node.timeout_secs = Some(0);
         node.on_timeout = OnTimeout::Continue;
         // The first engine's gate leaves a waiting row (written directly here).
         let first = super::super::insert_step_with_status(
@@ -1390,7 +1434,7 @@ mod tests {
                 gate: Some(GateStepInfo {
                     gate_type: "pr_checks".into(),
                     prompt: None,
-                    timeout_secs: 0,
+                    timeout_secs: Some(0),
                     options: vec![],
                 }),
             },
@@ -1441,7 +1485,7 @@ mod tests {
         cp.set_gate_reads_failing(true);
         let (polls, _seen) = install_resolver(&mut state, |_, _| GatePoll::Approved(None));
         let node = GateNode {
-            timeout_secs: 1,
+            timeout_secs: Some(1),
             ..pr_checks_node()
         };
         // The resolver keeps approving, but the manual-decision re-check cannot read, so
@@ -1471,7 +1515,7 @@ mod tests {
         assert_eq!(got.0, step_id);
         assert_eq!(got.1.as_deref(), Some("ship it?"));
         assert_eq!(got.2, 2);
-        assert_eq!(got.3, 30);
+        assert_eq!(got.3, Some(30));
         assert_eq!(got.4.as_deref(), Some("node-bot"));
         assert_eq!(got.5.get("a").map(String::as_str), Some("Alpha"));
         assert_eq!(got.5.get("b").map(String::as_str), Some("Beta"));
@@ -1482,6 +1526,203 @@ mod tests {
         let (_polls, seen) = install_resolver(&mut state, |_, _| GatePoll::Approved(None));
         execute_gate(&mut state, &pr_checks_node(), 0).unwrap();
         assert_eq!(seen.lock().unwrap()[0].4.as_deref(), Some("state-bot"));
+    }
+
+    // ---- timeout = none (#263) ----
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// A human gate of `kind` with no time limit (`timeout = none`).
+    fn no_limit_node(kind: GateKind) -> GateNode {
+        GateNode {
+            gate_type: kind,
+            timeout_secs: None,
+            ..gate_node(None, 0)
+        }
+    }
+
+    /// Installs a resolver for `kind` that moves the gate clock forward an hour on each
+    /// poll and returns `Pending` for the first `pending_polls`, then `decision`.
+    fn resolver_deciding_after(
+        state: &mut ExecutionState,
+        kind: GateKind,
+        pending_polls: usize,
+        decision: GatePoll,
+    ) -> Arc<AtomicUsize> {
+        let decision = Mutex::new(Some(decision));
+        let (polls, _seen) = install_resolver_for(state, kind, move |n, _| {
+            advance_gate_clock(HOUR);
+            if n <= pending_polls {
+                GatePoll::Pending
+            } else {
+                decision.lock().unwrap().take().unwrap_or(GatePoll::Pending)
+            }
+        });
+        polls
+    }
+
+    #[test]
+    fn a_gate_with_no_limit_waits_past_24_hours_then_approves() {
+        for kind in [GateKind::HumanApproval, GateKind::HumanReview] {
+            let (mut state, cp, run_id) = make_state(VecSink::new());
+            let polls =
+                resolver_deciding_after(&mut state, kind.clone(), 30, GatePoll::Approved(None));
+            execute_gate(&mut state, &no_limit_node(kind.clone()), 0)
+                .unwrap_or_else(|e| panic!("{kind}: {e}"));
+            assert_eq!(polls.load(Ordering::SeqCst), 31, "{kind}");
+            let step = gate_step(&cp, &run_id);
+            assert_eq!(step.status, WorkflowStepStatus::Completed, "{kind}");
+            assert_eq!(step.gate_timeout, None, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_gate_with_no_limit_waits_past_24_hours_then_rejects() {
+        for kind in [GateKind::HumanApproval, GateKind::HumanReview] {
+            let (mut state, cp, run_id) = make_state(VecSink::new());
+            let polls = resolver_deciding_after(
+                &mut state,
+                kind.clone(),
+                30,
+                GatePoll::Rejected("not this time".into()),
+            );
+            let err = execute_gate(&mut state, &no_limit_node(kind.clone()), 0).unwrap_err();
+            assert!(err.to_string().contains("not this time"), "{kind}: {err}");
+            assert_eq!(polls.load(Ordering::SeqCst), 31, "{kind}");
+            let step = gate_step(&cp, &run_id);
+            assert_ne!(step.status, WorkflowStepStatus::TimedOut, "{kind}");
+            assert_eq!(step.status, WorkflowStepStatus::Failed, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_manual_decision_ends_a_wait_with_no_limit() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let cp2 = Arc::clone(&cp);
+        let (_polls, _seen) =
+            install_resolver_for(&mut state, GateKind::HumanApproval, move |n, params| {
+                advance_gate_clock(HOUR);
+                if n == 25 {
+                    assert_eq!(
+                        cp2.approve_gate(&params.step_id, "alice", None, None, chrono::Utc::now())
+                            .unwrap(),
+                        GateAnswer::Recorded
+                    );
+                }
+                GatePoll::Pending
+            });
+        execute_gate(&mut state, &no_limit_node(GateKind::HumanApproval), 0).unwrap();
+        let step = gate_step(&cp, &run_id);
+        assert_eq!(step.gate_approved_by.as_deref(), Some("alice"));
+        assert_eq!(step.status, WorkflowStepStatus::Completed);
+    }
+
+    #[test]
+    fn the_default_24_hour_limit_still_times_out() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let polls = resolver_deciding_after(
+            &mut state,
+            GateKind::HumanApproval,
+            usize::MAX,
+            GatePoll::Pending,
+        );
+        let mut node = no_limit_node(GateKind::HumanApproval);
+        node.timeout_secs = Some(86_400);
+        node.on_timeout = OnTimeout::Continue;
+        execute_gate(&mut state, &node, 0).unwrap();
+        let n = polls.load(Ordering::SeqCst);
+        assert!(n >= 24, "timed out after only {n} fake hours");
+        assert!(n <= 26, "kept waiting for {n} fake hours");
+        let step = gate_step(&cp, &run_id);
+        assert_eq!(step.status, WorkflowStepStatus::TimedOut);
+        assert_eq!(step.gate_timeout.as_deref(), Some("86400s"));
+    }
+
+    fn cancelled_no_limit_wait(reason: CancellationReason) {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let token = state.cancellation.clone();
+        let (_polls, _seen) =
+            install_resolver_for(&mut state, GateKind::HumanReview, move |n, _| {
+                advance_gate_clock(HOUR);
+                if n == 30 {
+                    token.cancel(reason.clone());
+                }
+                GatePoll::Pending
+            });
+        let err = execute_gate(&mut state, &no_limit_node(GateKind::HumanReview), 0).unwrap_err();
+        assert!(matches!(err, EngineError::Cancelled(_)), "{err}");
+        assert_ne!(gate_step(&cp, &run_id).status, WorkflowStepStatus::TimedOut);
+    }
+
+    #[test]
+    fn cancelling_the_run_ends_a_wait_with_no_limit() {
+        cancelled_no_limit_wait(CancellationReason::UserRequested(None));
+    }
+
+    #[test]
+    fn losing_the_lease_ends_a_wait_with_no_limit() {
+        cancelled_no_limit_wait(CancellationReason::LeaseLost);
+    }
+
+    #[test]
+    fn a_resumed_gate_with_no_limit_still_has_no_limit() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let polls = resolver_deciding_after(
+            &mut state,
+            GateKind::HumanApproval,
+            30,
+            GatePoll::Approved(None),
+        );
+        let node = no_limit_node(GateKind::HumanApproval);
+        // The first engine's gate leaves a waiting row with no limit (written directly here).
+        let first = super::super::insert_step_with_status(
+            &state,
+            super::super::StepSpec {
+                step_name: "approve",
+                role: "gate",
+                pos: 0,
+                iteration: 0,
+                retry_count: None,
+                status: WorkflowStepStatus::Waiting,
+                result_text: None,
+                gate: Some(GateStepInfo {
+                    gate_type: GateKind::HumanApproval,
+                    prompt: Some("ship it?".into()),
+                    timeout_secs: None,
+                    options: vec![],
+                }),
+            },
+        )
+        .unwrap();
+        state.resume_ctx = Some(crate::engine::ResumeContext::from_steps(
+            cp.get_steps(&run_id).unwrap(),
+        ));
+        execute_gate(&mut state, &node, 0).unwrap();
+        assert_eq!(polls.load(Ordering::SeqCst), 31);
+        let steps = cp.get_steps(&run_id).unwrap();
+        assert_eq!(steps.len(), 1, "the resumed gate must not insert a row");
+        assert_eq!(steps[0].id, first);
+        assert_eq!(steps[0].status, WorkflowStepStatus::Completed);
+        assert_eq!(steps[0].gate_timeout, None);
+    }
+
+    /// The node of a gate with no limit survives the definition snapshot a resume reads.
+    #[test]
+    fn a_gate_with_no_limit_survives_a_definition_snapshot() {
+        let node = no_limit_node(GateKind::HumanReview);
+        let json = serde_json::to_string(&node).unwrap();
+        let back: GateNode = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.timeout_secs, None);
+    }
+
+    #[test]
+    fn resolver_receives_no_limit_as_none() {
+        let (mut state, _cp, _run_id) = make_state(VecSink::new());
+        let (_polls, seen) = install_resolver_for(&mut state, GateKind::HumanApproval, |_, _| {
+            GatePoll::Approved(None)
+        });
+        execute_gate(&mut state, &no_limit_node(GateKind::HumanApproval), 0).unwrap();
+        assert_eq!(seen.lock().unwrap()[0].3, None);
     }
 
     fn _cp_step_id(state: &ExecutionState, run_id: &str) -> String {

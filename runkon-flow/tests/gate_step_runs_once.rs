@@ -85,7 +85,7 @@ fn def() -> runkon_flow::dsl::WorkflowDef {
         _ => unreachable!(),
     };
     // `gate_node` times out immediately; these tests need a gate that waits.
-    gate.timeout_secs = 60;
+    gate.timeout_secs = Some(60);
     make_def("wf", vec![WorkflowNode::Gate(gate), call_node(NEXT_STEP)])
 }
 
@@ -225,7 +225,7 @@ fn approval_then_resume_runs_next_step_once() {
                 gate: Some(GateStepInfo {
                     gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
                     prompt: None,
-                    timeout_secs: 60,
+                    timeout_secs: Some(60),
                     options: vec![],
                 }),
             },

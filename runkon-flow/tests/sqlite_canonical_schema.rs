@@ -43,7 +43,7 @@ fn approval_gate() -> WorkflowNode {
         prompt: None,
         min_approvals: 1,
         approval_mode: ApprovalMode::default(),
-        timeout_secs: 30,
+        timeout_secs: Some(30),
         on_timeout: OnTimeout::Fail,
         on_reject: Default::default(),
         as_identity: None,

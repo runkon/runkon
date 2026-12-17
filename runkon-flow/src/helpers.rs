@@ -1092,7 +1092,7 @@ mod tests {
             prompt: None,
             min_approvals: 1,
             approval_mode: Default::default(),
-            timeout_secs: 0,
+            timeout_secs: Some(0),
             on_timeout: crate::dsl::OnTimeout::Fail,
             on_reject: crate::dsl::OnReject::Fail,
             as_identity: None,

@@ -362,7 +362,7 @@ fn human_gate_emits_started_while_waiting_and_completed_when_approved() {
             WorkflowNode::Gate(g) => g,
             _ => unreachable!(),
         };
-        gate.timeout_secs = 60;
+        gate.timeout_secs = Some(60);
         let def = make_def("gate", vec![WorkflowNode::Gate(gate)]);
         let mut state = make_state("gate", thread_p, HashMap::new());
         state.exec_config = WorkflowExecConfig {
@@ -417,7 +417,7 @@ fn quality_gate_emits_started_and_completed() {
                 prompt: None,
                 min_approvals: 1,
                 approval_mode: ApprovalMode::default(),
-                timeout_secs: 0,
+                timeout_secs: Some(0),
                 on_timeout: OnTimeout::Fail,
                 on_reject: Default::default(),
                 as_identity: None,

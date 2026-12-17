@@ -37,7 +37,8 @@
 /// refresh, an out-of-range TTL, release then takeover, run-status transitions and their guards, the fenced reopen of a
 /// failed or stopped run (and its refusal of completed and cancelled runs), the
 /// waiting/cleared contract with propagation to a parent, times taken from the caller,
-/// crate-made ULID ids, idempotent fan-out inserts, idempotent migration and, with
+/// crate-made ULID ids, idempotent fan-out inserts, a `NULL` `gate_timeout` for a gate
+/// with no time limit, idempotent migration and, with
 /// `newer_schema`, refusing a newer schema.
 #[macro_export]
 macro_rules! flow_store_conformance {
@@ -150,7 +151,7 @@ macro_rules! flow_store_conformance {
                 step.gate = Some(GateStepInfo {
                     gate_type: ::runkon_flow::dsl::GateKind::HumanApproval,
                     prompt: None,
-                    timeout_secs: 60,
+                    timeout_secs: Some(60),
                     options: vec![],
                 });
                 let id = p.insert_step(step, now).expect("insert gate step");
@@ -749,6 +750,38 @@ macro_rules! flow_store_conformance {
                     1,
                     "a duplicate (step, type, id) is idempotent"
                 );
+            }
+
+            /// A gate step's `gate_timeout` reads back as `"{secs}s"`, and as `None`
+            /// (`NULL`) for a gate with no time limit (`timeout = none`).
+            #[test]
+            fn gate_timeout_is_null_for_a_gate_with_no_limit() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (id, gen) = running_run(p, None, "tok", clock.now());
+                let limited = waiting_gate(p, &id, gen, clock.now());
+                let mut step = new_step(&id, gen, false);
+                step.role = "gate".to_string();
+                step.gate = Some(GateStepInfo {
+                    gate_type: ::runkon_flow::dsl::GateKind::HumanReview,
+                    prompt: None,
+                    timeout_secs: None,
+                    options: vec![],
+                });
+                let unlimited = p.insert_step(step, clock.now()).expect("insert gate step");
+                let steps = p.get_steps(&id).expect("get_steps");
+                let row = |step_id: &str| {
+                    steps
+                        .iter()
+                        .find(|s| s.id == step_id)
+                        .expect("gate step row")
+                        .clone()
+                };
+                assert_eq!(row(&limited).gate_timeout.as_deref(), Some("60s"));
+                let unlimited = row(&unlimited);
+                assert_eq!(unlimited.gate_type.as_deref(), Some("human_review"));
+                assert_eq!(unlimited.gate_timeout, None, "no limit is stored as NULL");
             }
 
             /// `migrate` is idempotent, and a migrated store holds this build's version.
