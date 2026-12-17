@@ -26,6 +26,8 @@ For a change to a crate, the crate's name, a colon, an imperative summary and th
 - Anything that releases or publishes: `scripts/release/*` (other than `changelog.sh --check`), `cargo publish`, version bumps in `Cargo.toml`, `git tag`. Releases are made by hand.
 - Editing `<crate>/CHANGELOG.md` (see Changelog fragments above).
 
+Exception: the fix-verify brief may list check commands from `.conductor/verify.toml`; that agent runs those, as its brief says (pipeline base 0.34.0, devinrosen/conductor-ai#3990).
+
 ### Formatting and lint
 
 The lint-fix agent may run:
