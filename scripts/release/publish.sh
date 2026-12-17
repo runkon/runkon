@@ -18,14 +18,14 @@ if [[ "${1:-}" == "--dry-run" ]]; then
   dry_run=(--dry-run)
 fi
 
-crates=(runkon-runtimes runkon-flow runkon-flow-executors runkon-anthropic runkon-google runkon-notify)
+crates=(runkon-pool runkon-runtimes runkon-flow runkon-flow-executors runkon-anthropic runkon-google runkon-notify)
 
 version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
 [[ -n "$version" ]] || { echo "could not parse workspace version from Cargo.toml"; exit 1; }
 
 # Idempotence: a real publish refuses to start if any crate's version is
 # already on crates.io, so a re-run after a partial failure excludes the crates
-# that made it. A dry run only warns about those, so it always checks all six.
+# that made it. A dry run only warns about those, so it always checks all of them.
 exclude=()
 if [[ ${#dry_run[@]} -eq 0 ]]; then
   for crate in "${crates[@]}"; do

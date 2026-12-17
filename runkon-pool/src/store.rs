@@ -1,0 +1,124 @@
+//! The [`PoolStore`] trait: the whole interface between the crate and a pool backend.
+//!
+//! # Backend contract
+//!
+//! Every backend gives these guarantees, and `runkon_test_support::pool_store_conformance!`
+//! checks them:
+//!
+//! - **Atomicity.** Each method is one atomic step. `acquire` counts the pool's places,
+//!   ranks the holder and inserts its place (or its waiter row) without another call
+//!   coming between, across threads and, for a database backend, across processes. So
+//!   concurrent `acquire`s on a full pool take exactly `capacity` places.
+//! - **Capacity.** A pool's capacity comes from the [`PoolSpec`](crate::PoolSpec)s the
+//!   store was opened with and is never stored: an exact key's spec, else the longest
+//!   matching pattern's (`merge:*` gives every `merge:…` key its own `capacity`
+//!   places). A key no spec matches is [`PoolError::UnknownPool`].
+//! - **Fencing.** A place carries a `token` (a ULID the crate makes on every grant) and a
+//!   `generation` (one more than the highest generation among the pool's places at the
+//!   time, or 1 for an empty pool). `renew` and `release` compare both against the current
+//!   place and change nothing unless both match, returning [`Fenced::Stale`]. Generation
+//!   is not a global counter: a place reaped and granted again to the same holder may
+//!   repeat a generation, and the fresh token is what fences the old copy.
+//! - **Grant order.** Waiters are granted in order of `priority` (lower first), then
+//!   `waiting_since` (earlier first), then holder id, then holder kind. `acquire` never
+//!   lets a holder overtake waiters ranked ahead of it, and `grantable` uses the same
+//!   ranking.
+//! - **Idempotency.** `acquire` by a holder that holds a place returns that place
+//!   unchanged; `acquire` by a holder already waiting keeps its original waiter row;
+//!   a second `release` is `Stale`; a second `cancel_wait` returns `false`.
+//! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
+//!   microseconds. A backend never reads its own clock (no database time functions).
+//! - **Holder identity** is the holder's kind and id; the step or phase is stored with the
+//!   place but is not part of the identity, so a holder has at most one place and at most
+//!   one waiter row per pool.
+//! - **Expiry.** A place whose lease ran out still counts against capacity, and can still
+//!   be renewed, until [`reap_expired`](PoolStore::reap_expired) removes it. A lease still
+//!   holds at exactly `lease_until`.
+//! - **No transactions across stores.** A pool store's methods never join a transaction of
+//!   another store (a workflow store, a queue store); a host orders the calls itself.
+
+use chrono::{DateTime, Duration, Utc};
+
+use crate::error::PoolError;
+use crate::types::{Fenced, Holder, Place, PoolKey, PoolStatus};
+
+/// A store of pools, their places and their waiters. See the module's
+/// [backend contract](crate::store) for what every method guarantees.
+pub trait PoolStore: Send + Sync {
+    /// Take a place in `pool` for `holder`, or join the pool's waiters.
+    ///
+    /// Atomic: it either returns a place or leaves the holder waiting, never both.
+    ///
+    /// - If the holder (same kind and id) already holds a place in `pool`, returns that
+    ///   place unchanged (same token, generation, `lease_until` and step or phase), even
+    ///   when its lease has run out but it hasn't been reaped. `lease` and `now` are not
+    ///   applied.
+    /// - Otherwise, when the pool has a free place (capacity minus its places, unreaped
+    ///   expired ones included) and fewer than that many waiters rank ahead of the holder
+    ///   (it ranks by its waiter row if it has one, else by `priority` and `now`), it
+    ///   removes the holder's waiter row and grants a place with a fresh ULID token, the
+    ///   next generation and `lease_until = now + lease`.
+    /// - Otherwise it joins the waiters with `priority` and `waiting_since = now`, unless it
+    ///   is already waiting, in which case its row is kept as it is, and returns `None`.
+    ///
+    /// Errors: [`PoolError::UnknownPool`] when no spec matches `pool`, and
+    /// [`PoolError::InvalidLease`] when `lease` is not positive or `now + lease` runs
+    /// past the year 9999. Neither changes anything.
+    fn acquire(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Place>, PoolError>;
+
+    /// Extend `place`'s lease to `now + lease`.
+    ///
+    /// Fenced and atomic: it applies only when the pool holds a place for the same holder
+    /// with the same token and generation, and returns [`Fenced::Applied`] with the
+    /// updated place. A place released, reaped or granted again returns
+    /// [`Fenced::Stale`] and changes nothing. A place whose lease ran out but that hasn't
+    /// been reaped can still be renewed.
+    ///
+    /// Errors: [`PoolError::InvalidLease`], changing nothing.
+    fn renew(
+        &self,
+        place: &Place,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<Place>, PoolError>;
+
+    /// Give `place` back.
+    ///
+    /// Fenced and atomic, as [`renew`](Self::renew): it removes the place and returns
+    /// [`Fenced::Applied`] only when token and generation match the current place;
+    /// otherwise (a second release, a stale token or generation) it returns
+    /// [`Fenced::Stale`] and changes nothing. Releasing does not grant the freed place:
+    /// the host calls [`grantable`](Self::grantable) and then `acquire` for those holders.
+    fn release(&self, place: &Place) -> Result<Fenced<()>, PoolError>;
+
+    /// Remove `holder` from `pool`'s waiters. Returns whether it was waiting; a second
+    /// call is a no-op that returns `false`. It doesn't touch a place the holder holds.
+    fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError>;
+
+    /// The waiters next in line for `pool`'s free places: the first `capacity − places`
+    /// waiters in grant order, or none when the pool is full. Reads only; the host
+    /// grants each by calling `acquire` for it.
+    ///
+    /// Errors: [`PoolError::UnknownPool`] when no spec matches `pool`.
+    fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError>;
+
+    /// Remove and return every place, in every pool, whose lease ran out before `now`
+    /// (`lease_until < now`), ordered by pool and then token. Atomic; a second call at the
+    /// same `now` returns nothing. The reaped holders' `renew` and `release` are then
+    /// [`Fenced::Stale`].
+    fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError>;
+
+    /// Every pool with places or waiters, and every exact-key spec, ordered by key; each
+    /// with its capacity, its places (ordered by holder) and its waiters in grant order.
+    /// A pattern spec appears only through the concrete keys in use. A pool a persistent
+    /// store holds rows for but that no spec given at open matches (the host changed its
+    /// specs) is listed with capacity 0.
+    fn status(&self) -> Result<Vec<PoolStatus>, PoolError>;
+}

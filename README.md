@@ -14,12 +14,15 @@ Portable workflow execution engine and supporting harness crates for building ag
 | [`runkon-flow-executors`](runkon-flow-executors/) [![crates.io](https://img.shields.io/crates/v/runkon-flow-executors.svg)](https://crates.io/crates/runkon-flow-executors) [![docs.rs](https://docs.rs/runkon-flow-executors/badge.svg)](https://docs.rs/runkon-flow-executors) | Vendor-neutral executor primitives (event sinks, env providers, output parsing, agent loader). |
 | [`runkon-anthropic`](runkon-anthropic/) [![crates.io](https://img.shields.io/crates/v/runkon-anthropic.svg)](https://crates.io/crates/runkon-anthropic) [![docs.rs](https://docs.rs/runkon-anthropic/badge.svg)](https://docs.rs/runkon-anthropic) | Anthropic API client + Claude agent executor (API and CLI subprocess modes). |
 | [`runkon-google`](runkon-google/) [![crates.io](https://img.shields.io/crates/v/runkon-google.svg)](https://crates.io/crates/runkon-google) [![docs.rs](https://docs.rs/runkon-google/badge.svg)](https://docs.rs/runkon-google) | Google Gemini API client + agent executor (API and generic subprocess modes). |
+| [`runkon-pool`](runkon-pool/) [![crates.io](https://img.shields.io/crates/v/runkon-pool.svg)](https://crates.io/crates/runkon-pool) [![docs.rs](https://docs.rs/runkon-pool/badge.svg)](https://docs.rs/runkon-pool) | Pools of places with leases and fencing, to limit how many runs use an agent, simulator or merge lane at once. In-memory + SQLite stores. Depends on no other runkon crate. |
 
 Future vendor integrations (`runkon-openai`, `runkon-codex`, etc.) follow the same shape — depend on `runkon-flow`/`runkon-flow-executors`/`runkon-runtimes`, export vendor-specific executors.
 
 ## Storage
 
 runkon-flow keeps workflow state behind store traits, with in-memory and SQLite backends. [docs/storage/workflow-tables.md](docs/storage/workflow-tables.md) describes the workflow tables in neutral terms, for hosts writing a backend for another database; the backend contract is in `runkon_flow::traits::persistence`, and `runkon_test_support::flow_store_conformance!` checks a backend against it. `runkon-test-support` is not published to crates.io; the page shows how to add it as a git dev-dependency.
+
+runkon-pool keeps its pools behind `PoolStore` the same way. [docs/storage/pool-tables.md](docs/storage/pool-tables.md) describes the pool tables, the backend contract is in `runkon_pool::store`, and `runkon_test_support::pool_store_conformance!` checks a backend against it.
 
 ## Recipes
 

@@ -1,0 +1,268 @@
+//! An in-memory pool store, for tests and hosts that need no persistence.
+
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
+
+use chrono::{DateTime, Duration, Utc};
+
+use crate::error::PoolError;
+use crate::schema::{SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
+use crate::spec::{self, Capacities};
+use crate::store::PoolStore;
+use crate::types::{Fenced, Holder, Place, PoolKey, PoolSpec, PoolStatus, Waiter};
+
+/// A holder's identity within a pool: its kind and id.
+type HolderKey = (&'static str, String);
+
+fn holder_key(holder: &Holder) -> HolderKey {
+    (holder.kind(), holder.id().to_string())
+}
+
+#[derive(Debug, Default)]
+struct PoolState {
+    places: BTreeMap<HolderKey, Place>,
+    waiters: BTreeMap<HolderKey, Waiter>,
+}
+
+impl PoolState {
+    fn is_empty(&self) -> bool {
+        self.places.is_empty() && self.waiters.is_empty()
+    }
+
+    fn waiters_in_order(&self) -> Vec<Waiter> {
+        let mut waiters: Vec<Waiter> = self.waiters.values().cloned().collect();
+        waiters.sort_by(spec::grant_order);
+        waiters
+    }
+
+    fn free(&self, capacity: u32) -> u32 {
+        let taken = u32::try_from(self.places.len()).unwrap_or(u32::MAX);
+        capacity.saturating_sub(taken)
+    }
+}
+
+/// A [`PoolStore`] that keeps everything in memory behind one mutex, so each call is
+/// atomic. Its [`SchemaStore`] always reports the current version; `migrate` does nothing.
+#[derive(Debug)]
+pub struct InMemoryPoolStore {
+    capacities: Capacities,
+    pools: Mutex<BTreeMap<PoolKey, PoolState>>,
+}
+
+impl InMemoryPoolStore {
+    /// An empty store whose pools are sized by `specs`.
+    ///
+    /// Errors: [`PoolError::InvalidSpec`] for a duplicate key or a `*` that isn't last.
+    pub fn new(specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
+        Ok(Self {
+            capacities: Capacities::new(specs)?,
+            pools: Mutex::new(BTreeMap::new()),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<PoolKey, PoolState>>, PoolError> {
+        self.pools
+            .lock()
+            .map_err(|_| PoolError::backend("InMemoryPoolStore: mutex poisoned"))
+    }
+}
+
+/// The current place matching `place`'s pool, holder, token and generation.
+fn current_place<'a>(
+    pools: &'a mut BTreeMap<PoolKey, PoolState>,
+    place: &Place,
+) -> Option<&'a mut Place> {
+    pools
+        .get_mut(&place.pool)?
+        .places
+        .get_mut(&holder_key(&place.holder))
+        .filter(|p| p.token == place.token && p.generation == place.generation)
+}
+
+impl PoolStore for InMemoryPoolStore {
+    fn acquire(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Place>, PoolError> {
+        let capacity = self.capacities.capacity_for(pool)?;
+        let lease_until = spec::lease_until(now, lease)?;
+        let now = spec::truncate(now);
+
+        let mut pools = self.lock()?;
+        let state = pools.entry(pool.clone()).or_default();
+        let key = holder_key(holder);
+
+        if let Some(place) = state.places.get(&key) {
+            return Ok(Some(place.clone()));
+        }
+
+        let candidate = state.waiters.get(&key).cloned().unwrap_or_else(|| Waiter {
+            holder: holder.clone(),
+            priority,
+            waiting_since: now,
+        });
+        let waiters: Vec<Waiter> = state.waiters.values().cloned().collect();
+        if spec::may_take(&candidate, &waiters, state.free(capacity)) {
+            state.waiters.remove(&key);
+            let generation = state
+                .places
+                .values()
+                .map(|p| p.generation)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let place = Place {
+                pool: pool.clone(),
+                holder: holder.clone(),
+                token: ulid::Ulid::new().to_string(),
+                generation,
+                lease_until,
+            };
+            state.places.insert(key, place.clone());
+            return Ok(Some(place));
+        }
+
+        state.waiters.entry(key).or_insert(candidate);
+        Ok(None)
+    }
+
+    fn renew(
+        &self,
+        place: &Place,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<Place>, PoolError> {
+        let lease_until = spec::lease_until(now, lease)?;
+        let mut pools = self.lock()?;
+        Ok(match current_place(&mut pools, place) {
+            Some(current) => {
+                current.lease_until = lease_until;
+                Fenced::Applied(current.clone())
+            }
+            None => Fenced::Stale,
+        })
+    }
+
+    fn release(&self, place: &Place) -> Result<Fenced<()>, PoolError> {
+        let mut pools = self.lock()?;
+        if current_place(&mut pools, place).is_none() {
+            return Ok(Fenced::Stale);
+        }
+        if let Some(state) = pools.get_mut(&place.pool) {
+            state.places.remove(&holder_key(&place.holder));
+            if state.is_empty() {
+                pools.remove(&place.pool);
+            }
+        }
+        Ok(Fenced::Applied(()))
+    }
+
+    fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
+        let mut pools = self.lock()?;
+        let Some(state) = pools.get_mut(pool) else {
+            return Ok(false);
+        };
+        let removed = state.waiters.remove(&holder_key(holder)).is_some();
+        if state.is_empty() {
+            pools.remove(pool);
+        }
+        Ok(removed)
+    }
+
+    fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
+        let capacity = self.capacities.capacity_for(pool)?;
+        let pools = self.lock()?;
+        let Some(state) = pools.get(pool) else {
+            return Ok(Vec::new());
+        };
+        let free = state.free(capacity) as usize;
+        Ok(state
+            .waiters_in_order()
+            .into_iter()
+            .take(free)
+            .map(|w| w.holder)
+            .collect())
+    }
+
+    fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError> {
+        let now = spec::truncate(now);
+        let mut pools = self.lock()?;
+        let mut reaped = Vec::new();
+        for state in pools.values_mut() {
+            let expired: Vec<HolderKey> = state
+                .places
+                .iter()
+                .filter(|(_, p)| p.lease_until < now)
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut in_pool: Vec<Place> = expired
+                .iter()
+                .filter_map(|k| state.places.remove(k))
+                .collect();
+            in_pool.sort_by(|a, b| a.token.cmp(&b.token));
+            reaped.extend(in_pool);
+        }
+        pools.retain(|_, state| !state.is_empty());
+        Ok(reaped)
+    }
+
+    fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
+        let pools = self.lock()?;
+        let stored = pools
+            .iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(key, _)| key.clone());
+        self.capacities.statuses(stored, |key| {
+            Ok(pools.get(key).map_or_else(Default::default, |state| {
+                (
+                    state.places.values().cloned().collect(),
+                    state.waiters_in_order(),
+                )
+            }))
+        })
+    }
+}
+
+impl SchemaStore for InMemoryPoolStore {
+    fn schema_version(&self) -> Result<SchemaVersions, PoolError> {
+        Ok(SchemaVersions {
+            expected: POOL_SCHEMA_VERSION,
+            stored: Some(POOL_SCHEMA_VERSION),
+        })
+    }
+
+    fn migrate(&self) -> Result<(), PoolError> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_poisoned_mutex_is_a_backend_error() {
+        let store =
+            std::sync::Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("a", 1)]).unwrap());
+        let poisoner = std::sync::Arc::clone(&store);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.pools.lock().unwrap();
+            panic!("poison the mutex");
+        })
+        .join();
+        assert!(matches!(store.status(), Err(PoolError::Backend { .. })));
+    }
+
+    #[test]
+    fn invalid_specs_are_refused() {
+        let specs = vec![PoolSpec::new("a", 1), PoolSpec::new("a", 2)];
+        assert!(matches!(
+            InMemoryPoolStore::new(specs),
+            Err(PoolError::InvalidSpec(_))
+        ));
+    }
+}
