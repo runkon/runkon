@@ -816,9 +816,15 @@ fn write_final_status(
     let (token, generation) = state.lease_fence()?;
     let run_id = state.workflow_run_id.as_str();
     let write = |status: WorkflowRunStatus| {
-        state
-            .persistence
-            .update_run_status_fenced(run_id, token, generation, status, summary, error, chrono::Utc::now())
+        state.persistence.update_run_status_fenced(
+            run_id,
+            token,
+            generation,
+            status,
+            summary,
+            error,
+            chrono::Utc::now(),
+        )
     };
     let mut requested = status.clone();
     let mut outcome = FinalWrite::Written;
@@ -1996,14 +2002,17 @@ mod schema_layers_tests {
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = persistence
-            .create_run(NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         let mut state = crate::test_helpers::make_test_execution_state(persistence, run.id);
         state.schema_resolver = Some(resolver);
@@ -2025,16 +2034,22 @@ mod tests {
     fn leased_run() -> (InMemoryWorkflowPersistence, String, i64) {
         let p = InMemoryWorkflowPersistence::new();
         let run = p
-            .create_run(crate::traits::persistence::NewRun {
-                workflow_name: "wf".into(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".into(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                crate::traits::persistence::NewRun {
+                    workflow_name: "wf".into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
-        let generation = p.acquire_lease(&run.id, "tok", 60, chrono::Utc::now()).unwrap().unwrap();
+        let generation = p
+            .acquire_lease(&run.id, "tok", 60, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
         (p, run.id, generation)
     }
 
@@ -2820,30 +2835,36 @@ mod tests {
         // insertion order, which doesn't match the chronological order
         // parent-side agents expect.
         let step_b = p
-            .insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: child_run.to_string(),
-                step_name: "step-b".to_string(),
-                role: "actor".to_string(),
-                can_commit: false,
-                position: 2,
-                iteration: 0,
-                retry_count: Some(0),
-                gate: None,
-            }, chrono::Utc::now())
+            .insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: child_run.to_string(),
+                    step_name: "step-b".to_string(),
+                    role: "actor".to_string(),
+                    can_commit: false,
+                    position: 2,
+                    iteration: 0,
+                    retry_count: Some(0),
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         let step_a = p
-            .insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: child_run.to_string(),
-                step_name: "step-a".to_string(),
-                role: "actor".to_string(),
-                can_commit: false,
-                position: 1,
-                iteration: 0,
-                retry_count: Some(0),
-                gate: None,
-            }, chrono::Utc::now())
+            .insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: child_run.to_string(),
+                    step_name: "step-a".to_string(),
+                    role: "actor".to_string(),
+                    can_commit: false,
+                    position: 1,
+                    iteration: 0,
+                    retry_count: Some(0),
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
 
         p.update_step(

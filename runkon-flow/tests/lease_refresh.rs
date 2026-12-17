@@ -23,14 +23,17 @@ use common::{call_node, make_def, make_state};
 
 fn make_run(persistence: &Arc<InMemoryWorkflowPersistence>) -> String {
     persistence
-        .create_run(NewRun {
-            workflow_name: "wf".to_string(),
-            parent_run_id: String::new(),
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-            parent_workflow_run_id: None,
-        }, chrono::Utc::now())
+        .create_run(
+            NewRun {
+                workflow_name: "wf".to_string(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap()
         .id
 }

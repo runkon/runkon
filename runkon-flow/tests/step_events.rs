@@ -201,14 +201,17 @@ impl ChildWorkflowRunner for ChildRunner {
         params: ChildWorkflowInput,
     ) -> EngineResult<WorkflowResult> {
         let def = self.defs.get(workflow_name).expect("unknown child def");
-        let run = self.persistence.create_run(NewRun {
-            workflow_name: workflow_name.to_string(),
-            parent_run_id: parent_ctx.workflow_run_id.clone(),
-            parent_workflow_run_id: Some(parent_ctx.workflow_run_id.clone()),
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-        }, chrono::Utc::now())?;
+        let run = self.persistence.create_run(
+            NewRun {
+                workflow_name: workflow_name.to_string(),
+                parent_run_id: parent_ctx.workflow_run_id.clone(),
+                parent_workflow_run_id: Some(parent_ctx.workflow_run_id.clone()),
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+            },
+            chrono::Utc::now(),
+        )?;
         let mut state = runkon_flow::test_helpers::make_test_execution_state(
             Arc::clone(&self.persistence) as Arc<dyn WorkflowPersistence>,
             run.id,
@@ -387,7 +390,8 @@ fn human_gate_emits_started_while_waiting_and_completed_when_approved() {
     assert_eq!(step_events(&sink, &run_id), vec![started("review")]);
 
     assert_eq!(
-        p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now()).unwrap(),
+        p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .unwrap(),
         GateAnswer::Recorded
     );
     let result = handle.join().unwrap().expect("run should succeed");

@@ -57,7 +57,10 @@ mod tests {
 
     #[test]
     fn starts_at_a_fixed_time() {
-        assert_eq!(FakeClock::new().now().to_rfc3339(), "2031-01-01T00:00:00+00:00");
+        assert_eq!(
+            FakeClock::new().now().to_rfc3339(),
+            "2031-01-01T00:00:00+00:00"
+        );
     }
 
     #[test]

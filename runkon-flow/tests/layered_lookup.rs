@@ -68,14 +68,17 @@ impl ChildWorkflowRunner for LayeredChildRunner {
         params: ChildWorkflowInput,
     ) -> EngineResult<WorkflowResult> {
         let def = self.resolver.resolve(workflow_name)?;
-        let run = self.persistence.create_run(NewRun {
-            workflow_name: workflow_name.to_string(),
-            parent_run_id: parent_ctx.workflow_run_id.clone(),
-            parent_workflow_run_id: Some(parent_ctx.workflow_run_id.clone()),
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-        }, chrono::Utc::now())?;
+        let run = self.persistence.create_run(
+            NewRun {
+                workflow_name: workflow_name.to_string(),
+                parent_run_id: parent_ctx.workflow_run_id.clone(),
+                parent_workflow_run_id: Some(parent_ctx.workflow_run_id.clone()),
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+            },
+            chrono::Utc::now(),
+        )?;
         let input = ChildRunInput::new(
             run.id,
             Arc::clone(&self.persistence) as Arc<dyn WorkflowPersistence>,
@@ -154,14 +157,17 @@ fn child_workflow_and_its_script_resolve_through_fallback_roots() {
 
     let persistence = Arc::new(InMemoryWorkflowPersistence::new());
     let run = persistence
-        .create_run(NewRun {
-            workflow_name: "parent".to_string(),
-            parent_run_id: String::new(),
-            parent_workflow_run_id: None,
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-        }, chrono::Utc::now())
+        .create_run(
+            NewRun {
+                workflow_name: "parent".to_string(),
+                parent_run_id: String::new(),
+                parent_workflow_run_id: None,
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     let parent_run_id = run.id.clone();
     let mut state = runkon_flow::test_helpers::make_test_execution_state(

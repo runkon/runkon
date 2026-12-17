@@ -142,7 +142,9 @@ pub(super) fn finish_step(
     update: crate::traits::persistence::StepUpdate,
 ) -> crate::engine_error::Result<()> {
     let status = update.status.clone();
-    state.persistence.update_step(step.id, update, chrono::Utc::now())?;
+    state
+        .persistence
+        .update_step(step.id, update, chrono::Utc::now())?;
     emit_step_lifecycle(state, step.name, status, false);
     Ok(())
 }
@@ -176,17 +178,20 @@ fn insert_step_inner(
     use crate::traits::persistence::NewStep;
     state
         .persistence
-        .insert_step(NewStep {
-            generation: state.expect_lease_generation(),
-            workflow_run_id: state.workflow_run_id.clone(),
-            step_name: step_name.to_string(),
-            role: role.to_string(),
-            can_commit: false,
-            position: pos,
-            iteration: iteration as i64,
-            retry_count,
-            gate,
-        }, chrono::Utc::now())
+        .insert_step(
+            NewStep {
+                generation: state.expect_lease_generation(),
+                workflow_run_id: state.workflow_run_id.clone(),
+                step_name: step_name.to_string(),
+                role: role.to_string(),
+                can_commit: false,
+                position: pos,
+                iteration: iteration as i64,
+                retry_count,
+                gate,
+            },
+            chrono::Utc::now(),
+        )
         // Keep a lost lease as a cancellation; wrapping it would turn it into a step failure.
         .map_err(|e| match e {
             EngineError::Cancelled(_) => e,
@@ -686,18 +691,25 @@ mod tests {
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = persistence
-            .create_run(NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: "parent".to_string(),
-                dry_run: false,
-                trigger: "test".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: "parent".to_string(),
+                    dry_run: false,
+                    trigger: "test".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         // Another engine took the lease over: the generation is now 2.
-        persistence.acquire_lease(&run.id, "a", -1, chrono::Utc::now()).unwrap();
-        persistence.acquire_lease(&run.id, "b", 60, chrono::Utc::now()).unwrap();
+        persistence
+            .acquire_lease(&run.id, "a", -1, chrono::Utc::now())
+            .unwrap();
+        persistence
+            .acquire_lease(&run.id, "b", 60, chrono::Utc::now())
+            .unwrap();
 
         let mut state =
             crate::test_helpers::make_test_execution_state(persistence.clone(), run.id.clone());

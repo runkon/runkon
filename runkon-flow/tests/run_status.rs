@@ -198,9 +198,9 @@ impl ActionExecutor for WritesMidStep {
         _params: &ActionParams,
     ) -> Result<ActionOutput, EngineError> {
         let id = self.run_id.lock().unwrap().clone();
-        let write = self
-            .p
-            .update_run_status(&id, self.status.clone(), None, None, chrono::Utc::now())?;
+        let write =
+            self.p
+                .update_run_status(&id, self.status.clone(), None, None, chrono::Utc::now())?;
         assert_eq!(write, RunStatusWrite::Applied);
         Ok(ActionOutput::default())
     }
@@ -252,14 +252,17 @@ fn engine() -> Arc<FlowEngine> {
 }
 
 fn new_run(b: &Backend) -> String {
-    b.p.create_run(NewRun {
-        workflow_name: "wf".to_string(),
-        parent_run_id: String::new(),
-        dry_run: false,
-        trigger: "test".to_string(),
-        definition_snapshot: None,
-        parent_workflow_run_id: None,
-    }, chrono::Utc::now())
+    b.p.create_run(
+        NewRun {
+            workflow_name: "wf".to_string(),
+            parent_run_id: String::new(),
+            dry_run: false,
+            trigger: "test".to_string(),
+            definition_snapshot: None,
+            parent_workflow_run_id: None,
+        },
+        chrono::Utc::now(),
+    )
     .unwrap()
     .id
 }
@@ -453,7 +456,8 @@ fn a_stale_engines_writes_change_nothing_after_a_takeover(b: Backend) {
             gen_b,
             WorkflowRunStatus::Completed,
             None,
-            None, chrono::Utc::now()
+            None,
+            chrono::Utc::now()
         )
         .unwrap(),
         RunStatusWrite::Applied
@@ -481,8 +485,14 @@ fn a_terminal_status_is_kept_against_hosts_and_cancel_run(b: Backend) {
 
     // A host fails the run while the engine is mid-step; then the run is cancelled.
     assert_eq!(
-        b.p.update_run_status(&run_id, WorkflowRunStatus::Failed, None, Some("host"), chrono::Utc::now())
-            .unwrap(),
+        b.p.update_run_status(
+            &run_id,
+            WorkflowRunStatus::Failed,
+            None,
+            Some("host"),
+            chrono::Utc::now()
+        )
+        .unwrap(),
         RunStatusWrite::Applied
     );
     engine
@@ -508,7 +518,8 @@ fn a_terminal_status_is_kept_against_hosts_and_cancel_run(b: Backend) {
         WorkflowRunStatus::Cancelled,
     ] {
         assert_eq!(
-            b.p.update_run_status(&run_id, next, None, None, chrono::Utc::now()).unwrap(),
+            b.p.update_run_status(&run_id, next, None, None, chrono::Utc::now())
+                .unwrap(),
             RunStatusWrite::Kept {
                 status: WorkflowRunStatus::Failed
             }
@@ -542,8 +553,14 @@ fn run_refuses_a_run_that_has_ended(b: Backend) {
     ] {
         let run_id = new_run(&b);
         assert_eq!(
-            b.p.update_run_status(&run_id, terminal.clone(), Some("sum"), Some("why"), chrono::Utc::now())
-                .unwrap(),
+            b.p.update_run_status(
+                &run_id,
+                terminal.clone(),
+                Some("sum"),
+                Some("why"),
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         let count = Arc::new(AtomicUsize::new(0));
@@ -571,8 +588,14 @@ fn run_refuses_a_run_that_has_ended(b: Backend) {
 fn a_resume_that_cannot_start_keeps_the_run_failed(b: Backend) {
     let run_id = new_run(&b);
     assert_eq!(
-        b.p.update_run_status(&run_id, WorkflowRunStatus::Failed, None, Some("why"), chrono::Utc::now())
-            .unwrap(),
+        b.p.update_run_status(
+            &run_id,
+            WorkflowRunStatus::Failed,
+            None,
+            Some("why"),
+            chrono::Utc::now()
+        )
+        .unwrap(),
         RunStatusWrite::Applied
     );
     // No executor is registered for `missing`, so validation refuses the definition.
@@ -594,8 +617,14 @@ fn a_resume_that_cannot_load_steps_keeps_the_run_failed() {
     };
     let run_id = new_run(&b);
     assert_eq!(
-        b.p.update_run_status(&run_id, WorkflowRunStatus::Failed, None, Some("why"), chrono::Utc::now())
-            .unwrap(),
+        b.p.update_run_status(
+            &run_id,
+            WorkflowRunStatus::Failed,
+            None,
+            Some("why"),
+            chrono::Utc::now()
+        )
+        .unwrap(),
         RunStatusWrite::Applied
     );
     p.set_step_reads_failing(true);
@@ -617,8 +646,14 @@ fn resume_refuses_completed_cancelled_and_stopped_runs(b: Backend) {
     ] {
         let run_id = new_run(&b);
         assert_eq!(
-            b.p.update_run_status(&run_id, terminal.clone(), Some("sum"), Some("why"), chrono::Utc::now())
-                .unwrap(),
+            b.p.update_run_status(
+                &run_id,
+                terminal.clone(),
+                Some("sum"),
+                Some("why"),
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         let count = Arc::new(AtomicUsize::new(0));
@@ -704,8 +739,14 @@ fn a_cancelling_run_finishes_cancelled(b: Backend) {
 fn a_run_cancelling_before_it_starts_finishes_cancelled(b: Backend) {
     let run_id = new_run(&b);
     assert_eq!(
-        b.p.update_run_status(&run_id, WorkflowRunStatus::Cancelling, None, None, chrono::Utc::now())
-            .unwrap(),
+        b.p.update_run_status(
+            &run_id,
+            WorkflowRunStatus::Cancelling,
+            None,
+            None,
+            chrono::Utc::now()
+        )
+        .unwrap(),
         RunStatusWrite::Applied
     );
     let count = Arc::new(AtomicUsize::new(0));
@@ -760,11 +801,13 @@ fn assert_cancelled_at_gate(b: &Backend, run_id: &str, gate_id: &str, count: &At
         status: WorkflowStepStatus::Failed,
     };
     assert_eq!(
-        b.p.approve_gate(gate_id, "late", Some("ok"), None, chrono::Utc::now()).unwrap(),
+        b.p.approve_gate(gate_id, "late", Some("ok"), None, chrono::Utc::now())
+            .unwrap(),
         not_waiting
     );
     assert_eq!(
-        b.p.reject_gate(gate_id, "late", Some("no"), chrono::Utc::now()).unwrap(),
+        b.p.reject_gate(gate_id, "late", Some("no"), chrono::Utc::now())
+            .unwrap(),
         not_waiting
     );
     let gate = &rows(b, run_id, "approval")[0];
@@ -790,8 +833,14 @@ fn a_host_cancel_at_a_gate_leaves_no_waiting_row(b: Backend) {
     // Another process writes Cancelling; the polling gate sees it and the run finishes.
     let (_engine, run_id, gate_id, handle, count) = run_to_gate(&b);
     assert_eq!(
-        b.p.update_run_status(&run_id, WorkflowRunStatus::Cancelling, None, None, chrono::Utc::now())
-            .unwrap(),
+        b.p.update_run_status(
+            &run_id,
+            WorkflowRunStatus::Cancelling,
+            None,
+            None,
+            chrono::Utc::now()
+        )
+        .unwrap(),
         RunStatusWrite::Applied
     );
     let result = handle.join().unwrap();
@@ -835,7 +884,8 @@ fn a_takeover_at_a_gate_leaves_one_gate_row(b: Backend) {
     assert_eq!(gate[0].status, WorkflowStepStatus::Waiting);
 
     assert_eq!(
-        b.p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now()).unwrap(),
+        b.p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .unwrap(),
         GateAnswer::Recorded
     );
     let result_b = handle_b.join().unwrap().expect("B finishes the run");
@@ -872,7 +922,8 @@ fn answering_a_decided_or_timed_out_gate_changes_nothing(b: Backend) {
         status: WorkflowStepStatus::Completed,
     };
     assert_eq!(
-        b.p.reject_gate(&gate_id, "bob", Some("no"), chrono::Utc::now()).unwrap(),
+        b.p.reject_gate(&gate_id, "bob", Some("no"), chrono::Utc::now())
+            .unwrap(),
         completed
     );
     assert_eq!(
@@ -898,7 +949,8 @@ fn answering_a_decided_or_timed_out_gate_changes_nothing(b: Backend) {
     assert!(engine().run(&def, &mut state).unwrap().all_succeeded);
     let gate_id = rows(&b, &run_id, "approval").remove(0).id;
     assert_eq!(
-        b.p.approve_gate(&gate_id, "late", None, None, chrono::Utc::now()).unwrap(),
+        b.p.approve_gate(&gate_id, "late", None, None, chrono::Utc::now())
+            .unwrap(),
         GateAnswer::NotWaiting {
             status: WorkflowStepStatus::TimedOut
         }

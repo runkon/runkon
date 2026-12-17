@@ -2577,14 +2577,17 @@ mod tests {
             std::sync::Mutex::new(conn),
         ));
         let run = p
-            .create_run(NewRun {
-                workflow_name: "gate-wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "gate-wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         for (name, gate, retry) in [
             (
@@ -2612,17 +2615,20 @@ mod tests {
             ),
             ("plain", None, Some(0)),
         ] {
-            p.insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: name.to_string(),
-                role: "gate".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: retry,
-                gate,
-            }, chrono::Utc::now())
+            p.insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: name.to_string(),
+                    role: "gate".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: retry,
+                    gate,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         }
         let steps = p.get_steps(&run.id).unwrap();
@@ -2656,14 +2662,17 @@ mod tests {
             std::sync::Mutex::new(conn),
         ));
         let run = p
-            .create_run(NewRun {
-                workflow_name: "retry-wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "retry-wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         let waiting_gate = Some(GateStepInfo {
             gate_type: "human_approval".into(),
@@ -2676,17 +2685,20 @@ mod tests {
             ("waiting-gate", "gate", waiting_gate, None),
             ("running", "agent", None, Some(3)),
         ] {
-            p.insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: name.to_string(),
-                role: role.to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: retry,
-                gate,
-            }, chrono::Utc::now())
+            p.insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: name.to_string(),
+                    role: role.to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: retry,
+                    gate,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap_or_else(|e| panic!("insert_step({name}) must succeed: {e:?}"));
         }
         let steps = p.get_steps(&run.id).unwrap();
@@ -2733,28 +2745,34 @@ mod tests {
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::clone(&conn));
 
         let run = p
-            .create_run(NewRun {
-                workflow_name: "round-trip-wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "round-trip-wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .expect("create_run must succeed against canonical schema");
 
         let step_id = p
-            .insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: "step-1".to_string(),
-                role: "agent".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: None,
-                gate: None,
-            }, chrono::Utc::now())
+            .insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: "step-1".to_string(),
+                    role: "agent".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: None,
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
             .expect("insert_step must succeed");
 
         p.update_step(
@@ -2810,11 +2828,15 @@ mod tests {
     fn acquire_lease_increments_generation_on_new_owner() {
         let (p, run_id) = make_lease_db();
 
-        let gen1 = p.acquire_lease(&run_id, "tok", 60, chrono::Utc::now()).unwrap();
+        let gen1 = p
+            .acquire_lease(&run_id, "tok", 60, chrono::Utc::now())
+            .unwrap();
         assert_eq!(gen1, Some(1), "first acquire should return generation 1");
 
         // Same-token renewal must NOT increment generation.
-        let gen2 = p.acquire_lease(&run_id, "tok", 60, chrono::Utc::now()).unwrap();
+        let gen2 = p
+            .acquire_lease(&run_id, "tok", 60, chrono::Utc::now())
+            .unwrap();
         assert_eq!(
             gen2,
             Some(1),
@@ -2872,14 +2894,17 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)));
         let run = p
-            .create_run(NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         (p, run.id)
     }
@@ -2908,7 +2933,8 @@ mod tests {
 
         let (p, run_id) = make_run_db();
         // Acquire lease -> generation becomes 1.
-        p.acquire_lease(&run_id, "tok", 60, chrono::Utc::now()).unwrap();
+        p.acquire_lease(&run_id, "tok", 60, chrono::Utc::now())
+            .unwrap();
 
         let result = p.insert_step(new_step_with_generation(&run_id, 0), chrono::Utc::now());
         assert!(
@@ -2920,7 +2946,8 @@ mod tests {
         );
         assert!(p.get_steps(&run_id).unwrap().is_empty());
 
-        p.insert_step(new_step_with_generation(&run_id, 1), chrono::Utc::now()).unwrap();
+        p.insert_step(new_step_with_generation(&run_id, 1), chrono::Utc::now())
+            .unwrap();
         assert_eq!(p.get_steps(&run_id).unwrap().len(), 1);
     }
 
@@ -3035,10 +3062,18 @@ mod tests {
         use crate::traits::persistence::StepUpdate;
 
         let (p, _run_id, step_id) = make_step_db();
-        p.update_step(&step_id, StepUpdate::stopped(1, "not ready", 0, None), chrono::Utc::now())
-            .expect("stopping the step must succeed");
-        p.update_step(&step_id, StepUpdate::failed(1, "overwrite attempt", 0), chrono::Utc::now())
-            .expect("a write to a terminal row is a no-op, not an error");
+        p.update_step(
+            &step_id,
+            StepUpdate::stopped(1, "not ready", 0, None),
+            chrono::Utc::now(),
+        )
+        .expect("stopping the step must succeed");
+        p.update_step(
+            &step_id,
+            StepUpdate::failed(1, "overwrite attempt", 0),
+            chrono::Utc::now(),
+        )
+        .expect("a write to a terminal row is a no-op, not an error");
         let (status, error): (String, String) = p
             .lock()
             .unwrap()
@@ -3239,8 +3274,12 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .unwrap();
-        p.update_step(&step_id, completed_with_outputs("ctx", "[\"m\"]", "{}"), chrono::Utc::now())
-            .unwrap();
+        p.update_step(
+            &step_id,
+            completed_with_outputs("ctx", "[\"m\"]", "{}"),
+            chrono::Utc::now(),
+        )
+        .unwrap();
         let (status, _, ctx, markers, so) = step_outputs(&p);
         assert_eq!(status, "failed");
         assert!(ctx.is_none() && markers.is_none() && so.is_none());
@@ -3298,7 +3337,8 @@ mod tests {
                 .unwrap(),
             GateAnswer::Recorded
         );
-        p.update_step(&step_id, completed_rejected(), chrono::Utc::now()).unwrap();
+        p.update_step(&step_id, completed_rejected(), chrono::Utc::now())
+            .unwrap();
         let (status, markers, feedback, approved_at) = gate_row(&p);
         assert_eq!(status, "completed");
         assert_eq!(markers.as_deref(), Some("[\"rejected\"]"));
@@ -3311,7 +3351,8 @@ mod tests {
         // Without on_reject = continue the engine writes failed: nothing changes.
         let (p, step_id) = make_gate_step_db();
         assert_eq!(
-            p.reject_gate(&step_id, "alice", None, chrono::Utc::now()).unwrap(),
+            p.reject_gate(&step_id, "alice", None, chrono::Utc::now())
+                .unwrap(),
             GateAnswer::Recorded
         );
         let mut update = completed_rejected();
@@ -3332,7 +3373,8 @@ mod tests {
                 [&step_id],
             )
             .unwrap();
-        p.update_step(&step_id, completed_rejected(), chrono::Utc::now()).unwrap();
+        p.update_step(&step_id, completed_rejected(), chrono::Utc::now())
+            .unwrap();
         assert_eq!(gate_row(&p).0, "failed");
     }
 
@@ -3340,7 +3382,8 @@ mod tests {
     fn update_step_rejected_gate_completion_respects_the_lease_fence() {
         let (p, step_id) = make_gate_step_db();
         assert_eq!(
-            p.reject_gate(&step_id, "alice", None, chrono::Utc::now()).unwrap(),
+            p.reject_gate(&step_id, "alice", None, chrono::Utc::now())
+                .unwrap(),
             GateAnswer::Recorded
         );
         let mut update = completed_rejected();
@@ -3431,8 +3474,12 @@ mod tests {
                 rusqlite::params![step_id],
             )
             .unwrap();
-        p.update_step(&step_id, completed_with_outputs("ctx", "[\"m\"]", "{}"), chrono::Utc::now())
-            .unwrap();
+        p.update_step(
+            &step_id,
+            completed_with_outputs("ctx", "[\"m\"]", "{}"),
+            chrono::Utc::now(),
+        )
+        .unwrap();
         let (_, _, ctx, markers, so) = step_outputs(&p);
         assert_eq!(ctx.as_deref(), Some("existing"));
         assert!(markers.is_none() && so.is_none());
@@ -3499,11 +3546,15 @@ mod tests {
         let (p, run_id) = make_lease_db();
 
         // Acquire with token 'x' and a 1-hour TTL.
-        let gen = p.acquire_lease(&run_id, "x", 3600, chrono::Utc::now()).unwrap();
+        let gen = p
+            .acquire_lease(&run_id, "x", 3600, chrono::Utc::now())
+            .unwrap();
         assert_eq!(gen, Some(1));
 
         // Attempt to acquire with a different token 'y' — lease is still held.
-        let result = p.acquire_lease(&run_id, "y", 3600, chrono::Utc::now()).unwrap();
+        let result = p
+            .acquire_lease(&run_id, "y", 3600, chrono::Utc::now())
+            .unwrap();
         assert_eq!(
             result, None,
             "different-token acquire on held lease should return None"
@@ -3568,7 +3619,8 @@ mod tests {
             ),
         ];
 
-        p.batch_update_fan_out_items(&updates, chrono::Utc::now()).unwrap();
+        p.batch_update_fan_out_items(&updates, chrono::Utc::now())
+            .unwrap();
 
         let items = p.get_fan_out_items(&step_id, None).unwrap();
         let get = |id: &str| items.iter().find(|i| i.id == id).unwrap().clone();
@@ -3617,7 +3669,8 @@ mod tests {
                 child_run_id: "run-child-abc".to_string(),
             },
         )];
-        p.batch_update_fan_out_items(&updates, chrono::Utc::now()).unwrap();
+        p.batch_update_fan_out_items(&updates, chrono::Utc::now())
+            .unwrap();
 
         let items = p.get_fan_out_items(&step_id, None).unwrap();
         let item = items.iter().find(|i| i.id == id1).unwrap();
@@ -3640,7 +3693,8 @@ mod tests {
             },
         )];
         assert!(
-            p.batch_update_fan_out_items(&updates, chrono::Utc::now()).is_err(),
+            p.batch_update_fan_out_items(&updates, chrono::Utc::now())
+                .is_err(),
             "should error for non-existent item"
         );
     }
@@ -3686,7 +3740,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(lease_until, "2030-01-01 12:01:01", "now + ttl, in SQLite's text form");
+        assert_eq!(
+            lease_until, "2030-01-01 12:01:01",
+            "now + ttl, in SQLite's text form"
+        );
         assert!(
             result.is_some(),
             "acquire on expired lease should succeed; got None"
@@ -4062,8 +4119,14 @@ mod tests {
         let (p, id) = make_run_db();
         p.lock().unwrap().execute_batch("BEGIN").unwrap();
         assert_eq!(
-            p.update_run_status(&id, WorkflowRunStatus::Cancelled, None, None, chrono::Utc::now())
-                .unwrap(),
+            p.update_run_status(
+                &id,
+                WorkflowRunStatus::Cancelled,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         p.lock().unwrap().execute_batch("COMMIT").unwrap();

@@ -95,14 +95,17 @@ fn main() {
     // 5. Create in-memory persistence and register a run record.
     let persistence = Arc::new(InMemoryWorkflowPersistence::new());
     let run = (persistence.as_ref() as &dyn WorkflowPersistence)
-        .create_run(NewRun {
-            workflow_name: "two-step".into(),
-            parent_run_id: String::new(),
-            dry_run: false,
-            trigger: "example".into(),
-            definition_snapshot: None,
-            parent_workflow_run_id: None,
-        }, chrono::Utc::now())
+        .create_run(
+            NewRun {
+                workflow_name: "two-step".into(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "example".into(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            },
+            chrono::Utc::now(),
+        )
         .expect("create_run failed");
 
     // 6. Run the workflow via the production entry point — no test_helpers needed.

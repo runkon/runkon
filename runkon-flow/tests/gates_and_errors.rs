@@ -889,7 +889,9 @@ fn spawn_approver_when_waiting(
                 // The resolver may have decided first: then the step is no longer
                 // waiting and the answer is NotWaiting, which the tests check through
                 // the row's gate_approved_by.
-                let _answer = p.approve_gate(&g.id, actor, None, None, chrono::Utc::now()).unwrap();
+                let _answer = p
+                    .approve_gate(&g.id, actor, None, None, chrono::Utc::now())
+                    .unwrap();
                 return;
             }
             std::thread::sleep(Duration::from_millis(1));
@@ -1035,14 +1037,17 @@ fn fast_poll_config() -> WorkflowExecConfig {
 fn new_run(persistence: &runkon_flow::persistence_memory::InMemoryWorkflowPersistence) -> String {
     use runkon_flow::traits::persistence::NewRun;
     persistence
-        .create_run(NewRun {
-            workflow_name: "pr-checks".to_string(),
-            parent_run_id: String::new(),
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-            parent_workflow_run_id: None,
-        }, chrono::Utc::now())
+        .create_run(
+            NewRun {
+                workflow_name: "pr-checks".to_string(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            },
+            chrono::Utc::now(),
+        )
         .expect("create_run failed")
         .id
 }

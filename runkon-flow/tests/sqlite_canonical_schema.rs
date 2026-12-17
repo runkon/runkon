@@ -104,14 +104,17 @@ fn sqlite_run_state(
     dry_run: bool,
 ) -> runkon_flow::engine::ExecutionState {
     let run = persistence
-        .create_run(NewRun {
-            workflow_name: wf_name.to_string(),
-            parent_run_id: String::new(),
-            dry_run,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-            parent_workflow_run_id: None,
-        }, chrono::Utc::now())
+        .create_run(
+            NewRun {
+                workflow_name: wf_name.to_string(),
+                parent_run_id: String::new(),
+                dry_run,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     let mut state = runkon_flow::test_helpers::make_test_execution_state(
         Arc::clone(persistence) as Arc<dyn WorkflowPersistence>,
@@ -313,7 +316,12 @@ fn manual_rejection_with_on_reject_continue_completes_the_gate_on_sqlite() {
     };
     assert_eq!(
         persistence
-            .reject_gate(&gate_id, "alice", Some("fix the DRY finding"), chrono::Utc::now())
+            .reject_gate(
+                &gate_id,
+                "alice",
+                Some("fix the DRY finding"),
+                chrono::Utc::now()
+            )
             .unwrap(),
         runkon_flow::traits::GateAnswer::Recorded
     );

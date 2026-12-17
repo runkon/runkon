@@ -446,10 +446,12 @@ impl FlowEngine {
             .owner_token
             .get_or_insert_with(|| ulid::Ulid::new().to_string())
             .as_str();
-        match state
-            .persistence
-            .acquire_lease(&state.workflow_run_id, token, lease_ttl_secs, chrono::Utc::now())
-        {
+        match state.persistence.acquire_lease(
+            &state.workflow_run_id,
+            token,
+            lease_ttl_secs,
+            chrono::Utc::now(),
+        ) {
             Ok(Some(gen)) => {
                 state.lease_generation = Some(gen);
             }
@@ -707,10 +709,12 @@ impl FlowEngine {
         // Acquire before any step reads so concurrent resume() calls race exactly once.
         let token = ulid::Ulid::new().to_string();
         let lease_ttl_secs = state.exec_config.lease_ttl_secs;
-        match state
-            .persistence
-            .acquire_lease(&state.workflow_run_id, &token, lease_ttl_secs, chrono::Utc::now())
-        {
+        match state.persistence.acquire_lease(
+            &state.workflow_run_id,
+            &token,
+            lease_ttl_secs,
+            chrono::Utc::now(),
+        ) {
             Ok(Some(gen)) => {
                 state.owner_token = Some(token);
                 state.lease_generation = Some(gen);
@@ -779,7 +783,13 @@ impl FlowEngine {
 
         // Mark DB as Cancelling so cross-process engines also observe the signal. A run
         // that has already ended keeps its status.
-        match persistence.update_run_status(run_id, WorkflowRunStatus::Cancelling, None, None, chrono::Utc::now()) {
+        match persistence.update_run_status(
+            run_id,
+            WorkflowRunStatus::Cancelling,
+            None,
+            None,
+            chrono::Utc::now(),
+        ) {
             Ok(RunStatusWrite::Applied) => {}
             Ok(RunStatusWrite::Kept { status }) => tracing::debug!(
                 "cancel_run: run {run_id} is {status}; its status was not changed to cancelling"
@@ -1273,14 +1283,17 @@ mod tests {
     ) -> crate::types::WorkflowRun {
         use crate::traits::persistence::prelude::*;
         use crate::traits::persistence::NewRun;
-        p.create_run(NewRun {
-            workflow_name: "wf".to_string(),
-            parent_run_id: String::new(),
-            dry_run: false,
-            trigger: "manual".to_string(),
-            definition_snapshot: None,
-            parent_workflow_run_id: None,
-        }, chrono::Utc::now())
+        p.create_run(
+            NewRun {
+                workflow_name: "wf".to_string(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "manual".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap()
     }
 
@@ -2088,14 +2101,17 @@ mod tests {
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         // Create a run record so update_run_status doesn't fail; use the returned ID.
         let run = persistence
-            .create_run(NewRun {
-                workflow_name: wf_name.to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: wf_name.to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
 
         let mut state = make_bare_state(wf_name);
@@ -2353,7 +2369,13 @@ mod tests {
         let run = make_test_run(&persistence);
         assert_eq!(
             persistence
-                .update_run_status(&run.id, WorkflowRunStatus::Running, None, None, chrono::Utc::now())
+                .update_run_status(
+                    &run.id,
+                    WorkflowRunStatus::Running,
+                    None,
+                    None,
+                    chrono::Utc::now()
+                )
                 .unwrap(),
             crate::traits::persistence::RunStatusWrite::Applied
         );
@@ -2583,17 +2605,20 @@ mod tests {
 
         // Pre-seed alpha as a completed step so resume() will skip it.
         let step_id = persistence
-            .insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: "alpha".to_string(),
-                role: "actor".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: Some(0),
-                gate: None,
-            }, chrono::Utc::now())
+            .insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: "alpha".to_string(),
+                    role: "actor".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: Some(0),
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         persistence
             .update_step(
@@ -2695,17 +2720,20 @@ mod tests {
         use crate::traits::persistence::prelude::*;
         use crate::traits::persistence::{NewStep, StepUpdate};
         let step_id = persistence
-            .insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run_id.to_string(),
-                step_name: name.to_string(),
-                role: "actor".to_string(),
-                can_commit: false,
-                position,
-                iteration,
-                retry_count: Some(0),
-                gate: None,
-            }, chrono::Utc::now())
+            .insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run_id.to_string(),
+                    step_name: name.to_string(),
+                    role: "actor".to_string(),
+                    can_commit: false,
+                    position,
+                    iteration,
+                    retry_count: Some(0),
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         persistence
             .update_step(
@@ -2875,14 +2903,17 @@ mod tests {
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let parent = make_test_run(&persistence);
         let child = persistence
-            .create_run(NewRun {
-                workflow_name: "child-wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: Some(parent.id.clone()),
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "child-wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: Some(parent.id.clone()),
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
 
         let seed = |run_id: &str,
@@ -2891,17 +2922,20 @@ mod tests {
                     markers: &str,
                     context: &str| {
             let step_id = persistence
-                .insert_step(NewStep {
-                    generation: 0,
-                    workflow_run_id: run_id.to_string(),
-                    step_name: name.to_string(),
-                    role: "actor".to_string(),
-                    can_commit: false,
-                    position: 0,
-                    iteration: 0,
-                    retry_count: Some(0),
-                    gate: None,
-                }, chrono::Utc::now())
+                .insert_step(
+                    NewStep {
+                        generation: 0,
+                        workflow_run_id: run_id.to_string(),
+                        step_name: name.to_string(),
+                        role: "actor".to_string(),
+                        can_commit: false,
+                        position: 0,
+                        iteration: 0,
+                        retry_count: Some(0),
+                        gate: None,
+                    },
+                    chrono::Utc::now(),
+                )
                 .unwrap();
             persistence
                 .update_step(
@@ -3018,17 +3052,20 @@ mod tests {
 
         // Pre-seed alpha as a completed step.
         let step_id = persistence
-            .insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: "alpha".to_string(),
-                role: "actor".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: Some(0),
-                gate: None,
-            }, chrono::Utc::now())
+            .insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: "alpha".to_string(),
+                    role: "actor".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: Some(0),
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         persistence
             .update_step(
@@ -3111,17 +3148,20 @@ mod tests {
 
         // Pre-seed the condition step (outside the while loop) as completed with a "continue" marker.
         let cond_id = persistence
-            .insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: "cond".to_string(),
-                role: "actor".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: Some(0),
-                gate: None,
-            }, chrono::Utc::now())
+            .insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: "cond".to_string(),
+                    role: "actor".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: Some(0),
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         persistence
             .update_step(
@@ -3146,17 +3186,20 @@ mod tests {
         for iter in 0i64..2 {
             for (pos_offset, name) in [(0i64, "body_a"), (1, "body_b")] {
                 let sid = persistence
-                    .insert_step(NewStep {
-                        generation: 0,
-                        workflow_run_id: run.id.clone(),
-                        step_name: name.to_string(),
-                        role: "actor".to_string(),
-                        can_commit: false,
-                        position: iter * 2 + pos_offset + 1,
-                        iteration: iter,
-                        retry_count: Some(0),
-                        gate: None,
-                    }, chrono::Utc::now())
+                    .insert_step(
+                        NewStep {
+                            generation: 0,
+                            workflow_run_id: run.id.clone(),
+                            step_name: name.to_string(),
+                            role: "actor".to_string(),
+                            can_commit: false,
+                            position: iter * 2 + pos_offset + 1,
+                            iteration: iter,
+                            retry_count: Some(0),
+                            gate: None,
+                        },
+                        chrono::Utc::now(),
+                    )
                     .unwrap();
                 persistence
                     .update_step(
@@ -3768,14 +3811,17 @@ mod tests {
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
         let child = persistence
-            .create_run(NewRun {
-                workflow_name: "child-wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: Some(run.id.clone()),
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "child-wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: Some(run.id.clone()),
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         seed_step(
             &persistence,
@@ -4280,7 +4326,13 @@ mod tests {
         // Simulate cross-process cancel by directly writing Cancelling to DB.
         assert_eq!(
             persistence
-                .update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None, chrono::Utc::now())
+                .update_run_status(
+                    &run.id,
+                    WorkflowRunStatus::Cancelling,
+                    None,
+                    None,
+                    chrono::Utc::now()
+                )
                 .unwrap(),
             crate::traits::persistence::RunStatusWrite::Applied
         );

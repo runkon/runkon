@@ -367,17 +367,20 @@ fn seed(
     status: WorkflowStepStatus,
 ) {
     let id = p
-        .insert_step(NewStep {
-            generation: 0,
-            workflow_run_id: run_id.to_string(),
-            step_name: step.to_string(),
-            role: role.to_string(),
-            can_commit: false,
-            position: pos,
-            iteration: 0,
-            retry_count: Some(0),
-            gate: None,
-        }, chrono::Utc::now())
+        .insert_step(
+            NewStep {
+                generation: 0,
+                workflow_run_id: run_id.to_string(),
+                step_name: step.to_string(),
+                role: role.to_string(),
+                can_commit: false,
+                position: pos,
+                iteration: 0,
+                retry_count: Some(0),
+                gate: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     p.update_step(
         &id,
@@ -401,14 +404,17 @@ fn seed(
 fn resume(known_workflows: &[&'static str], def: &WorkflowDef) -> (Outcome, Arc<ListedRunner>) {
     let p = make_persistence();
     let run_id = p
-        .create_run(NewRun {
-            workflow_name: "wf".to_string(),
-            parent_run_id: String::new(),
-            parent_workflow_run_id: None,
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-        }, chrono::Utc::now())
+        .create_run(
+            NewRun {
+                workflow_name: "wf".to_string(),
+                parent_run_id: String::new(),
+                parent_workflow_run_id: None,
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap()
         .id;
     // First run: the hook was skipped, then `flaky` failed.

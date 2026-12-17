@@ -174,7 +174,8 @@ fn approved_gate_waits_then_completes() {
     let gate_id = wait_for_waiting_gate(&p, &run_id);
     assert_waiting_on_gate(&p, &run_id);
     assert_eq!(
-        p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now()).unwrap(),
+        p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .unwrap(),
         GateAnswer::Recorded
     );
 
@@ -194,7 +195,8 @@ fn rejected_gate_fails_the_run_and_clears_waiting_on() {
     let gate_id = wait_for_waiting_gate(&p, &run_id);
     assert_waiting_on_gate(&p, &run_id);
     assert_eq!(
-        p.reject_gate(&gate_id, "tester", Some("no"), chrono::Utc::now()).unwrap(),
+        p.reject_gate(&gate_id, "tester", Some("no"), chrono::Utc::now())
+            .unwrap(),
         GateAnswer::Recorded
     );
 

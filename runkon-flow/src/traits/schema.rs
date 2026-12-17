@@ -105,7 +105,10 @@ mod tests {
     fn newer_schema_error_names_both_versions() {
         let err = newer_schema_error(versions(Some(FLOW_SCHEMA_VERSION + 1)));
         let msg = err.to_string();
-        assert!(msg.contains(&(FLOW_SCHEMA_VERSION + 1).to_string()), "{msg}");
+        assert!(
+            msg.contains(&(FLOW_SCHEMA_VERSION + 1).to_string()),
+            "{msg}"
+        );
         assert!(msg.contains(&FLOW_SCHEMA_VERSION.to_string()), "{msg}");
     }
 }

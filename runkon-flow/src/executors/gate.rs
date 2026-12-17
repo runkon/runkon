@@ -372,10 +372,13 @@ fn poll_resolver(
     let actor = format!("{GATE_RESOLVER_ACTOR_PREFIX}:{}", node.gate_type);
     match poll {
         GatePoll::Approved(feedback) => {
-            let recorded =
-                state
-                    .persistence
-                    .approve_gate(step_id, &actor, feedback.as_deref(), None, chrono::Utc::now());
+            let recorded = state.persistence.approve_gate(
+                step_id,
+                &actor,
+                feedback.as_deref(),
+                None,
+                chrono::Utc::now(),
+            );
             if !resolver_decision_recorded(node, recorded, "approval") {
                 return None;
             }
@@ -385,9 +388,10 @@ fn poll_resolver(
             })
         }
         GatePoll::Rejected(reason) => {
-            let recorded = state
-                .persistence
-                .reject_gate(step_id, &actor, Some(&reason), chrono::Utc::now());
+            let recorded =
+                state
+                    .persistence
+                    .reject_gate(step_id, &actor, Some(&reason), chrono::Utc::now());
             if !resolver_decision_recorded(node, recorded, "rejection") {
                 return None;
             }
@@ -885,14 +889,17 @@ mod tests {
     fn make_state(sink: Arc<VecSink>) -> (ExecutionState, Arc<CountingPersistence>, String) {
         let cp = Arc::new(CountingPersistence::new());
         let run_id = cp
-            .create_run(NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap()
             .id;
         // Hold the run's lease, as run_inner does, so the fenced run-status writes apply.
@@ -1019,8 +1026,14 @@ mod tests {
         use crate::status::WorkflowRunStatus;
         let (state, cp, run_id) = make_state(VecSink::new());
         assert_eq!(
-            cp.update_run_status(&run_id, WorkflowRunStatus::Cancelling, None, None, chrono::Utc::now())
-                .unwrap(),
+            cp.update_run_status(
+                &run_id,
+                WorkflowRunStatus::Cancelling,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             crate::traits::persistence::RunStatusWrite::Applied
         );
         clear_run_waiting(&state, "approve", "test");
@@ -1035,8 +1048,14 @@ mod tests {
         // stays running.
         let (mut state, cp, run_id) = make_state(VecSink::new());
         assert_eq!(
-            cp.update_run_status(&run_id, WorkflowRunStatus::Running, None, None, chrono::Utc::now())
-                .unwrap(),
+            cp.update_run_status(
+                &run_id,
+                WorkflowRunStatus::Running,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             crate::traits::persistence::RunStatusWrite::Applied
         );
         state.exec_config.dry_run = true;

@@ -597,14 +597,17 @@ mod tests {
     fn make_persistence_with_run() -> (Arc<InMemoryWorkflowPersistence>, String) {
         let p = Arc::new(InMemoryWorkflowPersistence::new());
         let run = p
-            .create_run(crate::traits::persistence::NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                crate::traits::persistence::NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         (p, run.id)
     }
@@ -1284,14 +1287,17 @@ mod tests {
 
         let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
         let run_id = cp
-            .create_run(crate::traits::persistence::NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                crate::traits::persistence::NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap()
             .id;
         let cp_for_state: Arc<dyn WorkflowPersistence> = Arc::clone(&cp) as _;
@@ -1559,14 +1565,17 @@ mod tests {
             Mutex::new(conn),
         )));
         let run = persistence
-            .create_run(crate::traits::persistence::NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                crate::traits::persistence::NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         let run_id = run.id;
 
@@ -1644,14 +1653,17 @@ mod tests {
             Arc::clone(&shared),
         ));
         let run = persistence
-            .create_run(crate::traits::persistence::NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                crate::traits::persistence::NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         let state = crate::test_helpers::make_test_execution_state(
             Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>,

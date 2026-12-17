@@ -212,22 +212,25 @@ fn approval_then_resume_runs_next_step_once() {
     let mut state = state_for(&persistence, &count, None, Duration::from_millis(1));
     let run_id = state.workflow_run_id.clone();
     let gate_id = persistence
-        .insert_step(NewStep {
-            generation: 0,
-            workflow_run_id: run_id.clone(),
-            step_name: GATE.to_string(),
-            role: "gate".to_string(),
-            can_commit: false,
-            position: 0,
-            iteration: 0,
-            retry_count: None,
-            gate: Some(GateStepInfo {
-                gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
-                prompt: None,
-                timeout_secs: 60,
-                options: vec![],
-            }),
-        }, chrono::Utc::now())
+        .insert_step(
+            NewStep {
+                generation: 0,
+                workflow_run_id: run_id.clone(),
+                step_name: GATE.to_string(),
+                role: "gate".to_string(),
+                can_commit: false,
+                position: 0,
+                iteration: 0,
+                retry_count: None,
+                gate: Some(GateStepInfo {
+                    gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
+                    prompt: None,
+                    timeout_secs: 60,
+                    options: vec![],
+                }),
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     persistence
         .update_step(
@@ -255,7 +258,13 @@ fn approval_then_resume_runs_next_step_once() {
     );
     assert_eq!(
         persistence
-            .update_run_status(&run_id, WorkflowRunStatus::Running, None, None, chrono::Utc::now())
+            .update_run_status(
+                &run_id,
+                WorkflowRunStatus::Running,
+                None,
+                None,
+                chrono::Utc::now()
+            )
             .unwrap(),
         RunStatusWrite::Applied
     );

@@ -110,14 +110,17 @@ pub fn make_state(
     named_executors: HashMap<String, Box<dyn ActionExecutor>>,
 ) -> ExecutionState {
     let run = persistence
-        .create_run(NewRun {
-            workflow_name: wf_name.to_string(),
-            parent_run_id: String::new(),
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-            parent_workflow_run_id: None,
-        }, chrono::Utc::now())
+        .create_run(
+            NewRun {
+                workflow_name: wf_name.to_string(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            },
+            chrono::Utc::now(),
+        )
         .expect("create_run failed");
 
     let mut state = runkon_flow::test_helpers::make_test_execution_state(

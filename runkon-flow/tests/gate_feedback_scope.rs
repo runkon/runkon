@@ -126,14 +126,17 @@ fn state_for(p: &Arc<InMemoryWorkflowPersistence>, run_id: &str, seen: &Seen) ->
 }
 
 fn new_run(p: &InMemoryWorkflowPersistence) -> String {
-    p.create_run(NewRun {
-        workflow_name: "wf".to_string(),
-        parent_run_id: String::new(),
-        parent_workflow_run_id: None,
-        dry_run: false,
-        trigger: "test".to_string(),
-        definition_snapshot: None,
-    }, chrono::Utc::now())
+    p.create_run(
+        NewRun {
+            workflow_name: "wf".to_string(),
+            parent_run_id: String::new(),
+            parent_workflow_run_id: None,
+            dry_run: false,
+            trigger: "test".to_string(),
+            definition_snapshot: None,
+        },
+        chrono::Utc::now(),
+    )
     .unwrap()
     .id
 }
@@ -180,22 +183,25 @@ fn seed_decided_gate(
     selections: Option<&[String]>,
 ) {
     let id = p
-        .insert_step(NewStep {
-            generation: 0,
-            workflow_run_id: run_id.to_string(),
-            step_name: name.to_string(),
-            role: "gate".to_string(),
-            can_commit: false,
-            position: pos,
-            iteration: 0,
-            retry_count: None,
-            gate: Some(GateStepInfo {
-                gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
-                prompt: None,
-                timeout_secs: 60,
-                options: vec![],
-            }),
-        }, chrono::Utc::now())
+        .insert_step(
+            NewStep {
+                generation: 0,
+                workflow_run_id: run_id.to_string(),
+                step_name: name.to_string(),
+                role: "gate".to_string(),
+                can_commit: false,
+                position: pos,
+                iteration: 0,
+                retry_count: None,
+                gate: Some(GateStepInfo {
+                    gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
+                    prompt: None,
+                    timeout_secs: 60,
+                    options: vec![],
+                }),
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     approve_seeded_row(p, &id, "tester", feedback, selections);
 }
@@ -308,17 +314,20 @@ fn rejection_reason_replaces_an_earlier_gates_value() {
 /// Seed a completed gate row with no gate_type, as a dry-run auto-approval writes it.
 fn seed_dry_run_gate_row(p: &InMemoryWorkflowPersistence, run_id: &str, name: &str, pos: i64) {
     let id = p
-        .insert_step(NewStep {
-            generation: 0,
-            workflow_run_id: run_id.to_string(),
-            step_name: name.to_string(),
-            role: "reviewer".to_string(),
-            can_commit: false,
-            position: pos,
-            iteration: 0,
-            retry_count: None,
-            gate: None,
-        }, chrono::Utc::now())
+        .insert_step(
+            NewStep {
+                generation: 0,
+                workflow_run_id: run_id.to_string(),
+                step_name: name.to_string(),
+                role: "reviewer".to_string(),
+                can_commit: false,
+                position: pos,
+                iteration: 0,
+                retry_count: None,
+                gate: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     approve_seeded_row(p, &id, "dry-run", None, None);
 }

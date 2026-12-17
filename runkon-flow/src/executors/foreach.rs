@@ -1154,14 +1154,17 @@ mod tests {
 
         let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
         let run_id = cp
-            .create_run(NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap()
             .id;
         let cp_for_state: Arc<dyn WorkflowPersistence> = Arc::clone(&cp) as _;
@@ -1255,28 +1258,34 @@ mod tests {
                 let item_id = input.inputs.get("item.id").cloned().unwrap_or_default();
                 let run = self
                     .persistence
-                    .create_run(NewRun {
-                        workflow_name: "child-wf".into(),
-                        parent_run_id: String::new(),
-                        dry_run: false,
-                        trigger: "foreach".into(),
-                        definition_snapshot: None,
-                        parent_workflow_run_id: None,
-                    }, chrono::Utc::now())
+                    .create_run(
+                        NewRun {
+                            workflow_name: "child-wf".into(),
+                            parent_run_id: String::new(),
+                            dry_run: false,
+                            trigger: "foreach".into(),
+                            definition_snapshot: None,
+                            parent_workflow_run_id: None,
+                        },
+                        chrono::Utc::now(),
+                    )
                     .unwrap();
                 let step_id = self
                     .persistence
-                    .insert_step(NewStep {
-                        generation: 0,
-                        workflow_run_id: run.id.clone(),
-                        step_name: "step-1".into(),
-                        role: "assistant".into(),
-                        can_commit: false,
-                        position: 0,
-                        iteration: 0,
-                        retry_count: Some(0),
-                        gate: None,
-                    }, chrono::Utc::now())
+                    .insert_step(
+                        NewStep {
+                            generation: 0,
+                            workflow_run_id: run.id.clone(),
+                            step_name: "step-1".into(),
+                            role: "assistant".into(),
+                            can_commit: false,
+                            position: 0,
+                            iteration: 0,
+                            retry_count: Some(0),
+                            gate: None,
+                        },
+                        chrono::Utc::now(),
+                    )
                     .unwrap();
                 self.persistence
                     .update_step(
@@ -1325,14 +1334,17 @@ mod tests {
 
         let mem = Arc::new(InMemoryWorkflowPersistence::new());
         let run_id = mem
-            .create_run(NewRun {
-                workflow_name: "wf".into(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".into(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap()
             .id;
         let mem_dyn: Arc<dyn WorkflowPersistence> = mem;
@@ -1446,29 +1458,35 @@ mod tests {
                 let item_id = input.inputs.get("item.id").cloned().unwrap_or_default();
                 let run = self
                     .persistence
-                    .create_run(NewRun {
-                        workflow_name: "child-wf".into(),
-                        parent_run_id: String::new(),
-                        dry_run: false,
-                        trigger: "foreach".into(),
-                        definition_snapshot: None,
-                        parent_workflow_run_id: None,
-                    }, chrono::Utc::now())
+                    .create_run(
+                        NewRun {
+                            workflow_name: "child-wf".into(),
+                            parent_run_id: String::new(),
+                            dry_run: false,
+                            trigger: "foreach".into(),
+                            definition_snapshot: None,
+                            parent_workflow_run_id: None,
+                        },
+                        chrono::Utc::now(),
+                    )
                     .unwrap();
                 if item_id == "item-a" {
                     let step_id = self
                         .persistence
-                        .insert_step(NewStep {
-                            generation: 0,
-                            workflow_run_id: run.id.clone(),
-                            step_name: "step-1".into(),
-                            role: "assistant".into(),
-                            can_commit: false,
-                            position: 0,
-                            iteration: 0,
-                            retry_count: Some(0),
-                            gate: None,
-                        }, chrono::Utc::now())
+                        .insert_step(
+                            NewStep {
+                                generation: 0,
+                                workflow_run_id: run.id.clone(),
+                                step_name: "step-1".into(),
+                                role: "assistant".into(),
+                                can_commit: false,
+                                position: 0,
+                                iteration: 0,
+                                retry_count: Some(0),
+                                gate: None,
+                            },
+                            chrono::Utc::now(),
+                        )
                         .unwrap();
                     self.persistence
                         .update_step(
@@ -1525,14 +1543,17 @@ mod tests {
 
         let mem = Arc::new(InMemoryWorkflowPersistence::new());
         let run_id = mem
-            .create_run(NewRun {
-                workflow_name: "wf".into(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".into(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap()
             .id;
         let mem_dyn: Arc<dyn WorkflowPersistence> = mem;
@@ -1684,14 +1705,17 @@ mod tests {
 
         let mem = Arc::new(InMemoryWorkflowPersistence::new());
         let run_id = mem
-            .create_run(NewRun {
-                workflow_name: "wf".into(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".into(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap()
             .id;
         let mem_dyn: Arc<dyn WorkflowPersistence> = mem;
@@ -1821,14 +1845,17 @@ mod tests {
 
         let mem = Arc::new(InMemoryWorkflowPersistence::new());
         let run_id = mem
-            .create_run(NewRun {
-                workflow_name: "wf".into(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".into(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            }, chrono::Utc::now())
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap()
             .id;
         let mem_dyn: Arc<dyn WorkflowPersistence> = mem;

@@ -954,7 +954,9 @@ mod tests {
     #[test]
     fn test_create_and_get_run() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("my-workflow"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("my-workflow"), chrono::Utc::now())
+            .unwrap();
         assert_eq!(run.workflow_name, "my-workflow");
         assert_eq!(run.status, WorkflowRunStatus::Pending);
 
@@ -973,10 +975,18 @@ mod tests {
     #[test]
     fn test_list_active_runs_by_status() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         assert_eq!(
-            p.update_run_status(&run.id, WorkflowRunStatus::Running, None, None, chrono::Utc::now())
-                .unwrap(),
+            p.update_run_status(
+                &run.id,
+                WorkflowRunStatus::Running,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
 
@@ -990,9 +1000,17 @@ mod tests {
     #[test]
     fn test_update_run_status_waiting_rejected() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         let err = p
-            .update_run_status(&run.id, WorkflowRunStatus::Waiting, None, None, chrono::Utc::now())
+            .update_run_status(
+                &run.id,
+                WorkflowRunStatus::Waiting,
+                None,
+                None,
+                chrono::Utc::now(),
+            )
             .unwrap_err();
         assert!(matches!(err, EngineError::Persistence(_)));
     }
@@ -1000,8 +1018,12 @@ mod tests {
     #[test]
     fn test_insert_pending_step() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "step1"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "step1"), chrono::Utc::now())
+            .unwrap();
         assert!(!step_id.is_empty());
 
         let steps = p.get_steps(&run.id).unwrap();
@@ -1014,19 +1036,24 @@ mod tests {
     #[test]
     fn test_insert_running_step() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         let step_id = p
-            .insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: "step1".to_string(),
-                role: "actor".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: Some(0),
-                gate: None,
-            }, chrono::Utc::now())
+            .insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: "step1".to_string(),
+                    role: "actor".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: Some(0),
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
 
         let steps = p.get_steps(&run.id).unwrap();
@@ -1039,7 +1066,9 @@ mod tests {
     fn test_insert_gate_step_persists_metadata() {
         use crate::traits::persistence::{GateOption, GateStepInfo};
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         let mut ns = make_new_step(&run.id, "g");
         ns.gate = Some(GateStepInfo {
             gate_type: "human".into(),
@@ -1064,8 +1093,12 @@ mod tests {
     #[test]
     fn test_update_step_to_completed() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "s"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "s"), chrono::Utc::now())
+            .unwrap();
 
         p.update_step(
             &step_id,
@@ -1094,8 +1127,12 @@ mod tests {
     #[test]
     fn terminal_update_records_output_file_and_none_keeps_it() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "s"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "s"), chrono::Utc::now())
+            .unwrap();
         p.update_step(
             &step_id,
             StepUpdate::completed(0, None, None, None, None, 0, None)
@@ -1123,9 +1160,12 @@ mod tests {
         use crate::engine_error::EngineError;
 
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         // Acquire lease -> generation becomes 1.
-        p.acquire_lease(&run.id, "tok", 60, chrono::Utc::now()).unwrap();
+        p.acquire_lease(&run.id, "tok", 60, chrono::Utc::now())
+            .unwrap();
 
         let result = p.insert_step(make_new_step(&run.id, "s"), chrono::Utc::now());
         assert!(
@@ -1137,10 +1177,13 @@ mod tests {
         );
         assert!(p.get_steps(&run.id).unwrap().is_empty());
 
-        p.insert_step(NewStep {
-            generation: 1,
-            ..make_new_step(&run.id, "s")
-        }, chrono::Utc::now())
+        p.insert_step(
+            NewStep {
+                generation: 1,
+                ..make_new_step(&run.id, "s")
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
         assert_eq!(p.get_steps(&run.id).unwrap().len(), 1);
     }
@@ -1151,16 +1194,27 @@ mod tests {
         use crate::engine_error::EngineError;
 
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let gen_a = p.acquire_lease(&run.id, "a", -1, chrono::Utc::now()).unwrap().unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let gen_a = p
+            .acquire_lease(&run.id, "a", -1, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
         // A's lease has expired; B takes over and the generation moves on.
-        let gen_b = p.acquire_lease(&run.id, "b", 60, chrono::Utc::now()).unwrap().unwrap();
+        let gen_b = p
+            .acquire_lease(&run.id, "b", 60, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
         assert_ne!(gen_a, gen_b);
 
-        let result = p.insert_step(NewStep {
-            generation: gen_a,
-            ..make_new_step(&run.id, "s")
-        }, chrono::Utc::now());
+        let result = p.insert_step(
+            NewStep {
+                generation: gen_a,
+                ..make_new_step(&run.id, "s")
+            },
+            chrono::Utc::now(),
+        );
         assert!(matches!(
             result,
             Err(EngineError::Cancelled(CancellationReason::LeaseLost))
@@ -1186,14 +1240,20 @@ mod tests {
         use crate::engine_error::EngineError;
 
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         // Acquire lease → generation becomes 1.
-        p.acquire_lease(&run.id, "tok", 60, chrono::Utc::now()).unwrap();
+        p.acquire_lease(&run.id, "tok", 60, chrono::Utc::now())
+            .unwrap();
         let step_id = p
-            .insert_step(NewStep {
-                generation: 1,
-                ..make_new_step(&run.id, "s")
-            }, chrono::Utc::now())
+            .insert_step(
+                NewStep {
+                    generation: 1,
+                    ..make_new_step(&run.id, "s")
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
 
         // Supply stale generation=0; DB has generation=1.
@@ -1244,8 +1304,12 @@ mod tests {
     #[test]
     fn test_fan_out_item_lifecycle() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now())
+            .unwrap();
 
         let item_id = p
             .insert_fan_out_item(&step_id, "ticket", "t-1", "ref-1", &Default::default())
@@ -1288,8 +1352,12 @@ mod tests {
     #[test]
     fn test_fan_out_item_idempotent_insert() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "s"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "s"), chrono::Utc::now())
+            .unwrap();
 
         p.insert_fan_out_item(&step_id, "ticket", "t-1", "ref-1", &Default::default())
             .unwrap();
@@ -1303,8 +1371,12 @@ mod tests {
     #[test]
     fn test_fan_out_item_idempotent_respects_item_type() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "s"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "s"), chrono::Utc::now())
+            .unwrap();
 
         // same step_run_id + item_id, different item_type → two distinct items
         p.insert_fan_out_item(&step_id, "ticket", "t-1", "ref-1", &Default::default())
@@ -1332,8 +1404,12 @@ mod tests {
     #[test]
     fn test_gate_pending_by_default() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "gate"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "gate"), chrono::Utc::now())
+            .unwrap();
 
         let state = p.get_gate_approval(&step_id).unwrap();
         assert!(
@@ -1352,12 +1428,20 @@ mod tests {
     #[test]
     fn test_approve_gate() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         let step_id = waiting_gate(&p, &run.id, 0);
 
         assert_eq!(
-            p.approve_gate(&step_id, "alice", Some("looks good"), None, chrono::Utc::now())
-                .unwrap(),
+            p.approve_gate(
+                &step_id,
+                "alice",
+                Some("looks good"),
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             GateAnswer::Recorded
         );
 
@@ -1373,7 +1457,9 @@ mod tests {
     #[test]
     fn test_approve_gate_with_selections() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         let step_id = waiting_gate(&p, &run.id, 0);
 
         let selections = vec!["option-a".to_string(), "option-b".to_string()];
@@ -1398,11 +1484,14 @@ mod tests {
     #[test]
     fn test_reject_gate() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         let step_id = waiting_gate(&p, &run.id, 0);
 
         assert_eq!(
-            p.reject_gate(&step_id, "carol", Some("not ready"), chrono::Utc::now()).unwrap(),
+            p.reject_gate(&step_id, "carol", Some("not ready"), chrono::Utc::now())
+                .unwrap(),
             GateAnswer::Recorded
         );
 
@@ -1422,23 +1511,37 @@ mod tests {
     #[test]
     fn test_is_run_cancelled_reflects_status() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
 
         // Pending → not cancelled
         assert!(!p.is_run_cancelled(&run.id).unwrap());
 
         // Cancelling → cancelled
         assert_eq!(
-            p.update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None, chrono::Utc::now())
-                .unwrap(),
+            p.update_run_status(
+                &run.id,
+                WorkflowRunStatus::Cancelling,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         assert!(p.is_run_cancelled(&run.id).unwrap());
 
         // Cancelled → cancelled
         assert_eq!(
-            p.update_run_status(&run.id, WorkflowRunStatus::Cancelled, None, None, chrono::Utc::now())
-                .unwrap(),
+            p.update_run_status(
+                &run.id,
+                WorkflowRunStatus::Cancelled,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         assert!(p.is_run_cancelled(&run.id).unwrap());
@@ -1455,8 +1558,12 @@ mod tests {
         use crate::traits::persistence::{FanOutItemStatus, FanOutItemUpdate};
 
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now())
+            .unwrap();
 
         let id1 = p
             .insert_fan_out_item(&step_id, "ticket", "t-1", "ref-1", &Default::default())
@@ -1489,7 +1596,8 @@ mod tests {
             ),
         ];
 
-        p.batch_update_fan_out_items(&updates, chrono::Utc::now()).unwrap();
+        p.batch_update_fan_out_items(&updates, chrono::Utc::now())
+            .unwrap();
 
         let items = p.get_fan_out_items(&step_id, None).unwrap();
         let get = |id: &str| items.iter().find(|i| i.id == id).unwrap().clone();
@@ -1512,8 +1620,12 @@ mod tests {
         use crate::traits::persistence::FanOutItemUpdate;
 
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now())
+            .unwrap();
         let _id = p
             .insert_fan_out_item(&step_id, "ticket", "t-1", "ref-1", &Default::default())
             .unwrap();
@@ -1530,8 +1642,12 @@ mod tests {
         use crate::traits::persistence::FanOutItemUpdate;
 
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let step_id = p
+            .insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now())
+            .unwrap();
         let id1 = p
             .insert_fan_out_item(&step_id, "ticket", "t-1", "ref-1", &Default::default())
             .unwrap();
@@ -1542,7 +1658,8 @@ mod tests {
                 child_run_id: "run-child-abc".to_string(),
             },
         )];
-        p.batch_update_fan_out_items(&updates, chrono::Utc::now()).unwrap();
+        p.batch_update_fan_out_items(&updates, chrono::Utc::now())
+            .unwrap();
 
         let items = p.get_fan_out_items(&step_id, None).unwrap();
         let item = items.iter().find(|i| i.id == id1).unwrap();
@@ -1557,8 +1674,12 @@ mod tests {
         use crate::traits::persistence::{FanOutItemStatus, FanOutItemUpdate};
 
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let _step_id = p.insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let _step_id = p
+            .insert_step(make_new_step(&run.id, "foreach"), chrono::Utc::now())
+            .unwrap();
 
         let updates = vec![(
             "does-not-exist".to_string(),
@@ -1567,7 +1688,8 @@ mod tests {
             },
         )];
         assert!(
-            p.batch_update_fan_out_items(&updates, chrono::Utc::now()).is_err(),
+            p.batch_update_fan_out_items(&updates, chrono::Utc::now())
+                .is_err(),
             "should error for non-existent item"
         );
     }
@@ -1582,39 +1704,59 @@ mod tests {
     #[test]
     fn test_acquire_lease_existing_run_returns_generation() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        let result = p.acquire_lease(&run.id, "token-abc", 30, chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        let result = p
+            .acquire_lease(&run.id, "token-abc", 30, chrono::Utc::now())
+            .unwrap();
         assert_eq!(result, Some(1));
     }
 
     #[test]
     fn test_acquire_lease_same_token_is_idempotent() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        p.acquire_lease(&run.id, "token-abc", 30, chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        p.acquire_lease(&run.id, "token-abc", 30, chrono::Utc::now())
+            .unwrap();
         // Same-token renewal must not increment generation.
-        let result = p.acquire_lease(&run.id, "token-abc", 30, chrono::Utc::now()).unwrap();
+        let result = p
+            .acquire_lease(&run.id, "token-abc", 30, chrono::Utc::now())
+            .unwrap();
         assert_eq!(result, Some(1));
     }
 
     #[test]
     fn test_acquire_lease_conflict_returns_none() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
-        p.acquire_lease(&run.id, "token-first", 3600, chrono::Utc::now()).unwrap();
-        let result = p.acquire_lease(&run.id, "token-second", 30, chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
+        p.acquire_lease(&run.id, "token-first", 3600, chrono::Utc::now())
+            .unwrap();
+        let result = p
+            .acquire_lease(&run.id, "token-second", 30, chrono::Utc::now())
+            .unwrap();
         assert_eq!(result, None);
     }
 
     #[test]
     fn test_acquire_lease_expired_lease_allows_new_token() {
         let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("test"), chrono::Utc::now()).unwrap();
+        let run = p
+            .create_run(make_new_run("test"), chrono::Utc::now())
+            .unwrap();
         // Acquire with a negative TTL so the lease is already in the past.
-        let gen1 = p.acquire_lease(&run.id, "token-first", -1, chrono::Utc::now()).unwrap();
+        let gen1 = p
+            .acquire_lease(&run.id, "token-first", -1, chrono::Utc::now())
+            .unwrap();
         assert_eq!(gen1, Some(1));
         // A different token should be able to claim the expired lease.
-        let gen2 = p.acquire_lease(&run.id, "token-second", 30, chrono::Utc::now()).unwrap();
+        let gen2 = p
+            .acquire_lease(&run.id, "token-second", 30, chrono::Utc::now())
+            .unwrap();
         assert_eq!(gen2, Some(2));
     }
 
