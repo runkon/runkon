@@ -16,9 +16,9 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::action_executor::{ActionExecutor, ActionOutput, ActionParams, StepInfo};
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
-use runkon_flow::traits::persistence::{GateAnswer, WorkflowPersistence};
+use runkon_flow::traits::persistence::prelude::*;
+use runkon_flow::traits::persistence::GateAnswer;
 use runkon_flow::traits::run_context::RunContext;
-use runkon_flow::traits::GateApprovalStore;
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowExecConfig};
 use runkon_flow::FlowEngineBuilder;
 

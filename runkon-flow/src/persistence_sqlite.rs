@@ -1,4 +1,5 @@
-//! SQLite-backed implementation of [`WorkflowPersistence`] (Phase 4 step 4.3).
+//! SQLite-backed implementation of
+//! [`WorkflowPersistence`](crate::traits::persistence::WorkflowPersistence) (Phase 4 step 4.3).
 //!
 //! Gated on the `sqlite` cargo feature. The module is fully self-contained:
 //! row mappers, column constants, and the small set of gate / json helpers
@@ -16,13 +17,13 @@ use crate::engine_error::EngineError;
 use crate::extensions::Extensions;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::gate_approval_store::{
-    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
+    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
 };
 use crate::traits::persistence::{
     fence_holds, lease_lost, recompute_ancestor_waits, refuse_waiting_status, run_not_found,
     waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
-    FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate,
-    WorkflowPersistence,
+    FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite,
+    RunStore, StepStore, StepUpdate,
 };
 use crate::types::{extract_workflow_title, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 
@@ -658,7 +659,8 @@ fn foreign_key_violations(conn: &Connection) -> Result<i64, EngineError> {
 // SqliteWorkflowPersistence
 // ---------------------------------------------------------------------------
 
-/// SQLite-backed implementation of [`WorkflowPersistence`].
+/// SQLite-backed implementation of
+/// [`WorkflowPersistence`](crate::traits::persistence::WorkflowPersistence).
 ///
 /// Wraps a [`rusqlite::Connection`] behind `Arc<Mutex<_>>` so it satisfies the
 /// `Send + Sync` requirement of the trait. Each method acquires the lock and
@@ -803,7 +805,7 @@ fn db_err(e: rusqlite::Error) -> EngineError {
     EngineError::Persistence(e.to_string())
 }
 
-impl GateApprovalStore for SqliteWorkflowPersistence {
+impl GateDecisionStore for SqliteWorkflowPersistence {
     fn get_gate_approval(&self, step_id: &str) -> Result<GateApprovalState, EngineError> {
         let conn = self.lock()?;
         #[allow(clippy::type_complexity)]
@@ -1143,7 +1145,7 @@ fn new_id() -> String {
     ulid::Ulid::new().to_string()
 }
 
-impl WorkflowPersistence for SqliteWorkflowPersistence {
+impl RunStore for SqliteWorkflowPersistence {
     fn create_run(&self, new_run: NewRun) -> Result<WorkflowRun, EngineError> {
         let conn = self.lock()?;
         let id = new_id();
@@ -1357,7 +1359,9 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
         }
         Ok(changed > 0)
     }
+}
 
+impl StepStore for SqliteWorkflowPersistence {
     fn insert_step(&self, new_step: NewStep) -> Result<String, EngineError> {
         let conn = self.lock()?;
         let id = new_id();
@@ -1547,7 +1551,9 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)
     }
+}
 
+impl FanOutStore for SqliteWorkflowPersistence {
     fn insert_fan_out_item(
         &self,
         step_run_id: &str,
@@ -1698,23 +1704,9 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
                 .map_err(db_err)
         }
     }
+}
 
-    fn is_run_cancelled(&self, run_id: &str) -> Result<bool, EngineError> {
-        let conn = self.lock()?;
-        let status: Option<String> = conn
-            .query_row(
-                "SELECT status FROM workflow_runs WHERE id = ?1",
-                rusqlite::params![run_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        Ok(matches!(
-            status.as_deref(),
-            Some("cancelled") | Some("cancelling")
-        ))
-    }
-
+impl LeaseStore for SqliteWorkflowPersistence {
     #[allow(clippy::too_many_arguments)]
     fn acquire_lease(
         &self,
@@ -1747,6 +1739,39 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
             )
             .map_err(|e| EngineError::Persistence(format!("acquire_lease read generation: {e}")))?;
         Ok(Some(gen))
+    }
+
+    fn release_lease(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, EngineError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "UPDATE workflow_runs \
+             SET owner_token = NULL, lease_until = NULL \
+             WHERE id = :run_id AND owner_token = :token AND generation = :generation",
+            named_params! { ":run_id": run_id, ":token": token, ":generation": generation },
+        )
+        .map_err(|e| EngineError::Persistence(format!("release_lease UPDATE: {e}")))?;
+        Ok(conn.changes() == 1u64)
+    }
+
+    fn is_run_cancelled(&self, run_id: &str) -> Result<bool, EngineError> {
+        let conn = self.lock()?;
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM workflow_runs WHERE id = ?1",
+                rusqlite::params![run_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(matches!(
+            status.as_deref(),
+            Some("cancelled") | Some("cancelling")
+        ))
     }
 }
 
@@ -1828,7 +1853,8 @@ mod tests {
         ROLE_CHECK, RUN_STATUS_CHECK, STEP_STATUS_CHECK,
     };
     use crate::engine_error::EngineError;
-    use crate::traits::persistence::{GateAnswer, RunStatusWrite, WorkflowPersistence};
+    use crate::traits::persistence::prelude::*;
+    use crate::traits::persistence::{GateAnswer, RunStatusWrite};
 
     fn steps_sql(conn: &rusqlite::Connection) -> String {
         conn.query_row(
@@ -3105,8 +3131,6 @@ mod tests {
             output_file: None,
         }
     }
-
-    use crate::traits::gate_approval_store::GateApprovalStore as _;
 
     fn make_gate_step_db() -> (SqliteWorkflowPersistence, String) {
         let (p, _run_id, step_id) = make_step_db();

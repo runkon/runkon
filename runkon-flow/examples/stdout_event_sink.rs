@@ -19,10 +19,11 @@ impl EventSink for StdoutEventSink {
             EngineEvent::StepCompleted {
                 step_name,
                 succeeded,
+                status,
             } => {
                 format!(
-                    "step completed (step={}, succeeded={})",
-                    step_name, succeeded
+                    "step completed (step={}, succeeded={}, status={})",
+                    step_name, succeeded, status
                 )
             }
             _ => format!("{:?}", event.event),

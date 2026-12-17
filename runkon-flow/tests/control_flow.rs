@@ -3,7 +3,7 @@ mod common;
 use std::sync::Arc;
 
 use runkon_flow::dsl::{Condition, IfNode, UnlessNode, WorkflowNode};
-use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::FlowEngineBuilder;
 
 use common::{

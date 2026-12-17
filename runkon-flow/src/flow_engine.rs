@@ -21,7 +21,8 @@ use crate::status::WorkflowRunStatus;
 use crate::traits::action_executor::{ActionExecutor, ActionRegistry};
 use crate::traits::gate_resolver::{GateResolver, GateResolverRegistry};
 use crate::traits::item_provider::{ItemProvider, ItemProviderRegistry};
-use crate::traits::persistence::{RunStatusWrite, WorkflowPersistence};
+use crate::traits::persistence::prelude::*;
+use crate::traits::persistence::RunStatusWrite;
 use crate::traits::run_context::RunContext;
 use crate::traits::script_env_provider::ScriptEnvProvider;
 use crate::traits::workflow_resolver::WorkflowResolver;
@@ -1269,7 +1270,8 @@ mod tests {
     fn make_test_run(
         p: &Arc<crate::persistence_memory::InMemoryWorkflowPersistence>,
     ) -> crate::types::WorkflowRun {
-        use crate::traits::persistence::{NewRun, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::NewRun;
         p.create_run(NewRun {
             workflow_name: "wf".to_string(),
             parent_run_id: String::new(),
@@ -2079,7 +2081,8 @@ mod tests {
 
     /// Build an ExecutionState with a fresh InMemoryWorkflowPersistence.
     fn make_state_with_persistence(wf_name: &str) -> crate::engine::ExecutionState {
-        use crate::traits::persistence::{NewRun, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::NewRun;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         // Create a run record so update_run_status doesn't fail; use the returned ID.
@@ -2343,7 +2346,7 @@ mod tests {
     fn cancel_run_marks_cancelling_in_db() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::status::WorkflowRunStatus;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
@@ -2570,7 +2573,8 @@ mod tests {
     fn resume_skips_completed_steps() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::status::WorkflowStepStatus;
-        use crate::traits::persistence::{NewStep, StepUpdate, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::{NewStep, StepUpdate};
         use std::sync::atomic::Ordering;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
@@ -2686,7 +2690,8 @@ mod tests {
         markers: &str,
         child_run_id: Option<String>,
     ) {
-        use crate::traits::persistence::{NewStep, StepUpdate, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::{NewStep, StepUpdate};
         let step_id = persistence
             .insert_step(NewStep {
                 generation: 0,
@@ -2861,7 +2866,8 @@ mod tests {
         use crate::dsl::{Condition, IfNode};
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::status::WorkflowStepStatus;
-        use crate::traits::persistence::{NewRun, NewStep, StepUpdate, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::{NewRun, NewStep, StepUpdate};
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let parent = make_test_run(&persistence);
@@ -3000,7 +3006,8 @@ mod tests {
     fn resume_skips_pre_completed_steps() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::status::WorkflowStepStatus;
-        use crate::traits::persistence::{NewStep, StepUpdate, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::{NewStep, StepUpdate};
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
@@ -3090,7 +3097,8 @@ mod tests {
         use crate::dsl::{OnMaxIter, WhileNode, WorkflowNode};
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::status::WorkflowStepStatus;
-        use crate::traits::persistence::{NewStep, StepUpdate, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::{NewStep, StepUpdate};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
@@ -3697,7 +3705,7 @@ mod tests {
     fn resume_runs_second_occurrence_of_repeated_gate() {
         use crate::dsl::{ApprovalMode, GateNode, OnTimeout};
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
@@ -3747,7 +3755,8 @@ mod tests {
     #[test]
     fn resume_runs_second_occurrence_of_repeated_call_workflow() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::{NewRun, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::NewRun;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
@@ -3899,7 +3908,7 @@ mod tests {
     #[test]
     fn two_concurrent_runs_exactly_one_succeeds() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
         use std::thread;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
@@ -3984,7 +3993,7 @@ mod tests {
     #[test]
     fn resume_acquires_before_get_steps() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
@@ -4015,7 +4024,7 @@ mod tests {
     #[test]
     fn resume_clears_a_stale_waiting_status() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
         use crate::types::{GateWait, WaitingOn};
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
@@ -4081,7 +4090,7 @@ mod tests {
     fn refresh_db_error_causes_lease_lost_abort() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::traits::action_executor::{ActionOutput, ActionParams};
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
         use std::sync::atomic::Ordering;
         use std::thread;
         use std::time::Duration;
@@ -4170,7 +4179,7 @@ mod tests {
     fn stale_generation_on_step_write_aborts_with_lease_lost() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::traits::action_executor::{ActionOutput, ActionParams};
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
         use std::sync::atomic::Ordering;
         use std::thread;
         use std::time::Duration;
@@ -4256,7 +4265,7 @@ mod tests {
     fn cross_process_cancel_via_db_poll() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::status::WorkflowRunStatus;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
@@ -4311,7 +4320,7 @@ mod tests {
     fn run_workflow_acquires_lease_and_runs_to_completion() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::status::WorkflowRunStatus;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
@@ -4344,7 +4353,7 @@ mod tests {
     #[test]
     fn run_workflow_does_not_inherit_lease_generation_some_zero() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run1 = make_test_run(&persistence);
@@ -4382,7 +4391,7 @@ mod tests {
     fn run_child_passes_parent_ctx_inputs_through_when_no_override() {
         use crate::engine::ChildWorkflowContext;
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
         use crate::traits::run_context::NoopRunContext;
         use crate::traits::script_env_provider::NoOpScriptEnvProvider;
 
@@ -4440,7 +4449,7 @@ mod tests {
     fn run_child_inputs_override_replaces_parent_ctx_inputs() {
         use crate::engine::ChildWorkflowContext;
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::WorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
         use crate::traits::run_context::NoopRunContext;
         use crate::traits::script_env_provider::NoOpScriptEnvProvider;
 

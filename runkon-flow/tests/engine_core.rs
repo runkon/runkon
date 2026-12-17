@@ -3,7 +3,7 @@ mod common;
 use std::sync::Arc;
 
 use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::CancellationReason;
 use runkon_flow::EngineEvent;
 use runkon_flow::FlowEngineBuilder;

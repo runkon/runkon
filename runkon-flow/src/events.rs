@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::cancellation_reason::CancellationReason;
+use crate::status::WorkflowStepStatus;
 
 /// A single workflow engine event with timestamp and run identity.
 #[derive(Debug, Clone)]
@@ -54,12 +55,25 @@ pub enum EngineEvent {
         reason: String,
     },
     // Step lifecycle
+    /// A step attempt started: emitted once per attempt by every step kind (`call`,
+    /// `script`, gates, `call workflow`, `parallel`, `foreach`), after its step row is
+    /// written. A retry emits `StepRetrying` and then a new `StepStarted`. A human gate
+    /// emits it when it starts waiting; a gate resumed on its waiting row does not emit
+    /// it again. A `parallel` block emits it under the name `parallel(<label>, …)`, before
+    /// its calls. A step skipped by its condition, or already completed on resume, emits
+    /// nothing.
     StepStarted {
         step_name: String,
     },
+    /// A step attempt reached a terminal status, after the status is written: one per
+    /// `StepStarted`. `succeeded` is `status == Completed`. A waiting gate step that is
+    /// settled because its run was cancelled emits no `StepCompleted` (the backend
+    /// settles it inside the run-status write), nor does a gate answered while no engine
+    /// was running it (resume finds it already completed).
     StepCompleted {
         step_name: String,
         succeeded: bool,
+        status: WorkflowStepStatus,
     },
     StepRetrying {
         step_name: String,

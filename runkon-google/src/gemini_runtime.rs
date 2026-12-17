@@ -525,7 +525,7 @@ mod tests {
     use runkon_runtimes::headless::drain_stream_json;
     use runkon_runtimes::run::{RunHandle, RunStatus};
     use runkon_runtimes::test_support::FixedRowTracker;
-    use runkon_runtimes::tracker::{EventSink, NoopEventSink, NoopTracker};
+    use runkon_runtimes::tracker::{NoopEventSink, NoopTracker, RuntimeEventSink};
 
     /// Body of the Gemini stub script: records argv to `args_file` and emits a success result.
     #[cfg(unix)]
@@ -547,7 +547,7 @@ mod tests {
         events: std::sync::Arc<Mutex<Vec<RuntimeEvent>>>,
     }
 
-    impl EventSink for RecordingSink {
+    impl RuntimeEventSink for RecordingSink {
         fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
             self.events.lock().unwrap().push(event);
         }

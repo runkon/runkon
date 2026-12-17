@@ -520,7 +520,7 @@ mod tests {
         events: std::sync::Arc<std::sync::Mutex<Vec<RuntimeEvent>>>,
     }
 
-    impl runkon_runtimes::tracker::EventSink for RecordingSink {
+    impl runkon_runtimes::tracker::RuntimeEventSink for RecordingSink {
         fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
             self.events.lock().unwrap().push(event);
         }

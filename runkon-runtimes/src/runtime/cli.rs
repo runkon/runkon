@@ -347,7 +347,7 @@ mod tests {
     use crate::config::RuntimeConfig;
     use crate::runtime::test_util::make_test_run;
     use crate::runtime::RuntimeRequest;
-    use crate::tracker::{EventSink, NoopTracker, RuntimeEvent};
+    use crate::tracker::{NoopTracker, RuntimeEvent, RuntimeEventSink};
     use std::borrow::Cow;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
@@ -470,7 +470,7 @@ mod tests {
         events: Arc<Mutex<Vec<RuntimeEvent>>>,
     }
 
-    impl EventSink for RecordingSink {
+    impl RuntimeEventSink for RecordingSink {
         fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
             self.events.lock().unwrap().push(event);
         }

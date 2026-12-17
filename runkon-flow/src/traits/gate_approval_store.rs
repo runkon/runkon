@@ -35,7 +35,7 @@ pub fn gate_approval_state_from_fields(
     GateApprovalState::Pending
 }
 
-/// Outcome of [`GateApprovalStore::approve_gate`] and [`GateApprovalStore::reject_gate`].
+/// Outcome of [`GateDecisionStore::approve_gate`] and [`GateDecisionStore::reject_gate`].
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateAnswer {
@@ -46,13 +46,14 @@ pub enum GateAnswer {
     NotWaiting { status: WorkflowStepStatus },
 }
 
-/// Abstracts human-approval gate reads and writes for a persistence backend.
+/// Gate decisions: reading a gate step's approval state and recording an approval or a
+/// rejection.
 ///
-/// Extracted from `WorkflowPersistence` as a supertrait so the engine's gate
-/// executor can call `state.persistence.get_gate_approval()` without any
-/// structural changes to `ExecutionState` — any `dyn WorkflowPersistence` is
-/// also a `dyn GateApprovalStore` through the supertrait bound.
-pub trait GateApprovalStore: Send + Sync {
+/// One of the five stores whose union is
+/// [`WorkflowPersistence`](crate::traits::persistence::WorkflowPersistence), so the
+/// engine's gate executor calls `state.persistence.get_gate_approval()` through its
+/// `dyn WorkflowPersistence`. Renamed from `GateApprovalStore`.
+pub trait GateDecisionStore: Send + Sync {
     fn get_gate_approval(&self, step_id: &str) -> Result<GateApprovalState, EngineError>;
     /// Approve a gate step. Applies only while the step's status is `waiting`: otherwise
     /// nothing is written (not even `gate_approved_by` or feedback) and the result is
@@ -73,3 +74,6 @@ pub trait GateApprovalStore: Send + Sync {
         feedback: Option<&str>,
     ) -> Result<GateAnswer, EngineError>;
 }
+
+/// Renamed [`GateDecisionStore`]; this alias is removed in the next breaking release.
+pub use GateDecisionStore as GateApprovalStore;

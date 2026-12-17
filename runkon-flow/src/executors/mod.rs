@@ -44,11 +44,25 @@ pub(crate) fn child_user_cancel(
     }
 }
 
+/// A step row's id and its name. Passed together to every helper that writes the row's
+/// terminal status, so the `StepCompleted` event always names the row it was written for.
+#[derive(Clone, Copy)]
+pub(super) struct StepRef<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+}
+
+impl<'a> StepRef<'a> {
+    pub(super) fn new(id: &'a str, name: &'a str) -> Self {
+        Self { id, name }
+    }
+}
+
 /// Mark a step row as cancelled. There is no Cancelled step status, so the row is `Failed`
 /// with no `step_error`, as `call.rs` does on a cancel.
-pub(crate) fn record_step_cancelled(
+pub(super) fn record_step_cancelled(
     state: &crate::engine::ExecutionState,
-    step_id: &str,
+    step: StepRef<'_>,
     result_text: String,
     child_run_id: Option<String>,
     retry_count: u32,
@@ -56,8 +70,9 @@ pub(crate) fn record_step_cancelled(
     structured_output: Option<String>,
 ) -> crate::engine_error::Result<()> {
     let generation = state.expect_lease_generation();
-    state.persistence.update_step(
-        step_id,
+    finish_step(
+        state,
+        step,
         crate::traits::persistence::StepUpdate {
             generation,
             status: crate::status::WorkflowStepStatus::Failed,
@@ -70,11 +85,69 @@ pub(crate) fn record_step_cancelled(
             step_error: None,
             output_file: None,
         },
-    )?;
+    )
+}
+
+/// Emit the step events for a row whose `status` was just written. `StepStarted` goes out
+/// when `started` is true; `StepCompleted` goes out when `status` is terminal. This is the one
+/// place that decides which events a status write produces.
+pub(super) fn emit_step_lifecycle(
+    state: &crate::engine::ExecutionState,
+    step_name: &str,
+    status: crate::status::WorkflowStepStatus,
+    started: bool,
+) {
+    if started {
+        emit_step_started(state, step_name);
+    }
+    if status.is_terminal() {
+        emit_step_completed(state, step_name, status);
+    }
+}
+
+/// Emit `StepStarted` for a step row just written.
+fn emit_step_started(state: &crate::engine::ExecutionState, step_name: &str) {
+    crate::engine::emit_event(
+        state,
+        crate::events::EngineEvent::StepStarted {
+            step_name: step_name.to_string(),
+        },
+    );
+}
+
+/// Emit `StepCompleted` for a step whose terminal `status` was just written.
+fn emit_step_completed(
+    state: &crate::engine::ExecutionState,
+    step_name: &str,
+    status: crate::status::WorkflowStepStatus,
+) {
+    crate::engine::emit_event(
+        state,
+        crate::events::EngineEvent::StepCompleted {
+            step_name: step_name.to_string(),
+            succeeded: status == crate::status::WorkflowStepStatus::Completed,
+            status,
+        },
+    );
+}
+
+/// Apply `update` to a step row and, when the write succeeds and `update.status` is
+/// terminal, emit `StepCompleted` for the step. Every executor writes a step's terminal
+/// status through this (the gate approve/reject paths reach it through `approve_gate` and
+/// `reject_gate` and call [`emit_step_lifecycle`] themselves), so each `StepStarted` gets
+/// its `StepCompleted`.
+pub(super) fn finish_step(
+    state: &crate::engine::ExecutionState,
+    step: StepRef<'_>,
+    update: crate::traits::persistence::StepUpdate,
+) -> crate::engine_error::Result<()> {
+    let status = update.status.clone();
+    state.persistence.update_step(step.id, update)?;
+    emit_step_lifecycle(state, step.name, status, false);
     Ok(())
 }
 
-/// Insert a workflow step record. Returns the new step_id.
+/// Insert a workflow step record and emit `StepStarted`. Returns the new step_id.
 ///
 /// `retry_count` semantics: `Some(n)` → status='running' + started_at=now (set by DB);
 /// `None` → status='pending'.
@@ -86,7 +159,9 @@ pub(super) fn insert_step_record(
     iteration: u32,
     retry_count: Option<i64>,
 ) -> crate::engine_error::Result<String> {
-    insert_step_inner(state, step_name, role, pos, iteration, retry_count, None)
+    let step_id = insert_step_inner(state, step_name, role, pos, iteration, retry_count, None)?;
+    emit_step_started(state, step_name);
+    Ok(step_id)
 }
 
 fn insert_step_inner(
@@ -138,6 +213,10 @@ pub(super) struct StepSpec<'a> {
 /// gate dry-run (Completed), gate waiting (Waiting), parallel conditional-skip (Skipped),
 /// missing `optional = true` call target (Skipped).
 /// Returns the new step_id.
+///
+/// Events: a `Skipped` step did not run and emits nothing; a `Waiting` step emits
+/// `StepStarted` (its `StepCompleted` comes when it is answered); any other terminal
+/// status emits `StepStarted` then `StepCompleted`.
 pub(super) fn insert_step_with_status(
     state: &crate::engine::ExecutionState,
     spec: StepSpec<'_>,
@@ -159,7 +238,7 @@ pub(super) fn insert_step_with_status(
         &step_id,
         StepUpdate {
             generation,
-            status,
+            status: status.clone(),
             child_run_id: None,
             result_text,
             context_out: None,
@@ -170,6 +249,9 @@ pub(super) fn insert_step_with_status(
             output_file: None,
         },
     )?;
+    if status != crate::status::WorkflowStepStatus::Skipped {
+        emit_step_lifecycle(state, step_name, status, true);
+    }
     Ok(step_id)
 }
 
@@ -238,8 +320,12 @@ pub(super) fn resolve_optional_gate<E: std::fmt::Display>(
                 ident.iteration,
                 Some(0),
             )?;
-            state.persistence.update_step(
-                &step_id,
+            finish_step(
+                state,
+                StepRef {
+                    id: &step_id,
+                    name: ident.step_name,
+                },
                 crate::traits::persistence::StepUpdate::failed(
                     state.expect_lease_generation(),
                     &msg,
@@ -265,7 +351,8 @@ pub(super) fn merged_plugin_dirs(
     dirs
 }
 
-/// Insert a step record and emit a StepRetrying event when `attempt > 0`.
+/// Insert a step record (emitting `StepStarted`), after a StepRetrying event when
+/// `attempt > 0`.
 /// Returns the new step_id.
 pub(super) fn begin_retry_attempt(
     state: &mut crate::engine::ExecutionState,
@@ -318,14 +405,14 @@ pub(super) fn build_step_info(
     }
 }
 
-/// Persist a successfully completed step via `state.persistence.update_step`.
+/// Persist a successfully completed step through [`finish_step`].
 ///
 /// Wraps the `StepUpdate::completed(...)` pattern used in `call.rs`, `parallel.rs`,
 /// and `call_workflow.rs`. Propagates `Cancelled(LeaseLost)` without wrapping.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn persist_completed_step(
     state: &crate::engine::ExecutionState,
-    step_id: &str,
+    step: StepRef<'_>,
     child_run_id: Option<String>,
     result_text: Option<String>,
     context_out: Option<String>,
@@ -336,8 +423,9 @@ pub(super) fn persist_completed_step(
 ) -> crate::engine_error::Result<()> {
     use crate::traits::persistence::StepUpdate;
     let generation = state.expect_lease_generation();
-    state.persistence.update_step(
-        step_id,
+    finish_step(
+        state,
+        step,
         StepUpdate::completed(
             generation,
             child_run_id,
@@ -410,7 +498,8 @@ pub(super) fn missing_required_output(
         .cloned()
 }
 
-/// Persist a completed agent step from its [`ActionOutput`].
+/// Persist a completed agent step from its [`ActionOutput`]. `agent_label` is the step's
+/// name, used for the `StepCompleted` event.
 ///
 /// If the executor set [`metadata_keys::OUTPUT_WARNING`] (for example, the agent
 /// ended without a `<<<FLOW_OUTPUT>>>` block, so its markers are empty), the
@@ -447,7 +536,14 @@ pub(super) fn persist_completed_action_step(
         output.structured_output.clone(),
     );
     update.step_error = warning;
-    state.persistence.update_step(step_id, update)
+    finish_step(
+        state,
+        StepRef {
+            id: step_id,
+            name: agent_label,
+        },
+        update,
+    )
 }
 
 /// Persist a completed step and record its success result in one call.
@@ -584,7 +680,8 @@ mod tests {
         use crate::cancellation_reason::CancellationReason;
         use crate::engine_error::EngineError;
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::{NewRun, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::NewRun;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = persistence

@@ -10,12 +10,12 @@ use crate::engine_error::EngineError;
 use crate::extensions::Extensions;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::gate_approval_store::{
-    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
+    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
 };
 use crate::traits::persistence::{
     fence_holds, lease_lost, recompute_ancestor_waits, refuse_waiting_status, run_not_found,
-    AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate, NewRun,
-    NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
+    AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate,
+    FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore, StepStore, StepUpdate,
 };
 use crate::types::{FanOutItemRow, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 
@@ -330,7 +330,7 @@ impl InMemoryStore {
     }
 }
 
-impl GateApprovalStore for InMemoryWorkflowPersistence {
+impl GateDecisionStore for InMemoryWorkflowPersistence {
     fn get_gate_approval(&self, step_id: &str) -> Result<GateApprovalState, EngineError> {
         let store = self.lock()?;
         let Some(step) = store.steps.get(step_id) else {
@@ -400,7 +400,7 @@ impl GateApprovalStore for InMemoryWorkflowPersistence {
     }
 }
 
-impl WorkflowPersistence for InMemoryWorkflowPersistence {
+impl RunStore for InMemoryWorkflowPersistence {
     fn create_run(&self, new_run: NewRun) -> Result<WorkflowRun, EngineError> {
         let id = ulid::Ulid::new().to_string();
         let now = Utc::now().to_rfc3339();
@@ -556,7 +556,9 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             _ => Ok(false),
         }
     }
+}
 
+impl StepStore for InMemoryWorkflowPersistence {
     fn insert_step(&self, new_step: NewStep) -> Result<String, EngineError> {
         let id = ulid::Ulid::new().to_string();
         let now = Utc::now().to_rfc3339();
@@ -680,7 +682,9 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         steps.sort_by_key(|s| s.position);
         Ok(steps)
     }
+}
 
+impl FanOutStore for InMemoryWorkflowPersistence {
     fn insert_fan_out_item(
         &self,
         step_run_id: &str,
@@ -804,21 +808,9 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             .collect();
         Ok(items)
     }
+}
 
-    fn is_run_cancelled(&self, run_id: &str) -> Result<bool, EngineError> {
-        let store = self.lock()?;
-        Ok(store
-            .runs
-            .get(run_id)
-            .map(|r| {
-                matches!(
-                    r.status,
-                    WorkflowRunStatus::Cancelling | WorkflowRunStatus::Cancelled
-                )
-            })
-            .unwrap_or(false))
-    }
-
+impl LeaseStore for InMemoryWorkflowPersistence {
     fn acquire_lease(
         &self,
         run_id: &str,
@@ -861,6 +853,38 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         run.lease_until = Some((now + chrono::Duration::seconds(ttl_seconds)).to_rfc3339());
         Ok(Some(run.generation))
     }
+
+    fn release_lease(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, EngineError> {
+        let mut store = self.lock()?;
+        let Some(run) = store.runs.get_mut(run_id) else {
+            return Ok(false);
+        };
+        if !run_holds_fence(run, token, generation) {
+            return Ok(false);
+        }
+        run.owner_token = None;
+        run.lease_until = None;
+        Ok(true)
+    }
+
+    fn is_run_cancelled(&self, run_id: &str) -> Result<bool, EngineError> {
+        let store = self.lock()?;
+        Ok(store
+            .runs
+            .get(run_id)
+            .map(|r| {
+                matches!(
+                    r.status,
+                    WorkflowRunStatus::Cancelling | WorkflowRunStatus::Cancelled
+                )
+            })
+            .unwrap_or(false))
+    }
 }
 
 #[cfg(test)]
@@ -870,7 +894,7 @@ mod tests {
     use crate::test_helpers::run_status_contract::waiting_gate;
     use crate::traits::gate_approval_store::{GateAnswer, GateApprovalState};
     use crate::traits::persistence::{
-        FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, StepUpdate, WorkflowPersistence,
+        FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, StepUpdate,
     };
 
     fn make_new_run(name: &str) -> NewRun {

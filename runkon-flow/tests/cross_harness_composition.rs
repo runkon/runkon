@@ -18,7 +18,8 @@ use runkon_flow::engine_error::Result as EngineResult;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::action_executor::ActionRegistry;
-use runkon_flow::traits::persistence::{NewRun, WorkflowPersistence};
+use runkon_flow::traits::persistence::prelude::*;
+use runkon_flow::traits::persistence::NewRun;
 use runkon_flow::types::{WorkflowResult, WorkflowRun};
 use runkon_flow::{FlowEngine, FlowEngineBuilder};
 

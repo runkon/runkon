@@ -22,7 +22,8 @@ use runkon_flow::traits::action_executor::{
     ActionExecutor, ActionOutput, ActionParams, ActionRegistry, StepInfo,
 };
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
-use runkon_flow::traits::persistence::{GateAnswer, NewRun, RunStatusWrite, WorkflowPersistence};
+use runkon_flow::traits::persistence::prelude::*;
+use runkon_flow::traits::persistence::{GateAnswer, NewRun, RunStatusWrite};
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::types::{WorkflowExecConfig, WorkflowResult, WorkflowRunStep};
 use runkon_flow::{FlowEngine, FlowEngineBuilder};

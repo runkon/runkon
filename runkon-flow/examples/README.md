@@ -32,7 +32,8 @@ but are the canonical reference for implementors:
 
 - **`WorkflowPersistence`** — `InMemoryWorkflowPersistence` in
   [`src/persistence_memory.rs`](../src/persistence_memory.rs).
-  Implements all 12+ methods (including the `GateApprovalStore` supertrait)
+  Implements the five store traits whose union is `WorkflowPersistence`
+  (`RunStore`, `StepStore`, `FanOutStore`, `LeaseStore` and `GateDecisionStore`)
   using in-memory `Mutex<HashMap>` maps. Used by `full_engine_minimal` above.
 
 - **`RunContext`** — `NoopRunContext` in

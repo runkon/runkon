@@ -74,8 +74,7 @@ fn child_stop_cause(
 fn handle_child_stop(
     state: &mut ExecutionState,
     node: &CallWorkflowNode,
-    step_id: &str,
-    wf_step_name: &str,
+    step: super::StepRef<'_>,
     attempt: u32,
     result: &crate::types::WorkflowResult,
 ) -> Option<Result<()>> {
@@ -92,8 +91,9 @@ fn handle_child_stop(
                 node.workflow,
                 cause.reason
             );
-            if let Err(e) = state.persistence.update_step(
-                step_id,
+            if let Err(e) = super::finish_step(
+                state,
+                step,
                 StepUpdate::stopped(generation, cause.reason.clone(), attempt, child_run_id),
             ) {
                 return Some(Err(e));
@@ -101,7 +101,7 @@ fn handle_child_stop(
             Some(record_step_stopped(
                 state,
                 node.workflow.clone(),
-                wf_step_name,
+                step.name,
                 cause.reason,
             ))
         }
@@ -121,7 +121,7 @@ fn handle_child_stop(
                     child_run_id,
                 )
             };
-            if let Err(e) = state.persistence.update_step(step_id, update) {
+            if let Err(e) = super::finish_step(state, step, update) {
                 return Some(Err(e));
             }
             record_step_skipped(state, node.workflow.clone(), &node.workflow);
@@ -135,7 +135,7 @@ fn handle_child_stop(
 /// the outcome is an ordinary success or failure.
 fn handle_child_cancel(
     state: &ExecutionState,
-    step_id: &str,
+    step: super::StepRef<'_>,
     workflow: &str,
     attempt: u32,
     outcome: &Result<crate::types::WorkflowResult>,
@@ -158,7 +158,7 @@ fn handle_child_cancel(
     Some(
         match super::record_step_cancelled(
             state,
-            step_id,
+            step,
             format!("Sub-workflow '{workflow}' cancelled"),
             child_run_id,
             attempt,
@@ -267,7 +267,10 @@ pub fn execute_call_workflow(
 
         super::persist_completed_step(
             state,
-            step_id,
+            super::StepRef {
+                id: step_id,
+                name: &wf_step_name,
+            },
             Some(result.workflow_run_id.clone()),
             Some(format!("Sub-workflow '{}' completed", node.workflow)),
             Some(context.clone()),
@@ -383,7 +386,7 @@ pub fn execute_call_workflow(
             );
             if let Some(cancelled) = handle_child_cancel(
                 state,
-                &step_id,
+                super::StepRef::new(&step_id, &wf_step_name),
                 &node.workflow,
                 0,
                 &resume_outcome,
@@ -407,9 +410,13 @@ pub fn execute_call_workflow(
                     return Ok(());
                 }
                 Ok(result) => {
-                    if let Some(stopped) =
-                        handle_child_stop(state, node, &step_id, &wf_step_name, 0, &result)
-                    {
+                    if let Some(stopped) = handle_child_stop(
+                        state,
+                        node,
+                        super::StepRef::new(&step_id, &wf_step_name),
+                        0,
+                        &result,
+                    ) {
                         return stopped;
                     }
                     let cause = resolve_cause(state, &result);
@@ -423,8 +430,12 @@ pub fn execute_call_workflow(
                         result.workflow_run_id,
                     );
                     let generation = state.expect_lease_generation();
-                    state.persistence.update_step(
-                        &step_id,
+                    super::finish_step(
+                        state,
+                        super::StepRef {
+                            id: &step_id,
+                            name: &wf_step_name,
+                        },
                         StepUpdate::failed_with_child(
                             generation,
                             msg.clone(),
@@ -442,8 +453,12 @@ pub fn execute_call_workflow(
                         prior_child.id,
                     );
                     let generation = state.expect_lease_generation();
-                    state.persistence.update_step(
-                        &step_id,
+                    super::finish_step(
+                        state,
+                        super::StepRef {
+                            id: &step_id,
+                            name: &wf_step_name,
+                        },
                         StepUpdate::failed_with_child(
                             generation,
                             msg.clone(),
@@ -530,8 +545,12 @@ pub fn execute_call_workflow(
                 );
                 tracing::warn!("{msg}");
                 let generation = state.expect_lease_generation();
-                state.persistence.update_step(
-                    &step_id,
+                super::finish_step(
+                    state,
+                    super::StepRef {
+                        id: &step_id,
+                        name: &wf_step_name,
+                    },
                     StepUpdate::failed(generation, msg.clone(), attempt),
                 )?;
                 last_error = msg;
@@ -555,7 +574,7 @@ pub fn execute_call_workflow(
         );
         if let Some(cancelled) = handle_child_cancel(
             state,
-            &step_id,
+            super::StepRef::new(&step_id, &wf_step_name),
             &node.workflow,
             attempt,
             &outcome,
@@ -579,9 +598,13 @@ pub fn execute_call_workflow(
                     record_child_success(state, &step_id, &result, attempt)?;
                     return Ok(());
                 } else {
-                    if let Some(stopped) =
-                        handle_child_stop(state, node, &step_id, &wf_step_name, attempt, &result)
-                    {
+                    if let Some(stopped) = handle_child_stop(
+                        state,
+                        node,
+                        super::StepRef::new(&step_id, &wf_step_name),
+                        attempt,
+                        &result,
+                    ) {
                         return stopped;
                     }
                     let cause = resolve_cause(state, &result);
@@ -597,8 +620,12 @@ pub fn execute_call_workflow(
                         result.workflow_run_id,
                     );
                     let generation = state.expect_lease_generation();
-                    state.persistence.update_step(
-                        &step_id,
+                    super::finish_step(
+                        state,
+                        super::StepRef {
+                            id: &step_id,
+                            name: &wf_step_name,
+                        },
                         StepUpdate::failed_with_child(
                             generation,
                             msg.clone(),
@@ -614,8 +641,12 @@ pub fn execute_call_workflow(
                 let msg = format!("Sub-workflow '{}' error: {e}", node.workflow);
                 tracing::warn!("{} (attempt {}/{})", msg, attempt + 1, max_attempts);
                 let generation = state.expect_lease_generation();
-                state.persistence.update_step(
-                    &step_id,
+                super::finish_step(
+                    state,
+                    super::StepRef {
+                        id: &step_id,
+                        name: &wf_step_name,
+                    },
                     StepUpdate::failed(generation, msg.clone(), attempt),
                 )?;
                 last_error = msg;

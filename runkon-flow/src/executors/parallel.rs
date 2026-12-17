@@ -95,7 +95,14 @@ fn save_branch_result(
                 }
                 None => StepUpdate::failed(generation, e.to_string(), pr.attempt),
             };
-            state.persistence.update_step(&pr.step_id, update)?;
+            super::finish_step(
+                state,
+                super::StepRef {
+                    id: &pr.step_id,
+                    name: &pr.agent_name,
+                },
+                update,
+            )?;
             *failures += 1;
         }
     }
@@ -196,6 +203,17 @@ pub fn execute_parallel(
             prior_attempt,
         });
     }
+
+    // The block has no step row of its own: its events carry a name built from its calls.
+    let block_name = format!(
+        "parallel({})",
+        node.calls
+            .iter()
+            .map(|c| c.label())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    super::emit_step_lifecycle(state, &block_name, WorkflowStepStatus::Running, true);
 
     // Pre-dispatch pass: evaluate per-call `if` conditions, create step records, and build
     // the dispatch queue. All records are created before any thread is spawned so the DB
@@ -457,6 +475,12 @@ pub fn execute_parallel(
                         _ => CancellationReason::EngineShutdown,
                     };
                     scope_token.cancel(reason);
+                    super::emit_step_lifecycle(
+                        state,
+                        &block_name,
+                        WorkflowStepStatus::Failed,
+                        false,
+                    );
                     return Err(e);
                 }
             }
@@ -478,6 +502,7 @@ pub fn execute_parallel(
         tracing::info!(
             "parallel: run cancelled; {successes} succeeded, {cancelled_branches} cancelled"
         );
+        super::emit_step_lifecycle(state, &block_name, WorkflowStepStatus::Failed, false);
         return state.cancellation.error_if_cancelled();
     }
 
@@ -498,14 +523,17 @@ pub fn execute_parallel(
         state.all_succeeded = false;
     }
 
+    let block_status = if effective_successes >= min_required {
+        WorkflowStepStatus::Completed
+    } else {
+        WorkflowStepStatus::Failed
+    };
+    super::emit_step_lifecycle(state, &block_name, block_status.clone(), false);
+
     // Store merged markers as a synthetic result
     let synthetic_result = StepResult {
         step_name: format!("parallel:{}", group_id),
-        status: if effective_successes >= min_required {
-            WorkflowStepStatus::Completed
-        } else {
-            WorkflowStepStatus::Failed
-        },
+        status: block_status,
         result_text: None,
         markers: merged_markers,
         context: String::new(),
@@ -530,7 +558,7 @@ mod tests {
     use crate::status::WorkflowStepStatus;
     use crate::traits::action_executor::{ActionExecutor, ActionOutput, ActionParams};
 
-    use crate::traits::persistence::WorkflowPersistence;
+    use crate::traits::persistence::prelude::*;
 
     use std::collections::HashMap;
     use std::sync::Arc;
