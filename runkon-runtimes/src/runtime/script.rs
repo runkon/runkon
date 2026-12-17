@@ -363,7 +363,7 @@ mod tests {
     #[derive(Default)]
     struct CompletedSink(Mutex<Option<String>>);
 
-    impl crate::tracker::EventSink for CompletedSink {
+    impl crate::tracker::RuntimeEventSink for CompletedSink {
         fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
             if let RuntimeEvent::Completed { result_text, .. } = event {
                 *self.0.lock().unwrap() = result_text;

@@ -13,15 +13,20 @@ pub trait RunTracker: Send + Sync {
     fn get_run(&self, run_id: &str) -> Result<Option<RunHandle>, RuntimeError>;
 }
 
-/// Base event sink for synchronous (single-thread) contexts.
-pub trait EventSink {
+/// Base sink for the [`RuntimeEvent`]s a running agent emits, for synchronous
+/// (single-thread) contexts. Renamed from `EventSink`, so it is not confused with
+/// runkon-flow's engine-event `EventSink`.
+pub trait RuntimeEventSink {
     fn on_event(&self, run_id: &str, event: RuntimeEvent);
     fn on_raw_value(&self, _run_id: &str, _value: &serde_json::Value) {}
 }
 
-/// Thread-safe event sink (blanket-impl'd for all EventSink + Send + Sync types).
-pub trait RunEventSink: EventSink + Send + Sync {}
-impl<T: EventSink + Send + Sync> RunEventSink for T {}
+/// Thread-safe event sink (blanket-impl'd for all RuntimeEventSink + Send + Sync types).
+pub trait RunEventSink: RuntimeEventSink + Send + Sync {}
+impl<T: RuntimeEventSink + Send + Sync> RunEventSink for T {}
+
+/// Renamed [`RuntimeEventSink`]; this alias is removed in the next breaking release.
+pub use RuntimeEventSink as EventSink;
 
 /// Events emitted by a running agent process, parsed from its stdout stream.
 #[derive(Debug, Clone)]
@@ -65,7 +70,7 @@ pub enum RuntimeEvent {
 /// A no-op event sink for hosts that don't care about progress events.
 pub struct NoopEventSink;
 
-impl EventSink for NoopEventSink {
+impl RuntimeEventSink for NoopEventSink {
     fn on_event(&self, _run_id: &str, _event: RuntimeEvent) {}
 }
 

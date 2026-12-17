@@ -13,7 +13,7 @@ use runkon_runtimes::agent_def::{AgentDef, AgentRole};
 use runkon_runtimes::config::RuntimeConfig;
 use runkon_runtimes::runtime::cli::CliRuntime;
 use runkon_runtimes::runtime::{AgentRuntime, RuntimeRequest};
-use runkon_runtimes::tracker::{EventSink, NoopTracker, RuntimeEvent};
+use runkon_runtimes::tracker::{NoopTracker, RuntimeEvent, RuntimeEventSink};
 
 // ── helpers ──────────────────────────────────────────────────────────────────
 
@@ -22,7 +22,7 @@ struct RecordingSink {
     events: Arc<Mutex<Vec<RuntimeEvent>>>,
 }
 
-impl EventSink for RecordingSink {
+impl RuntimeEventSink for RecordingSink {
     fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
         self.events.lock().unwrap().push(event);
     }

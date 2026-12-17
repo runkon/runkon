@@ -18,7 +18,8 @@ use runkon_flow::events::{EngineEvent, EngineEventData, EventSink};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::action_executor::ActionRegistry;
-use runkon_flow::traits::persistence::{NewRun, WorkflowPersistence};
+use runkon_flow::traits::persistence::prelude::*;
+use runkon_flow::traits::persistence::NewRun;
 use runkon_flow::types::{WorkflowResult, WorkflowRun};
 use runkon_flow::{FlowEngine, FlowEngineBuilder, RunFailureCause, RunStopCause};
 

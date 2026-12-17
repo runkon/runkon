@@ -183,10 +183,11 @@ pub(crate) fn record_gate_feedback(
 }
 
 /// Record a gate step's final status, result text, markers and error, fenced by the run's
-/// lease generation. Every gate path that finishes its own row goes through here.
+/// lease generation, and emit `StepCompleted`. Every gate path that finishes its own row
+/// goes through here.
 fn update_gate_step(
     state: &ExecutionState,
-    step_id: &str,
+    step: super::StepRef<'_>,
     status: WorkflowStepStatus,
     result_text: &str,
     markers: &[String],
@@ -194,8 +195,9 @@ fn update_gate_step(
 ) -> Result<()> {
     let markers_out = (!markers.is_empty())
         .then(|| serde_json::to_string(markers).expect("Vec<String> serialization is infallible"));
-    state.persistence.update_step(
-        step_id,
+    super::finish_step(
+        state,
+        step,
         StepUpdate {
             generation: state.expect_lease_generation(),
             status,
@@ -280,6 +282,8 @@ fn finish_approved(
     selections: Option<Vec<String>>,
 ) -> Result<()> {
     tracing::info!("Gate '{}' approved", node.name);
+    // `approve_gate` wrote the row's terminal status.
+    super::emit_step_lifecycle(state, &node.name, WorkflowStepStatus::Completed, false);
     conclude_decision(state, node, gate_feedback_value(feedback, selections), true);
     Ok(())
 }
@@ -295,6 +299,8 @@ fn finish_rejected(
     }
     tracing::warn!("Gate '{}' rejected", node.name);
     state.all_succeeded = false;
+    // `reject_gate` wrote the row's terminal status.
+    super::emit_step_lifecycle(state, &node.name, WorkflowStepStatus::Failed, false);
     conclude_decision(state, node, feedback.clone(), false);
     let reason = feedback.unwrap_or_else(|| format!("Gate '{}' rejected", node.name));
     Err(EngineError::Workflow(reason))
@@ -313,7 +319,10 @@ fn finish_rejected_continue(
     tracing::info!("Gate '{}' rejected (continuing)", node.name);
     update_gate_step(
         state,
-        step_id,
+        super::StepRef {
+            id: step_id,
+            name: &node.name,
+        },
         WorkflowStepStatus::Completed,
         REJECTED_CONTINUING,
         &[GATE_REJECTED_MARKER.to_string()],
@@ -655,7 +664,17 @@ pub fn execute_quality_gate(
     let step_id = super::insert_step_record(state, &node.name, "gate", pos, iteration, None)?;
 
     let set_step_status = |status: WorkflowStepStatus, context: &str| -> Result<()> {
-        update_gate_step(state, &step_id, status, context, &[], None)
+        update_gate_step(
+            state,
+            super::StepRef {
+                id: &step_id,
+                name: &node.name,
+            },
+            status,
+            context,
+            &[],
+            None,
+        )
     };
 
     // Look up the source step's structured output
@@ -759,7 +778,10 @@ pub fn handle_gate_timeout(
         OnTimeout::Fail => {
             update_gate_step(
                 state,
-                step_id,
+                super::StepRef {
+                    id: step_id,
+                    name: &node.name,
+                },
                 WorkflowStepStatus::Failed,
                 "gate timed out",
                 &[],
@@ -776,7 +798,10 @@ pub fn handle_gate_timeout(
         OnTimeout::Continue => {
             update_gate_step(
                 state,
-                step_id,
+                super::StepRef {
+                    id: step_id,
+                    name: &node.name,
+                },
                 WorkflowStepStatus::TimedOut,
                 "gate timed out (continuing)",
                 &[],
@@ -837,8 +862,8 @@ mod tests {
     use crate::test_helpers::{
         make_test_execution_state, CountingPersistence, ForwardSink, VecSink,
     };
-    use crate::traits::gate_approval_store::GateApprovalStore;
-    use crate::traits::persistence::{NewRun, WorkflowPersistence};
+    use crate::traits::persistence::prelude::*;
+    use crate::traits::persistence::NewRun;
     use crate::types::StepResult;
 
     fn gate_node(options: Option<GateOptions>, timeout_secs: u64) -> GateNode {

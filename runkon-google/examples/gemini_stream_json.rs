@@ -11,13 +11,13 @@ use std::sync::{Arc, Mutex};
 
 use runkon_google::GeminiLineEventParser;
 use runkon_runtimes::headless::drain_stream_json;
-use runkon_runtimes::tracker::{EventSink, RuntimeEvent};
+use runkon_runtimes::tracker::{RuntimeEvent, RuntimeEventSink};
 
 struct CaptureSink {
     events: Arc<Mutex<Vec<RuntimeEvent>>>,
 }
 
-impl EventSink for CaptureSink {
+impl RuntimeEventSink for CaptureSink {
     fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
         self.events.lock().unwrap().push(event);
     }

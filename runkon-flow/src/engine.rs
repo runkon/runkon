@@ -16,7 +16,8 @@ use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::action_executor::ActionRegistry;
 use crate::traits::gate_resolver::GateResolverRegistry;
 use crate::traits::item_provider::ItemProviderRegistry;
-use crate::traits::persistence::{RunStatusWrite, WorkflowPersistence};
+use crate::traits::persistence::prelude::*;
+use crate::traits::persistence::RunStatusWrite;
 use crate::traits::run_context::RunContext;
 use crate::traits::script_env_provider::ScriptEnvProvider;
 use crate::types::{

@@ -12,7 +12,8 @@ use runkon_flow::dsl::{
 use runkon_flow::status::WorkflowStepStatus;
 use runkon_flow::traits::action_executor::ActionRegistry;
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
-use runkon_flow::traits::persistence::{NewRun, WorkflowPersistence};
+use runkon_flow::traits::persistence::prelude::*;
+use runkon_flow::traits::persistence::NewRun;
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::types::WorkflowExecConfig;
 use runkon_flow::{create_canonical_schema, FlowEngineBuilder, SqliteWorkflowPersistence};
@@ -283,7 +284,6 @@ fn resolver_rejection_with_on_reject_continue_completes_the_gate_on_sqlite() {
 #[test]
 fn manual_rejection_with_on_reject_continue_completes_the_gate_on_sqlite() {
     // What a host does: the gate waits, and a person rejects it through reject_gate.
-    use runkon_flow::traits::GateApprovalStore;
 
     let def = runkon_flow::dsl::parse_workflow_str(REJECT_CONTINUES_WF, "test.wf").unwrap();
     let persistence = sqlite_persistence();

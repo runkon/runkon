@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use runkon_flow::dsl::OnChildFail;
 use runkon_flow::executors::foreach::execute_foreach;
-use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::traits::persistence::prelude::*;
 
 use common::{
     foreach_node, make_foreach_state, make_foreach_state_cancellable, make_persistence,

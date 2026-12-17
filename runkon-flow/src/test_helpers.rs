@@ -5,6 +5,7 @@ use std::time::Duration;
 use crate::dsl::{AgentRef, CallNode, WorkflowDef, WorkflowNode, WorkflowTrigger};
 use crate::events::{EngineEventData, EventSink};
 use crate::traits::action_executor::{ActionParams, StepInfo};
+use crate::traits::persistence::prelude::*;
 use crate::traits::run_context::{NoopRunContext, RunContext};
 
 pub fn make_run_ctx() -> Arc<dyn RunContext> {
@@ -231,7 +232,7 @@ impl CountingPersistence {
     }
 }
 
-impl crate::traits::gate_approval_store::GateApprovalStore for CountingPersistence {
+impl GateDecisionStore for CountingPersistence {
     fn get_gate_approval(
         &self,
         step_id: &str,
@@ -281,39 +282,28 @@ impl crate::traits::gate_approval_store::GateApprovalStore for CountingPersisten
     }
 }
 
-impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
-    fn acquire_lease(
-        &self,
-        run_id: &str,
-        token: &str,
-        ttl_seconds: i64,
-    ) -> Result<Option<i64>, crate::engine_error::EngineError> {
-        self.inner.acquire_lease(run_id, token, ttl_seconds)
-    }
-    fn is_run_cancelled(&self, run_id: &str) -> Result<bool, crate::engine_error::EngineError> {
-        if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            return Ok(true);
-        }
-        self.inner.is_run_cancelled(run_id)
-    }
+impl RunStore for CountingPersistence {
     fn create_run(
         &self,
         r: crate::traits::persistence::NewRun,
     ) -> Result<crate::types::WorkflowRun, crate::engine_error::EngineError> {
         self.inner.create_run(r)
     }
+
     fn get_run(
         &self,
         id: &str,
     ) -> Result<Option<crate::types::WorkflowRun>, crate::engine_error::EngineError> {
         self.inner.get_run(id)
     }
+
     fn list_active_runs(
         &self,
         s: &[crate::status::WorkflowRunStatus],
     ) -> Result<Vec<crate::types::WorkflowRun>, crate::engine_error::EngineError> {
         self.inner.list_active_runs(s)
     }
+
     fn update_run_status(
         &self,
         id: &str,
@@ -323,6 +313,7 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
     ) -> Result<crate::traits::persistence::RunStatusWrite, crate::engine_error::EngineError> {
         self.inner.update_run_status(id, s, result_summary, err)
     }
+
     fn update_run_status_fenced(
         &self,
         id: &str,
@@ -335,6 +326,7 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
         self.inner
             .update_run_status_fenced(id, token, generation, s, result_summary, err)
     }
+
     fn reopen_failed_run(
         &self,
         id: &str,
@@ -343,6 +335,7 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
     ) -> Result<bool, crate::engine_error::EngineError> {
         self.inner.reopen_failed_run(id, token, generation)
     }
+
     fn set_run_waiting(
         &self,
         id: &str,
@@ -352,6 +345,7 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
     ) -> Result<bool, crate::engine_error::EngineError> {
         self.inner.set_run_waiting(id, token, generation, b)
     }
+
     fn clear_run_waiting(
         &self,
         id: &str,
@@ -360,12 +354,16 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
     ) -> Result<bool, crate::engine_error::EngineError> {
         self.inner.clear_run_waiting(id, token, generation)
     }
+}
+
+impl StepStore for CountingPersistence {
     fn insert_step(
         &self,
         s: crate::traits::persistence::NewStep,
     ) -> Result<String, crate::engine_error::EngineError> {
         self.inner.insert_step(s)
     }
+
     fn update_step(
         &self,
         id: &str,
@@ -373,6 +371,7 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
     ) -> Result<(), crate::engine_error::EngineError> {
         self.inner.update_step(id, u)
     }
+
     fn get_steps(
         &self,
         run_id: &str,
@@ -387,6 +386,9 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
         }
         self.inner.get_steps(run_id)
     }
+}
+
+impl FanOutStore for CountingPersistence {
     fn insert_fan_out_item(
         &self,
         step_run_id: &str,
@@ -398,6 +400,7 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
         self.inner
             .insert_fan_out_item(step_run_id, item_type, item_id, item_ref, context)
     }
+
     fn update_fan_out_item(
         &self,
         id: &str,
@@ -405,18 +408,47 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
     ) -> Result<(), crate::engine_error::EngineError> {
         self.inner.update_fan_out_item(id, u)
     }
+
     fn batch_update_fan_out_items(
         &self,
         updates: &[(String, crate::traits::persistence::FanOutItemUpdate)],
     ) -> Result<(), crate::engine_error::EngineError> {
         self.inner.batch_update_fan_out_items(updates)
     }
+
     fn get_fan_out_items(
         &self,
         step_run_id: &str,
         f: Option<crate::traits::persistence::FanOutItemStatus>,
     ) -> Result<Vec<crate::types::FanOutItemRow>, crate::engine_error::EngineError> {
         self.inner.get_fan_out_items(step_run_id, f)
+    }
+}
+
+impl LeaseStore for CountingPersistence {
+    fn acquire_lease(
+        &self,
+        run_id: &str,
+        token: &str,
+        ttl_seconds: i64,
+    ) -> Result<Option<i64>, crate::engine_error::EngineError> {
+        self.inner.acquire_lease(run_id, token, ttl_seconds)
+    }
+
+    fn release_lease(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, crate::engine_error::EngineError> {
+        self.inner.release_lease(run_id, token, generation)
+    }
+
+    fn is_run_cancelled(&self, run_id: &str) -> Result<bool, crate::engine_error::EngineError> {
+        if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(true);
+        }
+        self.inner.is_run_cancelled(run_id)
     }
 }
 
@@ -429,7 +461,7 @@ pub fn seed_step_with(
     iteration: i64,
     update: crate::traits::persistence::StepUpdate,
 ) {
-    use crate::traits::persistence::{NewStep, WorkflowPersistence};
+    use crate::traits::persistence::NewStep;
     let id = p
         .insert_step(NewStep {
             generation: update.generation,
@@ -555,6 +587,26 @@ macro_rules! run_status_contract_tests {
             #[test]
             fn an_ancestors_own_gate_returns_when_a_child_wait_clears() {
                 c::an_ancestors_own_gate_returns_when_a_child_wait_clears(&$fresh);
+            }
+            #[test]
+            fn released_lease_is_taken_over_at_the_next_generation() {
+                c::released_lease_is_taken_over_at_the_next_generation(&$fresh);
+            }
+            #[test]
+            fn release_by_another_token_changes_nothing() {
+                c::release_by_another_token_changes_nothing(&$fresh);
+            }
+            #[test]
+            fn release_at_a_stale_generation_changes_nothing() {
+                c::release_at_a_stale_generation_changes_nothing(&$fresh);
+            }
+            #[test]
+            fn release_of_a_missing_run_is_false() {
+                c::release_of_a_missing_run_is_false(&$fresh);
+            }
+            #[test]
+            fn released_fence_is_lease_lost() {
+                c::released_fence_is_lease_lost(&$fresh);
             }
         }
     };
@@ -1217,6 +1269,71 @@ pub(crate) mod run_status_contract {
             ),
             "{:?}",
             got.waiting_on
+        );
+    }
+
+    /// `release_lease` by the holder clears the owner and leaves status and generation;
+    /// another token then takes the run over at the next generation.
+    pub(crate) fn released_lease_is_taken_over_at_the_next_generation(p: &dyn WorkflowPersistence) {
+        let (id, gen) = leased_run(p, "a");
+        host_write(p, &id, Running);
+        assert!(p.release_lease(&id, "a", gen).unwrap());
+        let got = run(p, &id);
+        assert_eq!(got.owner_token, None);
+        assert_eq!(got.lease_until, None);
+        assert_eq!(got.generation, gen);
+        assert_eq!(got.status, Running);
+        assert_eq!(p.acquire_lease(&id, "b", 3600).unwrap(), Some(gen + 1));
+        assert_eq!(run(p, &id).owner_token.as_deref(), Some("b"));
+    }
+
+    /// A release by a token that does not hold the run changes nothing: the holder keeps
+    /// its lease, so another token cannot take the run.
+    pub(crate) fn release_by_another_token_changes_nothing(p: &dyn WorkflowPersistence) {
+        let (id, gen) = leased_run(p, "a");
+        let before = run(p, &id);
+        assert!(!p.release_lease(&id, "b", gen).unwrap());
+        let got = run(p, &id);
+        assert_eq!(got.owner_token.as_deref(), Some("a"));
+        assert_eq!(got.lease_until, before.lease_until);
+        assert_eq!(got.generation, gen);
+        assert_eq!(p.acquire_lease(&id, "c", 3600).unwrap(), None);
+    }
+
+    /// A release fenced by a generation the run has moved past changes nothing, even for
+    /// the same token.
+    pub(crate) fn release_at_a_stale_generation_changes_nothing(p: &dyn WorkflowPersistence) {
+        let (id, gen_1) = leased_run(p, "a");
+        assert!(p.release_lease(&id, "a", gen_1).unwrap());
+        let gen_2 = p.acquire_lease(&id, "a", 3600).unwrap().unwrap();
+        assert_eq!(gen_2, gen_1 + 1);
+        assert!(!p.release_lease(&id, "a", gen_1).unwrap());
+        let got = run(p, &id);
+        assert_eq!(got.owner_token.as_deref(), Some("a"));
+        assert!(got.lease_until.is_some());
+        assert_eq!(got.generation, gen_2);
+        assert_eq!(p.acquire_lease(&id, "b", 3600).unwrap(), None);
+    }
+
+    pub(crate) fn release_of_a_missing_run_is_false(p: &dyn WorkflowPersistence) {
+        assert!(!p.release_lease("no-such-run", "a", 1).unwrap());
+    }
+
+    /// Writes fenced by a released `(token, generation)` fail with `LeaseLost`, before
+    /// and after another engine takes the run over.
+    pub(crate) fn released_fence_is_lease_lost(p: &dyn WorkflowPersistence) {
+        let (id, gen) = leased_run(p, "a");
+        host_write(p, &id, Running);
+        assert!(p.release_lease(&id, "a", gen).unwrap());
+        let r = p.update_run_status_fenced(&id, "a", gen, Completed, None, None);
+        assert!(is_lease_lost(&r), "{r:?}");
+        let gen_b = p.acquire_lease(&id, "b", 3600).unwrap().unwrap();
+        let r = p.update_run_status_fenced(&id, "a", gen, Completed, None, None);
+        assert!(is_lease_lost(&r), "{r:?}");
+        assert_eq!(
+            p.update_run_status_fenced(&id, "b", gen_b, Completed, None, None)
+                .unwrap(),
+            RunStatusWrite::Applied
         );
     }
 }
