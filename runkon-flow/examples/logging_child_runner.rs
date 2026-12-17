@@ -18,6 +18,7 @@ fn stub_result(run_id: &str, workflow_name: &str) -> WorkflowResult {
         all_succeeded: true,
         total_duration_ms: 0,
         extensions: Default::default(),
+        suspended: None,
     }
 }
 
@@ -42,6 +43,9 @@ impl ChildWorkflowRunner for LoggingChildRunner {
         _model: Option<&str>,
         parent_ctx: &ChildWorkflowContext,
     ) -> Result<WorkflowResult, EngineError> {
+        // A runner built on `FlowEngine` resumes the child with
+        // `FlowEngine::resume_child(def, &mut state, parent_ctx)`, which carries the
+        // pools the parent holds into the child.
         println!("resume_child: run_id={}", workflow_run_id);
         Ok(stub_result(
             workflow_run_id,

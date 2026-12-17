@@ -184,8 +184,16 @@ const CALL_KEYS: &[&str] = &[
     "timeout",
     "max_turns",
     "require_output",
+    "resource",
 ];
-const CALL_WORKFLOW_KEYS: &[&str] = &["optional", "retries", "on_fail", "as", "on_child_stop"];
+const CALL_WORKFLOW_KEYS: &[&str] = &[
+    "optional",
+    "retries",
+    "on_fail",
+    "as",
+    "on_child_stop",
+    "resource",
+];
 /// The options shared by `while` and `do … while`.
 struct LoopOptions {
     max_iterations: u32,
@@ -202,7 +210,7 @@ const LOOP_KEYS: &[&str] = &[
     "max_cost_usd",
     "on_max_cost",
 ];
-const PARALLEL_KEYS: &[&str] = &["fail_fast", "min_success", "output", "with"];
+const PARALLEL_KEYS: &[&str] = &["fail_fast", "min_success", "output", "with", "resource"];
 const PARALLEL_CALL_KEYS: &[&str] = &["output", "with", "if", "retries", "require_output"];
 const QUALITY_GATE_KEYS: &[&str] = &["source", "threshold", "on_fail", "as"];
 const GATE_KEYS: &[&str] = &[
@@ -215,7 +223,9 @@ const GATE_KEYS: &[&str] = &[
     "as",
     "options",
 ];
-const SCRIPT_KEYS: &[&str] = &["run", "env", "timeout", "retries", "on_fail", "as"];
+const SCRIPT_KEYS: &[&str] = &[
+    "run", "env", "timeout", "retries", "on_fail", "as", "resource",
+];
 const FOREACH_KEYS: &[&str] = &[
     "over",
     "max_parallel",
@@ -226,6 +236,7 @@ const FOREACH_KEYS: &[&str] = &[
     "ordered",
     "on_cycle",
     "on_child_fail",
+    "resource",
 ];
 
 impl Parser {
@@ -478,6 +489,24 @@ impl Parser {
         }
     }
 
+    /// Take the `resource = "<pool key>"` option: a non-empty string, which may hold
+    /// `{{input}}` templates resolved when the step runs.
+    fn extract_resource(
+        kvs: &mut HashMap<String, KvValue>,
+        construct: &str,
+    ) -> std::result::Result<Option<String>, String> {
+        match kvs.remove("resource") {
+            None => Ok(None),
+            Some(KvValue::Quoted(s) | KvValue::Bare(s)) if !s.trim().is_empty() => Ok(Some(s)),
+            Some(KvValue::Quoted(_) | KvValue::Bare(_)) => Err(format!(
+                "{construct}: `resource` must name a pool, e.g. resource = \"merge:{{{{repo}}}}\""
+            )),
+            Some(KvValue::Array(_) | KvValue::Map(_)) => Err(format!(
+                "{construct}: `resource` must be a single pool key string"
+            )),
+        }
+    }
+
     fn extract_retries_on_fail_as_identity(
         kvs: &mut HashMap<String, KvValue>,
         err_prefix: &str,
@@ -526,6 +555,17 @@ impl Parser {
         if unknown.is_empty() {
             return Ok(());
         }
+        if unknown.contains(&"resource") {
+            let hint = if construct == "a `parallel` call" {
+                "; put it on the `parallel` block, which holds one place for all its calls"
+            } else {
+                ""
+            };
+            return Err(format!(
+                "`resource` is not allowed on {construct}; it is allowed on `call`, `script`, \
+                 `call workflow`, `parallel` and `foreach` steps{hint}"
+            ));
+        }
         unknown.sort_unstable();
         let plural = if unknown.len() == 1 { "" } else { "s" };
         Err(format!(
@@ -553,6 +593,7 @@ impl Parser {
         let mut max_turns = None;
         let mut require_output = None;
         let mut optional = false;
+        let mut resource = None;
 
         if self.peek() == &Token::LBrace {
             self.advance();
@@ -589,6 +630,7 @@ impl Parser {
                         .map_err(|e| format!("call: invalid require_output: {e}"))?,
                 );
             }
+            resource = Self::extract_resource(&mut kvs, "call")?;
         }
 
         Ok(CallNode {
@@ -603,6 +645,7 @@ impl Parser {
             max_turns,
             require_output,
             optional,
+            resource,
         })
     }
 
@@ -617,6 +660,7 @@ impl Parser {
         let mut as_identity = None;
         let mut optional = false;
         let mut on_child_stop = OnChildStop::default();
+        let mut resource = None;
 
         if self.peek() == &Token::LBrace {
             self.advance();
@@ -661,6 +705,8 @@ impl Parser {
             }
             (retries, on_fail, as_identity) =
                 Self::extract_retries_on_fail_as_identity(&mut kvs, "")?;
+            resource =
+                Self::extract_resource(&mut kvs, &format!("call workflow '{workflow_name}'"))?;
         }
 
         Ok(CallWorkflowNode {
@@ -671,6 +717,7 @@ impl Parser {
             as_identity,
             optional,
             on_child_stop,
+            resource,
         })
     }
 
@@ -892,6 +939,7 @@ impl Parser {
             .map_err(|e| format!("Invalid min_success: {e}"))?;
 
         let output = kvs.get("output").map(|v| v.as_str().to_string());
+        let resource = Self::extract_resource(&mut kvs, "parallel")?;
 
         let block_with = kvs
             .remove("with")
@@ -963,6 +1011,7 @@ impl Parser {
             call_if,
             call_retries,
             call_require_output,
+            resource,
         })
     }
 
@@ -1184,6 +1233,7 @@ impl Parser {
 
         let (retries, on_fail, as_identity) =
             Self::extract_retries_on_fail_as_identity(&mut kvs, &format!("script '{name}': "))?;
+        let resource = Self::extract_resource(&mut kvs, &format!("script '{name}'"))?;
 
         Ok(ScriptNode {
             name,
@@ -1193,6 +1243,7 @@ impl Parser {
             retries,
             on_fail,
             as_identity,
+            resource,
         })
     }
 
@@ -1279,6 +1330,8 @@ impl Parser {
             }
         };
 
+        let resource = Self::extract_resource(&mut kvs, &format!("foreach '{name}'"))?;
+
         let on_child_fail = match kvs.get("on_child_fail").map(|v| v.as_str()) {
             Some("halt") => OnChildFail::Halt,
             Some("continue") => OnChildFail::Continue,
@@ -1303,6 +1356,7 @@ impl Parser {
             workflow,
             inputs,
             on_child_fail,
+            resource,
         })
     }
 }
@@ -2786,5 +2840,100 @@ workflow wf {
     call e } while s.m
 }"#;
         parse_workflow_str(src, "t.wf").expect("every documented key must still parse");
+    }
+
+    // #284: `resource = "<pool key>"` on the five step kinds that take a pool place.
+    #[test]
+    fn parse_resource_on_each_allowed_construct() {
+        let src = r#"workflow wf {
+  call a { resource = "agent" }
+  call workflow w { inputs { k = "v" } resource = "merge:{{repo}}/{{base}}" }
+  script s { run = "x.sh" resource = "check" }
+  parallel { resource = "simulator"
+    call b
+    call c }
+  foreach f { over = tickets max_parallel = 2 workflow = w resource = "lane" }
+  call d
+}"#;
+        let def = parse_workflow_str(src, "t.wf").expect("resource parses");
+        let resources: Vec<Option<&str>> = def
+            .body
+            .iter()
+            .map(|n| match n {
+                WorkflowNode::Call(c) => c.resource.as_deref(),
+                WorkflowNode::CallWorkflow(c) => c.resource.as_deref(),
+                WorkflowNode::Script(s) => s.resource.as_deref(),
+                WorkflowNode::Parallel(p) => p.resource.as_deref(),
+                WorkflowNode::ForEach(f) => f.resource.as_deref(),
+                other => panic!("unexpected node {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            resources,
+            vec![
+                Some("agent"),
+                Some("merge:{{repo}}/{{base}}"),
+                Some("check"),
+                Some("simulator"),
+                Some("lane"),
+                None,
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_resource_elsewhere_says_where_it_is_allowed() {
+        let cases = [
+            (
+                "gate",
+                "gate human_approval { prompt = \"ok?\"\n resource = \"agent\" }",
+                "a human_approval gate",
+            ),
+            (
+                "while",
+                "while a.b { max_iterations = 2\n resource = \"agent\"\n call c }",
+                "`while`",
+            ),
+            (
+                "meta",
+                "meta { trigger = \"manual\"\n resource = \"agent\" }\n call a",
+                "`meta`",
+            ),
+            (
+                "parallel call",
+                "parallel { call a { resource = \"agent\" }\n call b }",
+                "a `parallel` call",
+            ),
+        ];
+        for (label, body, construct) in cases {
+            let src = format!("workflow wf {{\n{body}\n}}");
+            let err = parse_workflow_str(&src, "t.wf")
+                .expect_err(label)
+                .to_string();
+            assert!(
+                err.contains(&format!("`resource` is not allowed on {construct}")),
+                "{label}: unexpected error: {err}"
+            );
+            assert!(
+                err.contains("`call`, `script`, `call workflow`, `parallel` and `foreach`"),
+                "{label}: no allowed list: {err}"
+            );
+        }
+        let err = parse_workflow_str(
+            "workflow wf {\n parallel { call a { resource = \"agent\" }\n call b }\n}",
+            "t.wf",
+        )
+        .expect_err("resource on a parallel call");
+        assert!(
+            err.contains("put it on the `parallel` block"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_resource_must_name_a_pool() {
+        let err = parse_workflow_str("workflow wf {\n call a { resource = \"\" }\n}", "t.wf")
+            .expect_err("empty resource");
+        assert!(err.contains("`resource` must name a pool"), "{err}");
     }
 }

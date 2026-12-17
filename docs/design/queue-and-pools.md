@@ -163,7 +163,7 @@ Capacity isn't stored: it comes from the host's `PoolSpec`s at open time (decisi
 
 ## runkon-flow changes
 
-These come from the #266 read. File references are to `runkon-flow/src` at `4000936`, before 0.16.0-alpha. *Reporting waits*, *Run-status fixes* and *Splitting `WorkflowPersistence`* shipped in 0.16.0-alpha (#270, #271, #272, #269), and a stopped run became resumable again in 0.17.0-alpha (#279). They stay here for the reasoning. *Declaring a resource*, *The step boundary* and *Suspending a run* are sub-ticket 6.
+These come from the #266 read. File references are to `runkon-flow/src` at `4000936`, before 0.16.0-alpha. *Reporting waits*, *Run-status fixes* and *Splitting `WorkflowPersistence`* shipped in 0.16.0-alpha (#270, #271, #272, #269), and a stopped run became resumable again in 0.17.0-alpha (#279). They stay here for the reasoning. *Declaring a resource*, *The step boundary* and *Suspending a run* are sub-ticket 6, which shipped in #284: the outcome is `WorkflowResult::suspended` (there is no `RunOutcome` type), `resource` is also allowed on `parallel` and `foreach`, and hosts read [`docs/resource-pools.md`](../resource-pools.md).
 
 ### Declaring a resource
 

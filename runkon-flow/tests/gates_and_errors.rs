@@ -1158,6 +1158,7 @@ fn env_script_def() -> runkon_flow::dsl::WorkflowDef {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         })],
     );
     def.inputs = vec![InputDecl {

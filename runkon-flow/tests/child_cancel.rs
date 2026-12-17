@@ -202,6 +202,7 @@ impl ChildWorkflowRunner for ChildRunner {
                     all_succeeded: false,
                     total_duration_ms: 0,
                     extensions,
+                    suspended: None,
                 })
             }
             _ => Err(EngineError::Cancelled(reason)),
@@ -400,6 +401,7 @@ fn user_cancelled_child_is_not_retried() {
             on_fail: None,
             as_identity: None,
             on_child_stop: Default::default(),
+            resource: None,
         })],
         ..parse("workflow top {\n  call after\n}")
     };

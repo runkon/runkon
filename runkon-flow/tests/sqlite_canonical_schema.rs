@@ -61,6 +61,7 @@ fn script_node() -> WorkflowNode {
         retries: 0,
         on_fail: None,
         as_identity: None,
+        resource: None,
     })
 }
 
@@ -79,6 +80,7 @@ fn parallel_node(calls: &[&str]) -> WorkflowNode {
         call_if: HashMap::new(),
         call_retries: HashMap::new(),
         call_require_output: Default::default(),
+        resource: None,
     })
 }
 
@@ -348,6 +350,7 @@ fn script_stop_ends_the_run_stopped_on_sqlite() {
         retries: 0,
         on_fail: None,
         as_identity: None,
+        resource: None,
     });
     let persistence = sqlite_persistence();
     let mut state = sqlite_run_state(&persistence, "canonical-stop", false);

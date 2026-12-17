@@ -213,6 +213,15 @@ pub fn execute_parallel(
             .collect::<Vec<_>>()
             .join(", ")
     );
+    // The step boundary, once a call will run: the block holds one place for all its
+    // calls, in its declared pool or the host's agent pool.
+    if !call_inputs.is_empty() {
+        crate::pools::enter_step(
+            state,
+            &block_name,
+            crate::pools::StepPool::DeclaredOrAgent(node.resource.as_deref()),
+        )?;
+    }
     super::emit_step_lifecycle(state, &block_name, WorkflowStepStatus::Running, true);
 
     // Pre-dispatch pass: evaluate per-call `if` conditions, create step records, and build
@@ -650,6 +659,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         };
 
         execute_parallel(&mut state, &node, 0).unwrap();
@@ -733,6 +743,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         };
 
         // execute_parallel should succeed (the panic is caught internally).
@@ -798,6 +809,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         };
 
         execute_parallel(&mut state, &node, 0).unwrap();
@@ -855,6 +867,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         };
 
         execute_parallel(&mut state, &node, 0).unwrap();
@@ -931,6 +944,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         };
 
         execute_parallel(&mut state, &node, 0).ok();
@@ -984,6 +998,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         }
     }
 
@@ -1316,6 +1331,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         };
 
         execute_parallel(&mut state, &node, 0).unwrap();
@@ -1379,6 +1395,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries,
             call_require_output: HashMap::new(),
+            resource: None,
         };
 
         execute_parallel(&mut state, &node, 0).unwrap();
@@ -1452,6 +1469,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries,
             call_require_output: HashMap::new(),
+            resource: None,
         };
 
         execute_parallel(&mut state, &node, 0).unwrap();
@@ -1615,6 +1633,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         };
 
         execute_parallel(&mut state, &node, 0).unwrap();
@@ -1688,6 +1707,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         }
     }
 

@@ -150,6 +150,7 @@ fn parent_in_harness_a_can_invoke_child_in_harness_b() {
             on_fail: None,
             as_identity: None,
             on_child_stop: Default::default(),
+            resource: None,
         })],
     );
 

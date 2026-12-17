@@ -101,6 +101,14 @@ fn execute_call_inner(
         }
     }
 
+    // The step boundary: keep, release or swap the run's pool place. A call takes the
+    // host's agent pool unless it declares a resource.
+    crate::pools::enter_step(
+        state,
+        agent_label,
+        crate::pools::StepPool::DeclaredOrAgent(node.resource.as_deref()),
+    )?;
+
     // Load output schema if specified
     let schema = schema_name
         .map(|name| resolve_schema(state, name))
@@ -470,6 +478,7 @@ mod tests {
             plugin_dirs: vec![],
             max_turns: None,
             require_output: None,
+            resource: None,
         };
 
         execute_call(&mut state, &node, 0).unwrap();

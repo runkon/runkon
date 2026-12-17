@@ -123,11 +123,11 @@ impl ChildWorkflowRunner for ResumingRunner {
         &self,
         workflow_run_id: &str,
         _model: Option<&str>,
-        _parent_ctx: &ChildWorkflowContext,
+        parent_ctx: &ChildWorkflowContext,
     ) -> EngineResult<WorkflowResult> {
         let h = &self.0;
         let mut state = h.state(workflow_run_id, "child");
-        h.engine.resume(&h.child_def, &mut state)
+        h.engine.resume_child(&h.child_def, &mut state, parent_ctx)
     }
 
     fn find_resumable_child(
@@ -173,6 +173,7 @@ fn parent_resumed_after_child_exhausted_loop_reruns_it_and_continues() {
                 on_fail: None,
                 as_identity: None,
                 on_child_stop: Default::default(),
+                resource: None,
             }),
             call_node("after"),
         ],

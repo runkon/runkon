@@ -149,6 +149,85 @@ pub(super) fn finish_step(
     Ok(())
 }
 
+/// Write a non-terminal status (`running` or `waiting`) on a step row, keeping its other
+/// fields; `child_run_id` is kept when `None`. Emits no event: a row reopened on resume
+/// already emitted its `StepStarted`.
+pub(super) fn set_step_status(
+    state: &crate::engine::ExecutionState,
+    step_id: &str,
+    status: crate::status::WorkflowStepStatus,
+    child_run_id: Option<String>,
+) -> crate::engine_error::Result<()> {
+    state.persistence.update_step(
+        step_id,
+        crate::traits::persistence::StepUpdate {
+            generation: state.expect_lease_generation(),
+            status,
+            child_run_id,
+            result_text: None,
+            context_out: None,
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        },
+        chrono::Utc::now(),
+    )
+}
+
+/// A step whose child run suspended on a pool: leave its row `waiting` (with the child's
+/// run id, when known) so a resumed run reuses it, and return the suspension that unwinds
+/// this run too. A suspension is never a failure, a retry or an `on_fail`.
+pub(super) fn suspend_step(
+    state: &crate::engine::ExecutionState,
+    step_id: &str,
+    child_run_id: Option<String>,
+    suspension: crate::types::RunSuspension,
+) -> crate::engine_error::Result<()> {
+    set_step_status(
+        state,
+        step_id,
+        crate::status::WorkflowStepStatus::Waiting,
+        child_run_id,
+    )?;
+    Err(EngineError::Suspended(suspension))
+}
+
+/// A child run's outcome, with both shapes of a suspension (an `Ok` result whose
+/// `suspended` is set, and `Err(Suspended)`) folded into one `Err`: the child's run id,
+/// when the outcome carries one, and the suspension. Any other outcome is the `Ok` value.
+pub(super) fn child_suspension(
+    res: crate::engine_error::Result<crate::types::WorkflowResult>,
+) -> std::result::Result<
+    crate::engine_error::Result<crate::types::WorkflowResult>,
+    (Option<String>, crate::types::RunSuspension),
+> {
+    match res {
+        Ok(crate::types::WorkflowResult {
+            suspended: Some(suspension),
+            workflow_run_id,
+            ..
+        }) => Err((Some(workflow_run_id), suspension)),
+        Err(EngineError::Suspended(suspension)) => Err((None, suspension)),
+        other => Ok(other),
+    }
+}
+
+/// The waiting row a resumed `call workflow` or `foreach` reuses: peek it before the skip
+/// check claims the occurrence. Returns `(row id, child_run_id)`.
+pub(super) fn peek_waiting_row(
+    state: &crate::engine::ExecutionState,
+    step_key: &str,
+    iteration: u32,
+) -> Option<(String, Option<String>)> {
+    state
+        .resume_ctx
+        .as_ref()?
+        .next_waiting(step_key, iteration)
+        .map(|row| (row.id.clone(), row.child_run_id.clone()))
+}
+
 /// Insert a workflow step record and emit `StepStarted`. Returns the new step_id.
 ///
 /// `retry_count` semantics: `Some(n)` → status='running' + started_at=now (set by DB);
@@ -772,6 +851,7 @@ mod tests {
             all_succeeded,
             total_duration_ms: 0,
             extensions,
+            suspended: None,
         }
     }
 
