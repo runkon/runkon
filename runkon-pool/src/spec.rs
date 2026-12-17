@@ -219,7 +219,7 @@ mod tests {
             priority,
             waiting_since: t0 + Duration::seconds(secs),
         };
-        let mut ws = vec![w("d", 1, 0), w("c", 0, 5), w("b", 0, 1), w("a", 0, 1)];
+        let mut ws = [w("d", 1, 0), w("c", 0, 5), w("b", 0, 1), w("a", 0, 1)];
         ws.sort_by(grant_order);
         let ids: Vec<_> = ws.iter().map(|w| w.holder.id().to_string()).collect();
         assert_eq!(ids, ["a", "b", "c", "d"]);
