@@ -978,6 +978,16 @@ impl Parser {
         self.expect(&Token::RBrace)?;
         Self::reject_optional(&kvs, "`gate`")?;
 
+        // Checked before the quality_gate branch returns, so every gate type gets the reason.
+        if kvs.get("timeout").is_some_and(|v| v.as_str() == "none")
+            && !gate_type.accepts_timeout_none()
+        {
+            return Err(format!(
+                "`timeout = none` is valid only on {} gates, not {gate_type}: other gates wait for a machine, where no answer within the limit usually means something is stuck",
+                GateKind::timeout_none_kinds()
+            ));
+        }
+
         if gate_type == GateKind::Quality {
             let source = kvs
                 .get("source")
@@ -1052,16 +1062,10 @@ impl Parser {
         }
 
         // No `timeout` key: 24 hours. `timeout = none` (bare or quoted): no limit, on
-        // human gates only. `"0s"` is a zero limit, not "no limit".
+        // human gates only (checked above). `"0s"` is a zero limit, not "no limit".
         let timeout_secs = match kvs.get("timeout").map(|v| v.as_str()) {
             None => Some(24 * 3600),
             Some("none") => {
-                if !gate_type.accepts_timeout_none() {
-                    return Err(format!(
-                        "`timeout = none` is valid only on {} gates, not {gate_type}: other gates wait for a machine, where no answer within the limit usually means something is stuck",
-                        GateKind::timeout_none_kinds()
-                    ));
-                }
                 if kvs.contains_key("on_timeout") {
                     return Err(
                         "`timeout = none` cannot be combined with `on_timeout`: a gate with no time limit never times out"
@@ -2412,8 +2416,15 @@ workflow wf {
 
     #[test]
     fn parse_gate_timeout_none_only_on_human_gates() {
-        for gate_type in ["pr_approval", "pr_checks", "slack_reaction"] {
-            let err = parse_workflow_str(&gate_src(gate_type, "timeout = none"), "t.wf")
+        let quality_src = "workflow wf {\n gate quality_gate { source = s\n threshold = 50\n timeout = none }\n}";
+        let mut cases: Vec<(&str, String)> = ["pr_approval", "pr_checks", "slack_reaction"]
+            .into_iter()
+            .map(|gate_type| (gate_type, gate_src(gate_type, "timeout = none")))
+            .collect();
+        cases.push(("quality_gate", quality_src.to_string()));
+
+        for (gate_type, src) in cases {
+            let err = parse_workflow_str(&src, "t.wf")
                 .expect_err("timeout = none must fail on a non-human gate");
             assert!(
                 err.contains(
