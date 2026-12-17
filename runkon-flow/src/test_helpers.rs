@@ -333,13 +333,13 @@ impl RunStore for CountingPersistence {
             .update_run_status_fenced(id, token, generation, s, result_summary, err, now)
     }
 
-    fn reopen_failed_run(
+    fn reopen_ended_run(
         &self,
         id: &str,
         token: &str,
         generation: i64,
     ) -> Result<bool, crate::engine_error::EngineError> {
-        self.inner.reopen_failed_run(id, token, generation)
+        self.inner.reopen_ended_run(id, token, generation)
     }
 
     fn set_run_waiting(
@@ -549,10 +549,6 @@ macro_rules! run_status_contract_tests {
             fn stale_fenced_write_is_lease_lost() {
                 let p = $fresh;
                 c::stale_fenced_write_is_lease_lost(&p, &|id: &str| ($release)(&p, id));
-            }
-            #[test]
-            fn reopen_failed_run_reopens_only_failed() {
-                c::reopen_failed_run_reopens_only_failed(&$fresh);
             }
             #[test]
             fn cancelled_settles_waiting_steps() {
@@ -936,7 +932,7 @@ pub(crate) mod run_status_contract {
             Err(EngineError::Persistence(_))
         ));
         assert!(matches!(
-            p.reopen_failed_run("missing", "tok", 1),
+            p.reopen_ended_run("missing", "tok", 1),
             Err(EngineError::Persistence(_))
         ));
         assert!(!p
@@ -993,52 +989,12 @@ pub(crate) mod run_status_contract {
                 );
                 assert!(is_lease_lost(&r), "{tok}/{gen}: {r:?}");
             }
-            assert!(is_lease_lost(&p.reopen_failed_run(&id, tok, gen)));
+            assert!(is_lease_lost(&p.reopen_ended_run(&id, tok, gen)));
         }
         let got = run(p, &id);
         assert_eq!(got.status, Running);
         assert!(got.ended_at.is_none());
         assert!(got.result_summary.is_none());
-    }
-
-    pub(crate) fn reopen_failed_run_reopens_only_failed(p: &dyn WorkflowPersistence) {
-        let (id, gen) = leased_run(p, "tok");
-        assert!(!p.reopen_failed_run(&id, "tok", gen).unwrap(), "pending");
-        p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
-            .unwrap();
-        assert_eq!(
-            p.update_run_status_fenced(
-                &id,
-                "tok",
-                gen,
-                Failed,
-                Some("sum"),
-                Some("boom"),
-                chrono::Utc::now()
-            )
-            .unwrap(),
-            RunStatusWrite::Applied
-        );
-        assert!(is_lease_lost(&p.reopen_failed_run(&id, "other", gen)));
-        assert!(is_lease_lost(&p.reopen_failed_run(&id, "tok", gen + 1)));
-        assert_eq!(run(p, &id).status, Failed);
-
-        assert!(p.reopen_failed_run(&id, "tok", gen).unwrap());
-        let got = run(p, &id);
-        assert_eq!(got.status, Running);
-        assert!(got.ended_at.is_none());
-        assert!(got.error.is_none());
-        assert!(got.result_summary.is_none());
-        assert!(got.waiting_on.is_none());
-
-        for terminal in [Completed, Cancelled, Stopped] {
-            let (id, gen) = leased_run(p, "tok");
-            host_write(p, &id, terminal.clone());
-            assert!(!p.reopen_failed_run(&id, "tok", gen).unwrap());
-            let got = run(p, &id);
-            assert_eq!(got.status, terminal);
-            assert!(got.ended_at.is_some());
-        }
     }
 
     pub(crate) fn cancelled_settles_waiting_steps(p: &dyn WorkflowPersistence) {

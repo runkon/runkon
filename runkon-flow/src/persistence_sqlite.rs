@@ -1374,7 +1374,7 @@ impl RunStore for SqliteWorkflowPersistence {
         )
     }
 
-    fn reopen_failed_run(
+    fn reopen_ended_run(
         &self,
         run_id: &str,
         token: &str,
@@ -1387,7 +1387,7 @@ impl RunStore for SqliteWorkflowPersistence {
                 &format!(
                     "UPDATE workflow_runs SET status = 'running', ended_at = NULL, error = NULL, \
                      result_summary = NULL, blocked_on = NULL \
-                     WHERE id = :id AND {RUN_FENCE_SQL} AND status = 'failed'"
+                     WHERE id = :id AND {RUN_FENCE_SQL} AND status IN ('failed', 'stopped')"
                 ),
                 named_params![":id": run_id, ":token": token, ":generation": generation],
             )

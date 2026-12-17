@@ -84,10 +84,11 @@ impl WorkflowRunStatus {
         )
     }
 
-    /// Whether a run with this status can be resumed: `Completed`, `Cancelled` and
-    /// `Stopped` runs are final, while a `Failed` or unfinished run can be resumed.
+    /// Whether a run with this status can be resumed. A `Failed` or `Stopped` run can be
+    /// resumed and re-runs the step that ended it, as can an unfinished run. `Completed`
+    /// and `Cancelled` runs are final.
     pub fn is_resumable(&self) -> bool {
-        !matches!(self, Self::Completed | Self::Cancelled | Self::Stopped)
+        !matches!(self, Self::Completed | Self::Cancelled)
     }
 
     /// Whether this status is active (run is in progress or waiting).
@@ -99,8 +100,8 @@ impl WorkflowRunStatus {
     ///
     /// The guard every persistence backend applies to run-status writes:
     /// - nothing leaves a terminal status ([`is_terminal`](Self::is_terminal), which
-    ///   includes `Stopped`); a failed run is reopened only through
-    ///   `RunStore::reopen_failed_run`;
+    ///   includes `Stopped`); a failed or stopped run is reopened only through
+    ///   `RunStore::reopen_ended_run`;
     /// - a `Cancelling` run can only become `Cancelled` (or stay `Cancelling`);
     /// - any other move is allowed.
     pub fn can_transition_to(&self, next: &WorkflowRunStatus) -> bool {
@@ -333,6 +334,25 @@ mod tests {
                     "{from} -> {to} must be allowed"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn only_completed_and_cancelled_runs_are_not_resumable() {
+        use WorkflowRunStatus::*;
+        for status in [
+            Pending,
+            Running,
+            Failed,
+            Waiting,
+            Stopped,
+            NeedsResume,
+            Cancelling,
+        ] {
+            assert!(status.is_resumable(), "{status} must be resumable");
+        }
+        for status in [Completed, Cancelled] {
+            assert!(!status.is_resumable(), "{status} is final");
         }
     }
 

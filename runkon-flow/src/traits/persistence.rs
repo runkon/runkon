@@ -501,7 +501,7 @@ pub enum FanOutItemUpdate {
 /// **Contract** (see the [module's backend contract](self#backend-contract)): every
 /// method is atomic, including its ancestor-wait recompute.
 /// [`update_run_status_fenced`](Self::update_run_status_fenced),
-/// [`reopen_failed_run`](Self::reopen_failed_run),
+/// [`reopen_ended_run`](Self::reopen_ended_run),
 /// [`set_run_waiting`](Self::set_run_waiting) and
 /// [`clear_run_waiting`](Self::clear_run_waiting) are compare-and-set on the owner token
 /// and generation. `set_run_waiting` with the same wait and `clear_run_waiting` on a run
@@ -563,15 +563,15 @@ pub trait RunStore: Send + Sync {
         error: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<RunStatusWrite, EngineError>;
-    /// Reopen a `failed` run for `FlowEngine::resume`, fenced like
+    /// Reopen a `failed` or `stopped` run for `FlowEngine::resume`, fenced like
     /// [`update_run_status_fenced`](Self::update_run_status_fenced) (missing run: error;
     /// fence mismatch: `LeaseLost`).
     ///
     /// The only way out of a terminal status. Changes the run only when its status is
-    /// `failed`: it becomes `running` and `ended_at`, `error`, `result_summary` and
-    /// `waiting_on` are cleared, and its ancestors' waits are recomputed. Returns whether
-    /// the run was reopened.
-    fn reopen_failed_run(
+    /// `failed` or `stopped` (a `completed` or `cancelled` run is final): it becomes
+    /// `running` and `ended_at`, `error`, `result_summary` and `waiting_on` are cleared,
+    /// and its ancestors' waits are recomputed. Returns whether the run was reopened.
+    fn reopen_ended_run(
         &self,
         run_id: &str,
         token: &str,
@@ -604,7 +604,7 @@ pub trait RunStore: Send + Sync {
     /// wait ([`clear_run_waiting`](Self::clear_run_waiting), an applied
     /// [`update_run_status`](Self::update_run_status) or
     /// [`update_run_status_fenced`](Self::update_run_status_fenced), and
-    /// [`reopen_failed_run`](Self::reopen_failed_run)) recompute ancestors the same way.
+    /// [`reopen_ended_run`](Self::reopen_ended_run)) recompute ancestors the same way.
     /// Implementors must maintain this.
     fn set_run_waiting(
         &self,

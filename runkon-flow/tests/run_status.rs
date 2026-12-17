@@ -1,7 +1,8 @@
 //! #270: run status a scheduler can trust, against both the in-memory and SQLite backends.
 //!
 //! The engine writes `Running`; a stale engine's run-status write changes nothing; a
-//! terminal status is kept (only `resume` reopens a `Failed` run); a `Cancelling` run
+//! terminal status is kept (only `resume` reopens a `Failed` or `Stopped` run, #279); a
+//! `Cancelling` run
 //! finishes `Cancelled`; a cancel at a gate leaves no `waiting` row; a takeover at a gate
 //! leaves one gate row; answering a gate that is not waiting changes nothing.
 
@@ -92,8 +93,10 @@ against_both_backends!(
     a_run_ended_mid_step_is_not_reported_as_completed,
     run_refuses_a_run_that_has_ended,
     a_resume_that_cannot_start_keeps_the_run_failed,
-    resume_refuses_completed_cancelled_and_stopped_runs,
+    a_resume_that_cannot_start_keeps_the_run_stopped,
+    resume_refuses_completed_and_cancelled_runs,
     resume_reopens_a_failed_run,
+    resume_reopens_a_stopped_run,
     a_cancelling_run_finishes_cancelled,
     a_run_cancelling_before_it_starts_finishes_cancelled,
     cancel_run_at_a_gate_leaves_no_waiting_row,
@@ -552,17 +555,7 @@ fn run_refuses_a_run_that_has_ended(b: Backend) {
         WorkflowRunStatus::Stopped,
     ] {
         let run_id = new_run(&b);
-        assert_eq!(
-            b.p.update_run_status(
-                &run_id,
-                terminal.clone(),
-                Some("sum"),
-                Some("why"),
-                chrono::Utc::now()
-            )
-            .unwrap(),
-            RunStatusWrite::Applied
-        );
+        end_run(&b, &run_id, terminal.clone());
         let count = Arc::new(AtomicUsize::new(0));
         let mut state = state_for(
             &b,
@@ -585,27 +578,38 @@ fn run_refuses_a_run_that_has_ended(b: Backend) {
     }
 }
 
-fn a_resume_that_cannot_start_keeps_the_run_failed(b: Backend) {
-    let run_id = new_run(&b);
+/// End a run as a host does, recording a summary and a cause.
+fn end_run(b: &Backend, run_id: &str, ended: WorkflowRunStatus) {
     assert_eq!(
-        b.p.update_run_status(
-            &run_id,
-            WorkflowRunStatus::Failed,
-            None,
-            Some("why"),
-            chrono::Utc::now()
-        )
-        .unwrap(),
+        b.p.update_run_status(run_id, ended, Some("sum"), Some("why"), chrono::Utc::now())
+            .unwrap(),
         RunStatusWrite::Applied
     );
+}
+
+fn a_resume_that_cannot_start_keeps_the_run_ended(b: Backend, ended: WorkflowRunStatus) {
+    let run_id = new_run(&b);
+    end_run(&b, &run_id, ended.clone());
+    let ended_at = b.p.get_run(&run_id).unwrap().unwrap().ended_at;
+    assert!(ended_at.is_some());
     // No executor is registered for `missing`, so validation refuses the definition.
     let mut state = state_for(&b, &run_id, vec![], fast());
     engine()
         .resume(&make_def("wf", vec![call_node("missing")]), &mut state)
         .expect_err("the definition does not validate");
     let run = b.p.get_run(&run_id).unwrap().unwrap();
-    assert_eq!(run.status, WorkflowRunStatus::Failed);
+    assert_eq!(run.status, ended);
     assert_eq!(run.error.as_deref(), Some("why"));
+    assert_eq!(run.result_summary.as_deref(), Some("sum"));
+    assert_eq!(run.ended_at, ended_at);
+}
+
+fn a_resume_that_cannot_start_keeps_the_run_failed(b: Backend) {
+    a_resume_that_cannot_start_keeps_the_run_ended(b, WorkflowRunStatus::Failed);
+}
+
+fn a_resume_that_cannot_start_keeps_the_run_stopped(b: Backend) {
+    a_resume_that_cannot_start_keeps_the_run_ended(b, WorkflowRunStatus::Stopped);
 }
 
 #[test]
@@ -616,17 +620,7 @@ fn a_resume_that_cannot_load_steps_keeps_the_run_failed() {
         release: Box::new(|_| {}),
     };
     let run_id = new_run(&b);
-    assert_eq!(
-        b.p.update_run_status(
-            &run_id,
-            WorkflowRunStatus::Failed,
-            None,
-            Some("why"),
-            chrono::Utc::now()
-        )
-        .unwrap(),
-        RunStatusWrite::Applied
-    );
+    end_run(&b, &run_id, WorkflowRunStatus::Failed);
     p.set_step_reads_failing(true);
     let mut state = state_for(&b, &run_id, vec![], fast());
     let err = engine()
@@ -638,24 +632,10 @@ fn a_resume_that_cannot_load_steps_keeps_the_run_failed() {
     assert_eq!(run.error.as_deref(), Some("why"));
 }
 
-fn resume_refuses_completed_cancelled_and_stopped_runs(b: Backend) {
-    for terminal in [
-        WorkflowRunStatus::Completed,
-        WorkflowRunStatus::Cancelled,
-        WorkflowRunStatus::Stopped,
-    ] {
+fn resume_refuses_completed_and_cancelled_runs(b: Backend) {
+    for terminal in [WorkflowRunStatus::Completed, WorkflowRunStatus::Cancelled] {
         let run_id = new_run(&b);
-        assert_eq!(
-            b.p.update_run_status(
-                &run_id,
-                terminal.clone(),
-                Some("sum"),
-                Some("why"),
-                chrono::Utc::now()
-            )
-            .unwrap(),
-            RunStatusWrite::Applied
-        );
+        end_run(&b, &run_id, terminal.clone());
         let count = Arc::new(AtomicUsize::new(0));
         let mut state = state_for(
             &b,
@@ -667,7 +647,10 @@ fn resume_refuses_completed_cancelled_and_stopped_runs(b: Backend) {
             .resume(&make_def("wf", vec![call_node("after")]), &mut state)
             .expect_err("a finished run cannot be resumed");
         assert!(
-            matches!(err, EngineError::Workflow(ref m) if m.contains(&terminal.to_string())),
+            matches!(err, EngineError::Workflow(ref m)
+            if m == &format!(
+                "run {run_id} is {terminal}; only a failed or unfinished run can be resumed"
+            )),
             "{err}"
         );
         assert_eq!(count.load(Ordering::SeqCst), 0);
@@ -687,11 +670,7 @@ fn resume_reopens_a_failed_run(b: Backend) {
             Box::new(FailsOnce {
                 failed: AtomicBool::new(flaky_failed),
             }),
-            Box::new(StatusProbe {
-                p: Arc::clone(&b.p),
-                run_id: Arc::new(Mutex::new(run_id.clone())),
-                seen: Arc::clone(&seen),
-            }),
+            status_probe(&b, &run_id, &seen),
         ]
     };
     let def = make_def("wf", vec![call_node("flaky"), call_node("probe")]);
@@ -708,11 +687,36 @@ fn resume_reopens_a_failed_run(b: Backend) {
 
     // As a host does before resuming a run whose engine has stopped.
     (b.release)(&run_id);
-    let mut resumed = state_for(&b, &run_id, executors(true), fast());
-    let result = engine().resume(&def, &mut resumed).unwrap();
+    assert_resume_completes(&b, &run_id, &def, executors(true), &seen);
+}
+
+/// A [`StatusProbe`] on `run_id`, recording into `seen`.
+fn status_probe(
+    b: &Backend,
+    run_id: &str,
+    seen: &Arc<Mutex<Vec<WorkflowRunStatus>>>,
+) -> Box<dyn ActionExecutor> {
+    Box::new(StatusProbe {
+        p: Arc::clone(&b.p),
+        run_id: Arc::new(Mutex::new(run_id.to_string())),
+        seen: Arc::clone(seen),
+    })
+}
+
+/// Resume an ended run: its probe step sees `running`, and the run completes with the
+/// recorded cause cleared.
+fn assert_resume_completes(
+    b: &Backend,
+    run_id: &str,
+    def: &WorkflowDef,
+    executors: Vec<Box<dyn ActionExecutor>>,
+    seen: &Mutex<Vec<WorkflowRunStatus>>,
+) {
+    let mut resumed = state_for(b, run_id, executors, fast());
+    let result = engine().resume(def, &mut resumed).unwrap();
     assert!(result.all_succeeded);
     assert_eq!(*seen.lock().unwrap(), vec![WorkflowRunStatus::Running]);
-    let run = b.p.get_run(&run_id).unwrap().unwrap();
+    let run = b.p.get_run(run_id).unwrap().unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Completed);
     assert!(run.error.is_none());
     assert!(run.ended_at.is_some());
@@ -958,4 +962,14 @@ fn answering_a_decided_or_timed_out_gate_changes_nothing(b: Backend) {
     let row = rows(&b, &run_id, "approval").remove(0);
     assert_eq!(row.status, WorkflowStepStatus::TimedOut);
     assert!(row.gate_approved_by.is_none());
+}
+
+fn resume_reopens_a_stopped_run(b: Backend) {
+    let run_id = new_run(&b);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let def = make_def("wf", vec![call_node("probe")]);
+    // The run stopped before `probe` ran, as a host or an earlier engine left it.
+    end_run(&b, &run_id, WorkflowRunStatus::Stopped);
+    let executors = vec![status_probe(&b, &run_id, &seen)];
+    assert_resume_completes(&b, &run_id, &def, executors, &seen);
 }
