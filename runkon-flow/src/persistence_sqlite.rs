@@ -591,9 +591,7 @@ fn rebuild_table(
     )
     .replacen(old_check, new_check, 1);
 
-    // A savepoint, so a host that shares the connection inside its own transaction can
-    // still write a status.
-    let tx = conn.savepoint().map_err(db_err)?;
+    let tx = conn.unchecked_transaction().map_err(db_err)?;
     // Violations that predate the rebuild belong to the host; only new ones fail it.
     let violations_before = foreign_key_violations(&tx)?;
     let dependents: Vec<String> = {
@@ -839,7 +837,7 @@ impl GateApprovalStore for SqliteWorkflowPersistence {
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<GateAnswer, EngineError> {
         let context_out = selections
             .filter(|s| !s.is_empty())
             .map(crate::helpers::format_gate_selection_context);
@@ -874,7 +872,7 @@ impl GateApprovalStore for SqliteWorkflowPersistence {
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<GateAnswer, EngineError> {
         let conn = self.lock()?;
         let now = Utc::now().to_rfc3339();
         let changed = conn
@@ -987,7 +985,9 @@ fn write_run_status(
          WHERE id = :id{fence_sql} AND {RUN_TRANSITION_GUARD_SQL}"
     );
     let (token, generation) = fence.unwrap_or_default();
-    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    // A savepoint, so a host that shares the connection inside its own transaction can
+    // still write a status.
+    let tx = conn.savepoint().map_err(db_err)?;
     let changed = if fence.is_some() {
         tx.execute(
             &sql,
