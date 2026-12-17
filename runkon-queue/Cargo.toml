@@ -9,6 +9,9 @@ readme = "README.md"
 keywords = ["queue", "workflow", "lease", "fencing", "runkon"]
 categories = ["concurrency", "data-structures"]
 
+[features]
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 runkon-flow = { workspace = true }
 runkon-pool = { workspace = true }
@@ -17,10 +20,21 @@ serde_json = "1"
 thiserror = "2"
 ulid = { version = "1", features = ["serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+# The same version as runkon-flow's and runkon-pool's, so the three stores share one
+# `Connection` type.
+rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 # Path only, so `cargo publish` strips it (runkon-test-support is not published).
 runkon-test-support = { path = "../runkon-test-support" }
+# The SQLite stores of runkon-flow and runkon-pool, for the shared-connection test.
+runkon-flow = { workspace = true, features = ["sqlite"] }
+runkon-pool = { workspace = true, features = ["sqlite"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+tempfile = "3"
 
 [[test]]
 name = "queue_store_conformance"
+
+[[test]]
+name = "shared_sqlite_connection"

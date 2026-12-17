@@ -7,10 +7,12 @@ clippy_args = ["--all-features"]
 
 # The features each crate's tests need, as in CI's test job. runkon-flow's sqlite
 # feature gates the SQLite persistence backend and its tests (#128); runkon-pool's
-# gates the SQLite pool store and its half of the conformance suite (#283).
+# gates the SQLite pool store and its half of the conformance suite (#283); runkon-queue's
+# gates the SQLite queue store, its conformance run and the shared-connection test (#286).
 [features]
 runkon-flow = ["test-utils", "sqlite"]
 runkon-pool = ["sqlite"]
+runkon-queue = ["sqlite"]
 runkon-anthropic = ["test-utils"]
 runkon-flow-executors = ["test-utils"]
 runkon-google = ["test-utils"]

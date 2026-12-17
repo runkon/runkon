@@ -1,0 +1,161 @@
+# runkon-queue queue tables
+
+This describes the data a runkon-queue store keeps, without any one database's syntax. A backend for another database (Postgres, a hosted store) writes its own schema from this page, implements `runkon_queue::QueueStore` and `runkon_queue::SchemaStore`, and is done when `runkon_test_support::queue_store_conformance!` passes against it. The SQLite backend's DDL (`QUEUE_SCHEMA_DDL` in `runkon-queue/src/sqlite.rs`, behind the `sqlite` feature) is one rendering of these tables.
+
+`runkon-test-support` is not published to crates.io. To run the suite, depend on it from the runkon repository, at the tag of the runkon-queue release you use, along with the `chrono`, `ulid` and `serde_json` crates that the macro's expansion names:
+
+```toml
+[dev-dependencies]
+runkon-test-support = { git = "https://github.com/runkon/runkon", tag = "runkon-queue-v<version>" }
+chrono = "0.4"
+ulid = "1"
+serde_json = "1"
+```
+
+The guarantees every backend gives (atomic methods, fencing by revision and by claim token and generation, the claim and attempt rules, ordering, idempotent calls, times from the caller, crate-made ids and tokens, JSON payloads) are in the *Backend contract* section of `runkon_queue::store`.
+
+## How a backend uses the tables
+
+A store doesn't reimplement the queue's rules in its query language. Each method is one atomic step (`BEGIN IMMEDIATE` on SQLite; a serializable transaction or a row lock on another database) that reads the whole item (its row in `runkon_queue_items` and its child rows), applies the crate's own functions to it (`claim_on`, `end_claim_on`, `expire_claim_on`, or the fenced update described on `QueueStore::update`), and writes the item back. The SQLite backend writes an item back by updating its row and replacing its child rows.
+
+## Logical types
+
+| Type | Meaning |
+|---|---|
+| id | Text. A ULID (26 characters, Crockford base32) made by the crate, never by the database. ULID text sorts in ULID order. |
+| timestamp | A UTC time with microsecond precision, always the caller's `now` (or `now` plus a lease); a backend never fills one from its own clock. It must order the same way the times do. The SQLite backend stores fixed-width text, `YYYY-MM-DDTHH:MM:SS.ffffffZ`, which sorts lexicographically in time order. |
+| text | Free text. |
+| integer | A 64-bit signed integer. Counters the crate holds as unsigned (`revision`, `generation`, `claim_generation`, `max_attempts`) are never negative; a backend refuses to read a negative one. |
+| enum | Text from a fixed set of values, given per column. A backend may enforce the set (SQLite uses a `CHECK`). |
+| JSON | A JSON document, stored as text and read back unchanged. The crate writes it with serde and reads it with serde; a backend doesn't parse it and doesn't use its database's JSON functions on it, so large integers, floats and Unicode come back exactly as written. A backend with a JSON type may use it, as long as reading it back gives the same document. |
+
+A column marked *nullable* may be missing (`NULL`); every other column is required. No column has a default: the crate names every column on insert.
+
+## `runkon_queue_items`
+
+One row per item.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | id | The item's id. |
+| `position` | integer | The item's place in the queue, lower first; also its priority in the pools it waits for. Set by the caller, or by `enqueue` to one more than the highest stored position (0 in an empty store). Not unique. |
+| `payload` | JSON | The host's data. Any JSON value. |
+| `phases` | JSON | The item's phase plan: an array of phase names (strings), in order. Never empty. |
+| `phase_state` | enum | `pending`, `in_phase` or `done`: the `state` tag of `phase`. |
+| `phase_name` | text, nullable | The phase the item is in, when `phase_state` is `in_phase`; missing otherwise. |
+| `phase` | JSON | The whole `PhaseState`. The source of truth: `phase_state` and `phase_name` are written from it, for queries and checks, and are never read back. |
+| `depends_on` | JSON | An array of `ItemRef`s: what must be done before the item starts. |
+| `max_attempts` | integer | How many failed or expired claims park the item. At least 1. |
+| `claim_generation` | integer | The highest claim generation granted on the item; 0 before the first claim. |
+| `revision` | integer | Fences `update`. 1 at `enqueue`, one more at every `update` and every recorded attempt. |
+| `created_at` | timestamp | The `now` of the `enqueue`. |
+| `updated_at` | timestamp | The `now` of the item's last write. |
+
+Primary key: `id`.
+
+Index: `(position, id)`, for `list`, which orders items by `position` and then by id.
+
+Checks (optional for a backend): `max_attempts` is at least 1; `phase_name` is present exactly when `phase_state` is `in_phase`.
+
+## Child tables
+
+Each child row belongs to one item, through `item_id`. `runkon_queue_parks`, `runkon_queue_after` and `runkon_queue_claims` hold zero or one row per item; `runkon_queue_attempts` holds zero or more, ordered by `ordinal`.
+
+`item_id` references `runkon_queue_items.id`, and the SQLite DDL declares `ON DELETE CASCADE`. The store doesn't rely on it: `remove` deletes an item's child rows itself before the item's row, because a host's shared connection may run with foreign keys off. A backend may enforce the reference or not.
+
+### `runkon_queue_parks`
+
+Why an item is parked and what a person may do. A row exists exactly while the item is parked.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `item_id` | id | The item. |
+| `reason_kind` | text | The `reason` tag of `reason`: `failed`, `needs_person`, `attempts_exhausted`, `after_ended` or `held`, and any reason a later build adds. Written from `reason`, for queries; never read back. |
+| `reason` | JSON | The whole `ParkReason`. |
+| `options` | JSON | An array of `RetryOption`s, the recommended first. Never empty. |
+| `since` | timestamp | When the item was parked. |
+| `being_fixed` | JSON, nullable | A `BeingFixed` mark: someone is fixing the cause, until it runs out. |
+
+Primary key: `item_id`.
+
+### `runkon_queue_after`
+
+An item's `after` hold: it waits until another item is done.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `item_id` | id | The item that waits. |
+| `after_item_id` | id | The item it waits for. |
+| `then_option` | JSON, nullable | What to do when the other item is done: the `RetryOption` a person chose with the hold. Missing to carry on where the item is. |
+| `since` | timestamp | When the hold was set. |
+
+Primary key: `item_id`.
+
+Index: `after_item_id`, to find the items that wait on a given item.
+
+`after_item_id` is deliberately not a reference to `runkon_queue_items`: the other item may be removed, and the hold then ends with `AfterEnd::OtherLeft` rather than the row going away.
+
+### `runkon_queue_claims`
+
+An item's current claim.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `item_id` | id | The item. |
+| `claimant_kind` | enum | `person` or `agent`. |
+| `claimant_id` | text | The claimant's id, in the host's terms. |
+| `token` | id | Made on every grant. Fences `renew_claim`, `attach_run` and `end_claim` with `generation`. |
+| `generation` | integer | The item's `claim_generation` at the grant (its previous value plus one). |
+| `lease_until` | timestamp | The lease holds until this time, inclusive. |
+| `since` | timestamp | When the claim was granted. |
+| `run_id` | text, nullable | The run started under the claim, once `attach_run` records it. |
+
+Primary key: `item_id`, so an item has at most one claimant.
+
+Unique: `token`.
+
+Index: `lease_until`, for `reap_expired_claims`, which finds the claims whose `lease_until` is before `now`.
+
+### `runkon_queue_attempts`
+
+The claims that failed or expired since the item was enqueued or a person last retried it.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `item_id` | id | The item. |
+| `ordinal` | integer | The attempt's place, from 0, oldest first. |
+| `claimant_kind` | enum | `person` or `agent`. |
+| `claimant_id` | text | Who held the claim. |
+| `run_id` | text, nullable | The run started under the claim, if one was attached. |
+| `started` | timestamp | When the claim was granted. |
+| `ended` | timestamp | When it failed or was found expired. |
+| `end_kind` | enum | `failed` or `expired`. |
+| `why` | text, nullable | Why it failed: present exactly when `end_kind` is `failed`. |
+
+Primary key: `(item_id, ordinal)`.
+
+## JSON shapes
+
+The JSON columns hold the serde form of the crate's types, so their rustdoc (on docs.rs) is the full shape. In short:
+
+- Times inside JSON are RFC 3339 strings in UTC (for example `"2031-01-01T00:00:00.000001Z"`).
+- `PhaseState` is an object tagged by `state`: `{"state": "pending"}`, `{"state": "in_phase", "name": …, "step": …, "run_id": …, "resume": …}` or `{"state": "done", "closed_by_person": …, "at": …}`. Its `step` is tagged by `kind`: `waiting`, `running`, `gated` (with an optional `gate`) or `done`.
+- `ItemRef` is `{"item": "<id>"}` or `{"external": {"kind": …, "id": …}}`.
+- `ParkReason` is tagged by `reason`; `RetryOption` by `option` (`resume_from`, `run_phase_again`, `start_over`, `close_as_done`). An `attempts_exhausted` reason lists the attempts, each `{"claimant": {"kind": …, "id": …}, "run_id": …, "started": …, "ended": …, "end": {"end": "failed", "why": …}}` or with `"end": {"end": "expired"}`.
+- `BeingFixed` is `{"note": …, "by": …, "since": …, "until": …}`.
+
+A backend stores these documents as the crate gives them. It needn't understand them.
+
+## `runkon_queue_schema_versions`
+
+One row per schema migration applied to the store.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `version` | integer | Primary key. |
+| `description` | text | |
+| `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
+
+The store's queue schema version is the highest `version`. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+
+These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.

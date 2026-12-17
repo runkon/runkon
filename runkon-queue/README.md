@@ -21,7 +21,9 @@ The crate depends on `runkon-flow` (for gate waits) and `runkon-pool` (for pool 
 
 ## Storage
 
-`QueueStore`, with `SchemaStore`, is the whole interface to a backend. The backend contract (atomicity, fencing by revision and by claim token and generation, ordering, idempotent writes, time from the caller, ULID ids, JSON payloads) is in the `runkon_queue::store` module docs and each method's rustdoc. `InMemoryQueueStore` implements it. `runkon_test_support::queue_store_conformance!(make_store)` checks a backend against the contract; `runkon-test-support` is not published to crates.io, so add it as a git dev-dependency.
+`QueueStore`, with `SchemaStore`, is the whole interface to a backend. The backend contract (atomicity, fencing by revision and by claim token and generation, ordering, idempotent writes, time from the caller, ULID ids, JSON payloads) is in the `runkon_queue::store` module docs and each method's rustdoc. `InMemoryQueueStore` implements it, and so does `SqliteQueueStore` behind the `sqlite` feature. `runkon_test_support::queue_store_conformance!(make_store)` checks a backend against the contract; `runkon-test-support` is not published to crates.io, so add it as a git dev-dependency.
+
+`SqliteQueueStore` keeps the queue in tables prefixed `runkon_queue_` (`QUEUE_SCHEMA_DDL`). Open it with `SqliteQueueStore::open(path)`, or with `SqliteQueueStore::open_checked(conn)` on an `Arc<Mutex<rusqlite::Connection>>` the host shares with runkon-flow's and runkon-pool's SQLite stores in one file. Opening refuses a newer queue schema and never migrates; call `SchemaStore::migrate` at startup, which is idempotent. [docs/storage/queue-tables.md](../docs/storage/queue-tables.md) describes the tables in neutral terms, for a backend on another database.
 
 ## Install
 
@@ -29,6 +31,10 @@ The crate depends on `runkon-flow` (for gate waits) and `runkon-pool` (for pool 
 [dependencies]
 runkon-queue = "0.17.0-alpha"
 ```
+
+Optional features:
+
+- `sqlite` — `SqliteQueueStore`, a SQLite backend (bundled SQLite via `rusqlite`)
 
 ## Usage
 

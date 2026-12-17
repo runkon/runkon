@@ -842,8 +842,10 @@ dependencies = [
  "runkon-flow",
  "runkon-pool",
  "runkon-test-support",
+ "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
  "ulid",
 ]
