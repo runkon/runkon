@@ -833,6 +833,7 @@ mod tests {
             extensions,
             suspended: None,
         }
+    }
 
     #[test]
     fn child_user_cancel_classifies_outcomes() {

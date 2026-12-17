@@ -232,11 +232,25 @@ impl ActionExecutor for Probe {
                 .store
                 .reap_expired(lease_until + chrono::Duration::seconds(1))
                 .expect("reap");
-            assert_eq!(reaped.len(), 1, "the run's place is reaped once its lease runs out");
+            assert_eq!(
+                reaped.len(),
+                1,
+                "the run's place is reaped once its lease runs out"
+            );
         }
         if params.name == "cancel" {
-            let p = self.persistence.lock().unwrap().clone().expect("persistence");
-            let run = self.cancel_run.lock().unwrap().clone().expect("run to cancel");
+            let p = self
+                .persistence
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("persistence");
+            let run = self
+                .cancel_run
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("run to cancel");
             p.update_run_status(
                 &run,
                 WorkflowRunStatus::Cancelling,
@@ -315,7 +329,10 @@ fn parallel(calls: &[&str], resource: Option<&str>) -> WorkflowNode {
     WorkflowNode::Parallel(ParallelNode {
         fail_fast: true,
         min_success: None,
-        calls: calls.iter().map(|c| AgentRef::Name(c.to_string())).collect(),
+        calls: calls
+            .iter()
+            .map(|c| AgentRef::Name(c.to_string()))
+            .collect(),
         output: None,
         call_outputs: HashMap::new(),
         with: vec![],
@@ -475,7 +492,10 @@ impl Harness {
     fn start(&self, def: &WorkflowDef) -> (String, WorkflowResult) {
         let run = self.new_run(&def.name, None);
         let mut state = self.state(&run.id, &def.name);
-        let result = self.engine.run(def, &mut state).expect("run returns a result");
+        let result = self
+            .engine
+            .run(def, &mut state)
+            .expect("run returns a result");
         (run.id, result)
     }
 
@@ -534,7 +554,10 @@ impl ChildWorkflowRunner for Harness {
         parent_ctx: &ChildWorkflowContext,
     ) -> EngineResult<WorkflowResult> {
         let run = self.run(workflow_run_id);
-        let def = self.defs.get(&run.workflow_name).expect("unknown child def");
+        let def = self
+            .defs
+            .get(&run.workflow_name)
+            .expect("unknown child def");
         let mut state = self.state(workflow_run_id, &run.workflow_name);
         state.parent_run_id = parent_ctx.workflow_run_id.clone();
         state.inputs = self
@@ -789,7 +812,10 @@ fn the_place_is_renewed_with_the_run_lease() {
             .expect("x is held")
             .lease_until
     };
-    assert!(lease("slow") > lease("slow:start"), "the refresh renewed the place");
+    assert!(
+        lease("slow") > lease("slow:start"),
+        "the refresh renewed the place"
+    );
 }
 
 #[test]
@@ -803,7 +829,10 @@ fn a_dead_runs_place_is_reaped_after_its_lease() {
     let seen = &h.probe.seen("reap")[0];
     let place = seen.places.iter().find(|p| p.pool.as_str() == "x").unwrap();
     let ttl = place.lease_until - chrono::Utc::now();
-    assert!(ttl <= chrono::Duration::seconds(31), "the place lease is the run's lease TTL");
+    assert!(
+        ttl <= chrono::Duration::seconds(31),
+        "the place lease is the run's lease TTL"
+    );
     assert!(places(&store).is_empty());
 }
 
@@ -827,7 +856,10 @@ fn a_parallel_block_holds_one_place_in_its_pool_or_the_agent_pool() {
     let (run_id, result) = h.start(&make_def("wf", vec![parallel(&["q1", "q2"], None)]));
     assert!(result.all_succeeded);
     for name in ["q1", "q2"] {
-        assert_eq!(holders_of(&h.probe.seen(name)[0], "agent"), vec![run_id.clone()]);
+        assert_eq!(
+            holders_of(&h.probe.seen(name)[0], "agent"),
+            vec![run_id.clone()]
+        );
     }
     assert!(places(&store).is_empty());
 }
@@ -838,7 +870,10 @@ fn a_foreach_with_a_resource_shares_its_place_with_its_children() {
     let child = make_def("child", vec![call("work", Some("lane"))]);
     let h = Harness::new(memory(), &store, &[child]).with_items(vec![("i1", "a"), ("i2", "b")]);
     let (run_id, result) = h.start(&make_def("wf", vec![foreach("child", 2, Some("lane"))]));
-    assert!(result.all_succeeded, "a capacity-1 pool held by the parent never blocks a child");
+    assert!(
+        result.all_succeeded,
+        "a capacity-1 pool held by the parent never blocks a child"
+    );
     let seen = h.probe.seen("work");
     assert_eq!(seen.len(), 2);
     for s in &seen {
@@ -874,9 +909,7 @@ fn a_child_uses_the_place_its_parent_holds() {
 // Run trees
 // ---------------------------------------------------------------------------
 
-fn a_child_that_suspends_suspends_its_parent_and_resumes_with_it(
-    p: Arc<dyn WorkflowPersistence>,
-) {
+fn a_child_that_suspends_suspends_its_parent_and_resumes_with_it(p: Arc<dyn WorkflowPersistence>) {
     let dir = tempfile::tempdir().unwrap();
     let parent_before = dir.path().join("p1");
     let child_before = dir.path().join("c1");
@@ -915,7 +948,10 @@ fn a_child_that_suspends_suspends_its_parent_and_resumes_with_it(
             run.waiting_on
         );
     }
-    assert_eq!(places(&store), vec![("y".to_string(), "other-run".to_string())]);
+    assert_eq!(
+        places(&store),
+        vec![("y".to_string(), "other-run".to_string())]
+    );
     let wf_rows = |h: &Harness| {
         h.steps(&run_id)
             .into_iter()
@@ -932,9 +968,17 @@ fn a_child_that_suspends_suspends_its_parent_and_resumes_with_it(
     assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Completed);
     assert_eq!(h.run(&child_id).status, WorkflowRunStatus::Completed);
     assert_eq!(line_count(&parent_before), 1);
-    assert_eq!(line_count(&child_before), 1, "the child resumes from its waiting step");
+    assert_eq!(
+        line_count(&child_before),
+        1,
+        "the child resumes from its waiting step"
+    );
     assert_eq!(line_count(&child_after), 1);
-    assert_eq!(h.child_starts.load(Ordering::SeqCst), 1, "the child is resumed, not restarted");
+    assert_eq!(
+        h.child_starts.load(Ordering::SeqCst),
+        1,
+        "the child is resumed, not restarted"
+    );
     let rows = wf_rows(&h);
     assert_eq!(rows.len(), 1, "the waiting row is reused");
     assert_eq!(rows[0].status, WorkflowStepStatus::Completed);
@@ -969,7 +1013,11 @@ fn a_foreach_lets_running_children_finish_then_suspends(p: Arc<dyn WorkflowPersi
             .map(|i| i.status.clone())
             .unwrap()
     };
-    assert_eq!(status("i2"), "completed", "the running child finished first");
+    assert_eq!(
+        status("i2"),
+        "completed",
+        "the running child finished first"
+    );
     assert_eq!(status("i1"), "running", "the suspended child waits");
     assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Waiting);
 
@@ -977,7 +1025,11 @@ fn a_foreach_lets_running_children_finish_then_suspends(p: Arc<dyn WorkflowPersi
     grant(&store, "y");
     let resumed = h.resume(&def, &run_id);
     assert!(resumed.all_succeeded && resumed.suspended.is_none());
-    assert_eq!(h.child_starts.load(Ordering::SeqCst), 2, "i1 is resumed, not restarted");
+    assert_eq!(
+        h.child_starts.load(Ordering::SeqCst),
+        2,
+        "i1 is resumed, not restarted"
+    );
     let items = h.persistence.get_fan_out_items(&row.id, None).unwrap();
     assert!(items.iter().all(|i| i.status == "completed"), "{items:?}");
     let rows: Vec<_> = h
@@ -1043,7 +1095,11 @@ fn a_foreach_whose_children_suspend_on_different_pools_reports_the_first() {
     let h = Harness::new(memory(), &store, &[child]).with_items(vec![("i1", "y"), ("i2", "w")]);
     let (_, result) = h.start(&make_def("wf", vec![foreach("child", 2, None)]));
     let suspension = result.suspended.expect("suspended");
-    assert_eq!(suspension.pool.as_str(), "y", "the first child that suspended");
+    assert_eq!(
+        suspension.pool.as_str(),
+        "y",
+        "the first child that suspended"
+    );
     assert_eq!(waiters(&store, "w").len(), 1, "the second child waits too");
 }
 
@@ -1056,8 +1112,14 @@ fn a_resuming_root_gives_back_its_childs_place_when_its_own_pool_is_full(
     let parent = make_def("wf", vec![call_wf("child", Some("x"))]);
     let h = Harness::new(p, &store, &[child]);
     let (run_id, result) = h.start(&parent);
-    let child_id = result.suspended.expect("suspended on the child's pool").run_id;
-    assert!(places(&store).iter().all(|(pool, _)| pool != "x"), "x was released");
+    let child_id = result
+        .suspended
+        .expect("suspended on the child's pool")
+        .run_id;
+    assert!(
+        places(&store).iter().all(|(pool, _)| pool != "x"),
+        "x was released"
+    );
 
     // While the tree waits, another run takes x; then y is granted to the child.
     occupy(&store, "x", "other-x");
@@ -1142,7 +1204,10 @@ fn cancelling_a_run_waiting_in_always_ends_it_cancelled() {
     canceller.join().unwrap();
     assert!(result.suspended.is_none());
     assert_eq!(h.run(&run.id).status, WorkflowRunStatus::Cancelled);
-    assert!(waiters(&store, "x").is_empty(), "the cancelled wait left the waiters");
+    assert!(
+        waiters(&store, "x").is_empty(),
+        "the cancelled wait left the waiters"
+    );
     assert!(h.probe.seen("a").is_empty());
 }
 
