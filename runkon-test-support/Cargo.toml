@@ -6,3 +6,6 @@ license.workspace = true
 repository.workspace = true
 description = "Shared test helpers for the runkon workspace; not published"
 publish = false
+
+[dependencies]
+chrono = "0.4"

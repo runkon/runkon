@@ -1058,14 +1058,17 @@ mod tests {
     fn make_persistence() -> (Arc<InMemoryWorkflowPersistence>, String) {
         let p = Arc::new(InMemoryWorkflowPersistence::new());
         let run = p
-            .create_run(NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            })
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         (p, run.id)
     }

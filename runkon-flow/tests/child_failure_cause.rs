@@ -52,14 +52,17 @@ fn new_run(
     workflow_name: &str,
     parent: Option<&str>,
 ) -> WorkflowRun {
-    p.create_run(NewRun {
-        workflow_name: workflow_name.to_string(),
-        parent_run_id: parent.unwrap_or_default().to_string(),
-        parent_workflow_run_id: parent.map(str::to_string),
-        dry_run: false,
-        trigger: "test".to_string(),
-        definition_snapshot: None,
-    })
+    p.create_run(
+        NewRun {
+            workflow_name: workflow_name.to_string(),
+            parent_run_id: parent.unwrap_or_default().to_string(),
+            parent_workflow_run_id: parent.map(str::to_string),
+            dry_run: false,
+            trigger: "test".to_string(),
+            definition_snapshot: None,
+        },
+        chrono::Utc::now(),
+    )
     .expect("create_run")
 }
 
@@ -370,6 +373,7 @@ fn resolve_cause_falls_back_to_run_error() {
             WorkflowRunStatus::Failed,
             None,
             Some("run level error"),
+            chrono::Utc::now(),
         )
         .unwrap(),
         RunStatusWrite::Applied

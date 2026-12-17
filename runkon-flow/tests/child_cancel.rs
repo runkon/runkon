@@ -109,14 +109,17 @@ fn engine(c: &Counters) -> Arc<FlowEngine> {
 }
 
 fn new_run(p: &InMemoryWorkflowPersistence, name: &str, parent: Option<&str>) -> WorkflowRun {
-    p.create_run(NewRun {
-        workflow_name: name.to_string(),
-        parent_run_id: parent.unwrap_or_default().to_string(),
-        parent_workflow_run_id: parent.map(str::to_string),
-        dry_run: false,
-        trigger: "test".to_string(),
-        definition_snapshot: None,
-    })
+    p.create_run(
+        NewRun {
+            workflow_name: name.to_string(),
+            parent_run_id: parent.unwrap_or_default().to_string(),
+            parent_workflow_run_id: parent.map(str::to_string),
+            dry_run: false,
+            trigger: "test".to_string(),
+            definition_snapshot: None,
+        },
+        chrono::Utc::now(),
+    )
     .expect("create_run")
 }
 

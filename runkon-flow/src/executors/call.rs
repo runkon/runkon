@@ -438,14 +438,17 @@ mod tests {
 
         let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
         let run_id = cp
-            .create_run(crate::traits::persistence::NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            })
+            .create_run(
+                crate::traits::persistence::NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap()
             .id;
         let cp_for_state: Arc<dyn WorkflowPersistence> = Arc::clone(&cp) as _;

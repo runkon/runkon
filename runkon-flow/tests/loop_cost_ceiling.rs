@@ -403,14 +403,17 @@ impl ChildWorkflowRunner for ChildRunner {
         _params: ChildWorkflowInput,
     ) -> EngineResult<WorkflowResult> {
         *self.child_runs.lock().unwrap() += 1;
-        let run = self.persistence.create_run(NewRun {
-            workflow_name: workflow_name.to_string(),
-            parent_run_id: parent_ctx.workflow_run_id.clone(),
-            parent_workflow_run_id: Some(parent_ctx.workflow_run_id.clone()),
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-        })?;
+        let run = self.persistence.create_run(
+            NewRun {
+                workflow_name: workflow_name.to_string(),
+                parent_run_id: parent_ctx.workflow_run_id.clone(),
+                parent_workflow_run_id: Some(parent_ctx.workflow_run_id.clone()),
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+            },
+            chrono::Utc::now(),
+        )?;
         let mut state = runkon_flow::test_helpers::make_test_execution_state(
             Arc::clone(&self.persistence) as Arc<dyn WorkflowPersistence>,
             run.id,
