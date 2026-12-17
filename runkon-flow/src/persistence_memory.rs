@@ -13,9 +13,9 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
 };
 use crate::traits::persistence::{
-    ancestor_wait, fence_holds, lease_lost, refuse_waiting_status, run_not_found, AncestorWait,
-    FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate,
-    WorkflowPersistence, MAX_ANCESTOR_DEPTH,
+    fence_holds, lease_lost, recompute_ancestor_waits, refuse_waiting_status, run_not_found,
+    AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate, NewRun,
+    NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
 };
 use crate::types::{FanOutItemRow, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 
@@ -200,6 +200,60 @@ fn run_holds_fence(run: &WorkflowRun, token: &str, generation: i64) -> bool {
     )
 }
 
+impl AncestorWaitStore for InMemoryStore {
+    fn ancestor(&mut self, run_id: &str) -> Result<Option<AncestorState>, EngineError> {
+        Ok(self.runs.get(run_id).map(|r| AncestorState {
+            parent: r.parent_workflow_run_id.clone(),
+            started_at: r.started_at.clone(),
+            status: r.status.clone(),
+            waiting_on: r.waiting_on.clone(),
+        }))
+    }
+
+    fn child_waits(&mut self, run_id: &str) -> Result<Vec<WaitingOn>, EngineError> {
+        Ok(self
+            .runs
+            .values()
+            .filter(|c| {
+                c.parent_workflow_run_id.as_deref() == Some(run_id)
+                    && c.status == WorkflowRunStatus::Waiting
+            })
+            .filter_map(|c| c.waiting_on.clone())
+            .collect())
+    }
+
+    fn own_gate_waits(
+        &mut self,
+        run_id: &str,
+        started_at: &str,
+    ) -> Result<Vec<WaitingOn>, EngineError> {
+        Ok(GateWait::waits_from_rows(
+            self.steps
+                .values()
+                .filter(|s| s.workflow_run_id == run_id && s.status == WorkflowStepStatus::Waiting),
+            started_at,
+        ))
+    }
+
+    fn apply(&mut self, run_id: &str, decision: AncestorWait) -> Result<(), EngineError> {
+        let Some(run) = self.runs.get_mut(run_id) else {
+            return Ok(());
+        };
+        match decision {
+            AncestorWait::Keep => {}
+            AncestorWait::Show(wait) => {
+                run.status = WorkflowRunStatus::Waiting;
+                run.waiting_on = Some(wait);
+            }
+            AncestorWait::Clear => {
+                run.status = WorkflowRunStatus::Running;
+                run.waiting_on = None;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl InMemoryStore {
     /// Apply a guarded run-status write to an existing run. The caller holds the store
     /// lock and has checked the run exists (and, for a fenced write, the fence).
@@ -240,68 +294,8 @@ impl InMemoryStore {
                 step.ended_at = Some(now.clone());
             }
         }
-        self.recompute_ancestor_waits(run_id)?;
+        recompute_ancestor_waits(self, run_id)?;
         Ok(RunStatusWrite::Applied)
-    }
-
-    /// Recompute the waits of `run_id`'s ancestors after its wait changed, by the rule
-    /// `WorkflowPersistence::set_run_waiting` documents. The caller holds the store lock.
-    fn recompute_ancestor_waits(&mut self, run_id: &str) -> Result<(), EngineError> {
-        let mut visited = std::collections::HashSet::from([run_id.to_string()]);
-        let mut next = self
-            .runs
-            .get(run_id)
-            .and_then(|r| r.parent_workflow_run_id.clone());
-        while let Some(id) = next {
-            if !visited.insert(id.clone()) || visited.len() > MAX_ANCESTOR_DEPTH {
-                break;
-            }
-            let Some(ancestor) = self.runs.get(&id) else {
-                break;
-            };
-            next = ancestor.parent_workflow_run_id.clone();
-            let child_waits: Vec<WaitingOn> = self
-                .runs
-                .values()
-                .filter(|c| {
-                    c.parent_workflow_run_id.as_deref() == Some(id.as_str())
-                        && c.status == WorkflowRunStatus::Waiting
-                })
-                .filter_map(|c| c.waiting_on.clone())
-                .collect();
-            let decision = ancestor_wait(
-                &id,
-                &ancestor.status,
-                ancestor.waiting_on.as_ref(),
-                &child_waits,
-                || {
-                    Ok(self
-                        .steps
-                        .values()
-                        .filter(|s| {
-                            s.workflow_run_id == id && s.status == WorkflowStepStatus::Waiting
-                        })
-                        .filter_map(GateWait::from_waiting_gate_row)
-                        .map(WaitingOn::for_gate)
-                        .collect())
-                },
-            )?;
-            let Some(ancestor) = self.runs.get_mut(&id) else {
-                break;
-            };
-            match decision {
-                AncestorWait::Keep => {}
-                AncestorWait::Show(wait) => {
-                    ancestor.status = WorkflowRunStatus::Waiting;
-                    ancestor.waiting_on = Some(wait);
-                }
-                AncestorWait::Clear => {
-                    ancestor.status = WorkflowRunStatus::Running;
-                    ancestor.waiting_on = None;
-                }
-            }
-        }
-        Ok(())
     }
 
     /// The run, when `token` and `generation` still hold its lease; `Ok(None)` on a
@@ -511,7 +505,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         run.error = None;
         run.result_summary = None;
         run.waiting_on = None;
-        store.recompute_ancestor_waits(run_id)?;
+        recompute_ancestor_waits(&mut *store, run_id)?;
         Ok(true)
     }
 
@@ -535,7 +529,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             {
                 run.status = WorkflowRunStatus::Waiting;
                 run.waiting_on = Some(waiting_on.clone());
-                store.recompute_ancestor_waits(run_id)?;
+                recompute_ancestor_waits(&mut *store, run_id)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -556,7 +550,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             {
                 run.status = WorkflowRunStatus::Running;
                 run.waiting_on = None;
-                store.recompute_ancestor_waits(run_id)?;
+                recompute_ancestor_waits(&mut *store, run_id)?;
                 Ok(true)
             }
             _ => Ok(false),

@@ -102,6 +102,69 @@ pub(crate) fn ancestor_wait(
     }
 }
 
+/// What the ancestor-wait walk reads of one run.
+pub(crate) struct AncestorState {
+    pub parent: Option<String>,
+    pub started_at: String,
+    pub status: WorkflowRunStatus,
+    pub waiting_on: Option<WaitingOn>,
+}
+
+/// The reads and writes of the ancestor-wait walk that differ by backend. The walk itself,
+/// [`recompute_ancestor_waits`], is shared.
+pub(crate) trait AncestorWaitStore {
+    /// The run's state, or `None` when it is missing.
+    fn ancestor(&mut self, run_id: &str) -> Result<Option<AncestorState>, EngineError>;
+    /// The waits of `run_id`'s direct children in `waiting` status.
+    fn child_waits(&mut self, run_id: &str) -> Result<Vec<WaitingOn>, EngineError>;
+    /// The waits of `run_id`'s own `waiting` gate rows (see `GateWait::waits_from_rows`).
+    /// `started_at` is the run's start, for a row without one.
+    fn own_gate_waits(
+        &mut self,
+        run_id: &str,
+        started_at: &str,
+    ) -> Result<Vec<WaitingOn>, EngineError>;
+    /// Write the decision on the run; `Keep` writes nothing.
+    fn apply(&mut self, run_id: &str, decision: AncestorWait) -> Result<(), EngineError>;
+}
+
+/// Recompute the waits of `run_id`'s ancestors after its wait changed, by the rule
+/// [`WorkflowPersistence::set_run_waiting`] documents. Stops at a missing run or a
+/// `parent_workflow_run_id` cycle, and after [`MAX_ANCESTOR_DEPTH`] ancestors.
+pub(crate) fn recompute_ancestor_waits<S: AncestorWaitStore>(
+    store: &mut S,
+    run_id: &str,
+) -> Result<(), EngineError> {
+    let mut visited = std::collections::HashSet::from([run_id.to_string()]);
+    let mut next = store.ancestor(run_id)?.and_then(|r| r.parent);
+    while let Some(id) = next {
+        if !visited.insert(id.clone()) || visited.len() > MAX_ANCESTOR_DEPTH {
+            break;
+        }
+        let Some(ancestor) = store.ancestor(&id)? else {
+            break;
+        };
+        next = ancestor.parent.clone();
+        let child_waits = store.child_waits(&id)?;
+        let decision = ancestor_wait(
+            &id,
+            &ancestor.status,
+            ancestor.waiting_on.as_ref(),
+            &child_waits,
+            || store.own_gate_waits(&id, &ancestor.started_at),
+        )?;
+        store.apply(&id, decision)?;
+    }
+    Ok(())
+}
+
+/// A wait as the JSON stored in the `blocked_on` column.
+#[cfg(feature = "sqlite")]
+pub(crate) fn waiting_on_json(waiting_on: &WaitingOn) -> Result<String, EngineError> {
+    serde_json::to_string(waiting_on)
+        .map_err(|e| EngineError::Persistence(format!("serialize waiting_on: {e}")))
+}
+
 /// Parameters for creating a new workflow run.
 pub struct NewRun {
     pub workflow_name: String,

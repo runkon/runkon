@@ -76,17 +76,17 @@ impl GateWait {
     /// The wait of a gate from its `waiting` step row, as a run's own gate wait is rebuilt
     /// when a child's wait no longer hides it. `None` for a row without a `gate_type`.
     /// A `pr_approval` row does not store its approvals, so `approvals_needed` is `None`.
-    pub(crate) fn from_waiting_gate_row(step: &WorkflowRunStep) -> Option<Self> {
+    /// A row without `started_at` takes `fallback_since` (the run's start). Malformed
+    /// `gate_options` are logged and read as no options.
+    pub(crate) fn from_waiting_gate_row(
+        step: &WorkflowRunStep,
+        fallback_since: &str,
+    ) -> Option<Self> {
         let kind = step.gate_kind()?;
         let options = step
             .gate_options
             .as_deref()
-            .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok())
-            .map(|opts| {
-                opts.iter()
-                    .filter_map(|o| o["value"].as_str().map(String::from))
-                    .collect()
-            })
+            .map(|json| gate_option_values(json, step))
             .unwrap_or_default();
         Some(Self {
             run_id: step.workflow_run_id.clone(),
@@ -95,9 +95,53 @@ impl GateWait {
             prompt: step.gate_prompt.clone(),
             options,
             approvals_needed: None,
-            since: step.started_at.clone().unwrap_or_default(),
+            since: step
+                .started_at
+                .clone()
+                .unwrap_or_else(|| fallback_since.to_string()),
         })
     }
+
+    /// The waits of a run's own `waiting` gate rows, as `Person` or `Automatic` waits.
+    pub(crate) fn waits_from_rows<'a>(
+        steps: impl IntoIterator<Item = &'a WorkflowRunStep>,
+        fallback_since: &str,
+    ) -> Vec<WaitingOn> {
+        steps
+            .into_iter()
+            .filter_map(|s| Self::from_waiting_gate_row(s, fallback_since))
+            .map(WaitingOn::for_gate)
+            .collect()
+    }
+}
+
+/// The `value` of each option in a stored `gate_options` JSON array. A malformed array or
+/// an option without a string `value` is logged with the run and step, and skipped.
+fn gate_option_values(json: &str, step: &WorkflowRunStep) -> Vec<String> {
+    let opts = match serde_json::from_str::<Vec<serde_json::Value>>(json) {
+        Ok(opts) => opts,
+        Err(e) => {
+            tracing::warn!(
+                run_id = %step.workflow_run_id,
+                step = %step.step_name,
+                "Malformed gate_options JSON on a waiting gate step: {e}"
+            );
+            return Vec::new();
+        }
+    };
+    opts.iter()
+        .filter_map(|o| {
+            let value = o["value"].as_str().map(String::from);
+            if value.is_none() {
+                tracing::warn!(
+                    run_id = %step.workflow_run_id,
+                    step = %step.step_name,
+                    "Gate option without a string `value` skipped"
+                );
+            }
+            value
+        })
+        .collect()
 }
 
 /// What a run in `Waiting` status waits for.
@@ -109,11 +153,11 @@ impl GateWait {
 /// A child run's wait also shows on every ancestor in the same store, so `run_id` names
 /// the run that is actually waiting. `since` is an RFC 3339 UTC timestamp.
 ///
-/// Values stored by earlier versions (the removed `BlockedOn`) still deserialize: human
-/// gates and custom gates as `Person`, PR gates as `Automatic`, with an empty `run_id` and
-/// `since` that the backends fill from the run row.
+/// Values stored by earlier versions (the removed `BlockedOn`) read through
+/// [`WaitingOn::from_stored_json`]: human gates and custom gates as `Person`, PR gates as
+/// `Automatic`, with an empty `run_id` and `since` that the backends fill from the run row.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WaitingOn {
     Person(GateWait),
@@ -184,21 +228,6 @@ impl WaitingOn {
     }
 }
 
-/// The current stored shape, mirroring `WaitingOn`'s derived `Serialize`.
-#[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-enum CurrentWaitingOn {
-    Person(GateWait),
-    Automatic(GateWait),
-    Resource {
-        run_id: String,
-        pool: PoolKey,
-        step: String,
-        #[serde(default)]
-        since: String,
-    },
-}
-
 /// The removed `BlockedOn`, as values stored before `WaitingOn` read.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -234,28 +263,8 @@ enum LegacyBlockedOn {
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StoredWaitingOn {
-    Current(CurrentWaitingOn),
+    Current(WaitingOn),
     Legacy(LegacyBlockedOn),
-}
-
-impl From<CurrentWaitingOn> for WaitingOn {
-    fn from(w: CurrentWaitingOn) -> Self {
-        match w {
-            CurrentWaitingOn::Person(g) => Self::Person(g),
-            CurrentWaitingOn::Automatic(g) => Self::Automatic(g),
-            CurrentWaitingOn::Resource {
-                run_id,
-                pool,
-                step,
-                since,
-            } => Self::Resource {
-                run_id,
-                pool,
-                step,
-                since,
-            },
-        }
-    }
 }
 
 impl From<LegacyBlockedOn> for WaitingOn {
@@ -323,10 +332,13 @@ impl From<LegacyBlockedOn> for WaitingOn {
     }
 }
 
-impl<'de> Deserialize<'de> for WaitingOn {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Ok(match StoredWaitingOn::deserialize(deserializer)? {
-            StoredWaitingOn::Current(w) => w.into(),
+impl WaitingOn {
+    /// Read a stored `blocked_on` value: the current shape, or one written before
+    /// `WaitingOn` existed (the removed `BlockedOn`), which reads as the matching
+    /// `Person` or `Automatic` case with an empty `run_id` and `since`.
+    pub fn from_stored_json(json: &str) -> Result<Self, serde_json::Error> {
+        Ok(match serde_json::from_str::<StoredWaitingOn>(json)? {
+            StoredWaitingOn::Current(w) => w,
             StoredWaitingOn::Legacy(b) => b.into(),
         })
     }
@@ -759,7 +771,7 @@ mod tests {
 
     #[test]
     fn legacy_blocked_on_reads_as_person_or_automatic() {
-        let read = |json: &str| serde_json::from_str::<WaitingOn>(json).unwrap();
+        let read = |json: &str| WaitingOn::from_stored_json(json).unwrap();
 
         let w = read(r#"{"type":"human_approval","gate_name":"g","prompt":"ok?","options":["a"]}"#);
         let WaitingOn::Person(g) = &w else {
@@ -789,6 +801,37 @@ mod tests {
         w.fill_missing("run-1", "2026-01-01T00:00:00+00:00");
         assert_eq!(w.run_id(), "run-1");
         assert_eq!(w.since(), "2026-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn gate_wait_from_row_logs_bad_options_and_falls_back_on_since() {
+        let row = |options: Option<&str>, started_at: Option<&str>| WorkflowRunStep {
+            workflow_run_id: "r".to_string(),
+            step_name: "g".to_string(),
+            gate_type: Some("human_approval".to_string()),
+            gate_options: options.map(String::from),
+            started_at: started_at.map(String::from),
+            ..WorkflowRunStep::default()
+        };
+        let run_start = "2026-01-01T00:00:00+00:00";
+
+        // Malformed options read as none; a missing start takes the run's.
+        let w = GateWait::from_waiting_gate_row(&row(Some("not json"), None), run_start).unwrap();
+        assert!(w.options.is_empty());
+        assert_eq!(w.since, run_start);
+
+        // An option without a string value is skipped; the others stay. The row's own
+        // start wins over the fallback.
+        let w = GateWait::from_waiting_gate_row(
+            &row(
+                Some(r#"[{"value":"a"},{"value":3},{"label":"x"}]"#),
+                Some("2026-02-02T00:00:00+00:00"),
+            ),
+            run_start,
+        )
+        .unwrap();
+        assert_eq!(w.options, vec!["a"]);
+        assert_eq!(w.since, "2026-02-02T00:00:00+00:00");
     }
 
     #[test]

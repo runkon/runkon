@@ -19,9 +19,10 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
 };
 use crate::traits::persistence::{
-    ancestor_wait, fence_holds, lease_lost, refuse_waiting_status, run_not_found, AncestorWait,
+    fence_holds, lease_lost, recompute_ancestor_waits, refuse_waiting_status, run_not_found,
+    waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore,
     FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate,
-    WorkflowPersistence, MAX_ANCESTOR_DEPTH,
+    WorkflowPersistence,
 };
 use crate::types::{extract_workflow_title, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 
@@ -108,6 +109,21 @@ fn json_or_warn<T: serde::de::DeserializeOwned + Default>(
     }
 }
 
+/// A stored `blocked_on` value as a `WaitingOn`, with an empty `run_id` or `since` filled
+/// from the run. A malformed value is logged and reads as no wait.
+fn read_waiting_on(json: Option<&str>, run_id: &str, started_at: &str) -> Option<WaitingOn> {
+    match WaitingOn::from_stored_json(json?) {
+        Ok(mut w) => {
+            w.fill_missing(run_id, started_at);
+            Some(w)
+        }
+        Err(e) => {
+            tracing::warn!("Malformed blocked_on JSON in workflow run {run_id}: {e}");
+            None
+        }
+    }
+}
+
 fn row_to_run(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRun> {
     let id: String = row.get("id")?;
     let dry_run_int: i64 = row.get("dry_run")?;
@@ -119,12 +135,7 @@ fn row_to_run(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRun> {
     // The `blocked_on` column holds the run's `WaitingOn`. A value stored before
     // `WaitingOn` existed has no `run_id` or `since`: they are the run's own.
     let blocked_on_json: Option<String> = row.get("blocked_on")?;
-    let mut waiting_on: Option<WaitingOn> = json_or_warn(blocked_on_json.as_deref(), || {
-        format!("Malformed blocked_on JSON in workflow run {id}")
-    });
-    if let Some(w) = waiting_on.as_mut() {
-        w.fill_missing(&id, &started_at);
-    }
+    let waiting_on = read_waiting_on(blocked_on_json.as_deref(), &id, &started_at);
     let dismissed_int: i64 = row.get("dismissed")?;
     let definition_snapshot: Option<String> = row.get("definition_snapshot")?;
     let workflow_title: Option<String> = row.get("workflow_title")?;
@@ -1015,104 +1026,117 @@ fn write_run_status(
         )
         .map_err(db_err)?;
     }
-    recompute_ancestor_waits(&tx, run_id)?;
+    recompute_ancestor_waits_on(&tx, run_id)?;
     tx.commit().map_err(db_err)?;
     Ok(RunStatusWrite::Applied)
 }
 
-/// A run row, or `None` when the run is missing.
-fn run_row(conn: &Connection, run_id: &str) -> Result<Option<WorkflowRun>, EngineError> {
-    conn.query_row(
-        &format!("SELECT {RUN_COLUMNS} FROM workflow_runs WHERE id = ?1"),
-        [run_id],
-        row_to_run,
-    )
-    .optional()
-    .map_err(db_err)
-}
+/// The ancestor-wait walk's reads and writes on one connection, transaction or savepoint,
+/// so the ancestors change atomically with the write that triggered it. Reads select only
+/// the columns the walk needs, not the run's snapshot and inputs.
+struct SqliteAncestors<'a>(&'a Connection);
 
-/// Recompute the waits of `run_id`'s ancestors after its wait changed, by the rule
-/// `WorkflowPersistence::set_run_waiting` documents. Runs on the caller's transaction or
-/// savepoint, so the ancestors change atomically with the write that triggered it.
-fn recompute_ancestor_waits(conn: &Connection, run_id: &str) -> Result<(), EngineError> {
-    let mut visited = HashSet::from([run_id.to_string()]);
-    let mut next: Option<String> = conn
-        .query_row(
-            "SELECT parent_workflow_run_id FROM workflow_runs WHERE id = ?1",
-            [run_id],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_err)?
-        .flatten();
-    while let Some(id) = next {
-        if !visited.insert(id.clone()) || visited.len() > MAX_ANCESTOR_DEPTH {
-            break;
-        }
-        let Some(ancestor) = run_row(conn, &id)? else {
-            break;
-        };
-        next = ancestor.parent_workflow_run_id.clone();
-        let child_waits: Vec<WaitingOn> = {
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {RUN_COLUMNS} FROM workflow_runs \
-                     WHERE parent_workflow_run_id = ?1 AND status = 'waiting'"
+impl AncestorWaitStore for SqliteAncestors<'_> {
+    fn ancestor(&mut self, run_id: &str) -> Result<Option<AncestorState>, EngineError> {
+        let row: Option<(Option<String>, String, WorkflowRunStatus, Option<String>)> = self
+            .0
+            .query_row(
+                "SELECT parent_workflow_run_id, started_at, status, blocked_on \
+                 FROM workflow_runs WHERE id = ?1",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(row.map(|(parent, started_at, status, blocked_on)| {
+            let waiting_on = read_waiting_on(blocked_on.as_deref(), run_id, &started_at);
+            AncestorState {
+                parent,
+                started_at,
+                status,
+                waiting_on,
+            }
+        }))
+    }
+
+    fn child_waits(&mut self, run_id: &str) -> Result<Vec<WaitingOn>, EngineError> {
+        let mut stmt = self
+            .0
+            .prepare(
+                "SELECT id, started_at, blocked_on FROM workflow_runs \
+                 WHERE parent_workflow_run_id = ?1 AND status = 'waiting'",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([run_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
                 ))
-                .map_err(db_err)?;
-            let rows = stmt.query_map([&id], row_to_run).map_err(db_err)?;
-            rows.collect::<std::result::Result<Vec<_>, _>>()
-                .map_err(db_err)?
-                .into_iter()
-                .filter_map(|c| c.waiting_on)
-                .collect()
-        };
-        let decision = ancestor_wait(
-            &id,
-            &ancestor.status,
-            ancestor.waiting_on.as_ref(),
-            &child_waits,
-            || {
-                let mut stmt = conn
-                    .prepare(&format!(
-                        "SELECT {STEP_COLUMNS} FROM workflow_run_steps \
-                         WHERE workflow_run_id = ?1 AND status = 'waiting' \
-                         AND gate_type IS NOT NULL"
-                    ))
-                    .map_err(db_err)?;
-                let rows = stmt.query_map([&id], row_to_step).map_err(db_err)?;
-                Ok(rows
-                    .collect::<std::result::Result<Vec<_>, _>>()
-                    .map_err(db_err)?
-                    .iter()
-                    .filter_map(GateWait::from_waiting_gate_row)
-                    .map(WaitingOn::for_gate)
-                    .collect())
-            },
-        )?;
+            })
+            .map_err(db_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, started_at, blocked_on)| {
+                read_waiting_on(blocked_on.as_deref(), &id, &started_at)
+            })
+            .collect())
+    }
+
+    fn own_gate_waits(
+        &mut self,
+        run_id: &str,
+        started_at: &str,
+    ) -> Result<Vec<WaitingOn>, EngineError> {
+        let mut stmt = self
+            .0
+            .prepare(&format!(
+                "SELECT {STEP_COLUMNS} FROM workflow_run_steps \
+                 WHERE workflow_run_id = ?1 AND status = 'waiting' \
+                 AND gate_type IS NOT NULL"
+            ))
+            .map_err(db_err)?;
+        let steps = stmt
+            .query_map([run_id], row_to_step)
+            .map_err(db_err)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        Ok(GateWait::waits_from_rows(&steps, started_at))
+    }
+
+    fn apply(&mut self, run_id: &str, decision: AncestorWait) -> Result<(), EngineError> {
         match decision {
             AncestorWait::Keep => {}
             AncestorWait::Show(wait) => {
-                let json = serde_json::to_string(&wait)
-                    .map_err(|e| EngineError::Persistence(format!("serialize waiting_on: {e}")))?;
-                conn.execute(
-                    "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?2 \
-                     WHERE id = ?1 AND status IN ('running', 'waiting')",
-                    rusqlite::params![id, json],
-                )
-                .map_err(db_err)?;
+                self.0
+                    .execute(
+                        "UPDATE workflow_runs SET status = 'waiting', blocked_on = ?2 \
+                         WHERE id = ?1 AND status IN ('running', 'waiting')",
+                        rusqlite::params![run_id, waiting_on_json(&wait)?],
+                    )
+                    .map_err(db_err)?;
             }
             AncestorWait::Clear => {
-                conn.execute(
-                    "UPDATE workflow_runs SET status = 'running', blocked_on = NULL \
-                     WHERE id = ?1 AND status = 'waiting'",
-                    [&id],
-                )
-                .map_err(db_err)?;
+                self.0
+                    .execute(
+                        "UPDATE workflow_runs SET status = 'running', blocked_on = NULL \
+                         WHERE id = ?1 AND status = 'waiting'",
+                        [run_id],
+                    )
+                    .map_err(db_err)?;
             }
         }
+        Ok(())
     }
-    Ok(())
+}
+
+/// Recompute the waits of `run_id`'s ancestors after its wait changed. Runs on the
+/// caller's transaction or savepoint.
+fn recompute_ancestor_waits_on(conn: &Connection, run_id: &str) -> Result<(), EngineError> {
+    recompute_ancestor_waits(&mut SqliteAncestors(conn), run_id)
 }
 
 fn new_id() -> String {
@@ -1266,7 +1290,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
             )
             .map_err(db_err)?;
         if changed > 0 {
-            recompute_ancestor_waits(&tx, run_id)?;
+            recompute_ancestor_waits_on(&tx, run_id)?;
             tx.commit().map_err(db_err)?;
             return Ok(true);
         }
@@ -1285,8 +1309,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
         generation: i64,
         waiting_on: &WaitingOn,
     ) -> Result<bool, EngineError> {
-        let json = serde_json::to_string(waiting_on)
-            .map_err(|e| EngineError::Persistence(format!("serialize waiting_on: {e}")))?;
+        let json = waiting_on_json(waiting_on)?;
         let mut conn = self.lock()?;
         let tx = conn.savepoint().map_err(db_err)?;
         let changed = tx
@@ -1305,7 +1328,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
             )
             .map_err(db_err)?;
         if changed > 0 {
-            recompute_ancestor_waits(&tx, run_id)?;
+            recompute_ancestor_waits_on(&tx, run_id)?;
             tx.commit().map_err(db_err)?;
         }
         Ok(changed > 0)
@@ -1329,7 +1352,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
             )
             .map_err(db_err)?;
         if changed > 0 {
-            recompute_ancestor_waits(&tx, run_id)?;
+            recompute_ancestor_waits_on(&tx, run_id)?;
             tx.commit().map_err(db_err)?;
         }
         Ok(changed > 0)
