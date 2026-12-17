@@ -1,5 +1,13 @@
 # Changelog — runkon-flow
 
+## 0.17.0 — Breaking
+
+- **Added:** `timeout = none` on `human_approval` and `human_review` gates. Such a gate has no time limit: it waits until it is answered, the run is cancelled, or its lease is lost, and it still has no limit after a resume. `none` on another gate type, or together with `on_timeout`, is a parse error that says why. A gate with no `timeout` still waits 24 hours, and `timeout = "0s"` is still a zero limit.
+- **Changed (breaking):** `GateNode::timeout_secs`, `GateParams::timeout_secs` and `GateStepInfo::timeout_secs` are `Option<u64>`, where `None` means no time limit, and `GateStepInfo::timeout_text` returns `Option<String>`. Hosts that build these types wrap the value in `Some(..)`. Resolvers and hosts that read the field, or the `gate_timeout` column, treat `None` or `NULL` on a gate step as "no limit". Stored definition snapshots still load, a gate with no limit is stored as `"timeout_secs": null`, and a snapshot with no `timeout_secs` key is still an error.
+
+- **Changed (breaking):** `RunStore::reopen_failed_run` is renamed `reopen_ended_run`, and it reopens a `stopped` run as well as a `failed` one, clearing `ended_at`, `error`, `result_summary` and the wait. `completed` and `cancelled` runs are still refused. Implementors rename the method and accept `stopped` (for SQL, `status IN ('failed', 'stopped')`); wrappers rename the delegation.
+- **Fixed:** a stopped run can be resumed again, as #256 designed it and 0.16.0-alpha had stopped allowing. `FlowEngine::resume` re-runs the stopping step: a `FLOW_STOP:` script step runs again, and a `stop` whose condition still holds stops the run again. A resume that errors before the run is reopened leaves it `stopped` with its reason. `WorkflowRunStatus::is_resumable` accepts `Stopped`; `completed` and `cancelled` runs stay final, and `resume` refuses them with the same message as before. `call workflow` resumes a prior child that stopped instead of starting a new one, so resuming the parent re-runs the child's stopping step; a host's `ChildWorkflowRunner::find_resumable_child` should offer a stopped child too.
+
 ## 0.16.0 — Breaking
 
 - **Changed (breaking):** store methods that write or compare a time take the time from the
