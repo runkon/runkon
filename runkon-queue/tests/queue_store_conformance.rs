@@ -7,38 +7,34 @@ mod in_memory {
     runkon_test_support::queue_store_conformance!(InMemoryQueueStore::new);
 }
 
+// What `support/sqlite.rs` takes from the module that declares it.
+#[cfg(feature = "sqlite")]
+use runkon_queue::{SchemaStore, SqliteQueueStore, QUEUE_SCHEMA_VERSION};
+
+#[cfg(feature = "sqlite")]
+#[path = "support/sqlite.rs"]
+mod support;
+
 #[cfg(feature = "sqlite")]
 mod sqlite {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    use runkon_queue::{QueueError, SchemaStore, SqliteQueueStore, QUEUE_SCHEMA_VERSION};
+    use runkon_queue::{QueueError, SqliteQueueStore};
+
+    use crate::support::{in_memory, migrated, record_newer_version};
 
     /// A migrated in-memory database, opened as a host does.
     fn sqlite_store() -> SqliteQueueStore {
-        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory database");
-        let store =
-            SqliteQueueStore::open_checked(Arc::new(Mutex::new(conn))).expect("open_checked");
-        store.migrate().expect("migrate");
-        store
+        migrated(&in_memory())
     }
 
     /// A store opened on a migrated database, which a newer build then records its version
     /// in; and the result of opening that database again the checked way.
     fn sqlite_newer_schema() -> (Result<SqliteQueueStore, QueueError>, SqliteQueueStore) {
-        let conn = Arc::new(Mutex::new(
-            rusqlite::Connection::open_in_memory().expect("open in-memory database"),
-        ));
-        let raw = SqliteQueueStore::open_checked(Arc::clone(&conn)).expect("open_checked");
-        raw.migrate().expect("migrate");
-        conn.lock()
-            .expect("connection mutex")
-            .execute(
-                "INSERT INTO runkon_queue_schema_versions (version, description, applied_at) \
-                 VALUES (?1, 'from a newer build', '2031-01-01T00:00:00.000000Z')",
-                [QUEUE_SCHEMA_VERSION + 1],
-            )
-            .expect("record a newer version");
-        (SqliteQueueStore::open_checked(conn), raw)
+        let conn = in_memory();
+        let raw = migrated(&conn);
+        record_newer_version(&conn.lock().expect("connection mutex"));
+        (SqliteQueueStore::open_checked(Arc::clone(&conn)), raw)
     }
 
     runkon_test_support::queue_store_conformance!(

@@ -1,28 +1,31 @@
 //! A SQLite queue store (`sqlite` feature). All of the crate's SQL lives in this module.
 //!
-//! Each method runs in one `BEGIN IMMEDIATE` transaction: it reads the whole item, applies
-//! the crate's own rules ([`claim_on`](crate::claim_on), [`end_claim_on`](crate::end_claim_on),
-//! [`expire_claim_on`](crate::expire_claim_on) and the fenced update), and writes the item
-//! back. So each method is atomic across connections and processes, not only across the
+//! Each writing method runs in one `BEGIN IMMEDIATE` transaction: it reads the whole item,
+//! applies the crate's own rules ([`claim_on`](crate::claim_on),
+//! [`end_claim_on`](crate::end_claim_on), [`expire_claim_on`](crate::expire_claim_on) and the
+//! fenced update), and writes the item back. `renew_claim` and `attach_run` change only the
+//! claim, so they read and write just the claim row and the item's `updated_at`. So each
+//! method is atomic across connections and processes, not only across the
 //! threads sharing this store's connection, and its semantics can't drift from the
 //! in-memory store's. Times are stored as fixed-width UTC text
 //! (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), which sorts in time order; nothing reads the
 //! database's clock. The tables are described in neutral terms in
 //! `docs/storage/queue-tables.md`.
 
+use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{
-    params, Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior,
+    params, params_from_iter, Connection, Params, Row, Transaction, TransactionBehavior,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use crate::after::After;
 use crate::claim::{
-    self, holds_claim, Attempt, AttemptEnd, Claim, ClaimEnd, ClaimEnded, Claimant, ClaimantKind,
+    self, same_grant, Attempt, AttemptEnd, Claim, ClaimEnd, ClaimEnded, Claimant, ClaimantKind,
     Claimed,
 };
 use crate::error::QueueError;
@@ -339,106 +342,192 @@ fn attempt_from(row: AttemptRow, at: &str) -> Result<Attempt, QueueError> {
     })
 }
 
-/// The item an items row describes, with its child rows.
-fn item_from(conn: &Connection, op: &str, row: ItemRow) -> Result<StoredItem, QueueError> {
-    let at = format!("SQLite queue store: {op}: items row of item {}", row.id);
-    let id = item_id_from(&row.id, &at)?;
-    let key = row.id;
+/// Which items to read.
+#[derive(Clone, Copy)]
+enum Select<'a> {
+    All,
+    /// The item with this id.
+    One(&'a str),
+    /// The items whose claim's lease ran out before this stored time.
+    Expired(&'a str),
+}
 
-    let park: Option<ParkRow> = conn
-        .query_row(
-            "SELECT reason, options, since, being_fixed FROM runkon_queue_parks \
-             WHERE item_id = ?1",
-            params![key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(db_err(op, "read the park"))?;
-    let park = park
-        .map(|p| {
-            park_from(
-                p,
-                &format!("SQLite queue store: {op}: park row of item {key}"),
-            )
-        })
-        .transpose()?;
+impl<'a> Select<'a> {
+    /// The `WHERE` clause over `column`, the table's item id.
+    fn filter(self, column: &str) -> String {
+        match self {
+            Select::All => String::new(),
+            Select::One(_) => format!("WHERE {column} = ?1"),
+            Select::Expired(_) => format!(
+                "WHERE {column} IN \
+                 (SELECT item_id FROM runkon_queue_claims WHERE lease_until < ?1)"
+            ),
+        }
+    }
 
-    let after: Option<AfterRow> = conn
-        .query_row(
-            "SELECT after_item_id, then_option, since FROM runkon_queue_after \
-             WHERE item_id = ?1",
-            params![key],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()
-        .map_err(db_err(op, "read the after hold"))?;
-    let after = after
-        .map(|a| {
-            after_from(
-                a,
-                &format!("SQLite queue store: {op}: after row of item {key}"),
-            )
-        })
-        .transpose()?;
+    fn param(self) -> Option<&'a str> {
+        match self {
+            Select::All => None,
+            Select::One(value) | Select::Expired(value) => Some(value),
+        }
+    }
 
-    let claim: Option<ClaimRow> = conn
-        .query_row(
-            "SELECT claimant_kind, claimant_id, token, generation, lease_until, since, run_id \
-             FROM runkon_queue_claims WHERE item_id = ?1",
-            params![key],
-            |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                ))
-            },
-        )
-        .optional()
-        .map_err(db_err(op, "read the claim"))?;
-    let claim = claim
-        .map(|c| {
-            claim_from(
-                id,
-                c,
-                &format!("SQLite queue store: {op}: claim row of item {key}"),
-            )
-        })
-        .transpose()?;
+    /// The step an error reading the items rows names.
+    fn step(self) -> &'static str {
+        match self {
+            Select::All => "read the items",
+            Select::One(_) => "read the item",
+            Select::Expired(_) => "read expired claims",
+        }
+    }
+}
 
-    let attempt_rows: Vec<(i64, AttemptRow)> = query_all(
+/// The child rows of one item, as read.
+#[derive(Default)]
+struct ChildRows {
+    park: Option<ParkRow>,
+    after: Option<AfterRow>,
+    claim: Option<ClaimRow>,
+    attempts: Vec<(i64, AttemptRow)>,
+}
+
+/// The selected rows of one child table, each with its `item_id`. `map` reads `columns`,
+/// which start at index 1.
+fn child_rows<T>(
+    conn: &Connection,
+    op: &str,
+    step: &str,
+    table: &str,
+    columns: &str,
+    select: Select<'_>,
+    map: impl Fn(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<(String, T)>, QueueError> {
+    let filter = select.filter("item_id");
+    query_all(
+        conn,
+        op,
+        step,
+        &format!("SELECT item_id, {columns} FROM {table} {filter}"),
+        params_from_iter(select.param()),
+        |r| Ok((r.get(0)?, map(r)?)),
+    )
+}
+
+/// The selected claim rows, each with its `item_id`.
+fn claim_rows(
+    conn: &Connection,
+    op: &str,
+    select: Select<'_>,
+) -> Result<Vec<(String, ClaimRow)>, QueueError> {
+    child_rows(
+        conn,
+        op,
+        "read the claim",
+        "runkon_queue_claims",
+        "claimant_kind, claimant_id, token, generation, lease_until, since, run_id",
+        select,
+        |r| {
+            Ok((
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
+        },
+    )
+}
+
+/// The child rows of the selected items, one query per table, by item id.
+fn read_children(
+    conn: &Connection,
+    op: &str,
+    select: Select<'_>,
+) -> Result<HashMap<String, ChildRows>, QueueError> {
+    let mut children: HashMap<String, ChildRows> = HashMap::new();
+    for (key, row) in child_rows(
+        conn,
+        op,
+        "read the park",
+        "runkon_queue_parks",
+        "reason, options, since, being_fixed",
+        select,
+        |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )? {
+        children.entry(key).or_default().park = Some(row);
+    }
+    for (key, row) in child_rows(
+        conn,
+        op,
+        "read the after hold",
+        "runkon_queue_after",
+        "after_item_id, then_option, since",
+        select,
+        |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?)),
+    )? {
+        children.entry(key).or_default().after = Some(row);
+    }
+    for (key, row) in claim_rows(conn, op, select)? {
+        children.entry(key).or_default().claim = Some(row);
+    }
+    for (key, row) in child_rows(
         conn,
         op,
         "read the attempts",
-        "SELECT ordinal, claimant_kind, claimant_id, run_id, started, ended, end_kind, why \
-         FROM runkon_queue_attempts WHERE item_id = ?1 ORDER BY ordinal",
-        params![key],
+        "runkon_queue_attempts",
+        "ordinal, claimant_kind, claimant_id, run_id, started, ended, end_kind, why",
+        select,
         |r| {
             Ok((
-                r.get(0)?,
+                r.get(1)?,
                 (
-                    r.get(1)?,
                     r.get(2)?,
                     r.get(3)?,
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
                     r.get(7)?,
+                    r.get(8)?,
                 ),
             ))
         },
-    )?;
+    )? {
+        children.entry(key).or_default().attempts.push(row);
+    }
+    Ok(children)
+}
+
+/// Which row of which item an error is about.
+fn child_at(op: &str, row: &str, key: &str) -> String {
+    format!("SQLite queue store: {op}: {row} of item {key}")
+}
+
+/// The item an items row and its child rows describe.
+fn item_from(op: &str, row: ItemRow, children: ChildRows) -> Result<StoredItem, QueueError> {
+    let at = child_at(op, "items row", &row.id);
+    let id = item_id_from(&row.id, &at)?;
+    let key = row.id;
+
+    let park = children
+        .park
+        .map(|p| park_from(p, &child_at(op, "park row", &key)))
+        .transpose()?;
+    let after = children
+        .after
+        .map(|a| after_from(a, &child_at(op, "after row", &key)))
+        .transpose()?;
+    let claim = children
+        .claim
+        .map(|c| claim_from(id, c, &child_at(op, "claim row", &key)))
+        .transpose()?;
+    let mut attempt_rows = children.attempts;
+    attempt_rows.sort_by_key(|(ordinal, _)| *ordinal);
     let attempts = attempt_rows
         .into_iter()
         .map(|(ordinal, a)| {
-            attempt_from(
-                a,
-                &format!("SQLite queue store: {op}: attempt row {ordinal} of item {key}"),
-            )
+            attempt_from(a, &child_at(op, &format!("attempt row {ordinal}"), &key))
         })
         .collect::<Result<Vec<_>, _>>()?;
 
@@ -461,17 +550,38 @@ fn item_from(conn: &Connection, op: &str, row: ItemRow) -> Result<StoredItem, Qu
     })
 }
 
+/// The selected items, ordered by position and then id. Reads each table once.
+fn load_items(
+    conn: &Connection,
+    op: &str,
+    select: Select<'_>,
+) -> Result<Vec<StoredItem>, QueueError> {
+    let filter = select.filter("id");
+    let rows = query_all(
+        conn,
+        op,
+        select.step(),
+        &format!(
+            "SELECT {ITEM_COLUMNS} FROM runkon_queue_items {filter} ORDER BY position, id"
+        ),
+        params_from_iter(select.param()),
+        read_item_row,
+    )?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut children = read_children(conn, op, select)?;
+    rows.into_iter()
+        .map(|row| {
+            let own = children.remove(&row.id).unwrap_or_default();
+            item_from(op, row, own)
+        })
+        .collect()
+}
+
 /// The item with `id`, or `None`.
 fn load_item(conn: &Connection, op: &str, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
-    let row = conn
-        .query_row(
-            &format!("SELECT {ITEM_COLUMNS} FROM runkon_queue_items WHERE id = ?1"),
-            params![id.to_string()],
-            read_item_row,
-        )
-        .optional()
-        .map_err(db_err(op, "read the item"))?;
-    row.map(|row| item_from(conn, op, row)).transpose()
+    Ok(load_items(conn, op, Select::One(&id.to_string()))?.pop())
 }
 
 /// Delete the item's child rows (park, after, claim and attempts).
@@ -654,19 +764,6 @@ fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), QueueError> {
     Ok(())
 }
 
-/// Start a `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock up front so a
-/// read-then-write in one method can't interleave with another connection's.
-fn immediate<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, QueueError> {
-    Transaction::new_unchecked(conn, TransactionBehavior::Immediate)
-        .map_err(db_err(op, "begin transaction"))
-}
-
-/// Start a read transaction, so an item and its child rows are read from one snapshot.
-fn deferred<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, QueueError> {
-    Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
-        .map_err(db_err(op, "begin transaction"))
-}
-
 /// A [`QueueStore`] on SQLite.
 ///
 /// Open it with [`open`](Self::open) or [`open_checked`](Self::open_checked), which refuse
@@ -740,8 +837,67 @@ impl SqliteQueueStore {
             .map_err(|_| QueueError::backend("SqliteQueueStore: mutex poisoned"))
     }
 
-    /// Apply `change` to the item's current claim and stamp the item's `updated_at`, when
-    /// `claim` is still that claim. Doesn't bump the revision.
+    /// Run `body` in one transaction, committing when it returns `Ok` and rolling back
+    /// when it returns an error.
+    fn transaction<T>(
+        &self,
+        op: &str,
+        behavior: TransactionBehavior,
+        body: impl FnOnce(&Connection) -> Result<T, QueueError>,
+    ) -> Result<T, QueueError> {
+        let conn = self.lock()?;
+        let tx = Transaction::new_unchecked(&conn, behavior)
+            .map_err(db_err(op, "begin transaction"))?;
+        let value = body(&tx)?;
+        tx.commit().map_err(db_err(op, "commit"))?;
+        Ok(value)
+    }
+
+    /// A read transaction, so an item and its child rows are read from one snapshot.
+    fn read<T>(
+        &self,
+        op: &str,
+        body: impl FnOnce(&Connection) -> Result<T, QueueError>,
+    ) -> Result<T, QueueError> {
+        self.transaction(op, TransactionBehavior::Deferred, body)
+    }
+
+    /// A `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock up front so a
+    /// read-then-write in one method can't interleave with another connection's.
+    fn write<T>(
+        &self,
+        op: &str,
+        body: impl FnOnce(&Connection) -> Result<T, QueueError>,
+    ) -> Result<T, QueueError> {
+        self.transaction(op, TransactionBehavior::Immediate, body)
+    }
+
+    /// Run `body` on the item's current claim, in a write transaction, when `claim` is
+    /// still that claim. `body` returns `None`, having written nothing, to report `claim`
+    /// as stale.
+    fn fenced<T>(
+        &self,
+        op: &str,
+        claim: &Claim,
+        body: impl FnOnce(&Connection, Claim) -> Result<Option<T>, QueueError>,
+    ) -> Result<Fenced<T>, QueueError> {
+        self.write(op, |conn| {
+            let key = claim.item.to_string();
+            let current = claim_rows(conn, op, Select::One(&key))?
+                .pop()
+                .map(|(_, row)| claim_from(claim.item, row, &child_at(op, "claim row", &key)))
+                .transpose()?
+                .filter(|current| same_grant(current, claim));
+            let Some(current) = current else {
+                return Ok(Fenced::Stale);
+            };
+            Ok(body(conn, current)?.map_or(Fenced::Stale, Fenced::Applied))
+        })
+    }
+
+    /// Apply `change` to the current claim's lease or run and stamp the item's
+    /// `updated_at`, when `claim` is still that claim. Writes only those two rows, and
+    /// doesn't bump the revision.
     fn update_claim(
         &self,
         op: &str,
@@ -749,22 +905,26 @@ impl SqliteQueueStore {
         now: DateTime<Utc>,
         change: impl FnOnce(&mut Claim),
     ) -> Result<Fenced<Claim>, QueueError> {
-        let conn = self.lock()?;
-        let tx = immediate(&conn, op)?;
-        let Some(mut item) =
-            load_item(&tx, op, &claim.item)?.filter(|item| holds_claim(item, claim))
-        else {
-            return Ok(Fenced::Stale);
-        };
-        let Some(current) = item.claim.as_mut() else {
-            return Ok(Fenced::Stale);
-        };
-        change(current);
-        let updated = current.clone();
-        item.updated_at = truncate(now);
-        save_item(&tx, op, &item)?;
-        tx.commit().map_err(db_err(op, "commit"))?;
-        Ok(Fenced::Applied(updated))
+        self.fenced(op, claim, |conn, mut current| {
+            change(&mut current);
+            let key = claim.item.to_string();
+            let items = conn
+                .execute(
+                    "UPDATE runkon_queue_items SET updated_at = ?2 WHERE id = ?1",
+                    params![key, sqlite_time(truncate(now))],
+                )
+                .map_err(db_err(op, "write the item"))?;
+            if items == 0 {
+                return Ok(None);
+            }
+            conn.execute(
+                "UPDATE runkon_queue_claims SET lease_until = ?2, run_id = ?3 \
+                 WHERE item_id = ?1",
+                params![key, sqlite_time(current.lease_until), current.run_id],
+            )
+            .map_err(db_err(op, "write the claim"))?;
+            Ok(Some(current))
+        })
     }
 }
 
@@ -776,55 +936,35 @@ impl QueueStore for SqliteQueueStore {
     ) -> Result<StoredItem, QueueError> {
         item.validate()?;
         let op = format!("enqueue item {}", item.id);
-        let conn = self.lock()?;
-        let tx = immediate(&conn, &op)?;
-        if let Some(existing) = load_item(&tx, &op, &item.id)? {
-            tx.commit().map_err(db_err(&op, "commit"))?;
-            return Ok(existing);
-        }
-        let position = match item.position {
-            Some(position) => position,
-            None => {
-                let max: Option<i64> = tx
-                    .query_row("SELECT MAX(position) FROM runkon_queue_items", [], |r| {
-                        r.get(0)
-                    })
-                    .map_err(db_err(&op, "read the highest position"))?;
-                max.map_or(0, |max| max.saturating_add(1))
+        self.write(&op, |conn| {
+            if let Some(existing) = load_item(conn, &op, &item.id)? {
+                return Ok(existing);
             }
-        };
-        let stored = item.into_item(position, now);
-        save_item(&tx, &op, &stored)?;
-        tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(stored)
+            let position = match item.position {
+                Some(position) => position,
+                None => {
+                    let max: Option<i64> = conn
+                        .query_row("SELECT MAX(position) FROM runkon_queue_items", [], |r| {
+                            r.get(0)
+                        })
+                        .map_err(db_err(&op, "read the highest position"))?;
+                    max.map_or(0, |max| max.saturating_add(1))
+                }
+            };
+            let stored = item.into_item(position, now);
+            save_item(conn, &op, &stored)?;
+            Ok(stored)
+        })
     }
 
     fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
         let op = format!("get item {id}");
-        let conn = self.lock()?;
-        let tx = deferred(&conn, &op)?;
-        let item = load_item(&tx, &op, id)?;
-        tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(item)
+        self.read(&op, |conn| load_item(conn, &op, id))
     }
 
     fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
         let op = "list";
-        let conn = self.lock()?;
-        let tx = deferred(&conn, op)?;
-        let rows = query_all(
-            &tx,
-            op,
-            "read the items",
-            &format!("SELECT {ITEM_COLUMNS} FROM runkon_queue_items ORDER BY position, id"),
-            [],
-            read_item_row,
-        )?;
-        let mut list = rows
-            .into_iter()
-            .map(|row| item_from(&tx, op, row))
-            .collect::<Result<Vec<_>, _>>()?;
-        tx.commit().map_err(db_err(op, "commit"))?;
+        let mut list = self.read(op, |conn| load_items(conn, op, Select::All))?;
         // The SQL order and this comparator agree (ULID text sorts in ULID order); sort
         // with the in-memory store's comparator anyway so the two backends can't drift.
         list.sort_by(|a, b| a.position.cmp(&b.position).then(a.id.cmp(&b.id)));
@@ -838,36 +978,34 @@ impl QueueStore for SqliteQueueStore {
     ) -> Result<Fenced<StoredItem>, QueueError> {
         item.validate()?;
         let op = format!("update item {}", item.id);
-        let conn = self.lock()?;
-        let tx = immediate(&conn, &op)?;
-        let stored = load_item(&tx, &op, &item.id)?.ok_or(QueueError::NotFound(item.id))?;
-        if stored.revision != item.revision {
-            return Ok(Fenced::Stale);
-        }
-        let mut next = item.clone();
-        next.claim = stored.claim;
-        next.claim_generation = stored.claim_generation;
-        next.created_at = stored.created_at;
-        next.revision = stored.revision + 1;
-        next.updated_at = truncate(now);
-        save_item(&tx, &op, &next)?;
-        tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(Fenced::Applied(next))
+        self.write(&op, |conn| {
+            let stored = load_item(conn, &op, &item.id)?.ok_or(QueueError::NotFound(item.id))?;
+            if stored.revision != item.revision {
+                return Ok(Fenced::Stale);
+            }
+            let mut next = item.clone();
+            next.claim = stored.claim;
+            next.claim_generation = stored.claim_generation;
+            next.created_at = stored.created_at;
+            next.revision = stored.revision + 1;
+            next.updated_at = truncate(now);
+            save_item(conn, &op, &next)?;
+            Ok(Fenced::Applied(next))
+        })
     }
 
     fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
         let op = format!("remove item {id}");
         let key = id.to_string();
-        let conn = self.lock()?;
-        let tx = immediate(&conn, &op)?;
-        // Deleted explicitly: a shared connection may have foreign_keys off, so the
-        // tables' ON DELETE CASCADE can't be relied on.
-        delete_children(&tx, &op, &key)?;
-        let changed = tx
-            .execute("DELETE FROM runkon_queue_items WHERE id = ?1", params![key])
-            .map_err(db_err(&op, "delete the item"))?;
-        tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(changed > 0)
+        self.write(&op, |conn| {
+            // Deleted explicitly: a shared connection may have foreign_keys off, so the
+            // tables' ON DELETE CASCADE can't be relied on.
+            delete_children(conn, &op, &key)?;
+            let changed = conn
+                .execute("DELETE FROM runkon_queue_items WHERE id = ?1", params![key])
+                .map_err(db_err(&op, "delete the item"))?;
+            Ok(changed > 0)
+        })
     }
 
     fn claim(
@@ -878,15 +1016,14 @@ impl QueueStore for SqliteQueueStore {
         now: DateTime<Utc>,
     ) -> Result<Claimed, QueueError> {
         let op = format!("claim item {id}");
-        let conn = self.lock()?;
-        let tx = immediate(&conn, &op)?;
-        let mut item = load_item(&tx, &op, id)?.ok_or(QueueError::NotFound(*id))?;
-        // claim_on validates the lease before it changes anything. The item is written
-        // back even when the claim is refused: an expired claim may have been recorded.
-        let claimed = claim::claim_on(&mut item, claimant, lease, now)?;
-        save_item(&tx, &op, &item)?;
-        tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(claimed)
+        self.write(&op, |conn| {
+            let mut item = load_item(conn, &op, id)?.ok_or(QueueError::NotFound(*id))?;
+            // claim_on validates the lease before it changes anything. The item is written
+            // back even when the claim is refused: an expired claim may have been recorded.
+            let claimed = claim::claim_on(&mut item, claimant, lease, now)?;
+            save_item(conn, &op, &item)?;
+            Ok(claimed)
+        })
     }
 
     fn renew_claim(
@@ -921,48 +1058,32 @@ impl QueueStore for SqliteQueueStore {
         now: DateTime<Utc>,
     ) -> Result<Fenced<ClaimEnded>, QueueError> {
         let op = format!("end_claim on item {}", claim.item);
-        let conn = self.lock()?;
-        let tx = immediate(&conn, &op)?;
-        let Some(mut item) =
-            load_item(&tx, &op, &claim.item)?.filter(|item| holds_claim(item, claim))
-        else {
-            return Ok(Fenced::Stale);
-        };
-        let Some(ended) = claim::end_claim_on(&mut item, end, now) else {
-            return Ok(Fenced::Stale);
-        };
-        save_item(&tx, &op, &item)?;
-        tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(Fenced::Applied(ended))
+        self.fenced(&op, claim, |conn, _| {
+            let Some(mut item) = load_item(conn, &op, &claim.item)? else {
+                return Ok(None);
+            };
+            let Some(ended) = claim::end_claim_on(&mut item, end, now) else {
+                return Ok(None);
+            };
+            save_item(conn, &op, &item)?;
+            Ok(Some(ended))
+        })
     }
 
     fn reap_expired_claims(&self, now: DateTime<Utc>) -> Result<Vec<ClaimEnded>, QueueError> {
         let op = "reap_expired_claims";
-        let conn = self.lock()?;
-        let tx = immediate(&conn, op)?;
-        let keys = query_all(
-            &tx,
-            op,
-            "read expired claims",
-            "SELECT item_id FROM runkon_queue_claims WHERE lease_until < ?1 ORDER BY item_id",
-            params![sqlite_time(truncate(now))],
-            |r| r.get::<_, String>(0),
-        )?;
-        let mut reaped = Vec::with_capacity(keys.len());
-        for key in keys {
-            let id = item_id_from(&key, &format!("SQLite queue store: {op}: claim row"))?;
-            let item_op = format!("{op}: item {id}");
-            let Some(mut item) = load_item(&tx, &item_op, &id)? else {
-                continue;
-            };
-            if let Some(ended) = claim::expire_claim_on(&mut item, now) {
-                save_item(&tx, &item_op, &item)?;
-                reaped.push(ended);
+        self.write(op, |conn| {
+            let before = sqlite_time(truncate(now));
+            let mut reaped = Vec::new();
+            for mut item in load_items(conn, op, Select::Expired(&before))? {
+                if let Some(ended) = claim::expire_claim_on(&mut item, now) {
+                    save_item(conn, &format!("{op}: item {}", item.id), &item)?;
+                    reaped.push(ended);
+                }
             }
-        }
-        tx.commit().map_err(db_err(op, "commit"))?;
-        reaped.sort_by_key(|ended| ended.item);
-        Ok(reaped)
+            reaped.sort_by_key(|ended| ended.item);
+            Ok(reaped)
+        })
     }
 }
 
@@ -976,36 +1097,32 @@ impl SchemaStore for SqliteQueueStore {
     /// transaction. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
-        let conn = self.lock()?;
-        let tx = immediate(&conn, op)?;
-        refuse_newer_schema(&tx, op)?;
-        tx.execute_batch(QUEUE_SCHEMA_DDL)
-            .map_err(db_err(op, "create the tables"))?;
-        tx.execute(
-            "INSERT OR IGNORE INTO runkon_queue_schema_versions (version, description, applied_at) \
-             VALUES (?1, ?2, ?3)",
-            params![1_i64, "queue tables", sqlite_time(Utc::now())],
-        )
-        .map_err(db_err(op, "record the schema version"))?;
-        tx.commit().map_err(db_err(op, "commit"))
+        self.write(op, |conn| {
+            refuse_newer_schema(conn, op)?;
+            conn.execute_batch(QUEUE_SCHEMA_DDL)
+                .map_err(db_err(op, "create the tables"))?;
+            conn.execute(
+                "INSERT OR IGNORE INTO runkon_queue_schema_versions \
+                 (version, description, applied_at) VALUES (?1, ?2, ?3)",
+                params![1_i64, "queue tables", sqlite_time(Utc::now())],
+            )
+            .map_err(db_err(op, "record the schema version"))?;
+            Ok(())
+        })
     }
 }
 
+/// Setup shared with the integration tests.
+#[cfg(test)]
+#[path = "../tests/support/sqlite.rs"]
+mod test_support;
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{in_memory, migrated, record_newer_version};
     use super::*;
     use crate::park::ParkReason;
     use crate::test_util::t0;
-
-    fn shared() -> Arc<Mutex<Connection>> {
-        Arc::new(Mutex::new(Connection::open_in_memory().unwrap()))
-    }
-
-    fn migrated(conn: &Arc<Mutex<Connection>>) -> SqliteQueueStore {
-        let store = SqliteQueueStore::open_checked(Arc::clone(conn)).unwrap();
-        store.migrate().unwrap();
-        store
-    }
 
     fn table_count(conn: &Arc<Mutex<Connection>>) -> i64 {
         conn.lock()
@@ -1040,16 +1157,9 @@ mod tests {
 
     /// A migrated database with a version row from a newer build added.
     fn newer_database() -> Arc<Mutex<Connection>> {
-        let conn = shared();
+        let conn = in_memory();
         migrated(&conn);
-        conn.lock()
-            .unwrap()
-            .execute(
-                "INSERT INTO runkon_queue_schema_versions (version, description, applied_at) \
-                 VALUES (?1, 'from a newer build', '2031-01-01T00:00:00.000000Z')",
-                [QUEUE_SCHEMA_VERSION + 1],
-            )
-            .unwrap();
+        record_newer_version(&conn.lock().unwrap());
         conn
     }
 
@@ -1100,7 +1210,7 @@ mod tests {
 
     #[test]
     fn opening_never_creates_tables() {
-        let conn = shared();
+        let conn = in_memory();
         let store = SqliteQueueStore::open_checked(Arc::clone(&conn)).unwrap();
         assert_eq!(table_count(&conn), 0);
         assert_eq!(store.schema_version().unwrap().stored, None);
@@ -1108,7 +1218,7 @@ mod tests {
 
     #[test]
     fn migrate_twice_records_one_version() {
-        let conn = shared();
+        let conn = in_memory();
         let store = migrated(&conn);
         store.migrate().unwrap();
         assert_eq!(table_count(&conn), 6);
@@ -1129,14 +1239,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("queue.db");
         SqliteQueueStore::open(&path).unwrap().migrate().unwrap();
-        Connection::open(&path)
-            .unwrap()
-            .execute(
-                "INSERT INTO runkon_queue_schema_versions (version, description, applied_at) \
-                 VALUES (?1, 'from a newer build', '2031-01-01T00:00:00.000000Z')",
-                [QUEUE_SCHEMA_VERSION + 1],
-            )
-            .unwrap();
+        record_newer_version(&Connection::open(&path).unwrap());
         assert!(matches!(
             SqliteQueueStore::open(&path),
             Err(QueueError::NewerSchema { .. })
@@ -1181,7 +1284,7 @@ mod tests {
 
     #[test]
     fn an_item_with_every_child_row_reads_back_whole() {
-        let conn = shared();
+        let conn = in_memory();
         let store = migrated(&conn);
         let item = item_with_children(&store);
         assert!(item.park.is_some() && item.after.is_some() && item.claim.is_some());
@@ -1201,8 +1304,77 @@ mod tests {
     }
 
     #[test]
+    fn list_and_reap_give_each_item_its_own_child_rows() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let first = item_with_children(&store);
+        let second = item_with_children(&store);
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 4);
+        for item in &list {
+            assert_eq!(store.get(&item.id).unwrap().as_ref(), Some(item));
+        }
+        assert!(list.contains(&first) && list.contains(&second));
+
+        let reaped = store
+            .reap_expired_claims(t0() + Duration::seconds(61))
+            .unwrap();
+        let ids: Vec<ItemId> = reaped.iter().map(|ended| ended.item).collect();
+        // Reaped claims are ordered by item id, and ids made in one millisecond need not be
+        // in enqueue order.
+        let mut expected = vec![first.id, second.id];
+        expected.sort();
+        assert_eq!(ids, expected);
+        for before in [first, second] {
+            let after = store.get(&before.id).unwrap().unwrap();
+            assert_eq!(after.claim, None);
+            assert_eq!(after.attempts.len(), 2);
+            assert_eq!(after.attempts[0], before.attempts[0]);
+            assert_eq!(after.after, before.after);
+        }
+    }
+
+    #[test]
+    fn renewing_and_attaching_a_run_write_only_the_claim_and_updated_at() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let before = item_with_children(&store);
+        let held = before.claim.clone().unwrap();
+        let changes = || conn.lock().unwrap().total_changes();
+        let now = t0() + Duration::seconds(5);
+
+        let start = changes();
+        let renewed = store
+            .renew_claim(&held, Duration::seconds(60), now)
+            .unwrap()
+            .applied()
+            .unwrap();
+        assert_eq!(changes() - start, 2);
+        let attached = store
+            .attach_run(&held, "run-1", now)
+            .unwrap()
+            .applied()
+            .unwrap();
+        assert_eq!(changes() - start, 4);
+        assert_eq!(attached.lease_until, renewed.lease_until);
+
+        let mut expected = before;
+        expected.claim = Some(attached);
+        expected.updated_at = now;
+        assert_eq!(store.get(&expected.id).unwrap(), Some(expected));
+
+        // A right token with another generation is fenced off, writing nothing.
+        let stale = Claim {
+            generation: held.generation + 1,
+            ..held
+        };
+        assert!(store.attach_run(&stale, "run-2", now).unwrap().is_stale());
+        assert_eq!(changes() - start, 4);
+    }
+
+    #[test]
     fn remove_deletes_the_child_rows_with_foreign_keys_off() {
-        let conn = shared();
+        let conn = in_memory();
         conn.lock()
             .unwrap()
             .pragma_update(None, "foreign_keys", false)
@@ -1219,7 +1391,7 @@ mod tests {
     #[test]
     fn a_sqlite_error_names_the_operation_and_item() {
         // Never migrated, so the tables are missing.
-        let store = SqliteQueueStore::open_checked(shared()).unwrap();
+        let store = SqliteQueueStore::open_checked(in_memory()).unwrap();
         let item = new_item();
         let id = item.id;
         let msg = message(store.enqueue(item, t0()));
@@ -1233,7 +1405,7 @@ mod tests {
 
     #[test]
     fn a_bad_row_is_a_backend_error_naming_the_item() {
-        let conn = shared();
+        let conn = in_memory();
         let store = migrated(&conn);
         let item = store.enqueue(new_item(), t0()).unwrap();
 

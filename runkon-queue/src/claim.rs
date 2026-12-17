@@ -270,11 +270,12 @@ pub fn lease_until(now: DateTime<Utc>, lease: Duration) -> Result<DateTime<Utc>,
 
 /// Whether `claim` is `item`'s current claim: same item, token and generation.
 pub fn holds_claim<P>(item: &QueueItem<P>, claim: &Claim) -> bool {
-    item.id == claim.item
-        && item
-            .claim
-            .as_ref()
-            .is_some_and(|c| c.token == claim.token && c.generation == claim.generation)
+    item.id == claim.item && item.claim.as_ref().is_some_and(|c| same_grant(c, claim))
+}
+
+/// The fence of a claim: `current` and `claim` are one grant (token and generation).
+pub(crate) fn same_grant(current: &Claim, claim: &Claim) -> bool {
+    current.token == claim.token && current.generation == claim.generation
 }
 
 /// Claim `item` for `claimant`, as one atomic step of a backend.

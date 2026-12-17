@@ -16,7 +16,7 @@ The guarantees every backend gives (atomic methods, fencing by revision and by c
 
 ## How a backend uses the tables
 
-A store doesn't reimplement the queue's rules in its query language. Each method is one atomic step (`BEGIN IMMEDIATE` on SQLite; a serializable transaction or a row lock on another database) that reads the whole item (its row in `runkon_queue_items` and its child rows), applies the crate's own functions to it (`claim_on`, `end_claim_on`, `expire_claim_on`, or the fenced update described on `QueueStore::update`), and writes the item back. The SQLite backend writes an item back by updating its row and replacing its child rows.
+A store doesn't reimplement the queue's rules in its query language. Each method is one atomic step (`BEGIN IMMEDIATE` on SQLite; a serializable transaction or a row lock on another database) that reads the whole item (its row in `runkon_queue_items` and its child rows), applies the crate's own functions to it (`claim_on`, `end_claim_on`, `expire_claim_on`, or the fenced update described on `QueueStore::update`), and writes the item back. The SQLite backend writes an item back by updating its row and replacing its child rows. `renew_claim` and `attach_run` change only the claim, so it reads and writes just the claim row (fenced on `token` and `generation`) and the item's `updated_at`; a lease renewal doesn't rewrite the item.
 
 ## Logical types
 
