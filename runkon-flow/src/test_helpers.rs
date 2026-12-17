@@ -348,7 +348,7 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
         id: &str,
         token: &str,
         generation: i64,
-        b: &crate::types::BlockedOn,
+        b: &crate::types::WaitingOn,
     ) -> Result<bool, crate::engine_error::EngineError> {
         self.inner.set_run_waiting(id, token, generation, b)
     }
@@ -529,8 +529,32 @@ macro_rules! run_status_contract_tests {
                 c::run_waiting_writes_leave_cancelling_and_terminal_runs(&$fresh);
             }
             #[test]
-            fn status_write_clears_blocked_on() {
-                c::status_write_clears_blocked_on(&$fresh);
+            fn status_write_clears_waiting_on() {
+                c::status_write_clears_waiting_on(&$fresh);
+            }
+            #[test]
+            fn resource_wait_sets_and_clears() {
+                c::resource_wait_sets_and_clears(&$fresh);
+            }
+            #[test]
+            fn child_wait_marks_every_ancestor() {
+                c::child_wait_marks_every_ancestor(&$fresh);
+            }
+            #[test]
+            fn person_wait_wins_and_oldest_among_equals() {
+                c::person_wait_wins_and_oldest_among_equals(&$fresh);
+            }
+            #[test]
+            fn ancestor_propagation_leaves_cancelling_and_terminal_runs() {
+                c::ancestor_propagation_leaves_cancelling_and_terminal_runs(&$fresh);
+            }
+            #[test]
+            fn child_ending_recomputes_ancestors() {
+                c::child_ending_recomputes_ancestors(&$fresh);
+            }
+            #[test]
+            fn an_ancestors_own_gate_returns_when_a_child_wait_clears() {
+                c::an_ancestors_own_gate_returns_when_a_child_wait_clears(&$fresh);
             }
         }
     };
@@ -544,29 +568,42 @@ pub(crate) use run_status_contract_tests;
 #[cfg(test)]
 pub(crate) mod run_status_contract {
     use crate::cancellation_reason::CancellationReason;
+    use crate::dsl::GateKind;
     use crate::engine_error::EngineError;
     use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
     use crate::traits::gate_approval_store::GateAnswer;
     use crate::traits::persistence::{
         GateStepInfo, NewRun, NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
     };
-    use crate::types::{BlockedOn, WorkflowRun, WorkflowRunStep};
+    use crate::types::{GateWait, PoolKey, WaitingOn, WorkflowRun, WorkflowRunStep};
 
     use WorkflowRunStatus::*;
 
     const TERMINAL: [WorkflowRunStatus; 4] = [Completed, Failed, Cancelled, Stopped];
 
     fn new_run(p: &dyn WorkflowPersistence) -> String {
+        new_run_under(p, None)
+    }
+
+    fn new_run_under(p: &dyn WorkflowPersistence, parent: Option<&str>) -> String {
         p.create_run(NewRun {
             workflow_name: "wf".to_string(),
             parent_run_id: String::new(),
             dry_run: false,
             trigger: "test".to_string(),
             definition_snapshot: None,
-            parent_workflow_run_id: None,
+            parent_workflow_run_id: parent.map(String::from),
         })
         .unwrap()
         .id
+    }
+
+    /// A new `running` run under `parent`, leased by `tok`; returns (run id, generation).
+    fn running_run_under(p: &dyn WorkflowPersistence, parent: Option<&str>) -> (String, i64) {
+        let id = new_run_under(p, parent);
+        let gen = p.acquire_lease(&id, "tok", 3600).unwrap().unwrap();
+        host_write(p, &id, Running);
+        (id, gen)
     }
 
     /// A new run leased by `tok`; returns (run id, generation).
@@ -588,12 +625,44 @@ pub(crate) mod run_status_contract {
             .unwrap()
     }
 
-    fn blocked_on() -> BlockedOn {
-        BlockedOn::HumanApproval {
+    const T1: &str = "2026-01-01T00:00:00+00:00";
+    const T2: &str = "2026-01-02T00:00:00+00:00";
+    const T3: &str = "2026-01-03T00:00:00+00:00";
+
+    fn gate_wait(run_id: &str, kind: GateKind, since: &str) -> GateWait {
+        GateWait {
+            run_id: run_id.to_string(),
             gate_name: "approve".to_string(),
+            kind,
             prompt: None,
             options: vec![],
+            approvals_needed: None,
+            since: since.to_string(),
         }
+    }
+
+    fn person_wait_at(run_id: &str, since: &str) -> WaitingOn {
+        WaitingOn::Person(gate_wait(run_id, GateKind::HumanApproval, since))
+    }
+
+    fn automatic_wait_at(run_id: &str, since: &str) -> WaitingOn {
+        WaitingOn::Automatic(gate_wait(run_id, GateKind::PrChecks, since))
+    }
+
+    fn person_wait(run_id: &str) -> WaitingOn {
+        person_wait_at(run_id, T1)
+    }
+
+    /// Assert the run's status and wait.
+    fn assert_wait(
+        p: &dyn WorkflowPersistence,
+        id: &str,
+        status: WorkflowRunStatus,
+        wait: Option<&WaitingOn>,
+    ) {
+        let got = run(p, id);
+        assert_eq!(got.status, status, "run {id}");
+        assert_eq!(got.waiting_on.as_ref(), wait, "run {id}");
     }
 
     pub(crate) fn status_only(generation: i64, status: WorkflowStepStatus) -> StepUpdate {
@@ -628,7 +697,7 @@ pub(crate) mod run_status_contract {
                 iteration: 0,
                 retry_count: None,
                 gate: Some(GateStepInfo {
-                    gate_type: "human_approval".to_string(),
+                    gate_type: GateKind::HumanApproval,
                     prompt: None,
                     timeout_secs: 60,
                     options: vec![],
@@ -747,7 +816,7 @@ pub(crate) mod run_status_contract {
             Err(EngineError::Persistence(_))
         ));
         assert!(!p
-            .set_run_waiting("missing", "tok", 1, &blocked_on())
+            .set_run_waiting("missing", "tok", 1, &person_wait("missing"))
             .unwrap());
         assert!(!p.clear_run_waiting("missing", "tok", 1).unwrap());
     }
@@ -797,7 +866,8 @@ pub(crate) mod run_status_contract {
     pub(crate) fn reopen_failed_run_reopens_only_failed(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "tok");
         assert!(!p.reopen_failed_run(&id, "tok", gen).unwrap(), "pending");
-        p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap();
+        p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
+            .unwrap();
         assert_eq!(
             p.update_run_status_fenced(&id, "tok", gen, Failed, Some("sum"), Some("boom"))
                 .unwrap(),
@@ -813,7 +883,7 @@ pub(crate) mod run_status_contract {
         assert!(got.ended_at.is_none());
         assert!(got.error.is_none());
         assert!(got.result_summary.is_none());
-        assert!(got.blocked_on.is_none());
+        assert!(got.waiting_on.is_none());
 
         for terminal in [Completed, Cancelled, Stopped] {
             let (id, gen) = leased_run(p, "tok");
@@ -836,7 +906,8 @@ pub(crate) mod run_status_contract {
                 StepUpdate::completed(gen, None, None, None, None, 0, None),
             )
             .unwrap();
-            p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap();
+            p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
+                .unwrap();
             host_write(p, &id, Cancelling);
             assert_eq!(step(p, &id, &gate).status, WorkflowStepStatus::Waiting);
             let write = if fenced {
@@ -954,18 +1025,23 @@ pub(crate) mod run_status_contract {
 
     pub(crate) fn run_waiting_writes_are_fenced(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "tok");
-        assert!(!p.set_run_waiting(&id, "other", gen, &blocked_on()).unwrap());
         assert!(!p
-            .set_run_waiting(&id, "tok", gen + 1, &blocked_on())
+            .set_run_waiting(&id, "other", gen, &person_wait(&id))
+            .unwrap());
+        assert!(!p
+            .set_run_waiting(&id, "tok", gen + 1, &person_wait(&id))
             .unwrap());
         assert_eq!(run(p, &id).status, Pending);
 
-        assert!(p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap());
+        assert!(p
+            .set_run_waiting(&id, "tok", gen, &person_wait(&id))
+            .unwrap());
         let got = run(p, &id);
         assert_eq!(got.status, Waiting);
         assert!(matches!(
-            got.blocked_on,
-            Some(BlockedOn::HumanApproval { ref gate_name, .. }) if gate_name == "approve"
+            got.waiting_on,
+            Some(WaitingOn::Person(GateWait { ref gate_name, ref run_id, .. }))
+                if gate_name == "approve" && *run_id == id
         ));
 
         assert!(!p.clear_run_waiting(&id, "other", gen).unwrap());
@@ -975,7 +1051,7 @@ pub(crate) mod run_status_contract {
         assert!(p.clear_run_waiting(&id, "tok", gen).unwrap());
         let got = run(p, &id);
         assert_eq!(got.status, Running);
-        assert!(got.blocked_on.is_none());
+        assert!(got.waiting_on.is_none());
     }
 
     pub(crate) fn run_waiting_writes_leave_cancelling_and_terminal_runs(
@@ -984,11 +1060,13 @@ pub(crate) mod run_status_contract {
         for status in [Cancelling, Completed, Failed, Cancelled, Stopped] {
             let (id, gen) = leased_run(p, "tok");
             host_write(p, &id, status.clone());
-            assert!(!p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap());
+            assert!(!p
+                .set_run_waiting(&id, "tok", gen, &person_wait(&id))
+                .unwrap());
             assert!(!p.clear_run_waiting(&id, "tok", gen).unwrap());
             let got = run(p, &id);
             assert_eq!(got.status, status);
-            assert!(got.blocked_on.is_none());
+            assert!(got.waiting_on.is_none());
         }
         // clear_run_waiting only changes a waiting run.
         let (id, gen) = leased_run(p, "tok");
@@ -997,9 +1075,10 @@ pub(crate) mod run_status_contract {
         assert_eq!(run(p, &id).status, Running);
     }
 
-    pub(crate) fn status_write_clears_blocked_on(p: &dyn WorkflowPersistence) {
+    pub(crate) fn status_write_clears_waiting_on(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "tok");
-        p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap();
+        p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
+            .unwrap();
         assert_eq!(
             p.update_run_status_fenced(&id, "tok", gen, Running, None, None)
                 .unwrap(),
@@ -1007,6 +1086,137 @@ pub(crate) mod run_status_contract {
         );
         let got = run(p, &id);
         assert_eq!(got.status, Running);
-        assert!(got.blocked_on.is_none());
+        assert!(got.waiting_on.is_none());
+    }
+
+    pub(crate) fn resource_wait_sets_and_clears(p: &dyn WorkflowPersistence) {
+        let (id, gen) = running_run_under(p, None);
+        let wait = WaitingOn::Resource {
+            run_id: id.clone(),
+            pool: PoolKey::new("merge"),
+            step: "merge".to_string(),
+            since: T1.to_string(),
+        };
+        assert!(p.set_run_waiting(&id, "tok", gen, &wait).unwrap());
+        assert_wait(p, &id, Waiting, Some(&wait));
+        assert!(p.clear_run_waiting(&id, "tok", gen).unwrap());
+        assert_wait(p, &id, Running, None);
+    }
+
+    pub(crate) fn child_wait_marks_every_ancestor(p: &dyn WorkflowPersistence) {
+        let (grandparent, _) = running_run_under(p, None);
+        let (parent, _) = running_run_under(p, Some(&grandparent));
+        let (child, gen) = running_run_under(p, Some(&parent));
+        let wait = person_wait(&child);
+        assert!(p.set_run_waiting(&child, "tok", gen, &wait).unwrap());
+        for id in [&child, &parent, &grandparent] {
+            assert_wait(p, id, Waiting, Some(&wait));
+        }
+        assert!(p.clear_run_waiting(&child, "tok", gen).unwrap());
+        for id in [&child, &parent, &grandparent] {
+            assert_wait(p, id, Running, None);
+        }
+    }
+
+    pub(crate) fn person_wait_wins_and_oldest_among_equals(p: &dyn WorkflowPersistence) {
+        let (parent, _) = running_run_under(p, None);
+        let (c1, g1) = running_run_under(p, Some(&parent));
+        let (c2, g2) = running_run_under(p, Some(&parent));
+        let (c3, g3) = running_run_under(p, Some(&parent));
+        let auto_late = automatic_wait_at(&c1, T2);
+        let auto_early = automatic_wait_at(&c2, T1);
+        let person = person_wait_at(&c3, T3);
+
+        assert!(p.set_run_waiting(&c1, "tok", g1, &auto_late).unwrap());
+        assert_wait(p, &parent, Waiting, Some(&auto_late));
+        // Among equals, the oldest wins.
+        assert!(p.set_run_waiting(&c2, "tok", g2, &auto_early).unwrap());
+        assert_wait(p, &parent, Waiting, Some(&auto_early));
+        // A person wait wins over older automatic ones.
+        assert!(p.set_run_waiting(&c3, "tok", g3, &person).unwrap());
+        assert_wait(p, &parent, Waiting, Some(&person));
+
+        // Clearing recomputes from the children still waiting.
+        assert!(p.clear_run_waiting(&c3, "tok", g3).unwrap());
+        assert_wait(p, &parent, Waiting, Some(&auto_early));
+        assert!(p.clear_run_waiting(&c2, "tok", g2).unwrap());
+        assert_wait(p, &parent, Waiting, Some(&auto_late));
+        assert!(p.clear_run_waiting(&c1, "tok", g1).unwrap());
+        assert_wait(p, &parent, Running, None);
+    }
+
+    pub(crate) fn ancestor_propagation_leaves_cancelling_and_terminal_runs(
+        p: &dyn WorkflowPersistence,
+    ) {
+        for status in [Pending, Cancelling, Completed, Failed, Cancelled, Stopped] {
+            let (grandparent, _) = running_run_under(p, None);
+            let parent = new_run_under(p, Some(&grandparent));
+            if status != Pending {
+                host_write(p, &parent, status.clone());
+            }
+            let (child, gen) = running_run_under(p, Some(&parent));
+            assert!(p
+                .set_run_waiting(&child, "tok", gen, &person_wait(&child))
+                .unwrap());
+            assert_wait(p, &parent, status.clone(), None);
+            // The walk goes on past the untouched parent, which is not waiting itself.
+            assert_wait(p, &grandparent, Running, None);
+            assert!(p.clear_run_waiting(&child, "tok", gen).unwrap());
+            assert_wait(p, &parent, status, None);
+        }
+    }
+
+    pub(crate) fn child_ending_recomputes_ancestors(p: &dyn WorkflowPersistence) {
+        let (parent, _) = running_run_under(p, None);
+
+        // A host cancels the waiting child.
+        let (child, gen) = running_run_under(p, Some(&parent));
+        let wait = person_wait(&child);
+        assert!(p.set_run_waiting(&child, "tok", gen, &wait).unwrap());
+        assert_wait(p, &parent, Waiting, Some(&wait));
+        host_write(p, &child, Cancelled);
+        assert_wait(p, &parent, Running, None);
+
+        // The child's engine ends it.
+        let (child, gen) = running_run_under(p, Some(&parent));
+        let wait = automatic_wait_at(&child, T2);
+        assert!(p.set_run_waiting(&child, "tok", gen, &wait).unwrap());
+        assert_wait(p, &parent, Waiting, Some(&wait));
+        assert_eq!(
+            p.update_run_status_fenced(&child, "tok", gen, Completed, None, None)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
+        assert_wait(p, &parent, Running, None);
+    }
+
+    pub(crate) fn an_ancestors_own_gate_returns_when_a_child_wait_clears(
+        p: &dyn WorkflowPersistence,
+    ) {
+        // The parent waits at its own human_approval gate.
+        let (parent, pgen) = running_run_under(p, None);
+        waiting_gate(p, &parent, pgen);
+        let own = person_wait_at(&parent, T2);
+        assert!(p.set_run_waiting(&parent, "tok", pgen, &own).unwrap());
+
+        // An older person wait in a child hides it.
+        let (child, gen) = running_run_under(p, Some(&parent));
+        let wait = person_wait_at(&child, T1);
+        assert!(p.set_run_waiting(&child, "tok", gen, &wait).unwrap());
+        assert_wait(p, &parent, Waiting, Some(&wait));
+
+        // When the child's wait clears, the parent shows its own gate again.
+        assert!(p.clear_run_waiting(&child, "tok", gen).unwrap());
+        let got = run(p, &parent);
+        assert_eq!(got.status, Waiting);
+        assert!(
+            matches!(
+                &got.waiting_on,
+                Some(WaitingOn::Person(GateWait { run_id, gate_name, kind: GateKind::HumanApproval, .. }))
+                    if *run_id == parent && gate_name == "approve"
+            ),
+            "{:?}",
+            got.waiting_on
+        );
     }
 }

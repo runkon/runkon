@@ -33,8 +33,8 @@ struct ByNameResolver {
 }
 
 impl GateResolver for ByNameResolver {
-    fn gate_type(&self) -> &str {
-        "human_approval"
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("human_approval")
     }
     fn poll(
         &self,
@@ -191,7 +191,7 @@ fn seed_decided_gate(
             iteration: 0,
             retry_count: None,
             gate: Some(GateStepInfo {
-                gate_type: "human_approval".to_string(),
+                gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
                 prompt: None,
                 timeout_secs: 60,
                 options: vec![],
@@ -429,7 +429,7 @@ fn resume_past_a_quality_gate_row_keeps_the_earlier_gates_value() {
     let WorkflowNode::Gate(mut g) = gate_node("second") else {
         unreachable!()
     };
-    g.gate_type = runkon_flow::dsl::QUALITY_GATE_TYPE.to_string();
+    g.gate_type = runkon_flow::dsl::GateKind::Quality;
     g.quality_gate = Some(runkon_flow::dsl::QualityGateConfig {
         source: "between".to_string(),
         threshold: 50,

@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use runkon_flow::dsl::{
     ApprovalMode, GateNode, GateOptions, OnFailAction, OnTimeout, QualityGateConfig, WorkflowNode,
-    QUALITY_GATE_TYPE,
 };
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
@@ -34,8 +33,8 @@ use common::{
 struct StubApprovalResolver;
 
 impl GateResolver for StubApprovalResolver {
-    fn gate_type(&self) -> &str {
-        "human_approval"
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("human_approval")
     }
     fn poll(
         &self,
@@ -467,7 +466,7 @@ fn quality_gate_node(
 ) -> WorkflowNode {
     WorkflowNode::Gate(GateNode {
         name: name.to_string(),
-        gate_type: QUALITY_GATE_TYPE.to_string(),
+        gate_type: runkon_flow::dsl::GateKind::Quality,
         prompt: None,
         min_approvals: 1,
         approval_mode: ApprovalMode::default(),
@@ -828,8 +827,8 @@ impl ScriptedResolver {
 }
 
 impl GateResolver for ScriptedResolver {
-    fn gate_type(&self) -> &str {
-        "pr_checks"
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("pr_checks")
     }
     fn poll(
         &self,
@@ -852,7 +851,7 @@ impl GateResolver for ScriptedResolver {
 fn pr_checks_gate() -> WorkflowNode {
     WorkflowNode::Gate(GateNode {
         name: "checks".to_string(),
-        gate_type: "pr_checks".to_string(),
+        gate_type: runkon_flow::dsl::GateKind::parse("pr_checks"),
         prompt: None,
         min_approvals: 1,
         approval_mode: ApprovalMode::default(),
@@ -1223,8 +1222,8 @@ impl DecidingReviewResolver {
 }
 
 impl GateResolver for DecidingReviewResolver {
-    fn gate_type(&self) -> &str {
-        "human_review"
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("human_review")
     }
     fn poll(
         &self,

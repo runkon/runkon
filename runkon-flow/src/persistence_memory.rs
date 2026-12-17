@@ -13,11 +13,11 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
 };
 use crate::traits::persistence::{
-    fence_holds, lease_lost, refuse_waiting_status, run_not_found, FanOutItemStatus,
-    FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
+    fence_holds, lease_lost, recompute_ancestor_waits, refuse_waiting_status, run_not_found,
+    AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate, NewRun,
+    NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
 };
-use crate::types::BlockedOn;
-use crate::types::{FanOutItemRow, WorkflowRun, WorkflowRunStep};
+use crate::types::{FanOutItemRow, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 
 struct InMemoryStore {
     runs: HashMap<String, WorkflowRun>,
@@ -127,7 +127,7 @@ impl InMemoryWorkflowPersistence {
             inputs: std::collections::HashMap::new(),
             parent_workflow_run_id: None,
             iteration: 0,
-            blocked_on: None,
+            waiting_on: None,
             workflow_title: None,
             total_duration_ms: None,
             dismissed: false,
@@ -200,6 +200,60 @@ fn run_holds_fence(run: &WorkflowRun, token: &str, generation: i64) -> bool {
     )
 }
 
+impl AncestorWaitStore for InMemoryStore {
+    fn ancestor(&mut self, run_id: &str) -> Result<Option<AncestorState>, EngineError> {
+        Ok(self.runs.get(run_id).map(|r| AncestorState {
+            parent: r.parent_workflow_run_id.clone(),
+            started_at: r.started_at.clone(),
+            status: r.status.clone(),
+            waiting_on: r.waiting_on.clone(),
+        }))
+    }
+
+    fn child_waits(&mut self, run_id: &str) -> Result<Vec<WaitingOn>, EngineError> {
+        Ok(self
+            .runs
+            .values()
+            .filter(|c| {
+                c.parent_workflow_run_id.as_deref() == Some(run_id)
+                    && c.status == WorkflowRunStatus::Waiting
+            })
+            .filter_map(|c| c.waiting_on.clone())
+            .collect())
+    }
+
+    fn own_gate_waits(
+        &mut self,
+        run_id: &str,
+        started_at: &str,
+    ) -> Result<Vec<WaitingOn>, EngineError> {
+        Ok(GateWait::waits_from_rows(
+            self.steps
+                .values()
+                .filter(|s| s.workflow_run_id == run_id && s.status == WorkflowStepStatus::Waiting),
+            started_at,
+        ))
+    }
+
+    fn apply(&mut self, run_id: &str, decision: AncestorWait) -> Result<(), EngineError> {
+        let Some(run) = self.runs.get_mut(run_id) else {
+            return Ok(());
+        };
+        match decision {
+            AncestorWait::Keep => {}
+            AncestorWait::Show(wait) => {
+                run.status = WorkflowRunStatus::Waiting;
+                run.waiting_on = Some(wait);
+            }
+            AncestorWait::Clear => {
+                run.status = WorkflowRunStatus::Running;
+                run.waiting_on = None;
+            }
+        }
+        Ok(())
+    }
+}
+
 impl InMemoryStore {
     /// Apply a guarded run-status write to an existing run. The caller holds the store
     /// lock and has checked the run exists (and, for a fenced write, the fence).
@@ -225,7 +279,7 @@ impl InMemoryStore {
         run.status = status;
         run.result_summary = result_summary.map(String::from);
         run.error = error.map(String::from);
-        run.blocked_on = None;
+        run.waiting_on = None;
         if is_terminal {
             run.ended_at = Some(now.clone());
         }
@@ -240,6 +294,7 @@ impl InMemoryStore {
                 step.ended_at = Some(now.clone());
             }
         }
+        recompute_ancestor_waits(self, run_id)?;
         Ok(RunStatusWrite::Applied)
     }
 
@@ -364,7 +419,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             inputs: HashMap::new(),
             parent_workflow_run_id: new_run.parent_workflow_run_id,
             iteration: 0,
-            blocked_on: None,
+            waiting_on: None,
             workflow_title: None,
             total_duration_ms: None,
             dismissed: false,
@@ -449,7 +504,8 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         run.ended_at = None;
         run.error = None;
         run.result_summary = None;
-        run.blocked_on = None;
+        run.waiting_on = None;
+        recompute_ancestor_waits(&mut *store, run_id)?;
         Ok(true)
     }
 
@@ -458,7 +514,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         run_id: &str,
         token: &str,
         generation: i64,
-        blocked_on: &BlockedOn,
+        waiting_on: &WaitingOn,
     ) -> Result<bool, EngineError> {
         let mut store = self.lock()?;
         match store.runs.get_mut(run_id) {
@@ -472,7 +528,8 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
                     ) =>
             {
                 run.status = WorkflowRunStatus::Waiting;
-                run.blocked_on = Some(blocked_on.clone());
+                run.waiting_on = Some(waiting_on.clone());
+                recompute_ancestor_waits(&mut *store, run_id)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -492,7 +549,8 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
                     && run.status == WorkflowRunStatus::Waiting =>
             {
                 run.status = WorkflowRunStatus::Running;
-                run.blocked_on = None;
+                run.waiting_on = None;
+                recompute_ancestor_waits(&mut *store, run_id)?;
                 Ok(true)
             }
             _ => Ok(false),

@@ -14,13 +14,16 @@ pub enum GateApprovalState {
     },
 }
 
+/// A gate's approval state from its decision fields: `Approved` only when
+/// `gate_approved_at` is set, `Rejected` when the step failed, `Pending` otherwise. A
+/// `completed` step without `gate_approved_at` is still `Pending`.
 pub fn gate_approval_state_from_fields(
     approved_at: Option<&str>,
     status: WorkflowStepStatus,
     feedback: Option<String>,
     selections: Option<Vec<String>>,
 ) -> GateApprovalState {
-    if approved_at.is_some() || status == WorkflowStepStatus::Completed {
+    if approved_at.is_some() {
         return GateApprovalState::Approved {
             feedback,
             selections,
