@@ -55,14 +55,17 @@ impl ActionExecutor for Recorder {
 }
 
 fn new_run(p: &InMemoryWorkflowPersistence, name: &str) -> String {
-    p.create_run(NewRun {
-        workflow_name: name.to_string(),
-        parent_run_id: String::new(),
-        parent_workflow_run_id: None,
-        dry_run: false,
-        trigger: "test".to_string(),
-        definition_snapshot: None,
-    })
+    p.create_run(
+        NewRun {
+            workflow_name: name.to_string(),
+            parent_run_id: String::new(),
+            parent_workflow_run_id: None,
+            dry_run: false,
+            trigger: "test".to_string(),
+            definition_snapshot: None,
+        },
+        chrono::Utc::now(),
+    )
     .unwrap()
     .id
 }
@@ -77,17 +80,20 @@ fn seed(
     child: Option<&str>,
 ) {
     let id = p
-        .insert_step(NewStep {
-            generation: 0,
-            workflow_run_id: run_id.to_string(),
-            step_name: step.to_string(),
-            role: "actor".to_string(),
-            can_commit: false,
-            position: pos,
-            iteration: 0,
-            retry_count: Some(0),
-            gate: None,
-        })
+        .insert_step(
+            NewStep {
+                generation: 0,
+                workflow_run_id: run_id.to_string(),
+                step_name: step.to_string(),
+                role: "actor".to_string(),
+                can_commit: false,
+                position: pos,
+                iteration: 0,
+                retry_count: Some(0),
+                gate: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
     p.update_step(
         &id,
@@ -103,6 +109,7 @@ fn seed(
             step_error: None,
             output_file: None,
         },
+        chrono::Utc::now(),
     )
     .unwrap();
 }

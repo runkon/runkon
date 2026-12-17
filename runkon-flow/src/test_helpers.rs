@@ -256,6 +256,7 @@ impl GateDecisionStore for CountingPersistence {
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::traits::gate_approval_store::GateAnswer, crate::engine_error::EngineError>
     {
         if self.take_gate_write_failure() {
@@ -264,13 +265,14 @@ impl GateDecisionStore for CountingPersistence {
             ));
         }
         self.inner
-            .approve_gate(step_id, approved_by, feedback, selections)
+            .approve_gate(step_id, approved_by, feedback, selections, now)
     }
     fn reject_gate(
         &self,
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::traits::gate_approval_store::GateAnswer, crate::engine_error::EngineError>
     {
         if self.take_gate_write_failure() {
@@ -278,7 +280,7 @@ impl GateDecisionStore for CountingPersistence {
                 "injected gate write failure".to_string(),
             ));
         }
-        self.inner.reject_gate(step_id, rejected_by, feedback)
+        self.inner.reject_gate(step_id, rejected_by, feedback, now)
     }
 }
 
@@ -286,8 +288,9 @@ impl RunStore for CountingPersistence {
     fn create_run(
         &self,
         r: crate::traits::persistence::NewRun,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::types::WorkflowRun, crate::engine_error::EngineError> {
-        self.inner.create_run(r)
+        self.inner.create_run(r, now)
     }
 
     fn get_run(
@@ -310,8 +313,10 @@ impl RunStore for CountingPersistence {
         s: crate::status::WorkflowRunStatus,
         result_summary: Option<&str>,
         err: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::traits::persistence::RunStatusWrite, crate::engine_error::EngineError> {
-        self.inner.update_run_status(id, s, result_summary, err)
+        self.inner
+            .update_run_status(id, s, result_summary, err, now)
     }
 
     fn update_run_status_fenced(
@@ -322,9 +327,10 @@ impl RunStore for CountingPersistence {
         s: crate::status::WorkflowRunStatus,
         result_summary: Option<&str>,
         err: Option<&str>,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<crate::traits::persistence::RunStatusWrite, crate::engine_error::EngineError> {
         self.inner
-            .update_run_status_fenced(id, token, generation, s, result_summary, err)
+            .update_run_status_fenced(id, token, generation, s, result_summary, err, now)
     }
 
     fn reopen_failed_run(
@@ -360,16 +366,18 @@ impl StepStore for CountingPersistence {
     fn insert_step(
         &self,
         s: crate::traits::persistence::NewStep,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<String, crate::engine_error::EngineError> {
-        self.inner.insert_step(s)
+        self.inner.insert_step(s, now)
     }
 
     fn update_step(
         &self,
         id: &str,
         u: crate::traits::persistence::StepUpdate,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), crate::engine_error::EngineError> {
-        self.inner.update_step(id, u)
+        self.inner.update_step(id, u, now)
     }
 
     fn get_steps(
@@ -405,15 +413,17 @@ impl FanOutStore for CountingPersistence {
         &self,
         id: &str,
         u: crate::traits::persistence::FanOutItemUpdate,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), crate::engine_error::EngineError> {
-        self.inner.update_fan_out_item(id, u)
+        self.inner.update_fan_out_item(id, u, now)
     }
 
     fn batch_update_fan_out_items(
         &self,
         updates: &[(String, crate::traits::persistence::FanOutItemUpdate)],
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), crate::engine_error::EngineError> {
-        self.inner.batch_update_fan_out_items(updates)
+        self.inner.batch_update_fan_out_items(updates, now)
     }
 
     fn get_fan_out_items(
@@ -431,8 +441,9 @@ impl LeaseStore for CountingPersistence {
         run_id: &str,
         token: &str,
         ttl_seconds: i64,
+        now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<i64>, crate::engine_error::EngineError> {
-        self.inner.acquire_lease(run_id, token, ttl_seconds)
+        self.inner.acquire_lease(run_id, token, ttl_seconds, now)
     }
 
     fn release_lease(
@@ -463,19 +474,22 @@ pub fn seed_step_with(
 ) {
     use crate::traits::persistence::NewStep;
     let id = p
-        .insert_step(NewStep {
-            generation: update.generation,
-            workflow_run_id: run.to_string(),
-            step_name: name.to_string(),
-            role: "actor".to_string(),
-            can_commit: false,
-            position,
-            iteration,
-            retry_count: Some(0),
-            gate: None,
-        })
+        .insert_step(
+            NewStep {
+                generation: update.generation,
+                workflow_run_id: run.to_string(),
+                step_name: name.to_string(),
+                role: "actor".to_string(),
+                can_commit: false,
+                position,
+                iteration,
+                retry_count: Some(0),
+                gate: None,
+            },
+            chrono::Utc::now(),
+        )
         .unwrap();
-    p.update_step(&id, update).unwrap();
+    p.update_step(&id, update, chrono::Utc::now()).unwrap();
 }
 
 /// A `StepUpdate` with an arbitrary status and optional error/result fields, for
@@ -638,14 +652,17 @@ pub(crate) mod run_status_contract {
     }
 
     fn new_run_under(p: &dyn WorkflowPersistence, parent: Option<&str>) -> String {
-        p.create_run(NewRun {
-            workflow_name: "wf".to_string(),
-            parent_run_id: String::new(),
-            dry_run: false,
-            trigger: "test".to_string(),
-            definition_snapshot: None,
-            parent_workflow_run_id: parent.map(String::from),
-        })
+        p.create_run(
+            NewRun {
+                workflow_name: "wf".to_string(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: parent.map(String::from),
+            },
+            chrono::Utc::now(),
+        )
         .unwrap()
         .id
     }
@@ -653,7 +670,10 @@ pub(crate) mod run_status_contract {
     /// A new `running` run under `parent`, leased by `tok`; returns (run id, generation).
     fn running_run_under(p: &dyn WorkflowPersistence, parent: Option<&str>) -> (String, i64) {
         let id = new_run_under(p, parent);
-        let gen = p.acquire_lease(&id, "tok", 3600).unwrap().unwrap();
+        let gen = p
+            .acquire_lease(&id, "tok", 3600, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
         host_write(p, &id, Running);
         (id, gen)
     }
@@ -661,7 +681,10 @@ pub(crate) mod run_status_contract {
     /// A new run leased by `tok`; returns (run id, generation).
     fn leased_run(p: &dyn WorkflowPersistence, tok: &str) -> (String, i64) {
         let id = new_run(p);
-        let gen = p.acquire_lease(&id, tok, 3600).unwrap().unwrap();
+        let gen = p
+            .acquire_lease(&id, tok, 3600, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
         (id, gen)
     }
 
@@ -739,32 +762,40 @@ pub(crate) mod run_status_contract {
         generation: i64,
     ) -> String {
         let id = p
-            .insert_step(NewStep {
-                generation,
-                workflow_run_id: run_id.to_string(),
-                step_name: "approve".to_string(),
-                role: "gate".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: None,
-                gate: Some(GateStepInfo {
-                    gate_type: GateKind::HumanApproval,
-                    prompt: None,
-                    timeout_secs: 60,
-                    options: vec![],
-                }),
-            })
+            .insert_step(
+                NewStep {
+                    generation,
+                    workflow_run_id: run_id.to_string(),
+                    step_name: "approve".to_string(),
+                    role: "gate".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: None,
+                    gate: Some(GateStepInfo {
+                        gate_type: GateKind::HumanApproval,
+                        prompt: None,
+                        timeout_secs: 60,
+                        options: vec![],
+                    }),
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
-        p.update_step(&id, status_only(generation, WorkflowStepStatus::Waiting))
-            .unwrap();
+        p.update_step(
+            &id,
+            status_only(generation, WorkflowStepStatus::Waiting),
+            chrono::Utc::now(),
+        )
+        .unwrap();
         id
     }
 
     /// An unfenced (host) status write that must apply.
     fn host_write(p: &dyn WorkflowPersistence, id: &str, status: WorkflowRunStatus) {
         assert_eq!(
-            p.update_run_status(id, status, None, None).unwrap(),
+            p.update_run_status(id, status, None, None, chrono::Utc::now())
+                .unwrap(),
             RunStatusWrite::Applied
         );
     }
@@ -780,8 +811,14 @@ pub(crate) mod run_status_contract {
         for terminal in TERMINAL {
             let id = new_run(p);
             assert_eq!(
-                p.update_run_status(&id, terminal.clone(), Some("sum"), Some("err"))
-                    .unwrap(),
+                p.update_run_status(
+                    &id,
+                    terminal.clone(),
+                    Some("sum"),
+                    Some("err"),
+                    chrono::Utc::now()
+                )
+                .unwrap(),
                 RunStatusWrite::Applied
             );
             let before = run(p, &id);
@@ -790,7 +827,8 @@ pub(crate) mod run_status_contract {
                 Pending, Running, Completed, Failed, Cancelled, Stopped, Cancelling,
             ] {
                 assert_eq!(
-                    p.update_run_status(&id, next.clone(), None, None).unwrap(),
+                    p.update_run_status(&id, next.clone(), None, None, chrono::Utc::now())
+                        .unwrap(),
                     RunStatusWrite::Kept {
                         status: terminal.clone()
                     },
@@ -809,13 +847,29 @@ pub(crate) mod run_status_contract {
         for terminal in TERMINAL {
             let (id, gen) = leased_run(p, "tok");
             assert_eq!(
-                p.update_run_status_fenced(&id, "tok", gen, terminal.clone(), None, None)
-                    .unwrap(),
+                p.update_run_status_fenced(
+                    &id,
+                    "tok",
+                    gen,
+                    terminal.clone(),
+                    None,
+                    None,
+                    chrono::Utc::now()
+                )
+                .unwrap(),
                 RunStatusWrite::Applied
             );
             assert_eq!(
-                p.update_run_status_fenced(&id, "tok", gen, Running, None, None)
-                    .unwrap(),
+                p.update_run_status_fenced(
+                    &id,
+                    "tok",
+                    gen,
+                    Running,
+                    None,
+                    None,
+                    chrono::Utc::now()
+                )
+                .unwrap(),
                 RunStatusWrite::Kept {
                     status: terminal.clone()
                 }
@@ -827,25 +881,35 @@ pub(crate) mod run_status_contract {
     pub(crate) fn cancelling_finishes_only_as_cancelled(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "tok");
         assert_eq!(
-            p.update_run_status(&id, Cancelling, None, None).unwrap(),
+            p.update_run_status(&id, Cancelling, None, None, chrono::Utc::now())
+                .unwrap(),
             RunStatusWrite::Applied
         );
         for next in [Running, Completed, Failed, Stopped, Pending] {
             assert_eq!(
-                p.update_run_status_fenced(&id, "tok", gen, next.clone(), None, None)
-                    .unwrap(),
+                p.update_run_status_fenced(
+                    &id,
+                    "tok",
+                    gen,
+                    next.clone(),
+                    None,
+                    None,
+                    chrono::Utc::now()
+                )
+                .unwrap(),
                 RunStatusWrite::Kept { status: Cancelling },
                 "cancelling -> {next}"
             );
             assert_eq!(
-                p.update_run_status(&id, next.clone(), None, None).unwrap(),
+                p.update_run_status(&id, next.clone(), None, None, chrono::Utc::now())
+                    .unwrap(),
                 RunStatusWrite::Kept { status: Cancelling },
                 "cancelling -> {next}"
             );
         }
         assert_eq!(run(p, &id).status, Cancelling);
         assert_eq!(
-            p.update_run_status_fenced(&id, "tok", gen, Cancelled, None, None)
+            p.update_run_status_fenced(&id, "tok", gen, Cancelled, None, None, chrono::Utc::now())
                 .unwrap(),
             RunStatusWrite::Applied
         );
@@ -856,11 +920,19 @@ pub(crate) mod run_status_contract {
 
     pub(crate) fn missing_run_is_an_error(p: &dyn WorkflowPersistence) {
         assert!(matches!(
-            p.update_run_status("missing", Running, None, None),
+            p.update_run_status("missing", Running, None, None, chrono::Utc::now()),
             Err(EngineError::Persistence(_))
         ));
         assert!(matches!(
-            p.update_run_status_fenced("missing", "tok", 1, Running, None, None),
+            p.update_run_status_fenced(
+                "missing",
+                "tok",
+                1,
+                Running,
+                None,
+                None,
+                chrono::Utc::now()
+            ),
             Err(EngineError::Persistence(_))
         ));
         assert!(matches!(
@@ -876,11 +948,11 @@ pub(crate) mod run_status_contract {
     pub(crate) fn waiting_status_is_refused(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "tok");
         assert!(matches!(
-            p.update_run_status(&id, Waiting, None, None),
+            p.update_run_status(&id, Waiting, None, None, chrono::Utc::now()),
             Err(EngineError::Persistence(_))
         ));
         assert!(matches!(
-            p.update_run_status_fenced(&id, "tok", gen, Waiting, None, None),
+            p.update_run_status_fenced(&id, "tok", gen, Waiting, None, None, chrono::Utc::now()),
             Err(EngineError::Persistence(_))
         ));
     }
@@ -893,18 +965,32 @@ pub(crate) mod run_status_contract {
     ) {
         let id = new_run(p);
         // A is released; B takes the run over and the generation moves on.
-        let gen_a = p.acquire_lease(&id, "a", 3600).unwrap().unwrap();
+        let gen_a = p
+            .acquire_lease(&id, "a", 3600, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
         release(&id);
-        let gen_b = p.acquire_lease(&id, "b", 3600).unwrap().unwrap();
+        let gen_b = p
+            .acquire_lease(&id, "b", 3600, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
         assert_ne!(gen_a, gen_b);
         assert_eq!(
-            p.update_run_status_fenced(&id, "b", gen_b, Running, None, None)
+            p.update_run_status_fenced(&id, "b", gen_b, Running, None, None, chrono::Utc::now())
                 .unwrap(),
             RunStatusWrite::Applied
         );
         for (tok, gen) in [("a", gen_a), ("a", gen_b), ("b", gen_a)] {
             for status in [Completed, Failed, Cancelled, Stopped] {
-                let r = p.update_run_status_fenced(&id, tok, gen, status, Some("x"), None);
+                let r = p.update_run_status_fenced(
+                    &id,
+                    tok,
+                    gen,
+                    status,
+                    Some("x"),
+                    None,
+                    chrono::Utc::now(),
+                );
                 assert!(is_lease_lost(&r), "{tok}/{gen}: {r:?}");
             }
             assert!(is_lease_lost(&p.reopen_failed_run(&id, tok, gen)));
@@ -921,8 +1007,16 @@ pub(crate) mod run_status_contract {
         p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
             .unwrap();
         assert_eq!(
-            p.update_run_status_fenced(&id, "tok", gen, Failed, Some("sum"), Some("boom"))
-                .unwrap(),
+            p.update_run_status_fenced(
+                &id,
+                "tok",
+                gen,
+                Failed,
+                Some("sum"),
+                Some("boom"),
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         assert!(is_lease_lost(&p.reopen_failed_run(&id, "other", gen)));
@@ -956,6 +1050,7 @@ pub(crate) mod run_status_contract {
             p.update_step(
                 &done,
                 StepUpdate::completed(gen, None, None, None, None, 0, None),
+                chrono::Utc::now(),
             )
             .unwrap();
             p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
@@ -963,9 +1058,17 @@ pub(crate) mod run_status_contract {
             host_write(p, &id, Cancelling);
             assert_eq!(step(p, &id, &gate).status, WorkflowStepStatus::Waiting);
             let write = if fenced {
-                p.update_run_status_fenced(&id, "tok", gen, Cancelled, None, None)
+                p.update_run_status_fenced(
+                    &id,
+                    "tok",
+                    gen,
+                    Cancelled,
+                    None,
+                    None,
+                    chrono::Utc::now(),
+                )
             } else {
-                p.update_run_status(&id, Cancelled, None, None)
+                p.update_run_status(&id, Cancelled, None, None, chrono::Utc::now())
             };
             assert_eq!(write.unwrap(), RunStatusWrite::Applied);
             let row = step(p, &id, &gate);
@@ -1001,7 +1104,8 @@ pub(crate) mod run_status_contract {
         // Already approved.
         let gate = waiting_gate(p, &id, gen);
         assert_eq!(
-            p.approve_gate(&gate, "alice", Some("ok"), None).unwrap(),
+            p.approve_gate(&gate, "alice", Some("ok"), None, chrono::Utc::now())
+                .unwrap(),
             GateAnswer::Recorded
         );
         let before = step(p, &id, &gate);
@@ -1009,11 +1113,13 @@ pub(crate) mod run_status_contract {
             status: WorkflowStepStatus::Completed,
         };
         assert_eq!(
-            p.approve_gate(&gate, "bob", Some("again"), None).unwrap(),
+            p.approve_gate(&gate, "bob", Some("again"), None, chrono::Utc::now())
+                .unwrap(),
             not_waiting
         );
         assert_eq!(
-            p.reject_gate(&gate, "bob", Some("no")).unwrap(),
+            p.reject_gate(&gate, "bob", Some("no"), chrono::Utc::now())
+                .unwrap(),
             not_waiting
         );
         let after = step(p, &id, &gate);
@@ -1025,11 +1131,13 @@ pub(crate) mod run_status_contract {
         // Already rejected.
         let gate = waiting_gate(p, &id, gen);
         assert_eq!(
-            p.reject_gate(&gate, "carol", Some("no")).unwrap(),
+            p.reject_gate(&gate, "carol", Some("no"), chrono::Utc::now())
+                .unwrap(),
             GateAnswer::Recorded
         );
         assert_eq!(
-            p.approve_gate(&gate, "bob", None, None).unwrap(),
+            p.approve_gate(&gate, "bob", None, None, chrono::Utc::now())
+                .unwrap(),
             GateAnswer::NotWaiting {
                 status: WorkflowStepStatus::Failed
             }
@@ -1047,10 +1155,12 @@ pub(crate) mod run_status_contract {
                 result_text: Some("gate timed out".into()),
                 ..status_only(gen, WorkflowStepStatus::TimedOut)
             },
+            chrono::Utc::now(),
         )
         .unwrap();
         assert_eq!(
-            p.approve_gate(&gate, "bob", None, None).unwrap(),
+            p.approve_gate(&gate, "bob", None, None, chrono::Utc::now())
+                .unwrap(),
             GateAnswer::NotWaiting {
                 status: WorkflowStepStatus::TimedOut
             }
@@ -1063,16 +1173,28 @@ pub(crate) mod run_status_contract {
         let cancelled = GateAnswer::NotWaiting {
             status: WorkflowStepStatus::Failed,
         };
-        assert_eq!(p.approve_gate(&gate, "bob", None, None).unwrap(), cancelled);
-        assert_eq!(p.reject_gate(&gate, "bob", None).unwrap(), cancelled);
+        assert_eq!(
+            p.approve_gate(&gate, "bob", None, None, chrono::Utc::now())
+                .unwrap(),
+            cancelled
+        );
+        assert_eq!(
+            p.reject_gate(&gate, "bob", None, chrono::Utc::now())
+                .unwrap(),
+            cancelled
+        );
         let row = step(p, &id, &gate);
         assert_eq!(row.step_error.as_deref(), Some("cancelled"));
         assert!(row.gate_approved_by.is_none());
         assert!(row.gate_feedback.is_none());
 
         // A missing step is an error.
-        assert!(p.approve_gate("missing", "bob", None, None).is_err());
-        assert!(p.reject_gate("missing", "bob", None).is_err());
+        assert!(p
+            .approve_gate("missing", "bob", None, None, chrono::Utc::now())
+            .is_err());
+        assert!(p
+            .reject_gate("missing", "bob", None, chrono::Utc::now())
+            .is_err());
     }
 
     pub(crate) fn run_waiting_writes_are_fenced(p: &dyn WorkflowPersistence) {
@@ -1132,7 +1254,7 @@ pub(crate) mod run_status_contract {
         p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
             .unwrap();
         assert_eq!(
-            p.update_run_status_fenced(&id, "tok", gen, Running, None, None)
+            p.update_run_status_fenced(&id, "tok", gen, Running, None, None, chrono::Utc::now())
                 .unwrap(),
             RunStatusWrite::Applied
         );
@@ -1235,8 +1357,16 @@ pub(crate) mod run_status_contract {
         assert!(p.set_run_waiting(&child, "tok", gen, &wait).unwrap());
         assert_wait(p, &parent, Waiting, Some(&wait));
         assert_eq!(
-            p.update_run_status_fenced(&child, "tok", gen, Completed, None, None)
-                .unwrap(),
+            p.update_run_status_fenced(
+                &child,
+                "tok",
+                gen,
+                Completed,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         assert_wait(p, &parent, Running, None);
@@ -1283,7 +1413,10 @@ pub(crate) mod run_status_contract {
         assert_eq!(got.lease_until, None);
         assert_eq!(got.generation, gen);
         assert_eq!(got.status, Running);
-        assert_eq!(p.acquire_lease(&id, "b", 3600).unwrap(), Some(gen + 1));
+        assert_eq!(
+            p.acquire_lease(&id, "b", 3600, chrono::Utc::now()).unwrap(),
+            Some(gen + 1)
+        );
         assert_eq!(run(p, &id).owner_token.as_deref(), Some("b"));
     }
 
@@ -1297,7 +1430,10 @@ pub(crate) mod run_status_contract {
         assert_eq!(got.owner_token.as_deref(), Some("a"));
         assert_eq!(got.lease_until, before.lease_until);
         assert_eq!(got.generation, gen);
-        assert_eq!(p.acquire_lease(&id, "c", 3600).unwrap(), None);
+        assert_eq!(
+            p.acquire_lease(&id, "c", 3600, chrono::Utc::now()).unwrap(),
+            None
+        );
     }
 
     /// A release fenced by a generation the run has moved past changes nothing, even for
@@ -1305,14 +1441,20 @@ pub(crate) mod run_status_contract {
     pub(crate) fn release_at_a_stale_generation_changes_nothing(p: &dyn WorkflowPersistence) {
         let (id, gen_1) = leased_run(p, "a");
         assert!(p.release_lease(&id, "a", gen_1).unwrap());
-        let gen_2 = p.acquire_lease(&id, "a", 3600).unwrap().unwrap();
+        let gen_2 = p
+            .acquire_lease(&id, "a", 3600, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
         assert_eq!(gen_2, gen_1 + 1);
         assert!(!p.release_lease(&id, "a", gen_1).unwrap());
         let got = run(p, &id);
         assert_eq!(got.owner_token.as_deref(), Some("a"));
         assert!(got.lease_until.is_some());
         assert_eq!(got.generation, gen_2);
-        assert_eq!(p.acquire_lease(&id, "b", 3600).unwrap(), None);
+        assert_eq!(
+            p.acquire_lease(&id, "b", 3600, chrono::Utc::now()).unwrap(),
+            None
+        );
     }
 
     pub(crate) fn release_of_a_missing_run_is_false(p: &dyn WorkflowPersistence) {
@@ -1325,13 +1467,18 @@ pub(crate) mod run_status_contract {
         let (id, gen) = leased_run(p, "a");
         host_write(p, &id, Running);
         assert!(p.release_lease(&id, "a", gen).unwrap());
-        let r = p.update_run_status_fenced(&id, "a", gen, Completed, None, None);
+        let r =
+            p.update_run_status_fenced(&id, "a", gen, Completed, None, None, chrono::Utc::now());
         assert!(is_lease_lost(&r), "{r:?}");
-        let gen_b = p.acquire_lease(&id, "b", 3600).unwrap().unwrap();
-        let r = p.update_run_status_fenced(&id, "a", gen, Completed, None, None);
+        let gen_b = p
+            .acquire_lease(&id, "b", 3600, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
+        let r =
+            p.update_run_status_fenced(&id, "a", gen, Completed, None, None, chrono::Utc::now());
         assert!(is_lease_lost(&r), "{r:?}");
         assert_eq!(
-            p.update_run_status_fenced(&id, "b", gen_b, Completed, None, None)
+            p.update_run_status_fenced(&id, "b", gen_b, Completed, None, None, chrono::Utc::now())
                 .unwrap(),
             RunStatusWrite::Applied
         );

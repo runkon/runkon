@@ -1,7 +1,14 @@
-//! Test helpers (stdin probes, executable stub scripts) shared by the spawn tests in `runkon-runtimes` and `runkon-flow`.
+//! Test helpers (stdin probes, executable stub scripts) shared by the spawn tests in `runkon-runtimes` and `runkon-flow`,
+//! plus the workflow store conformance suite ([`flow_store_conformance!`]) and its
+//! [`FakeClock`].
 //!
 //! A probe test re-runs its own test binary with a pipe holding [`STDIN_PAYLOAD`] as stdin.
 //! In that child it spawns the code under test, then checks the payload is still unread.
+
+pub mod clock;
+mod flow_store_conformance;
+
+pub use clock::FakeClock;
 
 /// Payload the parent writes to the re-exec'd test process's stdin.
 pub const STDIN_PAYLOAD: &str = "host-owned-bytes\n";

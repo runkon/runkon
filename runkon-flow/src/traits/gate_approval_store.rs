@@ -1,3 +1,5 @@
+use chrono::{DateTime, Utc};
+
 use crate::engine_error::EngineError;
 use crate::status::WorkflowStepStatus;
 
@@ -53,25 +55,33 @@ pub enum GateAnswer {
 /// [`WorkflowPersistence`](crate::traits::persistence::WorkflowPersistence), so the
 /// engine's gate executor calls `state.persistence.get_gate_approval()` through its
 /// `dyn WorkflowPersistence`. Renamed from `GateApprovalStore`.
+///
+/// **Contract** (see the
+/// [backend contract](crate::traits::persistence#backend-contract)): an answer is a
+/// compare-and-set on the step's `waiting` status, atomic with its write, so a gate is
+/// answered at most once. `gate_approved_at` and `ended_at` come from the caller's `now`.
 pub trait GateDecisionStore: Send + Sync {
     fn get_gate_approval(&self, step_id: &str) -> Result<GateApprovalState, EngineError>;
     /// Approve a gate step. Applies only while the step's status is `waiting`: otherwise
     /// nothing is written (not even `gate_approved_by` or feedback) and the result is
     /// [`GateAnswer::NotWaiting`] with the step's status. A missing step is an error.
+    /// An applied approval sets `gate_approved_at` and `ended_at` to `now`.
     fn approve_gate(
         &self,
         step_id: &str,
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
+        now: DateTime<Utc>,
     ) -> Result<GateAnswer, EngineError>;
     /// Reject a gate step. Applies only while the step is `waiting`, like
-    /// [`approve_gate`](Self::approve_gate).
+    /// [`approve_gate`](Self::approve_gate); an applied rejection sets `ended_at = now`.
     fn reject_gate(
         &self,
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
+        now: DateTime<Utc>,
     ) -> Result<GateAnswer, EngineError>;
 }
 

@@ -5,11 +5,14 @@
 //! row mappers, column constants, and the small set of gate / json helpers
 //! all live here so a harness only needs to enable `sqlite` to get a
 //! production-ready persistence backend without writing any SQL itself.
+//!
+//! The tables are described without SQLite's syntax in
+//! `docs/storage/workflow-tables.md`, for hosts that write another backend.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{named_params, Connection, OptionalExtension};
 
 use crate::constants::{RUN_COLUMNS, STEP_COLUMNS, TERMINAL_STATUSES_SQL};
@@ -20,12 +23,21 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
 };
 use crate::traits::persistence::{
-    fence_holds, lease_lost, recompute_ancestor_waits, refuse_waiting_status, run_not_found,
-    waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
+    fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
+    run_not_found, waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
     FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite,
     RunStore, StepStore, StepUpdate,
 };
+use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{extract_workflow_title, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
+
+/// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
+/// `lease_until`. Both the stored value and the expiry check use this one format, so
+/// they compare correctly as text, including against rows older builds wrote with
+/// SQLite's `datetime` function and against hosts that read `lease_until`.
+fn sqlite_time(now: DateTime<Utc>) -> String {
+    now.format("%Y-%m-%d %H:%M:%S").to_string()
+}
 
 /// `s.`-prefixed variant of [`STEP_COLUMNS`] for queries that JOIN additional
 /// context tables (workflow_runs, worktrees, etc.) and need disambiguated column
@@ -427,7 +439,8 @@ const LEGACY_STEP_STATUS_CHECK: &str = "CHECK (status IN (\n                    
 /// Records which canonical schema changes have been applied. Kept out of
 /// [`CANONICAL_SCHEMA_DDL`] so hosts that mirror the public DDL don't get a table
 /// they never fill. A stopgap until #131 settles how canonical schema changes
-/// reach hosts.
+/// reach hosts. `applied_at` is written by the crate on insert (the default is never
+/// used) and is informational: nothing compares it.
 const SCHEMA_HISTORY_DDL: &str = "
 CREATE TABLE IF NOT EXISTS runkon_flow_schema_versions (
     version     INTEGER PRIMARY KEY,
@@ -450,20 +463,20 @@ CREATE TABLE IF NOT EXISTS runkon_flow_schema_versions (
 /// `PRAGMA foreign_keys` off, so it returns an error if called inside an open
 /// transaction. Tables with a different CHECK (conductor's) are left untouched.
 ///
-/// Harnesses without their own migration runner can call this as their sole
-/// initial setup. Harnesses with a migration runner can either call this
+/// This is what [`SchemaStore::migrate`] runs on a [`SqliteWorkflowPersistence`],
+/// after refusing a newer schema; hosts that let runkon-flow own the tables call
+/// `migrate` instead. Harnesses with a migration runner can either call this
 /// directly or mirror [`CANONICAL_SCHEMA_DDL`] in an explicit migration file.
 ///
 /// # Examples
 ///
 /// ```rust,no_run
 /// use std::sync::{Arc, Mutex};
+/// use runkon_flow::traits::persistence::prelude::*;
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let conn = rusqlite::Connection::open("workflow.db")?;
-/// runkon_flow::create_canonical_schema(&conn)?;
-/// let p = runkon_flow::SqliteWorkflowPersistence::from_shared_connection(
-///     Arc::new(Mutex::new(conn))
-/// );
+/// let p = runkon_flow::SqliteWorkflowPersistence::open_checked(Arc::new(Mutex::new(conn)))?;
+/// p.migrate()?;
 /// # Ok(())
 /// # }
 /// ```
@@ -477,11 +490,51 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
     conn.execute(
-        "INSERT OR IGNORE INTO runkon_flow_schema_versions (version, description) VALUES (?1, ?2)",
-        rusqlite::params![version, description],
+        "INSERT OR IGNORE INTO runkon_flow_schema_versions (version, description, applied_at) \
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![version, description, sqlite_time(Utc::now())],
     )
     .map(|_| ())
     .map_err(db_err)
+}
+
+/// The highest version recorded in `runkon_flow_schema_versions`, or `None` when the
+/// table is missing or empty (the database was never migrated).
+fn stored_schema_version(conn: &Connection) -> Result<Option<i64>, EngineError> {
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type = 'table' AND name = 'runkon_flow_schema_versions')",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(db_err)?;
+    if !has_table {
+        return Ok(None);
+    }
+    conn.query_row(
+        "SELECT MAX(version) FROM runkon_flow_schema_versions",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(db_err)
+}
+
+/// The versions this build expects and `conn` holds.
+fn schema_versions(conn: &Connection) -> Result<SchemaVersions, EngineError> {
+    Ok(SchemaVersions {
+        expected: FLOW_SCHEMA_VERSION,
+        stored: stored_schema_version(conn)?,
+    })
+}
+
+/// Refuse a database whose schema is newer than this build's.
+fn refuse_newer_schema(conn: &Connection) -> Result<(), EngineError> {
+    let versions = schema_versions(conn)?;
+    if versions.is_newer() {
+        return Err(newer_schema_error(versions));
+    }
+    Ok(())
 }
 
 const V2_DESCRIPTION: &str = "widen workflow_run_steps.role CHECK (#169)";
@@ -665,10 +718,26 @@ fn foreign_key_violations(conn: &Connection) -> Result<i64, EngineError> {
 /// Wraps a [`rusqlite::Connection`] behind `Arc<Mutex<_>>` so it satisfies the
 /// `Send + Sync` requirement of the trait. Each method acquires the lock and
 /// runs its own SQL directly against the connection — no manager-layer
-/// indirection. The required schema (`workflow_runs`, `workflow_run_steps`,
-/// `workflow_run_step_fan_out_items`) can be created with
-/// [`create_canonical_schema`]; harnesses that manage their own migrations can
-/// mirror [`CANONICAL_SCHEMA_DDL`] directly.
+/// indirection.
+///
+/// Open a store with [`open_checked`](Self::open_checked) (or [`open`](Self::open)),
+/// which refuses a database whose schema is newer than this build's and never
+/// migrates, then call [`SchemaStore::migrate`] at startup to create or upgrade the
+/// tables (`workflow_runs`, `workflow_run_steps`, `workflow_run_step_fan_out_items`).
+/// Harnesses that manage their own migrations can mirror [`CANONICAL_SCHEMA_DDL`] and
+/// wrap their connection with [`from_shared_connection`](Self::from_shared_connection).
+/// The tables are described in neutral terms in `docs/storage/workflow-tables.md`.
+///
+/// ```rust,no_run
+/// use std::sync::{Arc, Mutex};
+/// use runkon_flow::traits::persistence::prelude::*;
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let conn = Arc::new(Mutex::new(rusqlite::Connection::open("workflow.db")?));
+/// let p = runkon_flow::SqliteWorkflowPersistence::open_checked(conn)?;
+/// p.migrate()?;
+/// # Ok(())
+/// # }
+/// ```
 pub struct SqliteWorkflowPersistence {
     conn: Arc<Mutex<Connection>>,
 }
@@ -682,6 +751,10 @@ impl SqliteWorkflowPersistence {
     /// (alongside their own schema migrations) and pass it via
     /// [`from_shared_connection`](Self::from_shared_connection); this helper is
     /// for tests and small standalone harnesses.
+    ///
+    /// Like [`open_checked`](Self::open_checked), it refuses a database whose schema is
+    /// newer than this build's with `EngineError::Persistence`, and never migrates: call
+    /// [`SchemaStore::migrate`] to create or upgrade the tables.
     pub fn open(path: &std::path::Path) -> Result<Self, EngineError> {
         let conn = Connection::open(path).map_err(db_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -690,14 +763,34 @@ impl SqliteWorkflowPersistence {
             .map_err(db_err)?;
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(db_err)?;
+        refuse_newer_schema(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
     }
 
-    /// Wrap an existing shared connection. Used by callers that need to share
-    /// one [`Connection`] between setup and the engine (e.g.
+    /// Wrap an existing shared connection after checking its schema version.
+    ///
+    /// Returns `EngineError::Persistence` when the database's stored schema version
+    /// (`runkon_flow_schema_versions`) is newer than this build's
+    /// [`FLOW_SCHEMA_VERSION`]. It never migrates: an unmigrated or older database opens
+    /// as it is, and the host calls [`SchemaStore::migrate`] at startup.
+    pub fn open_checked(conn: Arc<Mutex<Connection>>) -> Result<Self, EngineError> {
+        let store = Self { conn };
+        {
+            let conn = store.lock()?;
+            refuse_newer_schema(&conn)?;
+        }
+        Ok(store)
+    }
+
+    /// Wrap an existing shared connection without checking its schema version. Used by
+    /// callers that need to share one [`Connection`] between setup and the engine (e.g.
     /// `execute_workflow_standalone` in conductor-core).
+    ///
+    /// For hosts that own the workflow tables and their migrations themselves (#131).
+    /// A host that lets runkon-flow manage the tables uses
+    /// [`open_checked`](Self::open_checked) and [`SchemaStore::migrate`] instead.
     pub fn from_shared_connection(conn: Arc<Mutex<Connection>>) -> Self {
         Self { conn }
     }
@@ -717,9 +810,11 @@ impl SqliteWorkflowPersistence {
         self.lock()
             .expect("test helper: connection mutex is not poisoned")
             .execute(
-                "UPDATE workflow_runs SET owner_token = NULL, \
-                 lease_until = datetime('now', '+' || ?2 || ' seconds') WHERE id = ?1",
-                rusqlite::params![run_id, grace_secs],
+                "UPDATE workflow_runs SET owner_token = NULL, lease_until = ?2 WHERE id = ?1",
+                rusqlite::params![
+                    run_id,
+                    sqlite_time(Utc::now() + chrono::Duration::seconds(grace_secs))
+                ],
             )
             .expect("test helper: clearing the lease owner succeeds");
     }
@@ -856,6 +951,7 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
+        now: DateTime<Utc>,
     ) -> Result<GateAnswer, EngineError> {
         let context_out = selections
             .filter(|s| !s.is_empty())
@@ -866,7 +962,7 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
             validate_gate_selections(&conn, step_id, sels)?;
         }
         let selections_json = serialize_gate_selections(selections)?;
-        let now = Utc::now().to_rfc3339();
+        let now = now.to_rfc3339();
         let changed = conn
             .execute(
                 "UPDATE workflow_run_steps SET gate_approved_at = :now, gate_approved_by = :approved_by, \
@@ -891,9 +987,10 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
+        now: DateTime<Utc>,
     ) -> Result<GateAnswer, EngineError> {
         let conn = self.lock()?;
-        let now = Utc::now().to_rfc3339();
+        let now = now.to_rfc3339();
         let changed = conn
             .execute(
                 "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, gate_feedback = :feedback, \
@@ -980,9 +1077,10 @@ fn write_run_status(
     status: WorkflowRunStatus,
     result_summary: Option<&str>,
     error: Option<&str>,
+    now: DateTime<Utc>,
 ) -> Result<RunStatusWrite, EngineError> {
     refuse_waiting_status(&status)?;
-    let now = Utc::now().to_rfc3339();
+    let now = now.to_rfc3339();
     let ended_at = status.is_terminal().then_some(now.as_str());
     // `:fenced = 0` switches the fence off for an unfenced write, so one statement and one
     // parameter list serve both.
@@ -1146,10 +1244,10 @@ fn new_id() -> String {
 }
 
 impl RunStore for SqliteWorkflowPersistence {
-    fn create_run(&self, new_run: NewRun) -> Result<WorkflowRun, EngineError> {
+    fn create_run(&self, new_run: NewRun, now: DateTime<Utc>) -> Result<WorkflowRun, EngineError> {
         let conn = self.lock()?;
         let id = new_id();
-        let now = Utc::now().to_rfc3339();
+        let now = now.to_rfc3339();
 
         let workflow_title = extract_workflow_title(new_run.definition_snapshot.as_deref());
         conn.execute(
@@ -1248,9 +1346,10 @@ impl RunStore for SqliteWorkflowPersistence {
         status: WorkflowRunStatus,
         result_summary: Option<&str>,
         error: Option<&str>,
+        now: DateTime<Utc>,
     ) -> Result<RunStatusWrite, EngineError> {
         let mut conn = self.lock()?;
-        write_run_status(&mut conn, run_id, None, status, result_summary, error)
+        write_run_status(&mut conn, run_id, None, status, result_summary, error, now)
     }
 
     fn update_run_status_fenced(
@@ -1261,6 +1360,7 @@ impl RunStore for SqliteWorkflowPersistence {
         status: WorkflowRunStatus,
         result_summary: Option<&str>,
         error: Option<&str>,
+        now: DateTime<Utc>,
     ) -> Result<RunStatusWrite, EngineError> {
         let mut conn = self.lock()?;
         write_run_status(
@@ -1270,6 +1370,7 @@ impl RunStore for SqliteWorkflowPersistence {
             status,
             result_summary,
             error,
+            now,
         )
     }
 
@@ -1362,7 +1463,7 @@ impl RunStore for SqliteWorkflowPersistence {
 }
 
 impl StepStore for SqliteWorkflowPersistence {
-    fn insert_step(&self, new_step: NewStep) -> Result<String, EngineError> {
+    fn insert_step(&self, new_step: NewStep, now: DateTime<Utc>) -> Result<String, EngineError> {
         let conn = self.lock()?;
         let id = new_id();
         let gate = new_step.gate_columns();
@@ -1370,7 +1471,7 @@ impl StepStore for SqliteWorkflowPersistence {
         // A pending step stores retry_count 0: the column is NOT NULL DEFAULT 0, and this
         // single INSERT always names it, so the default no longer applies (#128).
         let (status, started_at, retry_count) = match new_step.retry_count {
-            Some(rc) => ("running", Some(Utc::now().to_rfc3339()), rc),
+            Some(rc) => ("running", Some(now.to_rfc3339()), rc),
             None => ("pending", None, 0),
         };
         let inserted = conn
@@ -1420,10 +1521,15 @@ impl StepStore for SqliteWorkflowPersistence {
         Ok(id)
     }
 
-    fn update_step(&self, step_id: &str, update: StepUpdate) -> Result<(), EngineError> {
+    fn update_step(
+        &self,
+        step_id: &str,
+        update: StepUpdate,
+        now: DateTime<Utc>,
+    ) -> Result<(), EngineError> {
         let conn = self.lock()?;
+        let now = now.to_rfc3339();
         let affected = if update.status.is_starting() {
-            let now = Utc::now().to_rfc3339();
             conn.execute(
                 "UPDATE workflow_run_steps SET status = :status, child_run_id = :child_run_id, \
                  started_at = :started_at WHERE id = :id \
@@ -1439,7 +1545,6 @@ impl StepStore for SqliteWorkflowPersistence {
             )
             .map_err(db_err)?
         } else if update.status.is_terminal() {
-            let now = Utc::now().to_rfc3339();
             let n = conn
                 .execute(
                     &SQL_UPDATE_TERMINAL,
@@ -1588,9 +1693,10 @@ impl FanOutStore for SqliteWorkflowPersistence {
         &self,
         item_id: &str,
         update: FanOutItemUpdate,
+        now: DateTime<Utc>,
     ) -> Result<(), EngineError> {
         let conn = self.lock()?;
-        let now = Utc::now().to_rfc3339();
+        let now = now.to_rfc3339();
         match update {
             FanOutItemUpdate::Running { child_run_id } => {
                 conn.execute(
@@ -1625,13 +1731,14 @@ impl FanOutStore for SqliteWorkflowPersistence {
     fn batch_update_fan_out_items(
         &self,
         updates: &[(String, FanOutItemUpdate)],
+        now: DateTime<Utc>,
     ) -> Result<(), EngineError> {
         if updates.is_empty() {
             return Ok(());
         }
         let conn = self.lock()?;
         let tx = conn.unchecked_transaction().map_err(db_err)?;
-        let now = Utc::now().to_rfc3339();
+        let now = now.to_rfc3339();
         for (item_id, update) in updates {
             let rows_changed = match update {
                 FanOutItemUpdate::Running { child_run_id } => tx
@@ -1707,24 +1814,31 @@ impl FanOutStore for SqliteWorkflowPersistence {
 }
 
 impl LeaseStore for SqliteWorkflowPersistence {
-    #[allow(clippy::too_many_arguments)]
     fn acquire_lease(
         &self,
         run_id: &str,
         token: &str,
         ttl_seconds: i64,
+        now: DateTime<Utc>,
     ) -> Result<Option<i64>, EngineError> {
+        // Both sides of the expiry check are `sqlite_time` text, from the caller's `now`.
+        let lease_until = sqlite_time(lease_expiry(run_id, ttl_seconds, now)?);
         let conn = self.lock()?;
         conn.execute(
             "UPDATE workflow_runs \
              SET owner_token = :token, \
-                 lease_until = datetime('now', '+' || :ttl || ' seconds'), \
+                 lease_until = :lease_until, \
                  generation  = CASE WHEN owner_token = :token THEN generation ELSE generation + 1 END \
              WHERE id = :run_id \
                AND (owner_token IS NULL \
-                    OR lease_until < datetime('now') \
+                    OR lease_until < :now \
                     OR owner_token = :token)",
-            named_params! { ":token": token, ":ttl": ttl_seconds, ":run_id": run_id },
+            named_params! {
+                ":token": token,
+                ":lease_until": lease_until,
+                ":now": sqlite_time(now),
+                ":run_id": run_id,
+            },
         )
         .map_err(|e| EngineError::Persistence(format!("acquire_lease UPDATE: {e}")))?;
 
@@ -1772,6 +1886,22 @@ impl LeaseStore for SqliteWorkflowPersistence {
             status.as_deref(),
             Some("cancelled") | Some("cancelling")
         ))
+    }
+}
+
+impl SchemaStore for SqliteWorkflowPersistence {
+    fn schema_version(&self) -> Result<SchemaVersions, EngineError> {
+        let conn = self.lock()?;
+        schema_versions(&conn)
+    }
+
+    /// Refuse a newer schema, then run [`create_canonical_schema`], which is idempotent.
+    /// Like `create_canonical_schema`, it must run outside an open transaction when a
+    /// table needs rebuilding.
+    fn migrate(&self) -> Result<(), EngineError> {
+        let conn = self.lock()?;
+        refuse_newer_schema(&conn)?;
+        create_canonical_schema(&conn)
     }
 }
 
@@ -1848,9 +1978,9 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        create_canonical_schema, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL,
+        create_canonical_schema, record_version, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL,
         LEGACY_ROLE_CHECK, LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, PRE_257_ROLE_CHECK,
-        ROLE_CHECK, RUN_STATUS_CHECK, STEP_STATUS_CHECK,
+        ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK,
     };
     use crate::engine_error::EngineError;
     use crate::traits::persistence::prelude::*;
@@ -2451,14 +2581,17 @@ mod tests {
             std::sync::Mutex::new(conn),
         ));
         let run = p
-            .create_run(NewRun {
-                workflow_name: "gate-wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            })
+            .create_run(
+                NewRun {
+                    workflow_name: "gate-wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         for (name, gate, retry) in [
             (
@@ -2486,17 +2619,20 @@ mod tests {
             ),
             ("plain", None, Some(0)),
         ] {
-            p.insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: name.to_string(),
-                role: "gate".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: retry,
-                gate,
-            })
+            p.insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: name.to_string(),
+                    role: "gate".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: retry,
+                    gate,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         }
         let steps = p.get_steps(&run.id).unwrap();
@@ -2530,14 +2666,17 @@ mod tests {
             std::sync::Mutex::new(conn),
         ));
         let run = p
-            .create_run(NewRun {
-                workflow_name: "retry-wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            })
+            .create_run(
+                NewRun {
+                    workflow_name: "retry-wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         let waiting_gate = Some(GateStepInfo {
             gate_type: "human_approval".into(),
@@ -2550,17 +2689,20 @@ mod tests {
             ("waiting-gate", "gate", waiting_gate, None),
             ("running", "agent", None, Some(3)),
         ] {
-            p.insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: name.to_string(),
-                role: role.to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: retry,
-                gate,
-            })
+            p.insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: name.to_string(),
+                    role: role.to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: retry,
+                    gate,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap_or_else(|e| panic!("insert_step({name}) must succeed: {e:?}"));
         }
         let steps = p.get_steps(&run.id).unwrap();
@@ -2607,28 +2749,34 @@ mod tests {
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::clone(&conn));
 
         let run = p
-            .create_run(NewRun {
-                workflow_name: "round-trip-wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            })
+            .create_run(
+                NewRun {
+                    workflow_name: "round-trip-wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .expect("create_run must succeed against canonical schema");
 
         let step_id = p
-            .insert_step(NewStep {
-                generation: 0,
-                workflow_run_id: run.id.clone(),
-                step_name: "step-1".to_string(),
-                role: "agent".to_string(),
-                can_commit: false,
-                position: 0,
-                iteration: 0,
-                retry_count: None,
-                gate: None,
-            })
+            .insert_step(
+                NewStep {
+                    generation: 0,
+                    workflow_run_id: run.id.clone(),
+                    step_name: "step-1".to_string(),
+                    role: "agent".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: None,
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
             .expect("insert_step must succeed");
 
         p.update_step(
@@ -2645,6 +2793,7 @@ mod tests {
                 step_error: None,
                 output_file: None,
             },
+            chrono::Utc::now(),
         )
         .expect("update_step must succeed");
 
@@ -2683,11 +2832,15 @@ mod tests {
     fn acquire_lease_increments_generation_on_new_owner() {
         let (p, run_id) = make_lease_db();
 
-        let gen1 = p.acquire_lease(&run_id, "tok", 60).unwrap();
+        let gen1 = p
+            .acquire_lease(&run_id, "tok", 60, chrono::Utc::now())
+            .unwrap();
         assert_eq!(gen1, Some(1), "first acquire should return generation 1");
 
         // Same-token renewal must NOT increment generation.
-        let gen2 = p.acquire_lease(&run_id, "tok", 60).unwrap();
+        let gen2 = p
+            .acquire_lease(&run_id, "tok", 60, chrono::Utc::now())
+            .unwrap();
         assert_eq!(
             gen2,
             Some(1),
@@ -2745,14 +2898,17 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)));
         let run = p
-            .create_run(NewRun {
-                workflow_name: "wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            })
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
             .unwrap();
         (p, run.id)
     }
@@ -2781,9 +2937,10 @@ mod tests {
 
         let (p, run_id) = make_run_db();
         // Acquire lease -> generation becomes 1.
-        p.acquire_lease(&run_id, "tok", 60).unwrap();
+        p.acquire_lease(&run_id, "tok", 60, chrono::Utc::now())
+            .unwrap();
 
-        let result = p.insert_step(new_step_with_generation(&run_id, 0));
+        let result = p.insert_step(new_step_with_generation(&run_id, 0), chrono::Utc::now());
         assert!(
             matches!(
                 result,
@@ -2793,7 +2950,8 @@ mod tests {
         );
         assert!(p.get_steps(&run_id).unwrap().is_empty());
 
-        p.insert_step(new_step_with_generation(&run_id, 1)).unwrap();
+        p.insert_step(new_step_with_generation(&run_id, 1), chrono::Utc::now())
+            .unwrap();
         assert_eq!(p.get_steps(&run_id).unwrap().len(), 1);
     }
 
@@ -2803,20 +2961,16 @@ mod tests {
         use crate::engine_error::EngineError;
 
         let (p, run_id) = make_run_db();
-        let gen_a = p.acquire_lease(&run_id, "a", 60).unwrap().unwrap();
-        // Expire A's lease directly (a negative TTL does not parse in SQLite's
-        // datetime modifier); B takes over and the generation moves on.
-        p.lock()
+        let t0 = chrono::Utc::now();
+        let gen_a = p.acquire_lease(&run_id, "a", 60, t0).unwrap().unwrap();
+        // A's lease has expired by B's `now`; B takes over and the generation moves on.
+        let gen_b = p
+            .acquire_lease(&run_id, "b", 60, t0 + chrono::Duration::seconds(70))
             .unwrap()
-            .execute(
-                "UPDATE workflow_runs SET lease_until = datetime('now', '-10 seconds') WHERE id = ?1",
-                [&run_id],
-            )
             .unwrap();
-        let gen_b = p.acquire_lease(&run_id, "b", 60).unwrap().unwrap();
         assert_ne!(gen_a, gen_b);
 
-        let result = p.insert_step(new_step_with_generation(&run_id, gen_a));
+        let result = p.insert_step(new_step_with_generation(&run_id, gen_a), chrono::Utc::now());
         assert!(matches!(
             result,
             Err(EngineError::Cancelled(CancellationReason::LeaseLost))
@@ -2829,7 +2983,7 @@ mod tests {
         use crate::engine_error::EngineError;
 
         let (p, _run_id) = make_run_db();
-        let result = p.insert_step(new_step_with_generation("missing", 0));
+        let result = p.insert_step(new_step_with_generation("missing", 0), chrono::Utc::now());
         assert!(
             matches!(result, Err(EngineError::Persistence(_))),
             "{result:?}"
@@ -2860,6 +3014,7 @@ mod tests {
                 step_error: None,
                 output_file: None,
             },
+            chrono::Utc::now(),
         );
         assert!(
             matches!(
@@ -2894,6 +3049,7 @@ mod tests {
                 step_error: None,
                 output_file: None,
             },
+            chrono::Utc::now(),
         );
         assert!(
             matches!(
@@ -2910,10 +3066,18 @@ mod tests {
         use crate::traits::persistence::StepUpdate;
 
         let (p, _run_id, step_id) = make_step_db();
-        p.update_step(&step_id, StepUpdate::stopped(1, "not ready", 0, None))
-            .expect("stopping the step must succeed");
-        p.update_step(&step_id, StepUpdate::failed(1, "overwrite attempt", 0))
-            .expect("a write to a terminal row is a no-op, not an error");
+        p.update_step(
+            &step_id,
+            StepUpdate::stopped(1, "not ready", 0, None),
+            chrono::Utc::now(),
+        )
+        .expect("stopping the step must succeed");
+        p.update_step(
+            &step_id,
+            StepUpdate::failed(1, "overwrite attempt", 0),
+            chrono::Utc::now(),
+        )
+        .expect("a write to a terminal row is a no-op, not an error");
         let (status, error): (String, String) = p
             .lock()
             .unwrap()
@@ -2949,6 +3113,7 @@ mod tests {
                 step_error: None,
                 output_file: None,
             },
+            chrono::Utc::now(),
         )
         .expect("first update to completed must succeed");
 
@@ -2979,6 +3144,7 @@ mod tests {
                 step_error: Some("cancelled".to_string()),
                 output_file: None,
             },
+            chrono::Utc::now(),
         );
         assert!(
             result.is_ok(),
@@ -3067,6 +3233,7 @@ mod tests {
         p.update_step(
             &step_id,
             completed_with_outputs("ctx", "[\"m\"]", "{\"a\":1}"),
+            chrono::Utc::now(),
         )
         .unwrap();
         let (status, result_text, ctx, markers, so) = step_outputs(&p);
@@ -3083,11 +3250,13 @@ mod tests {
         p.update_step(
             &step_id,
             completed_with_outputs("A", "[\"a\"]", "{\"a\":1}"),
+            chrono::Utc::now(),
         )
         .unwrap();
         p.update_step(
             &step_id,
             completed_with_outputs("B", "[\"b\"]", "{\"b\":2}"),
+            chrono::Utc::now(),
         )
         .unwrap();
         let (_, _, ctx, markers, so) = step_outputs(&p);
@@ -3109,8 +3278,12 @@ mod tests {
             "2026-01-01T00:00:00Z",
         )
         .unwrap();
-        p.update_step(&step_id, completed_with_outputs("ctx", "[\"m\"]", "{}"))
-            .unwrap();
+        p.update_step(
+            &step_id,
+            completed_with_outputs("ctx", "[\"m\"]", "{}"),
+            chrono::Utc::now(),
+        )
+        .unwrap();
         let (status, _, ctx, markers, so) = step_outputs(&p);
         assert_eq!(status, "failed");
         assert!(ctx.is_none() && markers.is_none() && so.is_none());
@@ -3164,11 +3337,12 @@ mod tests {
         // A person's rejection through reject_gate, then the engine continuing past it.
         let (p, step_id) = make_gate_step_db();
         assert_eq!(
-            p.reject_gate(&step_id, "alice", Some("another round"))
+            p.reject_gate(&step_id, "alice", Some("another round"), chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
-        p.update_step(&step_id, completed_rejected()).unwrap();
+        p.update_step(&step_id, completed_rejected(), chrono::Utc::now())
+            .unwrap();
         let (status, markers, feedback, approved_at) = gate_row(&p);
         assert_eq!(status, "completed");
         assert_eq!(markers.as_deref(), Some("[\"rejected\"]"));
@@ -3181,13 +3355,14 @@ mod tests {
         // Without on_reject = continue the engine writes failed: nothing changes.
         let (p, step_id) = make_gate_step_db();
         assert_eq!(
-            p.reject_gate(&step_id, "alice", None).unwrap(),
+            p.reject_gate(&step_id, "alice", None, chrono::Utc::now())
+                .unwrap(),
             GateAnswer::Recorded
         );
         let mut update = completed_rejected();
         update.status = crate::status::WorkflowStepStatus::Failed;
         update.markers_out = None;
-        p.update_step(&step_id, update).unwrap();
+        p.update_step(&step_id, update, chrono::Utc::now()).unwrap();
         assert_eq!(gate_row(&p).0, "failed");
     }
 
@@ -3202,7 +3377,8 @@ mod tests {
                 [&step_id],
             )
             .unwrap();
-        p.update_step(&step_id, completed_rejected()).unwrap();
+        p.update_step(&step_id, completed_rejected(), chrono::Utc::now())
+            .unwrap();
         assert_eq!(gate_row(&p).0, "failed");
     }
 
@@ -3210,12 +3386,13 @@ mod tests {
     fn update_step_rejected_gate_completion_respects_the_lease_fence() {
         let (p, step_id) = make_gate_step_db();
         assert_eq!(
-            p.reject_gate(&step_id, "alice", None).unwrap(),
+            p.reject_gate(&step_id, "alice", None, chrono::Utc::now())
+                .unwrap(),
             GateAnswer::Recorded
         );
         let mut update = completed_rejected();
         update.generation = 0;
-        assert!(p.update_step(&step_id, update).is_err());
+        assert!(p.update_step(&step_id, update, chrono::Utc::now()).is_err());
         assert_eq!(gate_row(&p).0, "failed");
     }
 
@@ -3238,6 +3415,7 @@ mod tests {
             &step_id,
             StepUpdate::completed(1, None, None, None, None, 0, None)
                 .with_output_file(Some("/tmp/script.log".to_string())),
+            chrono::Utc::now(),
         )
         .unwrap();
         assert_eq!(step_output_file(&p).as_deref(), Some("/tmp/script.log"));
@@ -3250,6 +3428,7 @@ mod tests {
         p.update_step(
             &step_id,
             StepUpdate::completed(1, None, None, None, None, 0, None),
+            chrono::Utc::now(),
         )
         .unwrap();
         assert_eq!(step_output_file(&p), None);
@@ -3269,6 +3448,7 @@ mod tests {
         p.update_step(
             &step_id,
             StepUpdate::completed(1, None, None, None, None, 0, None),
+            chrono::Utc::now(),
         )
         .unwrap();
         assert_eq!(step_output_file(&p).as_deref(), Some("/tmp/existing"));
@@ -3281,7 +3461,7 @@ mod tests {
         u.context_out = None;
         u.markers_out = None;
         u.structured_output = None;
-        p.update_step(&step_id, u).unwrap();
+        p.update_step(&step_id, u, chrono::Utc::now()).unwrap();
         let (status, result_text, ctx, markers, so) = step_outputs(&p);
         assert_eq!(status, "completed");
         assert_eq!(result_text.as_deref(), Some("recovered"));
@@ -3298,8 +3478,12 @@ mod tests {
                 rusqlite::params![step_id],
             )
             .unwrap();
-        p.update_step(&step_id, completed_with_outputs("ctx", "[\"m\"]", "{}"))
-            .unwrap();
+        p.update_step(
+            &step_id,
+            completed_with_outputs("ctx", "[\"m\"]", "{}"),
+            chrono::Utc::now(),
+        )
+        .unwrap();
         let (_, _, ctx, markers, so) = step_outputs(&p);
         assert_eq!(ctx.as_deref(), Some("existing"));
         assert!(markers.is_none() && so.is_none());
@@ -3312,7 +3496,7 @@ mod tests {
         let (p, _run_id, step_id) = make_recovered_step_db();
         let mut u = completed_with_outputs("ctx", "[\"m\"]", "{}");
         u.generation = 0;
-        let result = p.update_step(&step_id, u);
+        let result = p.update_step(&step_id, u, chrono::Utc::now());
         assert!(
             matches!(
                 result,
@@ -3350,6 +3534,7 @@ mod tests {
                 step_error: None,
                 output_file: None,
             },
+            chrono::Utc::now(),
         );
         assert!(
             matches!(
@@ -3365,11 +3550,15 @@ mod tests {
         let (p, run_id) = make_lease_db();
 
         // Acquire with token 'x' and a 1-hour TTL.
-        let gen = p.acquire_lease(&run_id, "x", 3600).unwrap();
+        let gen = p
+            .acquire_lease(&run_id, "x", 3600, chrono::Utc::now())
+            .unwrap();
         assert_eq!(gen, Some(1));
 
         // Attempt to acquire with a different token 'y' — lease is still held.
-        let result = p.acquire_lease(&run_id, "y", 3600).unwrap();
+        let result = p
+            .acquire_lease(&run_id, "y", 3600, chrono::Utc::now())
+            .unwrap();
         assert_eq!(
             result, None,
             "different-token acquire on held lease should return None"
@@ -3434,7 +3623,8 @@ mod tests {
             ),
         ];
 
-        p.batch_update_fan_out_items(&updates).unwrap();
+        p.batch_update_fan_out_items(&updates, chrono::Utc::now())
+            .unwrap();
 
         let items = p.get_fan_out_items(&step_id, None).unwrap();
         let get = |id: &str| items.iter().find(|i| i.id == id).unwrap().clone();
@@ -3461,7 +3651,7 @@ mod tests {
             .insert_fan_out_item(&step_id, "ticket", "t-1", "ref-1", &Default::default())
             .unwrap();
 
-        p.batch_update_fan_out_items(&[] as &[(String, FanOutItemUpdate)])
+        p.batch_update_fan_out_items(&[] as &[(String, FanOutItemUpdate)], chrono::Utc::now())
             .unwrap();
 
         let items = p.get_fan_out_items(&step_id, None).unwrap();
@@ -3483,7 +3673,8 @@ mod tests {
                 child_run_id: "run-child-abc".to_string(),
             },
         )];
-        p.batch_update_fan_out_items(&updates).unwrap();
+        p.batch_update_fan_out_items(&updates, chrono::Utc::now())
+            .unwrap();
 
         let items = p.get_fan_out_items(&step_id, None).unwrap();
         let item = items.iter().find(|i| i.id == id1).unwrap();
@@ -3506,7 +3697,8 @@ mod tests {
             },
         )];
         assert!(
-            p.batch_update_fan_out_items(&updates).is_err(),
+            p.batch_update_fan_out_items(&updates, chrono::Utc::now())
+                .is_err(),
             "should error for non-existent item"
         );
     }
@@ -3521,14 +3713,41 @@ mod tests {
                 lease_until TEXT,
                 generation INTEGER NOT NULL DEFAULT 0
             );
-            -- Insert a row with an already-expired lease held by 'old-engine'.
+            -- A row with a lease held by 'old-engine', in SQLite's own text form.
             INSERT INTO workflow_runs (id, owner_token, lease_until, generation)
-            VALUES ('run-exp', 'old-engine', datetime('now', '-1 second'), 5);",
+            VALUES ('run-exp', 'old-engine', '2030-01-01 12:00:00', 5);",
         )
         .unwrap();
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)));
+        let at = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
 
-        let result = p.acquire_lease("run-exp", "new-engine", 60).unwrap();
+        // The caller's `now` decides expiry, never the database clock: before the stored
+        // lease_until the lease still holds.
+        let early = p
+            .acquire_lease("run-exp", "new-engine", 60, at("2030-01-01T11:59:59Z"))
+            .unwrap();
+        assert_eq!(early, None, "the lease has not expired at the caller's now");
+
+        let result = p
+            .acquire_lease("run-exp", "new-engine", 60, at("2030-01-01T12:00:01Z"))
+            .unwrap();
+        let lease_until: String = p
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT lease_until FROM workflow_runs WHERE id = 'run-exp'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            lease_until, "2030-01-01 12:01:01",
+            "now + ttl, in SQLite's text form"
+        );
         assert!(
             result.is_some(),
             "acquire on expired lease should succeed; got None"
@@ -3721,14 +3940,197 @@ mod tests {
         }
     }
 
+    /// No query outside the DDL's column defaults reads the database's clock: every time
+    /// is bound from the caller's `now` (or, for `applied_at`, the crate's clock).
+    #[test]
+    fn no_query_reads_the_database_clock() {
+        let src = include_str!("persistence_sqlite.rs");
+        let code = src
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap()
+            .replace("DEFAULT (datetime('now'))", "");
+        for clock in ["datetime(", "strftime(", "julianday(", "CURRENT_TIMESTAMP"] {
+            assert!(!code.contains(clock), "non-test code calls {clock}");
+        }
+    }
+
+    // --- Schema versioning (SchemaStore, open_checked) ---
+
+    fn shared(conn: rusqlite::Connection) -> Arc<Mutex<rusqlite::Connection>> {
+        Arc::new(Mutex::new(conn))
+    }
+
+    fn table_names(conn: &rusqlite::Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// A migrated database whose version table also records `FLOW_SCHEMA_VERSION + 1`,
+    /// as a newer build would leave it.
+    fn newer_db() -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_canonical_schema(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO runkon_flow_schema_versions (version, description, applied_at) \
+             VALUES (?1, 'from a newer build', '2030-01-01 00:00:00')",
+            [FLOW_SCHEMA_VERSION + 1],
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn fresh_database_has_no_stored_schema_version() {
+        let p = SqliteWorkflowPersistence::open_checked(shared(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ))
+        .unwrap();
+        let v = p.schema_version().unwrap();
+        assert_eq!(v.expected, FLOW_SCHEMA_VERSION);
+        assert_eq!(v.stored, None);
+        assert!(!v.is_newer());
+        assert!(!v.is_current());
+    }
+
+    #[test]
+    fn migrate_brings_the_schema_to_the_expected_version() {
+        let p = SqliteWorkflowPersistence::open_checked(shared(
+            rusqlite::Connection::open_in_memory().unwrap(),
+        ))
+        .unwrap();
+        p.migrate().unwrap();
+        let v = p.schema_version().unwrap();
+        assert_eq!(v.stored, Some(FLOW_SCHEMA_VERSION));
+        assert!(v.is_current());
+    }
+
+    #[test]
+    fn migrate_twice_is_idempotent() {
+        let conn = shared(rusqlite::Connection::open_in_memory().unwrap());
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        p.migrate().unwrap();
+        let (tables, versions, steps) = {
+            let c = conn.lock().unwrap();
+            (table_names(&c), history_versions(&c), steps_sql(&c))
+        };
+        p.migrate().unwrap();
+        let c = conn.lock().unwrap();
+        assert_eq!(table_names(&c), tables);
+        assert_eq!(history_versions(&c), versions);
+        assert_eq!(versions, (1..=FLOW_SCHEMA_VERSION).collect::<Vec<_>>());
+        assert_eq!(steps_sql(&c), steps);
+    }
+
+    #[test]
+    fn migrate_writes_applied_at_from_the_crate() {
+        let conn = shared(rusqlite::Connection::open_in_memory().unwrap());
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        p.migrate().unwrap();
+        let applied: Vec<String> = {
+            let c = conn.lock().unwrap();
+            let mut stmt = c
+                .prepare("SELECT applied_at FROM runkon_flow_schema_versions")
+                .unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            rows
+        };
+        assert!(!applied.is_empty());
+        for at in applied {
+            assert!(
+                chrono::NaiveDateTime::parse_from_str(&at, "%Y-%m-%d %H:%M:%S").is_ok(),
+                "{at}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_checked_refuses_a_newer_schema_without_writing() {
+        let conn = shared(newer_db());
+        let before = {
+            let c = conn.lock().unwrap();
+            (table_names(&c), history_versions(&c))
+        };
+        let err = SqliteWorkflowPersistence::open_checked(conn.clone())
+            .err()
+            .expect("a newer schema is refused");
+        assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
+        let c = conn.lock().unwrap();
+        assert_eq!((table_names(&c), history_versions(&c)), before);
+    }
+
+    #[test]
+    fn migrate_refuses_a_newer_schema() {
+        let conn = shared(newer_db());
+        // from_shared_connection doesn't check, so migrate's own check is what refuses.
+        let p = SqliteWorkflowPersistence::from_shared_connection(conn.clone());
+        assert!(p.schema_version().unwrap().is_newer());
+        let before = history_versions(&conn.lock().unwrap());
+        let err = p.migrate().unwrap_err();
+        assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
+        assert_eq!(history_versions(&conn.lock().unwrap()), before);
+    }
+
+    #[test]
+    fn open_refuses_a_newer_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("newer.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            create_canonical_schema(&conn).unwrap();
+            conn.execute(
+                "INSERT INTO runkon_flow_schema_versions (version, description, applied_at) \
+                 VALUES (?1, 'x', '2030-01-01 00:00:00')",
+                [FLOW_SCHEMA_VERSION + 1],
+            )
+            .unwrap();
+        }
+        assert!(SqliteWorkflowPersistence::open(&path).is_err());
+    }
+
+    #[test]
+    fn open_checked_never_migrates() {
+        // Unmigrated: no tables appear.
+        let conn = shared(rusqlite::Connection::open_in_memory().unwrap());
+        SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        assert!(table_names(&conn.lock().unwrap()).is_empty());
+
+        // Older (pre-#169 tables at v1): opens as it is, not rebuilt or recorded.
+        let legacy = legacy_db();
+        legacy.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        record_version(&legacy, 1, "canonical schema").unwrap();
+        let before = steps_sql(&legacy);
+        let conn = shared(legacy);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        assert_eq!(p.schema_version().unwrap().stored, Some(1));
+        let c = conn.lock().unwrap();
+        assert_eq!(steps_sql(&c), before);
+        assert_eq!(history_versions(&c), vec![1]);
+    }
+
     #[test]
     fn a_status_write_works_inside_a_host_transaction() {
         use crate::status::WorkflowRunStatus;
         let (p, id) = make_run_db();
         p.lock().unwrap().execute_batch("BEGIN").unwrap();
         assert_eq!(
-            p.update_run_status(&id, WorkflowRunStatus::Cancelled, None, None)
-                .unwrap(),
+            p.update_run_status(
+                &id,
+                WorkflowRunStatus::Cancelled,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         p.lock().unwrap().execute_batch("COMMIT").unwrap();

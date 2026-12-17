@@ -1,0 +1,140 @@
+# runkon-flow workflow tables
+
+This describes the data a runkon-flow workflow store keeps, without any one database's syntax. A backend for another database (Postgres, a hosted store) writes its own schema from this page, implements the store traits in `runkon_flow::traits::persistence` (`RunStore`, `StepStore`, `FanOutStore`, `LeaseStore`, `GateDecisionStore`) and `runkon_flow::traits::schema::SchemaStore`, and is done when `runkon_test_support::flow_store_conformance!` passes against it. The SQLite backend's DDL (`CANONICAL_SCHEMA_DDL` in `runkon-flow/src/persistence_sqlite.rs`) is one rendering of these tables.
+
+`runkon-test-support` is not published to crates.io. To run the suite, depend on it from the runkon repository, at the tag of the runkon-flow release you use, along with the `chrono` and `ulid` crates that the macro's expansion names:
+
+```toml
+[dev-dependencies]
+runkon-test-support = { git = "https://github.com/runkon/runkon", tag = "runkon-flow-v<version>" }
+chrono = "0.4"
+ulid = "1"
+```
+
+The guarantees every backend gives (atomic methods, compare-and-set on owner token and generation, idempotent calls, times from the caller, crate-made ids) are in the *Backend contract* section of `runkon_flow::traits::persistence`.
+
+## Logical types
+
+| Type | Meaning |
+|---|---|
+| id | Text. A ULID (26 characters) made by the crate, never by the database: no sequences, auto-increment or row ids. |
+| timestamp | A UTC time. The crate writes it from the caller's `now` on every insert and update, so no column needs a time default, and a backend never fills one from its own clock. The SQLite backend stores RFC 3339 text, and `lease_until` as `YYYY-MM-DD HH:MM:SS`. |
+| text | Free text. |
+| integer | A 64-bit signed integer. |
+| boolean | True or false (SQLite: `0`/`1`). |
+| json | Text holding JSON in the shape given. |
+| enum | Text from a fixed set of values, given per column. A backend may enforce the set (SQLite uses a `CHECK`). |
+
+"Null" below means the column may be empty. A default is the value a row has when the crate doesn't name the column on insert.
+
+## `workflow_runs`
+
+One row per workflow run, child runs included.
+
+| Column | Type | Null | Default | Meaning |
+|---|---|---|---|---|
+| `id` | id | no | | Primary key. |
+| `workflow_name` | text | no | | The workflow's name. |
+| `parent_run_id` | text | yes | | The host's id for what started the run (not a reference to another workflow run). |
+| `status` | enum | no | `pending` | `pending`, `running`, `completed`, `failed`, `cancelled`, `waiting`, `needs_resume`, `cancelling`, `stopped` (`WorkflowRunStatus`). |
+| `dry_run` | boolean | no | false | |
+| `trigger` | text | no | empty | What started the run. |
+| `started_at` | timestamp | no | | Set by `create_run` from its `now`. |
+| `ended_at` | timestamp | yes | | Set from `now` by a status write that applies a terminal status; cleared by `reopen_failed_run`. |
+| `result_summary` | text | yes | | |
+| `definition_snapshot` | text | yes | | The workflow definition the run was started from. |
+| `inputs` | json | yes | | An object of string inputs. Written by hosts. |
+| `parent_workflow_run_id` | id | yes | | The parent workflow run of a child run, in the same store. Waits propagate to ancestors along it. |
+| `iteration` | integer | no | 0 | |
+| `blocked_on` | json | yes | | What a `waiting` run waits on: the serialized `WaitingOn` (`Person` or `Automatic` gate wait, or `Resource` pool wait, each with its `run_id` and `since`). Empty unless the run is `waiting`. |
+| `total_duration_ms` | integer | yes | | Written by hosts. |
+| `error` | text | yes | | |
+| `dismissed` | boolean | no | false | Written by hosts. |
+| `workflow_title` | text | yes | | Taken from the definition snapshot on create. |
+| `owner_token` | text | yes | | The engine holding the run's lease. |
+| `lease_until` | timestamp | yes | | When the lease expires. Must be orderable against the backend's encoding of a caller's `now`, since `acquire_lease` compares the two. |
+| `generation` | integer | no | 0 | Bumped each time the lease changes owner. Fences step and run writes. |
+
+Indexes:
+
+- `status`: listing active runs (`list_active_runs`) and finding runs to recover.
+- `parent_workflow_run_id`: walking to a run's children for the ancestor-wait recompute, and finding a child run.
+
+## `workflow_run_steps`
+
+One row per step attempt of a run.
+
+| Column | Type | Null | Default | Meaning |
+|---|---|---|---|---|
+| `id` | id | no | | Primary key. |
+| `workflow_run_id` | id | no | | References `workflow_runs.id`. |
+| `step_name` | text | no | empty | |
+| `role` | enum | no | `agent` | `actor`, `reviewer`, `gate`, `workflow`, `script`, `foreach`, `agent`, `loop`. |
+| `can_commit` | boolean | no | false | |
+| `condition_expr` | text | yes | | |
+| `status` | enum | no | `pending` | `pending`, `running`, `completed`, `failed`, `skipped`, `waiting`, `timed_out`, `stopped` (`WorkflowStepStatus`). |
+| `child_run_id` | id | yes | | The child workflow run a step started. |
+| `position` | integer | no | 0 | Order within the run. |
+| `started_at` | timestamp | yes | | Set from `now` when the step is inserted running or updated to `running` or `waiting`. |
+| `ended_at` | timestamp | yes | | Set from `now` by a terminal update, a gate answer, or a cancel that settles a waiting step. |
+| `result_text` | text | yes | | |
+| `condition_met` | boolean | yes | | |
+| `iteration` | integer | no | 0 | |
+| `parallel_group_id` | text | yes | | |
+| `context_out` | text | yes | | |
+| `markers_out` | text | yes | | |
+| `retry_count` | integer | no | 0 | |
+| `gate_type` | text | yes | | The gate's kind, for gate steps only. |
+| `gate_prompt` | text | yes | | |
+| `gate_timeout` | text | yes | | `"{seconds}s"`. |
+| `gate_approved_by` | text | yes | | Who approved or rejected the gate. |
+| `gate_approved_at` | timestamp | yes | | Set from `now` by `approve_gate` only; a gate is approved exactly when this is set. |
+| `gate_feedback` | text | yes | | |
+| `structured_output` | text | yes | | |
+| `output_file` | text | yes | | |
+| `gate_options` | json | yes | | An array of `{"value", "label"}` objects. |
+| `gate_selections` | json | yes | | An array of the selected option values. |
+| `fan_out_total` | integer | yes | | |
+| `fan_out_completed` | integer | yes | | Read as 0 when empty. |
+| `fan_out_failed` | integer | yes | | Read as 0 when empty. |
+| `fan_out_skipped` | integer | yes | | Read as 0 when empty. |
+| `step_error` | text | yes | | |
+
+Indexes:
+
+- `workflow_run_id`: a run's steps (`get_steps`), and the steps a cancel settles.
+- `(status, gate_type)`: finding waiting gate steps.
+- `child_run_id`: the step that started a given child run.
+
+## `workflow_run_step_fan_out_items`
+
+One row per item a `foreach` step dispatches.
+
+| Column | Type | Null | Default | Meaning |
+|---|---|---|---|---|
+| `id` | id | no | | Primary key. |
+| `step_run_id` | id | no | | References `workflow_run_steps.id`. |
+| `item_type` | text | no | | |
+| `item_id` | text | no | | |
+| `item_ref` | text | no | empty | |
+| `child_run_id` | id | yes | | The child run dispatched for the item. |
+| `status` | enum | no | `pending` | `pending`, `running`, `completed`, `failed`, `skipped` (`FanOutItemStatus`). |
+| `dispatched_at` | timestamp | yes | | Set from `now` when the item starts running. |
+| `completed_at` | timestamp | yes | | Set from `now` when the item reaches a terminal status. |
+| `context` | json | yes | | An object of string values. |
+
+Uniqueness: `(step_run_id, item_type, item_id)`. Inserting an item that already exists writes nothing, which makes `insert_fan_out_item` idempotent.
+
+Index: `(step_run_id, status)`, for a step's items, optionally by status (`get_fan_out_items`).
+
+## `runkon_flow_schema_versions`
+
+One row per schema migration applied to the store.
+
+| Column | Type | Null | Default | Meaning |
+|---|---|---|---|---|
+| `version` | integer | no | | Primary key. |
+| `description` | text | no | | |
+| `applied_at` | timestamp | no | | Written by the crate when the migration is recorded. Informational: no contract compares it. |
+
+The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.

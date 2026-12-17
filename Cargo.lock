@@ -838,6 +838,9 @@ dependencies = [
 [[package]]
 name = "runkon-test-support"
 version = "0.15.0-alpha"
+dependencies = [
+ "chrono",
+]
 
 [[package]]
 name = "rusqlite"
