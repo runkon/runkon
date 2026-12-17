@@ -20,8 +20,8 @@ use crate::traits::gate_approval_store::{
 };
 use crate::traits::persistence::{
     ancestor_wait, fence_holds, lease_lost, refuse_waiting_status, run_not_found, AncestorWait,
-    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite,
-    StepUpdate, WorkflowPersistence, MAX_ANCESTOR_DEPTH,
+    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate,
+    WorkflowPersistence, MAX_ANCESTOR_DEPTH,
 };
 use crate::types::{extract_workflow_title, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 
@@ -3616,16 +3616,38 @@ mod tests {
             ),
             (
                 r#"{"type":"human_review","gate_name":"g","prompt":null}"#,
-                |w| matches!(w, WaitingOn::Person(GateWait { kind: GateKind::HumanReview, .. })),
+                |w| {
+                    matches!(
+                        w,
+                        WaitingOn::Person(GateWait {
+                            kind: GateKind::HumanReview,
+                            ..
+                        })
+                    )
+                },
             ),
             (
                 r#"{"type":"pr_approval","gate_name":"g","approvals_needed":2}"#,
-                |w| matches!(w, WaitingOn::Automatic(GateWait { kind: GateKind::PrApproval, approvals_needed: Some(2), .. })),
+                |w| {
+                    matches!(
+                        w,
+                        WaitingOn::Automatic(GateWait {
+                            kind: GateKind::PrApproval,
+                            approvals_needed: Some(2),
+                            ..
+                        })
+                    )
+                },
             ),
-            (
-                r#"{"type":"pr_checks","gate_name":"g"}"#,
-                |w| matches!(w, WaitingOn::Automatic(GateWait { kind: GateKind::PrChecks, .. })),
-            ),
+            (r#"{"type":"pr_checks","gate_name":"g"}"#, |w| {
+                matches!(
+                    w,
+                    WaitingOn::Automatic(GateWait {
+                        kind: GateKind::PrChecks,
+                        ..
+                    })
+                )
+            }),
             (
                 r#"{"type":"gate","gate_name":"g","gate_type":"slack","prompt":null,"options":[]}"#,
                 |w| matches!(w, WaitingOn::Person(GateWait { kind: GateKind::Custom(k), .. }) if k == "slack"),

@@ -1161,10 +1161,7 @@ mod tests {
             assert_eq!(GateKind::parse(name), kind, "{name}");
             assert_eq!(kind.as_str(), name);
             assert_eq!(kind.to_string(), name);
-            assert_eq!(
-                serde_json::to_string(&kind).unwrap(),
-                format!("\"{name}\"")
-            );
+            assert_eq!(serde_json::to_string(&kind).unwrap(), format!("\"{name}\""));
             let back: GateKind = serde_json::from_str(&format!("\"{name}\"")).unwrap();
             assert_eq!(back, kind);
         }
@@ -1193,7 +1190,12 @@ mod tests {
     /// still deserializes, and serializes back to the same string.
     #[test]
     fn gate_node_snapshot_keeps_the_gate_type_string() {
-        for name in ["human_review", "pr_checks", "quality_gate", "slack_reaction"] {
+        for name in [
+            "human_review",
+            "pr_checks",
+            "quality_gate",
+            "slack_reaction",
+        ] {
             let mut stored = serde_json::json!({
                 "name": "g",
                 "gate_type": name,

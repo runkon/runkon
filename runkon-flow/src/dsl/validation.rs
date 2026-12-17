@@ -1,9 +1,7 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use super::types::{
-    Condition, InputType, OnChildFail, ScriptNode, WorkflowDef, WorkflowNode,
-};
+use super::types::{Condition, InputType, OnChildFail, ScriptNode, WorkflowDef, WorkflowNode};
 use crate::traits::item_provider::ItemProviderRegistry;
 
 // ---------------------------------------------------------------------------

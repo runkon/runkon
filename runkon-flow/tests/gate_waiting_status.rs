@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
+use runkon_flow::dsl::GateKind;
 use runkon_flow::dsl::{GateNode, OnTimeout, WorkflowNode};
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
@@ -18,7 +19,6 @@ use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::persistence::{GateAnswer, WorkflowPersistence};
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::traits::GateApprovalStore;
-use runkon_flow::dsl::GateKind;
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowExecConfig};
 use runkon_flow::FlowEngineBuilder;
 

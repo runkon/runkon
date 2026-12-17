@@ -163,11 +163,9 @@ impl WaitingOn {
     /// The wait an ancestor shows when several descendants wait: a `Person` wait over an
     /// `Automatic` or `Resource` one, then the earliest `since`, then the lowest `run_id`.
     pub fn most_pressing<'a>(waits: impl IntoIterator<Item = &'a WaitingOn>) -> Option<&'a Self> {
-        waits
-            .into_iter()
-            .min_by(|a, b| {
-                (!a.is_person(), a.since(), a.run_id()).cmp(&(!b.is_person(), b.since(), b.run_id()))
-            })
+        waits.into_iter().min_by(|a, b| {
+            (!a.is_person(), a.since(), a.run_id()).cmp(&(!b.is_person(), b.since(), b.run_id()))
+        })
     }
 
     /// Fill an empty `run_id` and `since`, as a value stored before they existed reads.
@@ -304,13 +302,9 @@ impl From<LegacyBlockedOn> for WaitingOn {
                 Vec::new(),
                 Some(approvals_needed),
             )),
-            LegacyBlockedOn::PrChecks { gate_name } => Self::Automatic(wait(
-                gate_name,
-                GateKind::PrChecks,
-                None,
-                Vec::new(),
-                None,
-            )),
+            LegacyBlockedOn::PrChecks { gate_name } => {
+                Self::Automatic(wait(gate_name, GateKind::PrChecks, None, Vec::new(), None))
+            }
             // Old `Gate` values were custom resolver gates; parsing also normalises one
             // whose type was a known name.
             LegacyBlockedOn::Gate {
@@ -726,7 +720,11 @@ mod tests {
     #[test]
     fn waiting_on_serde_round_trip() {
         let waits = [
-            WaitingOn::Person(gate_wait("r1", GateKind::HumanApproval, "2026-01-01T00:00:00+00:00")),
+            WaitingOn::Person(gate_wait(
+                "r1",
+                GateKind::HumanApproval,
+                "2026-01-01T00:00:00+00:00",
+            )),
             WaitingOn::Person(gate_wait(
                 "r1",
                 GateKind::Custom("slack".into()),

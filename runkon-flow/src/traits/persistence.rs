@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 
 use crate::cancellation_reason::CancellationReason;
+use crate::dsl::GateKind;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
-use crate::dsl::GateKind;
 use crate::types::{WaitingOn, WorkflowRun, WorkflowRunStep};
 
 pub use crate::traits::gate_approval_store::{

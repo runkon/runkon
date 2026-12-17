@@ -568,13 +568,13 @@ pub(crate) use run_status_contract_tests;
 #[cfg(test)]
 pub(crate) mod run_status_contract {
     use crate::cancellation_reason::CancellationReason;
+    use crate::dsl::GateKind;
     use crate::engine_error::EngineError;
     use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
     use crate::traits::gate_approval_store::GateAnswer;
     use crate::traits::persistence::{
         GateStepInfo, NewRun, NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
     };
-    use crate::dsl::GateKind;
     use crate::types::{GateWait, PoolKey, WaitingOn, WorkflowRun, WorkflowRunStep};
 
     use WorkflowRunStatus::*;
@@ -866,7 +866,8 @@ pub(crate) mod run_status_contract {
     pub(crate) fn reopen_failed_run_reopens_only_failed(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "tok");
         assert!(!p.reopen_failed_run(&id, "tok", gen).unwrap(), "pending");
-        p.set_run_waiting(&id, "tok", gen, &person_wait(&id)).unwrap();
+        p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
+            .unwrap();
         assert_eq!(
             p.update_run_status_fenced(&id, "tok", gen, Failed, Some("sum"), Some("boom"))
                 .unwrap(),
@@ -905,7 +906,8 @@ pub(crate) mod run_status_contract {
                 StepUpdate::completed(gen, None, None, None, None, 0, None),
             )
             .unwrap();
-            p.set_run_waiting(&id, "tok", gen, &person_wait(&id)).unwrap();
+            p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
+                .unwrap();
             host_write(p, &id, Cancelling);
             assert_eq!(step(p, &id, &gate).status, WorkflowStepStatus::Waiting);
             let write = if fenced {
@@ -1023,13 +1025,17 @@ pub(crate) mod run_status_contract {
 
     pub(crate) fn run_waiting_writes_are_fenced(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "tok");
-        assert!(!p.set_run_waiting(&id, "other", gen, &person_wait(&id)).unwrap());
+        assert!(!p
+            .set_run_waiting(&id, "other", gen, &person_wait(&id))
+            .unwrap());
         assert!(!p
             .set_run_waiting(&id, "tok", gen + 1, &person_wait(&id))
             .unwrap());
         assert_eq!(run(p, &id).status, Pending);
 
-        assert!(p.set_run_waiting(&id, "tok", gen, &person_wait(&id)).unwrap());
+        assert!(p
+            .set_run_waiting(&id, "tok", gen, &person_wait(&id))
+            .unwrap());
         let got = run(p, &id);
         assert_eq!(got.status, Waiting);
         assert!(matches!(
@@ -1054,7 +1060,9 @@ pub(crate) mod run_status_contract {
         for status in [Cancelling, Completed, Failed, Cancelled, Stopped] {
             let (id, gen) = leased_run(p, "tok");
             host_write(p, &id, status.clone());
-            assert!(!p.set_run_waiting(&id, "tok", gen, &person_wait(&id)).unwrap());
+            assert!(!p
+                .set_run_waiting(&id, "tok", gen, &person_wait(&id))
+                .unwrap());
             assert!(!p.clear_run_waiting(&id, "tok", gen).unwrap());
             let got = run(p, &id);
             assert_eq!(got.status, status);
@@ -1069,7 +1077,8 @@ pub(crate) mod run_status_contract {
 
     pub(crate) fn status_write_clears_waiting_on(p: &dyn WorkflowPersistence) {
         let (id, gen) = leased_run(p, "tok");
-        p.set_run_waiting(&id, "tok", gen, &person_wait(&id)).unwrap();
+        p.set_run_waiting(&id, "tok", gen, &person_wait(&id))
+            .unwrap();
         assert_eq!(
             p.update_run_status_fenced(&id, "tok", gen, Running, None, None)
                 .unwrap(),
