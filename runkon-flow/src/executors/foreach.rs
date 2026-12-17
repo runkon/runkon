@@ -184,37 +184,25 @@ fn child_outcome(
         Some(token) => super::child_user_cancel(&res, token),
         None => super::child_user_cancel(&res, &crate::cancellation::CancellationToken::new()),
     };
-    let res = match super::child_suspension(res) {
-        Ok(res) => res,
-        // A user cancel of the child wins over its suspension.
-        Err((run_id, s)) => {
-            let outcome = match cancel {
-                Some(reason) => ChildOutcome::Cancelled(reason),
-                None => ChildOutcome::Suspended(s),
-            };
-            return (outcome, run_id);
-        }
-    };
-    match res {
-        Ok(r) => {
-            let outcome = match cancel {
-                Some(reason) => ChildOutcome::Cancelled(reason),
-                None if r.all_succeeded => ChildOutcome::Succeeded,
-                None => ChildOutcome::Failed,
-            };
-            (outcome, Some(r.workflow_run_id))
-        }
-        Err(e) => match cancel {
-            Some(reason) => (ChildOutcome::Cancelled(reason), None),
-            None => {
+    let (outcome, run_id) = match super::child_suspension(res) {
+        Err((run_id, s)) => (ChildOutcome::Suspended(s), run_id),
+        Ok(Ok(r)) if r.all_succeeded => (ChildOutcome::Succeeded, Some(r.workflow_run_id)),
+        Ok(Ok(r)) => (ChildOutcome::Failed, Some(r.workflow_run_id)),
+        Ok(Err(e)) => {
+            if cancel.is_none() {
                 tracing::error!(
                     item_db_id = %item_db_id,
                     error = %e,
                     "foreach: child workflow execution error; treating item as failed"
                 );
-                (ChildOutcome::Failed, None)
             }
-        },
+            (ChildOutcome::Failed, None)
+        }
+    };
+    // A user cancel of the child wins over however it ended, its suspension included.
+    match cancel {
+        Some(reason) => (ChildOutcome::Cancelled(reason), run_id),
+        None => (outcome, run_id),
     }
 }
 
