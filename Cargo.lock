@@ -821,6 +821,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "runkon-pool"
+version = "0.17.0-alpha"
+dependencies = [
+ "chrono",
+ "runkon-test-support",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "ulid",
+]
+
+[[package]]
 name = "runkon-runtimes"
 version = "0.17.0-alpha"
 dependencies = [
@@ -841,6 +854,7 @@ version = "0.17.0-alpha"
 dependencies = [
  "chrono",
  "runkon-flow",
+ "runkon-pool",
  "ulid",
 ]
 

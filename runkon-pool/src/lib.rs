@@ -1,0 +1,68 @@
+//! Pools of places that runs and queue items take and give back, with leases and fencing.
+//!
+//! A pool limits how many holders use something at once: agent steps, simulators, a merge
+//! lane per target branch. A holder ([`Holder`]: a workflow run at a step, or a queue item
+//! in a phase) calls [`PoolStore::acquire`]; it gets a [`Place`] when the pool has room
+//! and no better-ranked holder is waiting, and otherwise joins the pool's waiters. A place
+//! has a lease the holder [`renew`](PoolStore::renew)s and finally
+//! [`release`](PoolStore::release)s; a place whose lease runs out is freed by
+//! [`reap_expired`](PoolStore::reap_expired). The host grants freed places to the holders
+//! [`grantable`](PoolStore::grantable) names.
+//!
+//! Pools are sized by the [`PoolSpec`]s a store is opened with, never stored. A spec's key
+//! is a concrete key (`agent`) or a pattern (`merge:*`) that gives each concrete key it
+//! matches its own capacity.
+//!
+//! # Storage boundary
+//!
+//! [`PoolStore`] (with [`SchemaStore`]) is the whole interface to a backend; its module
+//! documents the backend contract. Times come from the caller's `now`; tokens are ULIDs
+//! the crate makes; no backend type appears in the trait, the types or [`PoolError`]. This
+//! crate depends on no other runkon crate.
+//!
+//! # Backends
+//!
+//! - [`InMemoryPoolStore`], always available.
+//! - `SqlitePoolStore`, behind the `sqlite` feature. Its tables are described in neutral
+//!   terms in `docs/storage/pool-tables.md`, for hosts writing a backend for another
+//!   database; `runkon_test_support::pool_store_conformance!` checks a backend.
+//!
+//! ```
+//! use chrono::{Duration, Utc};
+//! use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore};
+//!
+//! # fn main() -> Result<(), runkon_pool::PoolError> {
+//! let store = InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)])?;
+//! let agent = PoolKey::new("agent");
+//! let now = Utc::now();
+//!
+//! let place = store
+//!     .acquire(&agent, &Holder::run("run-1", "build"), 0, Duration::minutes(5), now)?
+//!     .expect("the pool is empty");
+//! // The pool is full, so a second run waits.
+//! assert!(store
+//!     .acquire(&agent, &Holder::run("run-2", "build"), 1, Duration::minutes(5), now)?
+//!     .is_none());
+//!
+//! assert!(store.release(&place)?.is_applied());
+//! assert_eq!(store.grantable(&agent)?, vec![Holder::run("run-2", "build")]);
+//! # Ok(())
+//! # }
+//! ```
+
+pub mod error;
+pub mod memory;
+pub mod schema;
+mod spec;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
+pub mod store;
+pub mod types;
+
+pub use error::PoolError;
+pub use memory::InMemoryPoolStore;
+pub use schema::{SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
+#[cfg(feature = "sqlite")]
+pub use sqlite::{SqlitePoolStore, POOL_SCHEMA_DDL};
+pub use store::PoolStore;
+pub use types::{Fenced, Holder, Place, PoolKey, PoolSpec, PoolStatus, Waiter};
