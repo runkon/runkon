@@ -25,6 +25,14 @@ jobs:
       - uses: actions/checkout@v5
       - run: scripts/release/changelog.sh --check
 
+  # Shell tests for the release scripts, with a stubbed gh.
+  release-scripts:
+    name: Release scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: scripts/release/tests/close-milestone.test.sh
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest
