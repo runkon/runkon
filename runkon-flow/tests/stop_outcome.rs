@@ -13,7 +13,7 @@ use runkon_flow::dsl::{
 };
 use runkon_flow::engine::ExecutionState;
 use runkon_flow::engine::{ChildWorkflowContext, ChildWorkflowInput, ChildWorkflowRunner};
-use runkon_flow::engine_error::Result as EngineResult;
+use runkon_flow::engine_error::{EngineError, Result as EngineResult};
 use runkon_flow::events::{EngineEvent, EngineEventData, EventSink};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
@@ -209,7 +209,7 @@ fn resume_top(
     run_id: &str,
     runner: &ChildRunner,
     persistence: &Arc<InMemoryWorkflowPersistence>,
-) -> WorkflowResult {
+) -> EngineResult<WorkflowResult> {
     // The stopped run's lease is still held by the first run; let it lapse, as a host would.
     persistence.expire_lease(run_id);
     for step in persistence.get_steps(run_id).unwrap() {
@@ -219,10 +219,29 @@ fn resume_top(
     }
     let mut state = test_state(persistence, run_id, &top.name);
     state.child_runner = Some(Arc::new(runner.clone()));
-    runner
-        .engine
-        .resume(top, &mut state)
-        .expect("resume returns a result")
+    runner.engine.resume(top, &mut state)
+}
+
+/// Resuming the stopped run `run_id` is refused, and leaves the run and its steps as
+/// they were.
+fn assert_resume_refused(
+    top: &WorkflowDef,
+    run_id: &str,
+    runner: &ChildRunner,
+    persistence: &Arc<InMemoryWorkflowPersistence>,
+) {
+    let steps_before = persistence.get_steps(run_id).unwrap().len();
+    let err =
+        resume_top(top, run_id, runner, persistence).expect_err("a stopped run cannot be resumed");
+    assert!(
+        matches!(err, EngineError::Workflow(ref m) if m.contains("stopped")),
+        "{err}"
+    );
+    let run = run_of(persistence, run_id);
+    assert_eq!(run.status, WorkflowRunStatus::Stopped);
+    assert_eq!(run.error.as_deref(), Some("not ready"));
+    assert!(run.ended_at.is_some());
+    assert_eq!(persistence.get_steps(run_id).unwrap().len(), steps_before);
 }
 
 fn run_of(p: &InMemoryWorkflowPersistence, run_id: &str) -> WorkflowRun {
@@ -450,8 +469,10 @@ fn on_child_stop_continue_lets_the_parent_complete() {
         .contains("not ready"));
 }
 
+// A stopped run is final (#270): resuming it is refused, even once the cause of the stop
+// is fixed. A host starts a new run instead.
 #[test]
-fn resume_re_runs_the_stopping_script_step() {
+fn resume_refuses_a_run_a_script_step_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let flag = dir.path().join("ready");
     let before = dir.path().join("before");
@@ -471,17 +492,8 @@ fn resume_re_runs_the_stopping_script_step() {
     );
 
     std::fs::write(&flag, "").unwrap();
-    let resumed = resume_top(&top, &run_id, &runner, &persistence);
-    assert!(resumed.all_succeeded);
-    assert_eq!(
-        run_of(&persistence, &run_id).status,
-        WorkflowRunStatus::Completed
-    );
-    assert_eq!(
-        line_count(&before),
-        1,
-        "completed steps are skipped on resume"
-    );
+    assert_resume_refused(&top, &run_id, &runner, &persistence);
+    assert_eq!(line_count(&before), 1, "nothing ran again");
     let checks: Vec<WorkflowStepStatus> = persistence
         .get_steps(&run_id)
         .unwrap()
@@ -489,12 +501,11 @@ fn resume_re_runs_the_stopping_script_step() {
         .filter(|s| s.step_name == "check")
         .map(|s| s.status)
         .collect();
-    assert!(checks.contains(&WorkflowStepStatus::Stopped));
-    assert!(checks.contains(&WorkflowStepStatus::Completed));
+    assert_eq!(checks, vec![WorkflowStepStatus::Stopped]);
 }
 
 #[test]
-fn resume_re_runs_a_call_workflow_step_whose_child_stopped() {
+fn resume_refuses_a_run_whose_call_workflow_child_stopped() {
     let dir = tempfile::tempdir().unwrap();
     let flag = dir.path().join("ready");
     let child = make_def(
@@ -514,10 +525,5 @@ fn resume_re_runs_a_call_workflow_step_whose_child_stopped() {
     );
 
     std::fs::write(&flag, "").unwrap();
-    let resumed = resume_top(&top, &run_id, &runner, &persistence);
-    assert!(resumed.all_succeeded);
-    assert_eq!(
-        run_of(&persistence, &run_id).status,
-        WorkflowRunStatus::Completed
-    );
+    assert_resume_refused(&top, &run_id, &runner, &persistence);
 }

@@ -15,7 +15,7 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::action_executor::{ActionExecutor, ActionOutput, ActionParams, StepInfo};
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
-use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::traits::persistence::{GateAnswer, WorkflowPersistence};
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::traits::GateApprovalStore;
 use runkon_flow::types::{BlockedOn, WorkflowExecConfig};
@@ -165,7 +165,10 @@ fn approved_gate_waits_then_completes() {
 
     let gate_id = wait_for_waiting_gate(&p, &run_id);
     assert_waiting_on_gate(&p, &run_id);
-    p.approve_gate(&gate_id, "tester", None, None).unwrap();
+    assert_eq!(
+        p.approve_gate(&gate_id, "tester", None, None).unwrap(),
+        GateAnswer::Recorded
+    );
 
     handle.join().unwrap().expect("run should succeed");
     let run = p.get_run(&run_id).unwrap().unwrap();
@@ -182,7 +185,10 @@ fn rejected_gate_fails_the_run_and_clears_blocked_on() {
 
     let gate_id = wait_for_waiting_gate(&p, &run_id);
     assert_waiting_on_gate(&p, &run_id);
-    p.reject_gate(&gate_id, "tester", Some("no")).unwrap();
+    assert_eq!(
+        p.reject_gate(&gate_id, "tester", Some("no")).unwrap(),
+        GateAnswer::Recorded
+    );
 
     let _ = handle.join().unwrap();
     let run = p.get_run(&run_id).unwrap().unwrap();

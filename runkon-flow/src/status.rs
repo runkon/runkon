@@ -84,9 +84,33 @@ impl WorkflowRunStatus {
         )
     }
 
+    /// Whether a run with this status can be resumed: `Completed`, `Cancelled` and
+    /// `Stopped` runs are final, while a `Failed` or unfinished run can be resumed.
+    pub fn is_resumable(&self) -> bool {
+        !matches!(self, Self::Completed | Self::Cancelled | Self::Stopped)
+    }
+
     /// Whether this status is active (run is in progress or waiting).
     pub fn is_active(&self) -> bool {
         matches!(self, Self::Pending | Self::Running | Self::Waiting)
+    }
+
+    /// Whether a run-status write may move a run from this status to `next`.
+    ///
+    /// The guard every persistence backend applies to run-status writes:
+    /// - nothing leaves a terminal status ([`is_terminal`](Self::is_terminal), which
+    ///   includes `Stopped`); a failed run is reopened only through
+    ///   `WorkflowPersistence::reopen_failed_run`;
+    /// - a `Cancelling` run can only become `Cancelled` (or stay `Cancelling`);
+    /// - any other move is allowed.
+    pub fn can_transition_to(&self, next: &WorkflowRunStatus) -> bool {
+        if self.is_terminal() {
+            return false;
+        }
+        if *self == Self::Cancelling {
+            return matches!(next, Self::Cancelled | Self::Cancelling);
+        }
+        true
     }
 }
 
@@ -250,6 +274,66 @@ mod tests {
         assert!(!WorkflowRunStatus::Waiting.is_terminal());
         // NeedsResume is a transient staging state — not terminal.
         assert!(!WorkflowRunStatus::NeedsResume.is_terminal());
+    }
+
+    #[test]
+    fn transition_guard_refuses_leaving_a_terminal_status() {
+        use WorkflowRunStatus::*;
+        let all = [
+            Pending,
+            Running,
+            Completed,
+            Failed,
+            Cancelled,
+            Waiting,
+            Stopped,
+            NeedsResume,
+            Cancelling,
+        ];
+        for from in [Completed, Failed, Cancelled, Stopped] {
+            for to in &all {
+                assert!(
+                    !from.can_transition_to(to),
+                    "{from} -> {to} must be refused"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn transition_guard_lets_cancelling_finish_only_as_cancelled() {
+        use WorkflowRunStatus::*;
+        assert!(Cancelling.can_transition_to(&Cancelled));
+        assert!(Cancelling.can_transition_to(&Cancelling));
+        for to in [
+            Pending,
+            Running,
+            Completed,
+            Failed,
+            Waiting,
+            Stopped,
+            NeedsResume,
+        ] {
+            assert!(
+                !Cancelling.can_transition_to(&to),
+                "cancelling -> {to} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn transition_guard_allows_moves_out_of_active_statuses() {
+        use WorkflowRunStatus::*;
+        for from in [Pending, Running, Waiting, NeedsResume] {
+            for to in [
+                Running, Completed, Failed, Cancelled, Stopped, Cancelling, Pending,
+            ] {
+                assert!(
+                    from.can_transition_to(&to),
+                    "{from} -> {to} must be allowed"
+                );
+            }
+        }
     }
 
     #[test]

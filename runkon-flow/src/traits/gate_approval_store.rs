@@ -32,6 +32,17 @@ pub fn gate_approval_state_from_fields(
     GateApprovalState::Pending
 }
 
+/// Outcome of [`GateApprovalStore::approve_gate`] and [`GateApprovalStore::reject_gate`].
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GateAnswer {
+    /// The step was waiting and the decision was recorded.
+    Recorded,
+    /// The step was not waiting (already answered, timed out, or cancelled with its
+    /// run); nothing was written. `status` is the step's current status.
+    NotWaiting { status: WorkflowStepStatus },
+}
+
 /// Abstracts human-approval gate reads and writes for a persistence backend.
 ///
 /// Extracted from `WorkflowPersistence` as a supertrait so the engine's gate
@@ -40,17 +51,22 @@ pub fn gate_approval_state_from_fields(
 /// also a `dyn GateApprovalStore` through the supertrait bound.
 pub trait GateApprovalStore: Send + Sync {
     fn get_gate_approval(&self, step_id: &str) -> Result<GateApprovalState, EngineError>;
+    /// Approve a gate step. Applies only while the step's status is `waiting`: otherwise
+    /// nothing is written (not even `gate_approved_by` or feedback) and the result is
+    /// [`GateAnswer::NotWaiting`] with the step's status. A missing step is an error.
     fn approve_gate(
         &self,
         step_id: &str,
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
-    ) -> Result<(), EngineError>;
+    ) -> Result<GateAnswer, EngineError>;
+    /// Reject a gate step. Applies only while the step is `waiting`, like
+    /// [`approve_gate`](Self::approve_gate).
     fn reject_gate(
         &self,
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
-    ) -> Result<(), EngineError>;
+    ) -> Result<GateAnswer, EngineError>;
 }

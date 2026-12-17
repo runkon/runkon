@@ -537,12 +537,11 @@ pub enum OnChildStop {
 /// }
 /// ```
 ///
-/// `stop` records no step row, and it isn't allowed inside `always`. A resume
-/// evaluates the enclosing condition again against the restored markers, so a stop
-/// whose condition comes from a completed step stops again on resume. To "fix the
-/// cause, then resume", stop from a script instead: a script step that exits non-zero
-/// with `FLOW_STOP: <reason>` ([`crate::constants::STOP_MARKER`]) as the last non-empty
-/// line of its stderr stops the run the same way and is re-run on resume.
+/// `stop` records no step row, and it isn't allowed inside `always`. A script step
+/// that exits non-zero with `FLOW_STOP: <reason>` ([`crate::constants::STOP_MARKER`])
+/// as the last non-empty line of its stderr stops the run the same way. A stopped run
+/// is final: `FlowEngine::resume` refuses it, so to go on once the cause is fixed,
+/// start a new run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StopNode {
     pub reason: String,

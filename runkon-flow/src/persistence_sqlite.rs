@@ -11,17 +11,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::Utc;
 use rusqlite::{named_params, Connection, OptionalExtension};
 
-use crate::cancellation_reason::CancellationReason;
 use crate::constants::{RUN_COLUMNS, STEP_COLUMNS, TERMINAL_STATUSES_SQL};
 use crate::engine_error::EngineError;
 use crate::extensions::Extensions;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::gate_approval_store::{
-    gate_approval_state_from_fields, GateApprovalState, GateApprovalStore,
+    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
 };
 use crate::traits::persistence::{
-    FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, StepUpdate,
-    WorkflowPersistence,
+    fence_holds, lease_lost, refuse_waiting_status, run_not_found, FanOutItemRow, FanOutItemStatus,
+    FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
 };
 use crate::types::{extract_workflow_title, BlockedOn, WorkflowRun, WorkflowRunStep};
 
@@ -689,6 +688,22 @@ impl SqliteWorkflowPersistence {
         })
     }
 
+    /// Test helper: clear the lease owner for `run_id` and keep a `grace_secs` lease, as a
+    /// host does when it releases a run for resume. The next `acquire_lease` succeeds
+    /// immediately and bumps the generation, even if the previous owner is still alive.
+    /// Mirrors `InMemoryWorkflowPersistence::clear_lease_owner`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn clear_lease_owner(&self, run_id: &str, grace_secs: i64) {
+        self.lock()
+            .expect("test helper: connection mutex is not poisoned")
+            .execute(
+                "UPDATE workflow_runs SET owner_token = NULL, \
+                 lease_until = datetime('now', '+' || ?2 || ' seconds') WHERE id = ?1",
+                rusqlite::params![run_id, grace_secs],
+            )
+            .expect("test helper: clearing the lease owner succeeds");
+    }
+
     /// Bulk-update a list of stuck workflow steps to their resolved status.
     ///
     /// Inherent (NOT trait) method — `bulk_recover_steps` is a conductor-domain
@@ -821,7 +836,7 @@ impl GateApprovalStore for SqliteWorkflowPersistence {
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<GateAnswer, EngineError> {
         let context_out = selections
             .filter(|s| !s.is_empty())
             .map(crate::helpers::format_gate_selection_context);
@@ -832,22 +847,23 @@ impl GateApprovalStore for SqliteWorkflowPersistence {
         }
         let selections_json = serialize_gate_selections(selections)?;
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE workflow_run_steps SET gate_approved_at = :now, gate_approved_by = :approved_by, \
-             gate_feedback = :feedback, gate_selections = :selections_json, \
-             context_out = COALESCE(:context_out, context_out), \
-             status = 'completed', ended_at = :now WHERE id = :id",
-            named_params![
-                ":now": now,
-                ":approved_by": approved_by,
-                ":feedback": feedback,
-                ":selections_json": selections_json,
-                ":context_out": context_out,
-                ":id": step_id,
-            ],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        let changed = conn
+            .execute(
+                "UPDATE workflow_run_steps SET gate_approved_at = :now, gate_approved_by = :approved_by, \
+                 gate_feedback = :feedback, gate_selections = :selections_json, \
+                 context_out = COALESCE(:context_out, context_out), \
+                 status = 'completed', ended_at = :now WHERE id = :id AND status = 'waiting'",
+                named_params![
+                    ":now": now,
+                    ":approved_by": approved_by,
+                    ":feedback": feedback,
+                    ":selections_json": selections_json,
+                    ":context_out": context_out,
+                    ":id": step_id,
+                ],
+            )
+            .map_err(db_err)?;
+        gate_answer(&conn, step_id, changed)
     }
 
     fn reject_gate(
@@ -855,22 +871,145 @@ impl GateApprovalStore for SqliteWorkflowPersistence {
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<GateAnswer, EngineError> {
         let conn = self.lock()?;
         let now = Utc::now().to_rfc3339();
-        conn.execute(
-            "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, gate_feedback = :feedback, \
-             status = 'failed', ended_at = :ended_at WHERE id = :id",
+        let changed = conn
+            .execute(
+                "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, gate_feedback = :feedback, \
+                 status = 'failed', ended_at = :ended_at WHERE id = :id AND status = 'waiting'",
+                named_params![
+                    ":rejected_by": rejected_by,
+                    ":feedback": feedback,
+                    ":ended_at": now,
+                    ":id": step_id,
+                ],
+            )
+            .map_err(db_err)?;
+        gate_answer(&conn, step_id, changed)
+    }
+}
+
+/// The result of a gate answer that changed `changed` rows. On 0 changes, reads the
+/// step under the same lock: a missing step is an error, otherwise it was not waiting.
+fn gate_answer(
+    conn: &Connection,
+    step_id: &str,
+    changed: usize,
+) -> Result<GateAnswer, EngineError> {
+    if changed > 0 {
+        return Ok(GateAnswer::Recorded);
+    }
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM workflow_run_steps WHERE id = ?1",
+            [step_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(db_err)?;
+    let status =
+        status.ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?;
+    let status = status.parse::<WorkflowStepStatus>().map_err(|e| {
+        EngineError::Persistence(format!(
+            "step {step_id}: unrecognised status '{status}': {e}"
+        ))
+    })?;
+    Ok(GateAnswer::NotWaiting { status })
+}
+
+/// SQL predicate on `status` (the run's current status) and `:status` (the requested
+/// one) that mirrors [`WorkflowRunStatus::can_transition_to`].
+const RUN_TRANSITION_GUARD_SQL: &str =
+    "status NOT IN ('completed', 'failed', 'cancelled', 'stopped') \
+     AND (status <> 'cancelling' OR :status IN ('cancelled', 'cancelling'))";
+
+/// SQL predicate fencing a run row by `:token` and `:generation`.
+const RUN_FENCE_SQL: &str = "owner_token = :token AND generation = :generation";
+
+/// A run's status, owner token and generation, or `None` when the run is missing.
+fn run_status_and_fence(
+    conn: &Connection,
+    run_id: &str,
+) -> Result<Option<(WorkflowRunStatus, Option<String>, i64)>, EngineError> {
+    let row: Option<(String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT status, owner_token, generation FROM workflow_runs WHERE id = ?1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()
+        .map_err(db_err)?;
+    row.map(|(status, token, generation)| {
+        let status = status.parse::<WorkflowRunStatus>().map_err(|e| {
+            EngineError::Persistence(format!("run {run_id}: unrecognised status: {e}"))
+        })?;
+        Ok((status, token, generation))
+    })
+    .transpose()
+}
+
+/// Write a guarded (and, with `fence`, lease-fenced) run status in one transaction:
+/// the run update and, when it applies `Cancelled`, the settle of the run's waiting step
+/// rows. On 0 changes, reads the run inside the transaction to tell a missing run,
+/// a lost lease and a refused transition apart.
+fn write_run_status(
+    conn: &mut Connection,
+    run_id: &str,
+    fence: Option<(&str, i64)>,
+    status: WorkflowRunStatus,
+    result_summary: Option<&str>,
+    error: Option<&str>,
+) -> Result<RunStatusWrite, EngineError> {
+    refuse_waiting_status(&status)?;
+    let now = Utc::now().to_rfc3339();
+    let ended_at = status.is_terminal().then_some(now.as_str());
+    // `:fenced = 0` switches the fence off for an unfenced write, so one statement and one
+    // parameter list serve both.
+    let sql = format!(
+        "UPDATE workflow_runs SET status = :status, result_summary = :result_summary, \
+         ended_at = :ended_at, blocked_on = NULL, error = :error \
+         WHERE id = :id AND (:fenced = 0 OR ({RUN_FENCE_SQL})) AND {RUN_TRANSITION_GUARD_SQL}"
+    );
+    let (token, generation) = fence.unwrap_or_default();
+    // A savepoint, so a host that shares the connection inside its own transaction can
+    // still write a status.
+    let tx = conn.savepoint().map_err(db_err)?;
+    let changed = tx
+        .execute(
+            &sql,
             named_params![
-                ":rejected_by": rejected_by,
-                ":feedback": feedback,
-                ":ended_at": now,
-                ":id": step_id,
+                ":status": status,
+                ":result_summary": result_summary,
+                ":ended_at": ended_at,
+                ":error": error,
+                ":id": run_id,
+                ":fenced": fence.is_some(),
+                ":token": token,
+                ":generation": generation,
             ],
         )
         .map_err(db_err)?;
-        Ok(())
+    if changed == 0 {
+        let (current, owner, run_generation) =
+            run_status_and_fence(&tx, run_id)?.ok_or_else(|| run_not_found(run_id))?;
+        if let Some((token, generation)) = fence {
+            if !fence_holds(owner.as_deref(), run_generation, token, generation) {
+                return Err(lease_lost());
+            }
+        }
+        return Ok(RunStatusWrite::Kept { status: current });
     }
+    if status == WorkflowRunStatus::Cancelled {
+        tx.execute(
+            "UPDATE workflow_run_steps SET status = 'failed', step_error = 'cancelled', \
+             ended_at = :now WHERE workflow_run_id = :id AND status = 'waiting'",
+            named_params![":now": now, ":id": run_id],
+        )
+        .map_err(db_err)?;
+    }
+    tx.commit().map_err(db_err)?;
+    Ok(RunStatusWrite::Applied)
 }
 
 fn new_id() -> String {
@@ -980,61 +1119,104 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
         status: WorkflowRunStatus,
         result_summary: Option<&str>,
         error: Option<&str>,
-    ) -> Result<(), EngineError> {
-        if matches!(status, WorkflowRunStatus::Waiting) {
-            return Err(EngineError::Persistence(
-                "Use set_run_waiting() to transition a workflow run to Waiting status".into(),
-            ));
-        }
-        let conn = self.lock()?;
-        let now = Utc::now().to_rfc3339();
-        let is_terminal = matches!(
-            status,
-            WorkflowRunStatus::Completed | WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled
-        );
-        let ended_at = if is_terminal {
-            Some(now.as_str())
-        } else {
-            None
-        };
-
-        conn.execute(
-            "UPDATE workflow_runs SET status = :status, result_summary = :result_summary, \
-             ended_at = :ended_at, blocked_on = NULL, error = :error WHERE id = :id",
-            named_params![
-                ":status": status,
-                ":result_summary": result_summary,
-                ":ended_at": ended_at,
-                ":error": error,
-                ":id": run_id,
-            ],
-        )
-        .map_err(db_err)?;
-        Ok(())
+    ) -> Result<RunStatusWrite, EngineError> {
+        let mut conn = self.lock()?;
+        write_run_status(&mut conn, run_id, None, status, result_summary, error)
     }
 
-    fn set_run_waiting(&self, run_id: &str, blocked_on: &BlockedOn) -> Result<bool, EngineError> {
+    fn update_run_status_fenced(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        status: WorkflowRunStatus,
+        result_summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<RunStatusWrite, EngineError> {
+        let mut conn = self.lock()?;
+        write_run_status(
+            &mut conn,
+            run_id,
+            Some((token, generation)),
+            status,
+            result_summary,
+            error,
+        )
+    }
+
+    fn reopen_failed_run(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, EngineError> {
+        let conn = self.lock()?;
+        let changed = conn
+            .execute(
+                &format!(
+                    "UPDATE workflow_runs SET status = 'running', ended_at = NULL, error = NULL, \
+                     result_summary = NULL, blocked_on = NULL \
+                     WHERE id = :id AND {RUN_FENCE_SQL} AND status = 'failed'"
+                ),
+                named_params![":id": run_id, ":token": token, ":generation": generation],
+            )
+            .map_err(db_err)?;
+        if changed > 0 {
+            return Ok(true);
+        }
+        let (_, owner, run_generation) =
+            run_status_and_fence(&conn, run_id)?.ok_or_else(|| run_not_found(run_id))?;
+        if !fence_holds(owner.as_deref(), run_generation, token, generation) {
+            return Err(lease_lost());
+        }
+        Ok(false)
+    }
+
+    fn set_run_waiting(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        blocked_on: &BlockedOn,
+    ) -> Result<bool, EngineError> {
         let json = serde_json::to_string(blocked_on)
             .map_err(|e| EngineError::Persistence(format!("serialize blocked_on: {e}")))?;
         let conn = self.lock()?;
-        conn.execute(
-            "UPDATE workflow_runs SET status = 'waiting', blocked_on = :blocked_on \
-             WHERE id = :id AND status IN ('pending', 'running', 'waiting')",
-            named_params![":blocked_on": json, ":id": run_id],
-        )
-        .map_err(db_err)?;
-        Ok(conn.changes() > 0)
+        let changed = conn
+            .execute(
+                &format!(
+                    "UPDATE workflow_runs SET status = 'waiting', blocked_on = :blocked_on \
+                     WHERE id = :id AND {RUN_FENCE_SQL} \
+                     AND status IN ('pending', 'running', 'waiting')"
+                ),
+                named_params![
+                    ":blocked_on": json,
+                    ":id": run_id,
+                    ":token": token,
+                    ":generation": generation,
+                ],
+            )
+            .map_err(db_err)?;
+        Ok(changed > 0)
     }
 
-    fn clear_run_waiting(&self, run_id: &str) -> Result<bool, EngineError> {
+    fn clear_run_waiting(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, EngineError> {
         let conn = self.lock()?;
-        conn.execute(
-            "UPDATE workflow_runs SET status = 'running', blocked_on = NULL \
-             WHERE id = :id AND status = 'waiting'",
-            named_params![":id": run_id],
-        )
-        .map_err(db_err)?;
-        Ok(conn.changes() > 0)
+        let changed = conn
+            .execute(
+                &format!(
+                    "UPDATE workflow_runs SET status = 'running', blocked_on = NULL \
+                     WHERE id = :id AND {RUN_FENCE_SQL} AND status = 'waiting'"
+                ),
+                named_params![":id": run_id, ":token": token, ":generation": generation],
+            )
+            .map_err(db_err)?;
+        Ok(changed > 0)
     }
 
     fn insert_step(&self, new_step: NewStep) -> Result<String, EngineError> {
@@ -1084,7 +1266,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
                 )
                 .map_err(db_err)?;
             return Err(if exists {
-                EngineError::Cancelled(CancellationReason::LeaseLost)
+                lease_lost()
             } else {
                 EngineError::Persistence(format!(
                     "workflow run {} not found",
@@ -1189,7 +1371,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
                     }
                     return Ok(());
                 }
-                return Err(EngineError::Cancelled(CancellationReason::LeaseLost));
+                return Err(lease_lost());
             }
             n
         } else {
@@ -1206,7 +1388,7 @@ impl WorkflowPersistence for SqliteWorkflowPersistence {
             .map_err(db_err)?
         };
         if affected == 0 {
-            return Err(EngineError::Cancelled(CancellationReason::LeaseLost));
+            return Err(lease_lost());
         }
         Ok(())
     }
@@ -1507,7 +1689,7 @@ mod tests {
         ROLE_CHECK, RUN_STATUS_CHECK, STEP_STATUS_CHECK,
     };
     use crate::engine_error::EngineError;
-    use crate::traits::persistence::WorkflowPersistence;
+    use crate::traits::persistence::{GateAnswer, RunStatusWrite, WorkflowPersistence};
 
     fn steps_sql(conn: &rusqlite::Connection) -> String {
         conn.query_row(
@@ -2818,8 +3000,11 @@ mod tests {
     fn update_step_completes_a_rejected_gate_that_continues() {
         // A person's rejection through reject_gate, then the engine continuing past it.
         let (p, step_id) = make_gate_step_db();
-        p.reject_gate(&step_id, "alice", Some("another round"))
-            .unwrap();
+        assert_eq!(
+            p.reject_gate(&step_id, "alice", Some("another round"))
+                .unwrap(),
+            GateAnswer::Recorded
+        );
         p.update_step(&step_id, completed_rejected()).unwrap();
         let (status, markers, feedback, approved_at) = gate_row(&p);
         assert_eq!(status, "completed");
@@ -2832,7 +3017,10 @@ mod tests {
     fn update_step_keeps_a_rejected_gate_failed_on_a_failed_write() {
         // Without on_reject = continue the engine writes failed: nothing changes.
         let (p, step_id) = make_gate_step_db();
-        p.reject_gate(&step_id, "alice", None).unwrap();
+        assert_eq!(
+            p.reject_gate(&step_id, "alice", None).unwrap(),
+            GateAnswer::Recorded
+        );
         let mut update = completed_rejected();
         update.status = crate::status::WorkflowStepStatus::Failed;
         update.markers_out = None;
@@ -2858,7 +3046,10 @@ mod tests {
     #[test]
     fn update_step_rejected_gate_completion_respects_the_lease_fence() {
         let (p, step_id) = make_gate_step_db();
-        p.reject_gate(&step_id, "alice", None).unwrap();
+        assert_eq!(
+            p.reject_gate(&step_id, "alice", None).unwrap(),
+            GateAnswer::Recorded
+        );
         let mut update = completed_rejected();
         update.generation = 0;
         assert!(p.update_step(&step_id, update).is_err());
@@ -3282,92 +3473,31 @@ mod tests {
         assert_eq!(result_text, Some("error 4".to_string()));
     }
 
-    fn waiting_test_db() -> (SqliteWorkflowPersistence, String) {
-        use crate::traits::persistence::NewRun;
+    fn fresh_db() -> SqliteWorkflowPersistence {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         super::create_canonical_schema(&conn).unwrap();
-        let p = SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)));
-        let run = p
-            .create_run(NewRun {
-                workflow_name: "wait-wf".to_string(),
-                parent_run_id: String::new(),
-                dry_run: false,
-                trigger: "manual".to_string(),
-                definition_snapshot: None,
-                parent_workflow_run_id: None,
-            })
-            .unwrap();
-        (p, run.id)
+        SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)))
     }
 
-    fn gate_blocked_on() -> crate::types::BlockedOn {
-        crate::types::BlockedOn::HumanReview {
-            gate_name: "review".to_string(),
-            prompt: Some("ok?".to_string()),
-            options: vec!["a".to_string()],
-        }
-    }
+    crate::test_helpers::run_status_contract_tests!(
+        fresh_db(),
+        |p: &SqliteWorkflowPersistence, id: &str| p.clear_lease_owner(id, 0)
+    );
 
     #[test]
-    fn set_run_waiting_round_trips_blocked_on_and_clear_resets() {
+    fn a_status_write_works_inside_a_host_transaction() {
         use crate::status::WorkflowRunStatus;
-        let (p, id) = waiting_test_db();
-        assert!(p.set_run_waiting(&id, &gate_blocked_on()).unwrap());
-        let run = p.get_run(&id).unwrap().unwrap();
-        assert_eq!(run.status, WorkflowRunStatus::Waiting);
-        match run.blocked_on {
-            Some(crate::types::BlockedOn::HumanReview {
-                gate_name,
-                prompt,
-                options,
-            }) => {
-                assert_eq!(gate_name, "review");
-                assert_eq!(prompt.as_deref(), Some("ok?"));
-                assert_eq!(options, vec!["a".to_string()]);
-            }
-            other => panic!("unexpected blocked_on: {other:?}"),
-        }
-        assert!(p.clear_run_waiting(&id).unwrap());
-        let run = p.get_run(&id).unwrap().unwrap();
-        assert_eq!(run.status, WorkflowRunStatus::Running);
-        assert!(run.blocked_on.is_none());
-    }
-
-    #[test]
-    fn set_run_waiting_refuses_cancelling_and_terminal_runs() {
-        use crate::status::WorkflowRunStatus;
-        for status in [WorkflowRunStatus::Cancelling, WorkflowRunStatus::Completed] {
-            let (p, id) = waiting_test_db();
-            p.update_run_status(&id, status.clone(), None, None)
-                .unwrap();
-            assert!(!p.set_run_waiting(&id, &gate_blocked_on()).unwrap());
-            let run = p.get_run(&id).unwrap().unwrap();
-            assert_eq!(run.status, status);
-            assert!(run.blocked_on.is_none());
-        }
-    }
-
-    #[test]
-    fn clear_run_waiting_only_changes_waiting_runs() {
-        use crate::status::WorkflowRunStatus;
-        for status in [WorkflowRunStatus::Running, WorkflowRunStatus::Cancelling] {
-            let (p, id) = waiting_test_db();
-            p.update_run_status(&id, status.clone(), None, None)
-                .unwrap();
-            assert!(!p.clear_run_waiting(&id).unwrap());
-            assert_eq!(p.get_run(&id).unwrap().unwrap().status, status);
-        }
-    }
-
-    #[test]
-    fn update_run_status_clears_blocked_on_on_a_waiting_run() {
-        use crate::status::WorkflowRunStatus;
-        let (p, id) = waiting_test_db();
-        p.set_run_waiting(&id, &gate_blocked_on()).unwrap();
-        p.update_run_status(&id, WorkflowRunStatus::Failed, None, Some("x"))
-            .unwrap();
-        let run = p.get_run(&id).unwrap().unwrap();
-        assert_eq!(run.status, WorkflowRunStatus::Failed);
-        assert!(run.blocked_on.is_none());
+        let (p, id) = make_run_db();
+        p.lock().unwrap().execute_batch("BEGIN").unwrap();
+        assert_eq!(
+            p.update_run_status(&id, WorkflowRunStatus::Cancelled, None, None)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
+        p.lock().unwrap().execute_batch("COMMIT").unwrap();
+        assert_eq!(
+            p.get_run(&id).unwrap().unwrap().status,
+            WorkflowRunStatus::Cancelled
+        );
     }
 }

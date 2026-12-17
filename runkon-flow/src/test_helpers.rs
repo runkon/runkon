@@ -182,6 +182,7 @@ pub struct CountingPersistence {
     cancelled: std::sync::atomic::AtomicBool,
     failing_gate_writes: std::sync::atomic::AtomicUsize,
     failing_gate_reads: std::sync::atomic::AtomicBool,
+    failing_step_reads: std::sync::atomic::AtomicBool,
 }
 
 impl Default for CountingPersistence {
@@ -197,6 +198,7 @@ impl CountingPersistence {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             failing_gate_writes: std::sync::atomic::AtomicUsize::new(0),
             failing_gate_reads: std::sync::atomic::AtomicBool::new(false),
+            failing_step_reads: std::sync::atomic::AtomicBool::new(false),
         }
     }
     /// Make the next `n` `approve_gate` / `reject_gate` calls return an error.
@@ -217,6 +219,11 @@ impl CountingPersistence {
                 |n| n.checked_sub(1),
             )
             .is_ok()
+    }
+    /// While `v` is true, `get_steps` returns an error.
+    pub fn set_step_reads_failing(&self, v: bool) {
+        self.failing_step_reads
+            .store(v, std::sync::atomic::Ordering::Relaxed);
     }
     pub fn set_cancelled(&self, v: bool) {
         self.cancelled
@@ -248,7 +255,8 @@ impl crate::traits::gate_approval_store::GateApprovalStore for CountingPersisten
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
-    ) -> Result<(), crate::engine_error::EngineError> {
+    ) -> Result<crate::traits::gate_approval_store::GateAnswer, crate::engine_error::EngineError>
+    {
         if self.take_gate_write_failure() {
             return Err(crate::engine_error::EngineError::Workflow(
                 "injected gate write failure".to_string(),
@@ -262,7 +270,8 @@ impl crate::traits::gate_approval_store::GateApprovalStore for CountingPersisten
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
-    ) -> Result<(), crate::engine_error::EngineError> {
+    ) -> Result<crate::traits::gate_approval_store::GateAnswer, crate::engine_error::EngineError>
+    {
         if self.take_gate_write_failure() {
             return Err(crate::engine_error::EngineError::Workflow(
                 "injected gate write failure".to_string(),
@@ -311,18 +320,45 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
         s: crate::status::WorkflowRunStatus,
         result_summary: Option<&str>,
         err: Option<&str>,
-    ) -> Result<(), crate::engine_error::EngineError> {
+    ) -> Result<crate::traits::persistence::RunStatusWrite, crate::engine_error::EngineError> {
         self.inner.update_run_status(id, s, result_summary, err)
+    }
+    fn update_run_status_fenced(
+        &self,
+        id: &str,
+        token: &str,
+        generation: i64,
+        s: crate::status::WorkflowRunStatus,
+        result_summary: Option<&str>,
+        err: Option<&str>,
+    ) -> Result<crate::traits::persistence::RunStatusWrite, crate::engine_error::EngineError> {
+        self.inner
+            .update_run_status_fenced(id, token, generation, s, result_summary, err)
+    }
+    fn reopen_failed_run(
+        &self,
+        id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, crate::engine_error::EngineError> {
+        self.inner.reopen_failed_run(id, token, generation)
     }
     fn set_run_waiting(
         &self,
         id: &str,
+        token: &str,
+        generation: i64,
         b: &crate::types::BlockedOn,
     ) -> Result<bool, crate::engine_error::EngineError> {
-        self.inner.set_run_waiting(id, b)
+        self.inner.set_run_waiting(id, token, generation, b)
     }
-    fn clear_run_waiting(&self, id: &str) -> Result<bool, crate::engine_error::EngineError> {
-        self.inner.clear_run_waiting(id)
+    fn clear_run_waiting(
+        &self,
+        id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, crate::engine_error::EngineError> {
+        self.inner.clear_run_waiting(id, token, generation)
     }
     fn insert_step(
         &self,
@@ -341,6 +377,14 @@ impl crate::traits::persistence::WorkflowPersistence for CountingPersistence {
         &self,
         run_id: &str,
     ) -> Result<Vec<crate::types::WorkflowRunStep>, crate::engine_error::EngineError> {
+        if self
+            .failing_step_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(crate::engine_error::EngineError::Persistence(
+                "injected step read failure".to_string(),
+            ));
+        }
         self.inner.get_steps(run_id)
     }
     fn insert_fan_out_item(
@@ -421,5 +465,548 @@ pub fn bare_step_update(
         structured_output: None,
         step_error: step_error.map(str::to_string),
         output_file: None,
+    }
+}
+
+/// Generate one `#[test]` per [`run_status_contract`] check. `$fresh` builds a fresh
+/// store; `$release` (`fn(&Store, &str)`) clears a run's lease owner so another token can
+/// take the run over at once.
+#[cfg(test)]
+macro_rules! run_status_contract_tests {
+    ($fresh:expr, $release:expr) => {
+        mod run_status_contract_tests {
+            #[allow(unused_imports)]
+            use super::*;
+            use crate::test_helpers::run_status_contract as c;
+
+            #[test]
+            fn terminal_statuses_are_kept() {
+                c::terminal_statuses_are_kept(&$fresh);
+            }
+            #[test]
+            fn fenced_terminal_statuses_are_kept() {
+                c::fenced_terminal_statuses_are_kept(&$fresh);
+            }
+            #[test]
+            fn cancelling_finishes_only_as_cancelled() {
+                c::cancelling_finishes_only_as_cancelled(&$fresh);
+            }
+            #[test]
+            fn missing_run_is_an_error() {
+                c::missing_run_is_an_error(&$fresh);
+            }
+            #[test]
+            fn waiting_status_is_refused() {
+                c::waiting_status_is_refused(&$fresh);
+            }
+            #[test]
+            fn stale_fenced_write_is_lease_lost() {
+                let p = $fresh;
+                c::stale_fenced_write_is_lease_lost(&p, &|id: &str| ($release)(&p, id));
+            }
+            #[test]
+            fn reopen_failed_run_reopens_only_failed() {
+                c::reopen_failed_run_reopens_only_failed(&$fresh);
+            }
+            #[test]
+            fn cancelled_settles_waiting_steps() {
+                c::cancelled_settles_waiting_steps(&$fresh);
+            }
+            #[test]
+            fn a_failed_run_keeps_its_waiting_steps() {
+                c::a_failed_run_keeps_its_waiting_steps(&$fresh);
+            }
+            #[test]
+            fn answering_a_gate_that_is_not_waiting_changes_nothing() {
+                c::answering_a_gate_that_is_not_waiting_changes_nothing(&$fresh);
+            }
+            #[test]
+            fn run_waiting_writes_are_fenced() {
+                c::run_waiting_writes_are_fenced(&$fresh);
+            }
+            #[test]
+            fn run_waiting_writes_leave_cancelling_and_terminal_runs() {
+                c::run_waiting_writes_leave_cancelling_and_terminal_runs(&$fresh);
+            }
+            #[test]
+            fn status_write_clears_blocked_on() {
+                c::status_write_clears_blocked_on(&$fresh);
+            }
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use run_status_contract_tests;
+
+/// Contract tests for run-status writes and gate answers (#270), shared by the
+/// in-memory and SQLite backends so both behave the same. Each backend's test module
+/// calls every function here with a fresh store.
+#[cfg(test)]
+pub(crate) mod run_status_contract {
+    use crate::cancellation_reason::CancellationReason;
+    use crate::engine_error::EngineError;
+    use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
+    use crate::traits::gate_approval_store::GateAnswer;
+    use crate::traits::persistence::{
+        GateStepInfo, NewRun, NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
+    };
+    use crate::types::{BlockedOn, WorkflowRun, WorkflowRunStep};
+
+    use WorkflowRunStatus::*;
+
+    const TERMINAL: [WorkflowRunStatus; 4] = [Completed, Failed, Cancelled, Stopped];
+
+    fn new_run(p: &dyn WorkflowPersistence) -> String {
+        p.create_run(NewRun {
+            workflow_name: "wf".to_string(),
+            parent_run_id: String::new(),
+            dry_run: false,
+            trigger: "test".to_string(),
+            definition_snapshot: None,
+            parent_workflow_run_id: None,
+        })
+        .unwrap()
+        .id
+    }
+
+    /// A new run leased by `tok`; returns (run id, generation).
+    fn leased_run(p: &dyn WorkflowPersistence, tok: &str) -> (String, i64) {
+        let id = new_run(p);
+        let gen = p.acquire_lease(&id, tok, 3600).unwrap().unwrap();
+        (id, gen)
+    }
+
+    fn run(p: &dyn WorkflowPersistence, id: &str) -> WorkflowRun {
+        p.get_run(id).unwrap().unwrap()
+    }
+
+    fn step(p: &dyn WorkflowPersistence, run_id: &str, step_id: &str) -> WorkflowRunStep {
+        p.get_steps(run_id)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == step_id)
+            .unwrap()
+    }
+
+    fn blocked_on() -> BlockedOn {
+        BlockedOn::HumanApproval {
+            gate_name: "approve".to_string(),
+            prompt: None,
+            options: vec![],
+        }
+    }
+
+    pub(crate) fn status_only(generation: i64, status: WorkflowStepStatus) -> StepUpdate {
+        StepUpdate {
+            generation,
+            status,
+            child_run_id: None,
+            result_text: None,
+            context_out: None,
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        }
+    }
+
+    /// Insert a gate step row at `generation` and move it to `waiting`.
+    pub(crate) fn waiting_gate(
+        p: &dyn WorkflowPersistence,
+        run_id: &str,
+        generation: i64,
+    ) -> String {
+        let id = p
+            .insert_step(NewStep {
+                generation,
+                workflow_run_id: run_id.to_string(),
+                step_name: "approve".to_string(),
+                role: "gate".to_string(),
+                can_commit: false,
+                position: 0,
+                iteration: 0,
+                retry_count: None,
+                gate: Some(GateStepInfo {
+                    gate_type: "human_approval".to_string(),
+                    prompt: None,
+                    timeout_secs: 60,
+                    options: vec![],
+                }),
+            })
+            .unwrap();
+        p.update_step(&id, status_only(generation, WorkflowStepStatus::Waiting))
+            .unwrap();
+        id
+    }
+
+    /// An unfenced (host) status write that must apply.
+    fn host_write(p: &dyn WorkflowPersistence, id: &str, status: WorkflowRunStatus) {
+        assert_eq!(
+            p.update_run_status(id, status, None, None).unwrap(),
+            RunStatusWrite::Applied
+        );
+    }
+
+    fn is_lease_lost<T: std::fmt::Debug>(r: &Result<T, EngineError>) -> bool {
+        matches!(
+            r,
+            Err(EngineError::Cancelled(CancellationReason::LeaseLost))
+        )
+    }
+
+    pub(crate) fn terminal_statuses_are_kept(p: &dyn WorkflowPersistence) {
+        for terminal in TERMINAL {
+            let id = new_run(p);
+            assert_eq!(
+                p.update_run_status(&id, terminal.clone(), Some("sum"), Some("err"))
+                    .unwrap(),
+                RunStatusWrite::Applied
+            );
+            let before = run(p, &id);
+            assert!(before.ended_at.is_some(), "{terminal} must set ended_at");
+            for next in [
+                Pending, Running, Completed, Failed, Cancelled, Stopped, Cancelling,
+            ] {
+                assert_eq!(
+                    p.update_run_status(&id, next.clone(), None, None).unwrap(),
+                    RunStatusWrite::Kept {
+                        status: terminal.clone()
+                    },
+                    "{terminal} -> {next}"
+                );
+            }
+            let after = run(p, &id);
+            assert_eq!(after.status, terminal);
+            assert_eq!(after.ended_at, before.ended_at);
+            assert_eq!(after.error.as_deref(), Some("err"));
+            assert_eq!(after.result_summary.as_deref(), Some("sum"));
+        }
+    }
+
+    pub(crate) fn fenced_terminal_statuses_are_kept(p: &dyn WorkflowPersistence) {
+        for terminal in TERMINAL {
+            let (id, gen) = leased_run(p, "tok");
+            assert_eq!(
+                p.update_run_status_fenced(&id, "tok", gen, terminal.clone(), None, None)
+                    .unwrap(),
+                RunStatusWrite::Applied
+            );
+            assert_eq!(
+                p.update_run_status_fenced(&id, "tok", gen, Running, None, None)
+                    .unwrap(),
+                RunStatusWrite::Kept {
+                    status: terminal.clone()
+                }
+            );
+            assert_eq!(run(p, &id).status, terminal);
+        }
+    }
+
+    pub(crate) fn cancelling_finishes_only_as_cancelled(p: &dyn WorkflowPersistence) {
+        let (id, gen) = leased_run(p, "tok");
+        assert_eq!(
+            p.update_run_status(&id, Cancelling, None, None).unwrap(),
+            RunStatusWrite::Applied
+        );
+        for next in [Running, Completed, Failed, Stopped, Pending] {
+            assert_eq!(
+                p.update_run_status_fenced(&id, "tok", gen, next.clone(), None, None)
+                    .unwrap(),
+                RunStatusWrite::Kept { status: Cancelling },
+                "cancelling -> {next}"
+            );
+            assert_eq!(
+                p.update_run_status(&id, next.clone(), None, None).unwrap(),
+                RunStatusWrite::Kept { status: Cancelling },
+                "cancelling -> {next}"
+            );
+        }
+        assert_eq!(run(p, &id).status, Cancelling);
+        assert_eq!(
+            p.update_run_status_fenced(&id, "tok", gen, Cancelled, None, None)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
+        let got = run(p, &id);
+        assert_eq!(got.status, Cancelled);
+        assert!(got.ended_at.is_some());
+    }
+
+    pub(crate) fn missing_run_is_an_error(p: &dyn WorkflowPersistence) {
+        assert!(matches!(
+            p.update_run_status("missing", Running, None, None),
+            Err(EngineError::Persistence(_))
+        ));
+        assert!(matches!(
+            p.update_run_status_fenced("missing", "tok", 1, Running, None, None),
+            Err(EngineError::Persistence(_))
+        ));
+        assert!(matches!(
+            p.reopen_failed_run("missing", "tok", 1),
+            Err(EngineError::Persistence(_))
+        ));
+        assert!(!p
+            .set_run_waiting("missing", "tok", 1, &blocked_on())
+            .unwrap());
+        assert!(!p.clear_run_waiting("missing", "tok", 1).unwrap());
+    }
+
+    pub(crate) fn waiting_status_is_refused(p: &dyn WorkflowPersistence) {
+        let (id, gen) = leased_run(p, "tok");
+        assert!(matches!(
+            p.update_run_status(&id, Waiting, None, None),
+            Err(EngineError::Persistence(_))
+        ));
+        assert!(matches!(
+            p.update_run_status_fenced(&id, "tok", gen, Waiting, None, None),
+            Err(EngineError::Persistence(_))
+        ));
+    }
+
+    /// `release` clears the run's lease owner, as a host does to hand a run to another
+    /// engine.
+    pub(crate) fn stale_fenced_write_is_lease_lost(
+        p: &dyn WorkflowPersistence,
+        release: &dyn Fn(&str),
+    ) {
+        let id = new_run(p);
+        // A is released; B takes the run over and the generation moves on.
+        let gen_a = p.acquire_lease(&id, "a", 3600).unwrap().unwrap();
+        release(&id);
+        let gen_b = p.acquire_lease(&id, "b", 3600).unwrap().unwrap();
+        assert_ne!(gen_a, gen_b);
+        assert_eq!(
+            p.update_run_status_fenced(&id, "b", gen_b, Running, None, None)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
+        for (tok, gen) in [("a", gen_a), ("a", gen_b), ("b", gen_a)] {
+            for status in [Completed, Failed, Cancelled, Stopped] {
+                let r = p.update_run_status_fenced(&id, tok, gen, status, Some("x"), None);
+                assert!(is_lease_lost(&r), "{tok}/{gen}: {r:?}");
+            }
+            assert!(is_lease_lost(&p.reopen_failed_run(&id, tok, gen)));
+        }
+        let got = run(p, &id);
+        assert_eq!(got.status, Running);
+        assert!(got.ended_at.is_none());
+        assert!(got.result_summary.is_none());
+    }
+
+    pub(crate) fn reopen_failed_run_reopens_only_failed(p: &dyn WorkflowPersistence) {
+        let (id, gen) = leased_run(p, "tok");
+        assert!(!p.reopen_failed_run(&id, "tok", gen).unwrap(), "pending");
+        p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap();
+        assert_eq!(
+            p.update_run_status_fenced(&id, "tok", gen, Failed, Some("sum"), Some("boom"))
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
+        assert!(is_lease_lost(&p.reopen_failed_run(&id, "other", gen)));
+        assert!(is_lease_lost(&p.reopen_failed_run(&id, "tok", gen + 1)));
+        assert_eq!(run(p, &id).status, Failed);
+
+        assert!(p.reopen_failed_run(&id, "tok", gen).unwrap());
+        let got = run(p, &id);
+        assert_eq!(got.status, Running);
+        assert!(got.ended_at.is_none());
+        assert!(got.error.is_none());
+        assert!(got.result_summary.is_none());
+        assert!(got.blocked_on.is_none());
+
+        for terminal in [Completed, Cancelled, Stopped] {
+            let (id, gen) = leased_run(p, "tok");
+            host_write(p, &id, terminal.clone());
+            assert!(!p.reopen_failed_run(&id, "tok", gen).unwrap());
+            let got = run(p, &id);
+            assert_eq!(got.status, terminal);
+            assert!(got.ended_at.is_some());
+        }
+    }
+
+    pub(crate) fn cancelled_settles_waiting_steps(p: &dyn WorkflowPersistence) {
+        // Through the fenced (engine) write and the unfenced (host) write.
+        for fenced in [true, false] {
+            let (id, gen) = leased_run(p, "tok");
+            let gate = waiting_gate(p, &id, gen);
+            let done = waiting_gate(p, &id, gen);
+            p.update_step(
+                &done,
+                StepUpdate::completed(gen, None, None, None, None, 0, None),
+            )
+            .unwrap();
+            p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap();
+            host_write(p, &id, Cancelling);
+            assert_eq!(step(p, &id, &gate).status, WorkflowStepStatus::Waiting);
+            let write = if fenced {
+                p.update_run_status_fenced(&id, "tok", gen, Cancelled, None, None)
+            } else {
+                p.update_run_status(&id, Cancelled, None, None)
+            };
+            assert_eq!(write.unwrap(), RunStatusWrite::Applied);
+            let row = step(p, &id, &gate);
+            assert_eq!(row.status, WorkflowStepStatus::Failed);
+            assert_eq!(row.step_error.as_deref(), Some("cancelled"));
+            assert!(row.ended_at.is_some());
+            assert_eq!(
+                step(p, &id, &done).status,
+                WorkflowStepStatus::Completed,
+                "a settled step is left alone"
+            );
+            assert!(!p
+                .get_steps(&id)
+                .unwrap()
+                .iter()
+                .any(|s| s.status == WorkflowStepStatus::Waiting));
+        }
+    }
+
+    pub(crate) fn a_failed_run_keeps_its_waiting_steps(p: &dyn WorkflowPersistence) {
+        // Only Cancelled settles waiting rows.
+        let (id, gen) = leased_run(p, "tok");
+        let gate = waiting_gate(p, &id, gen);
+        host_write(p, &id, Failed);
+        assert_eq!(step(p, &id, &gate).status, WorkflowStepStatus::Waiting);
+    }
+
+    pub(crate) fn answering_a_gate_that_is_not_waiting_changes_nothing(
+        p: &dyn WorkflowPersistence,
+    ) {
+        let (id, gen) = leased_run(p, "tok");
+
+        // Already approved.
+        let gate = waiting_gate(p, &id, gen);
+        assert_eq!(
+            p.approve_gate(&gate, "alice", Some("ok"), None).unwrap(),
+            GateAnswer::Recorded
+        );
+        let before = step(p, &id, &gate);
+        let not_waiting = GateAnswer::NotWaiting {
+            status: WorkflowStepStatus::Completed,
+        };
+        assert_eq!(
+            p.approve_gate(&gate, "bob", Some("again"), None).unwrap(),
+            not_waiting
+        );
+        assert_eq!(
+            p.reject_gate(&gate, "bob", Some("no")).unwrap(),
+            not_waiting
+        );
+        let after = step(p, &id, &gate);
+        assert_eq!(after.status, WorkflowStepStatus::Completed);
+        assert_eq!(after.gate_approved_by, before.gate_approved_by);
+        assert_eq!(after.gate_feedback, before.gate_feedback);
+        assert_eq!(after.gate_approved_at, before.gate_approved_at);
+
+        // Already rejected.
+        let gate = waiting_gate(p, &id, gen);
+        assert_eq!(
+            p.reject_gate(&gate, "carol", Some("no")).unwrap(),
+            GateAnswer::Recorded
+        );
+        assert_eq!(
+            p.approve_gate(&gate, "bob", None, None).unwrap(),
+            GateAnswer::NotWaiting {
+                status: WorkflowStepStatus::Failed
+            }
+        );
+        let row = step(p, &id, &gate);
+        assert_eq!(row.status, WorkflowStepStatus::Failed);
+        assert_eq!(row.gate_approved_by.as_deref(), Some("carol"));
+        assert!(row.gate_approved_at.is_none());
+
+        // Timed out.
+        let gate = waiting_gate(p, &id, gen);
+        p.update_step(
+            &gate,
+            StepUpdate {
+                result_text: Some("gate timed out".into()),
+                ..status_only(gen, WorkflowStepStatus::TimedOut)
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            p.approve_gate(&gate, "bob", None, None).unwrap(),
+            GateAnswer::NotWaiting {
+                status: WorkflowStepStatus::TimedOut
+            }
+        );
+        assert!(step(p, &id, &gate).gate_approved_by.is_none());
+
+        // Cancelled with its run.
+        let gate = waiting_gate(p, &id, gen);
+        host_write(p, &id, Cancelled);
+        let cancelled = GateAnswer::NotWaiting {
+            status: WorkflowStepStatus::Failed,
+        };
+        assert_eq!(p.approve_gate(&gate, "bob", None, None).unwrap(), cancelled);
+        assert_eq!(p.reject_gate(&gate, "bob", None).unwrap(), cancelled);
+        let row = step(p, &id, &gate);
+        assert_eq!(row.step_error.as_deref(), Some("cancelled"));
+        assert!(row.gate_approved_by.is_none());
+        assert!(row.gate_feedback.is_none());
+
+        // A missing step is an error.
+        assert!(p.approve_gate("missing", "bob", None, None).is_err());
+        assert!(p.reject_gate("missing", "bob", None).is_err());
+    }
+
+    pub(crate) fn run_waiting_writes_are_fenced(p: &dyn WorkflowPersistence) {
+        let (id, gen) = leased_run(p, "tok");
+        assert!(!p.set_run_waiting(&id, "other", gen, &blocked_on()).unwrap());
+        assert!(!p
+            .set_run_waiting(&id, "tok", gen + 1, &blocked_on())
+            .unwrap());
+        assert_eq!(run(p, &id).status, Pending);
+
+        assert!(p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap());
+        let got = run(p, &id);
+        assert_eq!(got.status, Waiting);
+        assert!(matches!(
+            got.blocked_on,
+            Some(BlockedOn::HumanApproval { ref gate_name, .. }) if gate_name == "approve"
+        ));
+
+        assert!(!p.clear_run_waiting(&id, "other", gen).unwrap());
+        assert!(!p.clear_run_waiting(&id, "tok", gen + 1).unwrap());
+        assert_eq!(run(p, &id).status, Waiting);
+
+        assert!(p.clear_run_waiting(&id, "tok", gen).unwrap());
+        let got = run(p, &id);
+        assert_eq!(got.status, Running);
+        assert!(got.blocked_on.is_none());
+    }
+
+    pub(crate) fn run_waiting_writes_leave_cancelling_and_terminal_runs(
+        p: &dyn WorkflowPersistence,
+    ) {
+        for status in [Cancelling, Completed, Failed, Cancelled, Stopped] {
+            let (id, gen) = leased_run(p, "tok");
+            host_write(p, &id, status.clone());
+            assert!(!p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap());
+            assert!(!p.clear_run_waiting(&id, "tok", gen).unwrap());
+            let got = run(p, &id);
+            assert_eq!(got.status, status);
+            assert!(got.blocked_on.is_none());
+        }
+        // clear_run_waiting only changes a waiting run.
+        let (id, gen) = leased_run(p, "tok");
+        host_write(p, &id, Running);
+        assert!(!p.clear_run_waiting(&id, "tok", gen).unwrap());
+        assert_eq!(run(p, &id).status, Running);
+    }
+
+    pub(crate) fn status_write_clears_blocked_on(p: &dyn WorkflowPersistence) {
+        let (id, gen) = leased_run(p, "tok");
+        p.set_run_waiting(&id, "tok", gen, &blocked_on()).unwrap();
+        assert_eq!(
+            p.update_run_status_fenced(&id, "tok", gen, Running, None, None)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
+        let got = run(p, &id);
+        assert_eq!(got.status, Running);
+        assert!(got.blocked_on.is_none());
     }
 }

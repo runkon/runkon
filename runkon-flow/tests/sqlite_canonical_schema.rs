@@ -312,9 +312,12 @@ fn manual_rejection_with_on_reject_continue_completes_the_gate_on_sqlite() {
         );
         std::thread::sleep(std::time::Duration::from_millis(2));
     };
-    persistence
-        .reject_gate(&gate_id, "alice", Some("fix the DRY finding"))
-        .unwrap();
+    assert_eq!(
+        persistence
+            .reject_gate(&gate_id, "alice", Some("fix the DRY finding"))
+            .unwrap(),
+        runkon_flow::traits::GateAnswer::Recorded
+    );
 
     let result = handle
         .join()
