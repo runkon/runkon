@@ -83,6 +83,36 @@ On resume, a loop that failed on `max_iterations` starts a fresh iteration budge
 the cause is fixed. The cost ceiling works the same way: only steps that run again count
 toward it, so a resumed loop that failed on `max_cost_usd` gets a fresh cost budget.
 
+## Gate timeouts
+
+A gate waits 24 hours unless it says otherwise. `timeout` sets the limit, and
+`on_timeout` says what reaching it does:
+
+```
+gate pr_checks {
+  timeout    = "2h"
+  on_timeout = continue   // fail (default) | continue
+}
+
+gate human_approval {
+  prompt  = "Ship it?"
+  timeout = none          // no limit: wait until a person answers
+}
+```
+
+- **`on_timeout = fail`** ends the run when the limit is reached, and **`continue`**
+  goes on to the next step.
+- **`timeout = none`** removes the limit. It is accepted only on `human_approval` and
+  `human_review` gates: the gate waits until it is approved or rejected, the run is
+  cancelled, or the run's lease is lost. It still has no limit after a resume. Other
+  gates wait for a machine, where no answer within the limit usually means something
+  is stuck, so the parser refuses `none` there. It also refuses `none` together with
+  `on_timeout`, which could never apply.
+- **`timeout = "0s"`** is a zero limit, not "no limit": the gate times out at once.
+
+A gate with no limit has `timeout_secs: None` on `GateNode`, `GateParams` and
+`GateStepInfo`, and its step row's `gate_timeout` column is `NULL`.
+
 ## License
 
 Dual-licensed under either:

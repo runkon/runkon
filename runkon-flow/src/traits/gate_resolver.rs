@@ -26,7 +26,10 @@ pub struct GateParams {
     pub approval_mode: ApprovalMode,
     /// Resolved options map (StepRef already expanded by the dispatcher).
     pub options: HashMap<String, String>,
-    pub timeout_secs: u64,
+    /// The gate's time limit in seconds. `None` means the gate has no time limit
+    /// (`timeout = none`, human gates only): it waits until it is answered, the run is
+    /// cancelled, or its lease is lost.
+    pub timeout_secs: Option<u64>,
     /// When `Some`, names the identity this gate should resolve as.
     /// Resolver implementations use it to select harness-defined auth
     /// material — e.g. signing approval webhooks or posting gate prompts

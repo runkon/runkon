@@ -86,7 +86,7 @@ One row per step attempt of a run.
 | `retry_count` | integer | no | 0 | |
 | `gate_type` | text | yes | | The gate's kind, for gate steps only. |
 | `gate_prompt` | text | yes | | |
-| `gate_timeout` | text | yes | | `"{seconds}s"`. |
+| `gate_timeout` | text | yes | | `"{seconds}s"`, or `NULL` on a gate step with no time limit (`timeout = none`). |
 | `gate_approved_by` | text | yes | | Who approved or rejected the gate. |
 | `gate_approved_at` | timestamp | yes | | Set from `now` by `approve_gate` only; a gate is approved exactly when this is set. |
 | `gate_feedback` | text | yes | | |

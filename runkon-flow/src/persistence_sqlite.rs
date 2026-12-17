@@ -2599,7 +2599,7 @@ mod tests {
                 Some(GateStepInfo {
                     gate_type: "human".into(),
                     prompt: Some("ok?".into()),
-                    timeout_secs: 60,
+                    timeout_secs: Some(60),
                     options: vec![GateOption {
                         value: "a".into(),
                         label: "Alpha".into(),
@@ -2612,10 +2612,20 @@ mod tests {
                 Some(GateStepInfo {
                     gate_type: "human".into(),
                     prompt: None,
-                    timeout_secs: 5,
+                    timeout_secs: Some(5),
                     options: vec![],
                 }),
                 Some(0),
+            ),
+            (
+                "g_no_limit",
+                Some(GateStepInfo {
+                    gate_type: "human_approval".into(),
+                    prompt: None,
+                    timeout_secs: None,
+                    options: vec![],
+                }),
+                None,
             ),
             ("plain", None, Some(0)),
         ] {
@@ -2650,6 +2660,10 @@ mod tests {
         assert!(gr.gate_prompt.is_none());
         assert_eq!(gr.gate_timeout.as_deref(), Some("5s"));
         assert!(gr.gate_options.is_none());
+        // A gate with no time limit (`timeout = none`) stores `gate_timeout` as NULL.
+        let nl = steps.iter().find(|s| s.step_name == "g_no_limit").unwrap();
+        assert_eq!(nl.gate_type.as_deref(), Some("human_approval"));
+        assert_eq!(nl.gate_timeout, None);
         let plain = steps.iter().find(|s| s.step_name == "plain").unwrap();
         assert!(plain.gate_type.is_none() && plain.gate_options.is_none());
     }
@@ -2681,7 +2695,7 @@ mod tests {
         let waiting_gate = Some(GateStepInfo {
             gate_type: "human_approval".into(),
             prompt: Some("approve?".into()),
-            timeout_secs: 60,
+            timeout_secs: Some(60),
             options: vec![],
         });
         for (name, role, gate, retry) in [

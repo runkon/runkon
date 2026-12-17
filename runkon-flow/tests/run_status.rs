@@ -345,7 +345,7 @@ fn waiting_gate(name: &str) -> WorkflowNode {
     let WorkflowNode::Gate(mut g) = gate_node(name) else {
         unreachable!()
     };
-    g.timeout_secs = 60;
+    g.timeout_secs = Some(60);
     WorkflowNode::Gate(g)
 }
 
@@ -946,7 +946,7 @@ fn answering_a_decided_or_timed_out_gate_changes_nothing(b: Backend) {
     let WorkflowNode::Gate(mut gate) = gate_node("approval") else {
         unreachable!()
     };
-    gate.timeout_secs = 0;
+    gate.timeout_secs = Some(0);
     gate.on_timeout = OnTimeout::Continue;
     let def = make_def("wf", vec![WorkflowNode::Gate(gate)]);
     let mut state = state_for(&b, &run_id, vec![], fast());

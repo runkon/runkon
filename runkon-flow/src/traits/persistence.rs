@@ -283,7 +283,9 @@ pub struct GateStepInfo {
     /// The gate's kind; backends write `gate_type.as_str()` to the `gate_type` column.
     pub gate_type: GateKind,
     pub prompt: Option<String>,
-    pub timeout_secs: u64,
+    /// The gate's time limit in seconds. `None` means no limit (`timeout = none`,
+    /// human gates only), written as `NULL` in the `gate_timeout` column.
+    pub timeout_secs: Option<u64>,
     /// Resolved options; empty when the gate defines none.
     pub options: Vec<GateOption>,
 }
@@ -306,7 +308,7 @@ impl NewStep {
             Some(g) => GateColumns {
                 gate_type: Some(g.gate_type.as_str().to_string()),
                 gate_prompt: g.prompt.clone(),
-                gate_timeout: Some(g.timeout_text()),
+                gate_timeout: g.timeout_text(),
                 gate_options: g.options_json(),
             },
             None => GateColumns::default(),
@@ -315,9 +317,10 @@ impl NewStep {
 }
 
 impl GateStepInfo {
-    /// Column format for `gate_timeout`: `"{secs}s"`.
-    pub fn timeout_text(&self) -> String {
-        format!("{}s", self.timeout_secs)
+    /// Column format for `gate_timeout`: `"{secs}s"`, or `None` for a gate with no
+    /// limit (`timeout = none`), which backends store as `NULL`.
+    pub fn timeout_text(&self) -> Option<String> {
+        self.timeout_secs.map(|secs| format!("{secs}s"))
     }
 
     /// Column format for `gate_options`: a JSON array of `{"value","label"}`
@@ -949,14 +952,30 @@ mod gate_info_tests {
         GateStepInfo {
             gate_type: GateKind::parse("human"),
             prompt: Some("ok?".into()),
-            timeout_secs: 90,
+            timeout_secs: Some(90),
             options,
         }
     }
 
     #[test]
     fn timeout_text_format() {
-        assert_eq!(info(vec![]).timeout_text(), "90s");
+        assert_eq!(info(vec![]).timeout_text().as_deref(), Some("90s"));
+    }
+
+    #[test]
+    fn timeout_text_no_limit_is_none() {
+        let mut g = info(vec![]);
+        g.timeout_secs = None;
+        assert_eq!(g.timeout_text(), None);
+    }
+
+    #[test]
+    fn gate_columns_no_limit_has_no_gate_timeout() {
+        let mut g = info(vec![]);
+        g.timeout_secs = None;
+        let cols = new_step(Some(g)).gate_columns();
+        assert_eq!(cols.gate_type.as_deref(), Some("human"));
+        assert_eq!(cols.gate_timeout, None);
     }
 
     #[test]

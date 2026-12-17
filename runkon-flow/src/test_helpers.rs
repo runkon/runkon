@@ -771,7 +771,7 @@ pub(crate) mod run_status_contract {
                     gate: Some(GateStepInfo {
                         gate_type: GateKind::HumanApproval,
                         prompt: None,
-                        timeout_secs: 60,
+                        timeout_secs: Some(60),
                         options: vec![],
                     }),
                 },
