@@ -39,7 +39,7 @@
 /// It covers: concurrent `acquire` on a full pool taking exactly `capacity` places; grant
 /// order (priority, then waiting since, then holder id) with no overtaking; `grantable`
 /// capped at the free places; fencing of `renew` and `release` by token and generation;
-/// `reap_expired` at the lease boundary; joining the waiters twice, releasing twice and
+/// `reap_expired` at the lease boundary; an expired place held until reaped; joining the waiters twice, releasing twice and
 /// cancelling a wait twice as no-ops; re-acquiring returning the held place; pattern
 /// capacity per concrete key; unknown pools and invalid leases; times from the caller and
 /// ULID tokens; idempotent migration and, with `newer_schema`, refusing a newer schema.
@@ -293,6 +293,30 @@ macro_rules! pool_store_conformance {
                 let b = granted(p, "agent", &run("b"), after);
                 assert!(p.reap_expired(after).expect("reap").is_empty(), "nothing left");
                 assert_eq!(pool_status(p, "agent").places, vec![b]);
+            }
+
+            /// A lease that ran out changes nothing until `reap_expired`: the place still
+            /// counts against capacity, its holder gets it back from `acquire`, and it
+            /// can still be renewed.
+            #[test]
+            fn an_expired_place_is_held_until_it_is_reaped() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let place = granted(p, "agent", &run("a"), clock.now());
+                let after = place.lease_until + ::chrono::Duration::seconds(1);
+
+                assert_eq!(acquire(p, "agent", &run("b"), 0, after), None);
+                assert!(grantable_ids(p, "agent").is_empty());
+                assert_eq!(acquire(p, "agent", &run("a"), 0, after), Some(place.clone()));
+
+                let renewed = p
+                    .renew(&place, lease(), after)
+                    .expect("renew")
+                    .applied()
+                    .expect("an expired, unreaped place renews");
+                assert_eq!(renewed.lease_until, after + lease());
+                assert_eq!(pool_status(p, "agent").places, vec![renewed]);
             }
 
             /// Joining the waiters again keeps the first row; releasing twice and

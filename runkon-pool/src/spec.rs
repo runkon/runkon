@@ -2,12 +2,12 @@
 //! grant order.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Duration, DurationRound, Utc};
 
 use crate::error::PoolError;
-use crate::types::{PoolKey, PoolSpec, Waiter};
+use crate::types::{Place, PoolKey, PoolSpec, PoolStatus, Waiter};
 
 /// The validated specs a store was opened with.
 #[derive(Debug, Clone)]
@@ -69,11 +69,28 @@ impl Capacities {
         Err(PoolError::UnknownPool(pool.clone()))
     }
 
-    /// The exact-key specs, which `status` always lists.
-    pub(crate) fn exact_keys(&self) -> impl Iterator<Item = (PoolKey, u32)> + '_ {
-        self.exact
-            .iter()
-            .map(|(k, c)| (PoolKey::new(k.clone()), *c))
+    /// What `status` reports: every exact-key spec and every pool in `stored` (those with
+    /// places or waiters), in key order. A stored pool that no spec matches has capacity
+    /// 0. `load` returns a pool's places (ordered by holder) and waiters (in grant order).
+    pub(crate) fn statuses(
+        &self,
+        stored: impl IntoIterator<Item = PoolKey>,
+        mut load: impl FnMut(&PoolKey) -> Result<(Vec<Place>, Vec<Waiter>), PoolError>,
+    ) -> Result<Vec<PoolStatus>, PoolError> {
+        let mut keys: BTreeSet<PoolKey> =
+            self.exact.keys().map(|k| PoolKey::new(k.clone())).collect();
+        keys.extend(stored);
+        keys.into_iter()
+            .map(|pool| {
+                let (places, waiters) = load(&pool)?;
+                Ok(PoolStatus {
+                    capacity: self.capacity_for(&pool).unwrap_or(0),
+                    places,
+                    waiters,
+                    pool,
+                })
+            })
+            .collect()
     }
 }
 
@@ -184,6 +201,20 @@ mod tests {
             Err(PoolError::InvalidSpec(_))
         ));
         assert!(matches!(caps(&[("", 1)]), Err(PoolError::InvalidSpec(_))));
+    }
+
+    #[test]
+    fn statuses_lists_exact_and_stored_pools_once_each() {
+        let c = caps(&[("agent", 2), ("check", 1), ("merge:*", 3)]).unwrap();
+        let stored = ["merge:a", "agent", "gone"].map(PoolKey::new);
+        let listed: Vec<(String, u32)> = c
+            .statuses(stored, |_| Ok((Vec::new(), Vec::new())))
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.pool.to_string(), s.capacity))
+            .collect();
+        let expected = [("agent", 2), ("check", 1), ("gone", 0), ("merge:a", 3)];
+        assert_eq!(listed, expected.map(|(k, n)| (k.to_string(), n)));
     }
 
     #[test]

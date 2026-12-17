@@ -212,34 +212,18 @@ impl PoolStore for InMemoryPoolStore {
 
     fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
         let pools = self.lock()?;
-        let mut out: BTreeMap<PoolKey, PoolStatus> = self
-            .capacities
-            .exact_keys()
-            .map(|(key, capacity)| {
+        let stored = pools
+            .iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(key, _)| key.clone());
+        self.capacities.statuses(stored, |key| {
+            Ok(pools.get(key).map_or_else(Default::default, |state| {
                 (
-                    key.clone(),
-                    PoolStatus {
-                        pool: key,
-                        capacity,
-                        places: Vec::new(),
-                        waiters: Vec::new(),
-                    },
+                    state.places.values().cloned().collect(),
+                    state.waiters_in_order(),
                 )
-            })
-            .collect();
-        for (key, state) in pools.iter().filter(|(_, s)| !s.is_empty()) {
-            let capacity = self.capacities.capacity_for(key).unwrap_or(0);
-            out.insert(
-                key.clone(),
-                PoolStatus {
-                    pool: key.clone(),
-                    capacity,
-                    places: state.places.values().cloned().collect(),
-                    waiters: state.waiters_in_order(),
-                },
-            );
-        }
-        Ok(out.into_values().collect())
+            }))
+        })
     }
 }
 
