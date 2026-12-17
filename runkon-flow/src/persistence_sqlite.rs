@@ -777,7 +777,10 @@ impl SqliteWorkflowPersistence {
     /// as it is, and the host calls [`SchemaStore::migrate`] at startup.
     pub fn open_checked(conn: Arc<Mutex<Connection>>) -> Result<Self, EngineError> {
         let store = Self { conn };
-        refuse_newer_schema(&store.lock()?)?;
+        {
+            let conn = store.lock()?;
+            refuse_newer_schema(&conn)?;
+        }
         Ok(store)
     }
 
@@ -1888,7 +1891,8 @@ impl LeaseStore for SqliteWorkflowPersistence {
 
 impl SchemaStore for SqliteWorkflowPersistence {
     fn schema_version(&self) -> Result<SchemaVersions, EngineError> {
-        schema_versions(&self.lock()?)
+        let conn = self.lock()?;
+        schema_versions(&conn)
     }
 
     /// Refuse a newer schema, then run [`create_canonical_schema`], which is idempotent.
