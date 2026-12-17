@@ -13,9 +13,10 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
 };
 use crate::traits::persistence::{
-    fence_holds, lease_lost, recompute_ancestor_waits, refuse_waiting_status, run_not_found,
-    AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate,
-    FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore, StepStore, StepUpdate,
+    fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
+    run_not_found, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus,
+    FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore, StepStore,
+    StepUpdate,
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{FanOutItemRow, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
@@ -837,6 +838,7 @@ impl LeaseStore for InMemoryWorkflowPersistence {
                 "simulated acquire_lease failure".to_string(),
             ));
         }
+        let lease_until = lease_expiry(run_id, ttl_seconds, now)?.to_rfc3339();
         let mut store = self.store.lock().map_err(|_| lock_err())?;
 
         // If the run doesn't exist, return None (no rows updated) — consistent with the SQLite
@@ -864,7 +866,7 @@ impl LeaseStore for InMemoryWorkflowPersistence {
             run.generation += 1;
         }
         run.owner_token = Some(token.to_string());
-        run.lease_until = Some((now + chrono::Duration::seconds(ttl_seconds)).to_rfc3339());
+        run.lease_until = Some(lease_until);
         Ok(Some(run.generation))
     }
 

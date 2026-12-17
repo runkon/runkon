@@ -34,7 +34,7 @@
 /// reads its own clock.
 ///
 /// It covers: stale-writer fencing after a lease takeover, the lease-expiry boundary and
-/// refresh, release then takeover, run-status transitions and their guards, the
+/// refresh, an out-of-range TTL, release then takeover, run-status transitions and their guards, the
 /// waiting/cleared contract with propagation to a parent, times taken from the caller,
 /// crate-made ULID ids, idempotent fan-out inserts, idempotent migration and, with
 /// `newer_schema`, refusing a newer schema.
@@ -326,6 +326,35 @@ macro_rules! flow_store_conformance {
                     "the new holder re-acquires without a generation bump"
                 );
                 assert_eq!(p.acquire_lease("missing", "a", TTL, t0).unwrap(), None);
+            }
+
+            /// A TTL whose expiry can't be represented is an error, not a panic, and
+            /// changes nothing.
+            #[test]
+            fn out_of_range_ttl_is_an_error() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (id, gen) = running_run(p, None, "a", clock.now());
+                let before = run(p, &id);
+                // Too big for a duration, past year 9999, and before year 0.
+                for ttl in [i64::MAX, 10_000 * 366 * 86_400, -10_000 * 366 * 86_400] {
+                    let result = p.acquire_lease(&id, "a", ttl, clock.now());
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(EngineError::Persistence(m))
+                                if m.contains(&id) && m.contains(&ttl.to_string())
+                        ),
+                        "ttl {ttl}: {result:?}"
+                    );
+                }
+                let after = run(p, &id);
+                assert_eq!(after.owner_token.as_deref(), Some("a"));
+                assert_eq!(after.generation, gen);
+                assert_eq!(after.lease_until, before.lease_until);
+                // The store still works after the refusals.
+                assert_eq!(p.acquire_lease(&id, "a", TTL, clock.now()).unwrap(), Some(gen));
             }
 
             /// A released lease is free at once, to any token, at the next generation; a

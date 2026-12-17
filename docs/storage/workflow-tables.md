@@ -2,6 +2,15 @@
 
 This describes the data a runkon-flow workflow store keeps, without any one database's syntax. A backend for another database (Postgres, a hosted store) writes its own schema from this page, implements the store traits in `runkon_flow::traits::persistence` (`RunStore`, `StepStore`, `FanOutStore`, `LeaseStore`, `GateDecisionStore`) and `runkon_flow::traits::schema::SchemaStore`, and is done when `runkon_test_support::flow_store_conformance!` passes against it. The SQLite backend's DDL (`CANONICAL_SCHEMA_DDL` in `runkon-flow/src/persistence_sqlite.rs`) is one rendering of these tables.
 
+`runkon-test-support` is not published to crates.io. To run the suite, depend on it from the runkon repository, at the tag of the runkon-flow release you use, along with the `chrono` and `ulid` crates that the macro's expansion names:
+
+```toml
+[dev-dependencies]
+runkon-test-support = { git = "https://github.com/runkon/runkon", tag = "runkon-flow-v<version>" }
+chrono = "0.4"
+ulid = "1"
+```
+
 The guarantees every backend gives (atomic methods, compare-and-set on owner token and generation, idempotent calls, times from the caller, crate-made ids) are in the *Backend contract* section of `runkon_flow::traits::persistence`.
 
 ## Logical types

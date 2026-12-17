@@ -19,7 +19,7 @@ Future vendor integrations (`runkon-openai`, `runkon-codex`, etc.) follow the sa
 
 ## Storage
 
-runkon-flow keeps workflow state behind store traits, with in-memory and SQLite backends. [docs/storage/workflow-tables.md](docs/storage/workflow-tables.md) describes the workflow tables in neutral terms, for hosts writing a backend for another database; the backend contract is in `runkon_flow::traits::persistence`, and `runkon_test_support::flow_store_conformance!` checks a backend against it.
+runkon-flow keeps workflow state behind store traits, with in-memory and SQLite backends. [docs/storage/workflow-tables.md](docs/storage/workflow-tables.md) describes the workflow tables in neutral terms, for hosts writing a backend for another database; the backend contract is in `runkon_flow::traits::persistence`, and `runkon_test_support::flow_store_conformance!` checks a backend against it. `runkon-test-support` is not published to crates.io; the page shows how to add it as a git dev-dependency.
 
 ## Recipes
 

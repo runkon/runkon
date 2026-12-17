@@ -23,8 +23,8 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
 };
 use crate::traits::persistence::{
-    fence_holds, lease_lost, recompute_ancestor_waits, refuse_waiting_status, run_not_found,
-    waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
+    fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
+    run_not_found, waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
     FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite,
     RunStore, StepStore, StepUpdate,
 };
@@ -1821,9 +1821,9 @@ impl LeaseStore for SqliteWorkflowPersistence {
         ttl_seconds: i64,
         now: DateTime<Utc>,
     ) -> Result<Option<i64>, EngineError> {
-        let conn = self.lock()?;
         // Both sides of the expiry check are `sqlite_time` text, from the caller's `now`.
-        let lease_until = sqlite_time(now + chrono::Duration::seconds(ttl_seconds));
+        let lease_until = sqlite_time(lease_expiry(run_id, ttl_seconds, now)?);
+        let conn = self.lock()?;
         conn.execute(
             "UPDATE workflow_runs \
              SET owner_token = :token, \
