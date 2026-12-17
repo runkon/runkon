@@ -760,6 +760,7 @@ pub struct FanOutItemRow {
 
 #[cfg(test)]
 mod tests {
+    use super::WorkflowRun;
     use crate::traits::persistence::RunStore as _;
     #[test]
     fn a_lease_is_read_in_both_formats_and_an_unreadable_one_is_unknown() {
