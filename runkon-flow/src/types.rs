@@ -368,6 +368,27 @@ pub fn extract_workflow_title(snapshot: Option<&str>) -> Option<String> {
 }
 
 impl WorkflowRun {
+    /// Read a time a persistence backend wrote on a run (`started_at`, `lease_until`):
+    /// RFC 3339, or `YYYY-MM-DD HH:MM:SS[.f]` in UTC. `None` for anything else.
+    pub fn parse_stored_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+        if let Ok(t) = chrono::DateTime::parse_from_rfc3339(value) {
+            return Some(t.with_timezone(&chrono::Utc));
+        }
+        chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%d %H:%M:%S%.f")
+            .ok()
+            .map(|t| t.and_utc())
+    }
+
+    /// Whether this run's lease ran out before `now`. A run with no `lease_until` counts
+    /// as expired. `None` when `lease_until` is present but can't be read by
+    /// [`parse_stored_time`](Self::parse_stored_time): the lease may well be live.
+    pub fn lease_expired(&self, now: chrono::DateTime<chrono::Utc>) -> Option<bool> {
+        match self.lease_until.as_deref() {
+            None => Some(true),
+            Some(until) => Self::parse_stored_time(until).map(|until| until < now),
+        }
+    }
+
     /// Whether this run was triggered by a workflow hook (prevents infinite chains).
     pub fn is_triggered_by_hook(&self) -> bool {
         self.trigger == "hook"
@@ -460,6 +481,18 @@ pub struct WorkflowExecConfig {
     /// The priority this run asks for pool places with (`PoolStore::acquire`): lower values
     /// are granted first. Defaults to 0. Children inherit it with the rest of the config.
     pub pool_priority: i64,
+    /// A pool place the run takes over when it starts, before its first step: the engine
+    /// hands it to the run with `PoolStore::transfer` (fenced by the place's token and
+    /// generation), so a queue item's place passes to the run that starts its phase. When
+    /// the place is stale or the transfer fails, the run goes on and takes places as
+    /// usual. Only the run it is given to adopts it; children never do. Defaults to
+    /// `None`, and does nothing without a pool store.
+    pub start_place: Option<runkon_pool::Place>,
+    /// The pool agent `call` steps and `parallel` blocks with no `resource` take a place
+    /// in, overriding the engine's agent pool (`FlowEngineBuilder::agent_pool`) for this
+    /// run and its children. Defaults to `None` (the engine's agent pool). A queue sets it
+    /// to `check` for a check run, so the check's agent steps use the `check` pool.
+    pub agent_pool: Option<PoolKey>,
 }
 
 impl std::fmt::Debug for WorkflowExecConfig {
@@ -477,6 +510,8 @@ impl std::fmt::Debug for WorkflowExecConfig {
             .field("lease_ttl_secs", &self.lease_ttl_secs)
             .field("lease_refresh_interval", &self.lease_refresh_interval)
             .field("pool_priority", &self.pool_priority)
+            .field("start_place", &self.start_place)
+            .field("agent_pool", &self.agent_pool)
             .finish()
     }
 }
@@ -493,6 +528,8 @@ impl Default for WorkflowExecConfig {
             lease_ttl_secs: 30,
             lease_refresh_interval: Duration::from_secs(10),
             pool_priority: 0,
+            start_place: None,
+            agent_pool: None,
         }
     }
 }
@@ -723,6 +760,36 @@ pub struct FanOutItemRow {
 
 #[cfg(test)]
 mod tests {
+    use super::WorkflowRun;
+    use crate::traits::persistence::RunStore as _;
+    #[test]
+    fn a_lease_is_read_in_both_formats_and_an_unreadable_one_is_unknown() {
+        let t = WorkflowRun::parse_stored_time("2031-01-01T00:00:30+00:00").unwrap();
+        for value in ["2031-01-01 00:00:30", "2031-01-01 00:00:30.000"] {
+            assert_eq!(WorkflowRun::parse_stored_time(value), Some(t));
+        }
+        let mut run = crate::persistence_memory::InMemoryWorkflowPersistence::new()
+            .create_run(
+                crate::traits::persistence::NewRun {
+                    workflow_name: "wf".into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "test".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                t,
+            )
+            .unwrap();
+        let later = t + chrono::Duration::seconds(1);
+        assert_eq!(run.lease_expired(later), Some(true), "no lease");
+        run.lease_until = Some("2031-01-01 00:00:30".into());
+        assert_eq!(run.lease_expired(t), Some(false));
+        assert_eq!(run.lease_expired(later), Some(true));
+        run.lease_until = Some("2031-01-01 00:00:30+00".into());
+        assert_eq!(run.lease_expired(later), None);
+    }
+
     use std::collections::HashMap;
 
     use super::{GateWait, PoolKey, StepResult, StepSuccess, WaitingOn, WorkflowRunStep};

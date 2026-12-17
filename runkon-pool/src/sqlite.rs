@@ -510,6 +510,120 @@ impl PoolStore for SqlitePoolStore {
         })
     }
 
+    fn join(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
+        self.capacities.capacity_for(pool)?;
+        let now = spec::truncate(now);
+        let op = format!("join in pool {pool}");
+        let conn = self.lock()?;
+        let tx = immediate(&conn, &op)?;
+        if place_of(&tx, &op, pool, holder)?.is_some() {
+            tx.commit().map_err(db_err(&op, "commit"))?;
+            return Ok(false);
+        }
+        // INSERT OR IGNORE keeps an existing waiter row (its priority and waiting_since).
+        let added = tx
+            .execute(
+                "INSERT OR IGNORE INTO runkon_pool_waiters \
+                 (pool, holder_kind, holder_id, holder_part, priority, waiting_since) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    pool.as_str(),
+                    holder.kind(),
+                    holder.id(),
+                    holder.part(),
+                    priority,
+                    sqlite_time(now),
+                ],
+            )
+            .map_err(db_err(&op, "join the waiters"))?;
+        tx.commit().map_err(db_err(&op, "commit"))?;
+        Ok(added > 0)
+    }
+
+    fn transfer(
+        &self,
+        place: &Place,
+        to: &Holder,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<Place>, PoolError> {
+        let lease_until = spec::lease_until(now, lease)?;
+        let op = format!("transfer in pool {}", place.pool);
+        let conn = self.lock()?;
+        let tx = immediate(&conn, &op)?;
+        let current = place_of(&tx, &op, &place.pool, &place.holder)?;
+        if !current.is_some_and(|c| c.token == place.token && c.generation == place.generation) {
+            tx.commit().map_err(db_err(&op, "commit"))?;
+            return Ok(Fenced::Stale);
+        }
+        if to.same_as(&place.holder) || place_of(&tx, &op, &place.pool, to)?.is_some() {
+            return Err(PoolError::InvalidTransfer {
+                pool: place.pool.clone(),
+                reason: format!("{} {:?} already holds a place in it", to.kind(), to.id()),
+            });
+        }
+        let max: i64 = tx
+            .query_row(
+                "SELECT COALESCE(MAX(generation), 0) FROM runkon_pool_places WHERE pool = ?1",
+                params![place.pool.as_str()],
+                |r| r.get(0),
+            )
+            .map_err(db_err(&op, "read the highest generation"))?;
+        let generation = u64::try_from(max)
+            .map_err(|_| PoolError::backend(format!("{op}: negative generation {max}")))?
+            + 1;
+        let moved = Place {
+            pool: place.pool.clone(),
+            holder: to.clone(),
+            token: ulid::Ulid::new().to_string(),
+            generation,
+            lease_until,
+        };
+        tx.execute(
+            "DELETE FROM runkon_pool_waiters \
+             WHERE pool = ?1 AND holder_kind = ?2 AND holder_id = ?3",
+            params![place.pool.as_str(), to.kind(), to.id()],
+        )
+        .map_err(db_err(&op, "remove the new holder's waiter row"))?;
+        // Re-key the row in place, so the pool's count of places never changes and the
+        // (pool, holder_kind, holder_id) key stays unique: `to` holds no place here.
+        let changed = tx
+            .execute(
+                "UPDATE runkon_pool_places SET holder_kind = ?1, holder_id = ?2, \
+                 holder_part = ?3, token = ?4, generation = ?5, lease_until = ?6, granted_at = ?7 \
+                 WHERE pool = ?8 AND holder_kind = ?9 AND holder_id = ?10 \
+                 AND token = ?11 AND generation = ?12",
+                params![
+                    to.kind(),
+                    to.id(),
+                    to.part(),
+                    moved.token,
+                    generation_to_sql(generation, &op)?,
+                    sqlite_time(lease_until),
+                    sqlite_time(spec::truncate(now)),
+                    place.pool.as_str(),
+                    place.holder.kind(),
+                    place.holder.id(),
+                    place.token,
+                    generation_to_sql(place.generation, &op)?,
+                ],
+            )
+            .map_err(db_err(&op, "hand the place over"))?;
+        if changed == 0 {
+            return Err(PoolError::backend(format!(
+                "{op}: the place vanished inside its transaction"
+            )));
+        }
+        tx.commit().map_err(db_err(&op, "commit"))?;
+        Ok(Fenced::Applied(moved))
+    }
+
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
         let op = format!("cancel_wait in pool {pool}");
         let conn = self.lock()?;

@@ -15,8 +15,8 @@
 //!   places). A key no spec matches is [`PoolError::UnknownPool`].
 //! - **Fencing.** A place carries a `token` (a ULID the crate makes on every grant) and a
 //!   `generation` (one more than the highest generation among the pool's places at the
-//!   time, or 1 for an empty pool). `renew` and `release` compare both against the current
-//!   place and change nothing unless both match, returning [`Fenced::Stale`]. Generation
+//!   time, or 1 for an empty pool). `renew`, `release` and `transfer` compare both against
+//!   the current place and change nothing unless both match, returning [`Fenced::Stale`]. Generation
 //!   is not a global counter: a place reaped and granted again to the same holder may
 //!   repeat a generation, and the fresh token is what fences the old copy.
 //! - **Grant order.** Waiters are granted in order of `priority` (lower first), then
@@ -24,8 +24,9 @@
 //!   lets a holder overtake waiters ranked ahead of it, and `grantable` uses the same
 //!   ranking.
 //! - **Idempotency.** `acquire` by a holder that holds a place returns that place
-//!   unchanged; `acquire` by a holder already waiting keeps its original waiter row;
-//!   a second `release` is `Stale`; a second `cancel_wait` returns `false`.
+//!   unchanged; `acquire` or `join` by a holder already waiting keeps its original waiter
+//!   row; a second `release` or `transfer` of the same place is `Stale`; a second
+//!   `cancel_wait` returns `false`.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds. A backend never reads its own clock (no database time functions).
 //! - **Holder identity** is the holder's kind and id; the step or phase is stored with the
@@ -97,6 +98,44 @@ pub trait PoolStore: Send + Sync {
     /// [`Fenced::Stale`] and changes nothing. Releasing does not grant the freed place:
     /// the host calls [`grantable`](Self::grantable) and then `acquire` for those holders.
     fn release(&self, place: &Place) -> Result<Fenced<()>, PoolError>;
+
+    /// Join `pool`'s waiters without being granted a place, so the host can rank a holder
+    /// in line and decide later (after an admission check, say) whether to `acquire` it.
+    ///
+    /// Atomic and idempotent: a holder already waiting keeps its original row (its
+    /// `priority` and `waiting_since`), and a holder that already holds a place in `pool`
+    /// is left as it is. Otherwise it joins with `priority` and `waiting_since = now`.
+    /// Returns whether a waiter row was added.
+    ///
+    /// Errors: [`PoolError::UnknownPool`] when no spec matches `pool`, changing nothing.
+    fn join(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError>;
+
+    /// Hand `place` over to another holder, as a queue item passes its place to the run
+    /// that starts its phase.
+    ///
+    /// Fenced and atomic, as [`renew`](Self::renew): it applies only when the pool holds
+    /// a place for `place`'s holder with the same token and generation, and otherwise
+    /// returns [`Fenced::Stale`] and changes nothing. When it applies, the place belongs
+    /// to `to` (with `to`'s step or phase), with a fresh ULID token, the next generation
+    /// and `lease_until = now + lease`; the old holder's copy is then stale. Any waiter
+    /// row `to` has in the pool is removed. The pool's count of places doesn't change.
+    ///
+    /// Errors: [`PoolError::InvalidTransfer`] when `to` already holds another place in
+    /// the pool (or is the place's own holder), and [`PoolError::InvalidLease`]. Neither
+    /// changes anything.
+    fn transfer(
+        &self,
+        place: &Place,
+        to: &Holder,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<Place>, PoolError>;
 
     /// Remove `holder` from `pool`'s waiters. Returns whether it was waiting; a second
     /// call is a no-op that returns `false`. It doesn't touch a place the holder holds.

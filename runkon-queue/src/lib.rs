@@ -22,6 +22,13 @@
 //! - **Waits.** [`wait_for`] works out what an item waits for, in a fixed order, from plain
 //!   [`WaitFacts`].
 //! - **The host.** [`QueueHost`] is what the queue asks of the application that embeds it.
+//! - **The runner.** [`Runner`] is the one scheduler per database: each poll it reaps
+//!   expired places, claims and dead runs (resuming a dead run up to
+//!   [`RunnerConfig::max_resumes`] times), grants free pool places in queue order (starting
+//!   an item's phase, or resuming a suspended run, through the host and its admission
+//!   check), and moves items whose run ended to their next phase, done or parked. Its
+//!   lease, stop flag and resume counts live in a [`RunnerStore`]. `docs/queue-runner.md`
+//!   is the guide for a host adopting it.
 //!
 //! # Storage boundary
 //!
@@ -29,7 +36,9 @@
 //! documents the backend contract. Times come from the caller's `now`; ids and claim tokens
 //! are ULIDs the crate makes; payloads are JSON; no backend type appears in the trait, the
 //! types or [`QueueError`]. [`InMemoryQueueStore`] is always available, and
-//! `runkon_test_support::queue_store_conformance!` checks a backend.
+//! `runkon_test_support::queue_store_conformance!` checks a backend. [`RunnerStore`] is the
+//! runner's own interface, implemented by both stores and checked by
+//! `runkon_test_support::runner_store_conformance!`.
 //!
 //! With the `sqlite` feature, `SqliteQueueStore` keeps the queue in SQLite tables prefixed
 //! `runkon_queue_` (`QUEUE_SCHEMA_DDL`). It opens with `open(path)`, or with
@@ -80,6 +89,8 @@ pub mod item;
 pub mod memory;
 pub mod park;
 pub mod phase;
+pub mod runner;
+pub mod runner_store;
 pub mod schema;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
@@ -95,12 +106,16 @@ pub use claim::{
 };
 pub use error::QueueError;
 pub use event::QueueEvent;
-pub use host::{Admission, ItemLabel, PhaseLaunch, QueueHost};
+pub use host::{Admission, ItemLabel, PhaseLaunch, QueueHost, ResumeReason, RunResume, RunStart};
 pub use item::{ItemId, ItemRef, NewItem, QueueItem, StoredItem, DEFAULT_MAX_ATTEMPTS};
 pub use memory::InMemoryQueueStore;
 pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
 pub use phase::{PhaseDef, PhaseName, Phases};
 pub use runkon_pool::{Fenced, PoolKey};
+pub use runner::{PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT};
+pub use runner_store::{
+    PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore,
+};
 pub use schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{SqliteQueueStore, QUEUE_SCHEMA_DDL};

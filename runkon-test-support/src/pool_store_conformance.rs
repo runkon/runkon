@@ -40,7 +40,8 @@
 /// order (priority, then waiting since, then holder id) with no overtaking; `grantable`
 /// capped at the free places; fencing of `renew` and `release` by token and generation;
 /// `reap_expired` at the lease boundary; an expired place held until reaped; joining the waiters twice, releasing twice and
-/// cancelling a wait twice as no-ops; re-acquiring returning the held place; pattern
+/// cancelling a wait twice as no-ops; `join` without a grant; fenced `transfer` to another
+/// holder; re-acquiring returning the held place; pattern
 /// capacity per concrete key; unknown pools and invalid leases; times from the caller and
 /// ULID tokens; idempotent migration and, with `newer_schema`, refusing a newer schema.
 #[macro_export]
@@ -475,6 +476,109 @@ macro_rules! pool_store_conformance {
                 assert_eq!(p.grantable(&key("merge:main")).expect("grantable"), vec![third.clone()]);
                 let granted_third = granted(p, "merge:main", &third, clock.now());
                 assert_eq!(granted_third.holder, third);
+            }
+
+            /// `join` puts a holder in line without granting it, keeps its first row on a
+            /// second call, and leaves a holder that holds a place alone.
+            #[test]
+            fn join_waits_without_being_granted() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let t0 = clock.now();
+
+                assert!(p.join(&key("agent"), &run("a"), 5, t0).expect("join"));
+                let status = pool_status(p, "agent");
+                assert!(status.places.is_empty(), "join never grants");
+                assert_eq!(status.waiters.len(), 1);
+                assert_eq!(status.waiters[0].priority, 5);
+                assert_eq!(status.waiters[0].waiting_since, t0);
+
+                assert!(!p.join(&key("agent"), &run("a"), 1, clock.advance(5)).expect("join"));
+                let status = pool_status(p, "agent");
+                assert_eq!(status.waiters[0].priority, 5, "the first row is kept");
+                assert_eq!(status.waiters[0].waiting_since, t0);
+
+                assert_eq!(grantable_ids(p, "agent"), vec!["a".to_string()]);
+                let place = granted(p, "agent", &run("a"), clock.now());
+                assert!(pool_status(p, "agent").waiters.is_empty());
+                assert!(!p.join(&key("agent"), &run("a"), 0, clock.now()).expect("join"));
+                assert!(pool_status(p, "agent").waiters.is_empty(), "a holder doesn't wait");
+                assert_eq!(pool_status(p, "agent").places, vec![place]);
+
+                assert!(matches!(
+                    p.join(&key("nope"), &run("a"), 0, clock.now()),
+                    Err(PoolError::UnknownPool(_))
+                ));
+            }
+
+            /// `transfer` hands a place to another holder with a fresh token, the next
+            /// generation and a new lease; the old copy is stale, the new holder's waiter
+            /// row is gone and the pool's count is unchanged.
+            #[test]
+            fn transfer_hands_a_place_over() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let item = Holder::queue_item("item-1", "run");
+                let run_holder = Holder::run("run-1", "<start>");
+
+                let place = granted(p, "agent", &item, clock.now());
+                assert!(p.join(&key("agent"), &run_holder, 0, clock.now()).expect("join"));
+                let now = clock.advance(10);
+                let moved = p
+                    .transfer(&place, &run_holder, lease(), now)
+                    .expect("transfer")
+                    .applied()
+                    .expect("a current place is handed over");
+                assert_eq!(moved.holder, run_holder);
+                assert_eq!(moved.pool, key("agent"));
+                assert_ne!(moved.token, place.token);
+                assert_eq!(moved.generation, place.generation + 1);
+                assert_eq!(moved.lease_until, now + lease());
+
+                let status = pool_status(p, "agent");
+                assert_eq!(status.places, vec![moved.clone()]);
+                assert!(status.waiters.is_empty(), "the new holder's waiter row is gone");
+
+                // The old copy is fenced out.
+                assert!(p.renew(&place, lease(), now).expect("renew").is_stale());
+                assert!(p.release(&place).expect("release").is_stale());
+                assert!(p
+                    .transfer(&place, &run("other"), lease(), now)
+                    .expect("transfer")
+                    .is_stale());
+                // The new one works.
+                assert!(p.renew(&moved, lease(), now).expect("renew").is_applied());
+            }
+
+            /// A transfer to a holder that already holds a place in the pool, or to the
+            /// place's own holder, is refused and changes nothing.
+            #[test]
+            fn transfer_to_a_holder_with_a_place_is_refused() {
+                let store = ($make_store)(specs(&[("agent", 2)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let a = granted(p, "agent", &run("a"), clock.now());
+                let b = granted(p, "agent", &run("b"), clock.now());
+
+                assert!(matches!(
+                    p.transfer(&a, &run("b"), lease(), clock.now()),
+                    Err(PoolError::InvalidTransfer { .. })
+                ));
+                assert!(matches!(
+                    p.transfer(&a, &Holder::run("a", "other-step"), lease(), clock.now()),
+                    Err(PoolError::InvalidTransfer { .. })
+                ));
+                let mut places = pool_status(p, "agent").places;
+                places.sort_by(|x, y| x.token.cmp(&y.token));
+                let mut expected = vec![a.clone(), b];
+                expected.sort_by(|x, y| x.token.cmp(&y.token));
+                assert_eq!(places, expected, "nothing changed");
+                assert!(matches!(
+                    p.transfer(&a, &run("c"), ::chrono::Duration::zero(), clock.now()),
+                    Err(PoolError::InvalidLease(_))
+                ));
             }
 
             /// `migrate` is idempotent, and a migrated store holds this build's version.

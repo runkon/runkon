@@ -546,6 +546,10 @@ impl FlowEngine {
             }
         }
 
+        // A run started with a place (a queue item's, handed to the run that starts its
+        // phase) takes it over now, before its first step needs the pool.
+        crate::pools::adopt_start_place(state);
+
         // Ensure the exec_config.shutdown arc exists so cancel_run() can set it.
         let shutdown_arc = state
             .exec_config
