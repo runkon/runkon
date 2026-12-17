@@ -1,5 +1,6 @@
 use crate::cancellation_reason::CancellationReason;
 use crate::extensions::RunStopCause;
+use crate::types::RunSuspension;
 use thiserror::Error;
 
 pub type Result<T, E = EngineError> = std::result::Result<T, E>;
@@ -13,6 +14,13 @@ pub enum EngineError {
     /// [`WorkflowRunStatus::Stopped`](crate::status::WorkflowRunStatus::Stopped).
     #[error("workflow stopped: {}", .0.reason)]
     Stopped(RunStopCause),
+    /// The run must wait for a pool place its next step needs. Not a failure and not an
+    /// ending: it unwinds the run to the engine, which leaves the run `waiting` and
+    /// returns a [`WorkflowResult`](crate::types::WorkflowResult) whose `suspended` is set.
+    /// Code that turns step errors into failures, retries or `on_fail` must pass it
+    /// through untouched.
+    #[error("workflow suspended: waiting for pool {} at step '{}'", .0.pool, .0.step)]
+    Suspended(RunSuspension),
     #[error("persistence error: {0}")]
     Persistence(String),
     #[error("workflow error: {0}")]

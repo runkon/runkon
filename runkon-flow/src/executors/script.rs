@@ -693,6 +693,13 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         return Ok(());
     }
 
+    // The step boundary: a script takes a place only in a pool it declares.
+    crate::pools::enter_step(
+        state,
+        &node.name,
+        crate::pools::StepPool::Declared(node.resource.as_deref()),
+    )?;
+
     if state.exec_config.dry_run {
         let step_id = super::insert_step_record(
             state,
@@ -1089,6 +1096,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         }
     }
 
@@ -1510,6 +1518,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         };
         execute_script(&mut state, &node, 0).unwrap();
 
@@ -1548,6 +1557,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         };
         execute_script(&mut state, &node, 0).unwrap();
 
@@ -1582,6 +1592,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         };
         execute_script(&mut state, &node, 0).unwrap();
 
@@ -1616,6 +1627,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         };
         let result = execute_script(&mut state, &node, 0);
         // on_fail is None, so failure should return Err.
@@ -1648,6 +1660,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         };
         execute_script(&mut state, &node, 0).unwrap();
 
@@ -1672,6 +1685,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         };
         execute_script(&mut state, &node, 0).unwrap();
 
@@ -1694,6 +1708,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         };
         let result = execute_script(&mut state, &node, 0);
         assert!(result.is_err(), "expected failure for non-zero exit");
@@ -1722,6 +1737,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         };
         let result = execute_script(&mut state, &node, 0);
         assert!(result.is_err(), "expected failure for non-zero exit");

@@ -101,6 +101,7 @@ pub fn call_node(agent: &str) -> WorkflowNode {
         timeout: None,
         max_turns: None,
         require_output: None,
+        resource: None,
     })
 }
 
@@ -172,6 +173,7 @@ pub fn make_test_execution_state(
         // Runs created via CountingPersistence start at generation=0; match that
         // so update_step's generation check passes in executor-level tests.
         lease_generation: Some(0),
+        pools: Default::default(),
     }
 }
 

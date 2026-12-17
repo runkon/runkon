@@ -1029,6 +1029,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         })
     }
 
@@ -1058,6 +1059,7 @@ mod tests {
             on_fail: None,
             as_identity: None,
             on_child_stop: Default::default(),
+            resource: None,
         });
         let keys = collect_leaf_step_keys(&node);
         assert_eq!(keys, vec!["workflow:child-wf".to_string()]);
@@ -1079,6 +1081,7 @@ mod tests {
             call_if: Default::default(),
             call_retries: Default::default(),
             call_require_output: Default::default(),
+            resource: None,
         });
         let keys = collect_leaf_step_keys(&node);
         assert_eq!(keys, vec!["agent_a".to_string(), "agent_b".to_string()]);
@@ -1116,6 +1119,7 @@ mod tests {
             workflow: "child".to_string(),
             inputs: Default::default(),
             on_child_fail: crate::dsl::OnChildFail::Continue,
+            resource: None,
         });
         let keys = collect_leaf_step_keys(&node);
         assert_eq!(keys, vec!["foreach:fan".to_string()]);
@@ -1208,6 +1212,7 @@ mod tests {
             timeout: None,
             max_turns: None,
             require_output: None,
+            resource: None,
         });
         let keys = collect_leaf_step_keys(&node);
         assert_eq!(keys, vec!["plan".to_string()]);

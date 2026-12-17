@@ -511,6 +511,11 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
         return Ok(());
     }
 
+    // The step boundary: a gate needs no pool, so the run gives its place back and does
+    // not sit on it while the gate waits. (Quality gates and dry-run gates decide at once
+    // and keep the place.)
+    crate::pools::enter_step(state, &node.name, crate::pools::StepPool::None)?;
+
     // Resolve options first so a bad StepRef fails before any row or event exists.
     let options = resolve_gate_options(state, node)?;
     let params_options: HashMap<String, String> = options

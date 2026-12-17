@@ -229,6 +229,7 @@ fn mock_workflow_result(item_id: &str, wf_name: &str, succeeded: bool) -> Workfl
         all_succeeded: succeeded,
         total_duration_ms: 0,
         extensions: Default::default(),
+        suspended: None,
     }
 }
 
@@ -348,6 +349,7 @@ pub fn foreach_node(
         workflow: workflow.to_string(),
         inputs: HashMap::new(),
         on_child_fail,
+        resource: None,
     }
 }
 

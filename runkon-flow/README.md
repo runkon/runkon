@@ -113,6 +113,25 @@ gate human_approval {
 A gate with no limit has `timeout_secs: None` on `GateNode`, `GateParams` and
 `GateStepInfo`, and its step row's `gate_timeout` column is `NULL`.
 
+## Resource pools
+
+Give the engine a runkon-pool `PoolStore` (`FlowEngineBuilder::pool_store`) and steps
+take and give back places in resource pools as the run moves from step to step:
+
+```
+call implement                                   // the host's agent pool
+script merge { run = "merge.sh"  resource = "merge:{{repo}}" }
+```
+
+`resource` is allowed on `call`, `script`, `call workflow`, `parallel` and `foreach`; a
+`call` and a `parallel` block default to the agent pool. Consecutive steps on one pool
+share a place, and child runs use the places their parents hold. When the next pool is
+full the run **suspends**: it goes `waiting` with `WaitingOn::Resource`, releases its
+lease and places, and returns a `WorkflowResult` whose `suspended` is set. Resume it with
+`FlowEngine::resume` once the place is granted. `always` steps wait in-process instead.
+Without a pool store nothing changes. See
+[`docs/resource-pools.md`](../docs/resource-pools.md).
+
 ## License
 
 Dual-licensed under either:

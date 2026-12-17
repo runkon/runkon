@@ -105,6 +105,7 @@ fn script(name: &str, run: &str, retries: u32) -> WorkflowNode {
         retries,
         on_fail: None,
         as_identity: None,
+        resource: None,
     })
 }
 
@@ -117,6 +118,7 @@ fn call_wf(name: &str) -> WorkflowNode {
         on_fail: None,
         as_identity: None,
         on_child_stop: OnChildStop::default(),
+        resource: None,
     })
 }
 
@@ -537,6 +539,7 @@ fn parallel_emits_for_the_block_and_each_call_but_not_a_skipped_call() {
                 )]),
                 call_retries: HashMap::new(),
                 call_require_output: HashMap::new(),
+                resource: None,
             }),
         ],
     );

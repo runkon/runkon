@@ -142,6 +142,7 @@ fn call_wf(name: &str) -> WorkflowNode {
         on_fail: None,
         as_identity: None,
         on_child_stop: Default::default(),
+        resource: None,
     })
 }
 
@@ -289,6 +290,7 @@ impl StubFailingRunner {
             all_succeeded: false,
             total_duration_ms: 0,
             extensions: Default::default(),
+            suspended: None,
         }
     }
 }

@@ -181,6 +181,9 @@ pub fn execute_call_workflow(
 
     // Skip completed sub-workflow steps on resume
     let wf_step_name = format!("workflow:{}", node.workflow);
+    // A run resumed after its child suspended on a pool still has this step's waiting
+    // row. Peek it before the skip check claims the occurrence, so the step reuses it.
+    let waiting_row = super::peek_waiting_row(state, &wf_step_name, iteration);
     if super::skip_if_already_completed_with(
         state,
         &wf_step_name,
@@ -246,6 +249,14 @@ pub fn execute_call_workflow(
         tracing::error!("{msg}");
         return Ok(());
     }
+
+    // The step boundary: the step takes a place only in a pool it declares; its child run
+    // uses that place (and any its ancestors hold) instead of taking its own.
+    crate::pools::enter_step(
+        state,
+        &wf_step_name,
+        crate::pools::StepPool::Declared(node.resource.as_deref()),
+    )?;
 
     let step_key = node.workflow.clone();
     let mut last_error = String::new();
@@ -362,15 +373,30 @@ pub fn execute_call_workflow(
     // Check for resumable child run first
     match child_runner.find_resumable_child(&state.workflow_run_id, &node.workflow) {
         Ok(Some(prior_child)) if prior_child.status.is_resumable() => {
-            // Resume the prior child run
-            let step_id = super::insert_step_record(
-                state,
-                &wf_step_name,
-                "workflow",
-                pos,
-                iteration,
-                Some(0),
-            )?;
+            // Resume the prior child run, on the step's waiting row when its child had
+            // suspended (the row is already started), else on a new row.
+            let step_id = match &waiting_row {
+                Some((row_id, _)) => {
+                    super::set_step_status(
+                        state,
+                        row_id,
+                        WorkflowStepStatus::Running,
+                        Some(prior_child.id.clone()),
+                    )?;
+                    // The descendant this run waited on is resumed here and takes its
+                    // granted place itself.
+                    state.pools.clear_descendant_grant();
+                    row_id.clone()
+                }
+                None => super::insert_step_record(
+                    state,
+                    &wf_step_name,
+                    "workflow",
+                    pos,
+                    iteration,
+                    Some(0),
+                )?,
+            };
 
             tracing::info!(
                 "Step 'workflow:{}': resuming prior child run '{}'",
@@ -396,6 +422,22 @@ pub fn execute_call_workflow(
                 return cancelled;
             }
             let msg = match resume_outcome {
+                // The child suspended again: this run suspends with it.
+                Ok(crate::types::WorkflowResult {
+                    suspended: Some(suspension),
+                    workflow_run_id,
+                    ..
+                }) => {
+                    return super::suspend_step(state, &step_id, Some(workflow_run_id), suspension);
+                }
+                Err(EngineError::Suspended(suspension)) => {
+                    return super::suspend_step(
+                        state,
+                        &step_id,
+                        Some(prior_child.id.clone()),
+                        suspension,
+                    );
+                }
                 Ok(result) if result.all_succeeded => {
                     {
                         let llm = result.extensions.get::<LlmRunMetrics>();
@@ -494,6 +536,26 @@ pub fn execute_call_workflow(
         }
     }
 
+    // A waiting row left by a suspended child that can no longer be resumed is settled,
+    // and a fresh child run gets a row of its own.
+    if let Some((row_id, child_run_id)) = &waiting_row {
+        state.pools.clear_descendant_grant();
+        let generation = state.expect_lease_generation();
+        super::finish_step(
+            state,
+            super::StepRef::new(row_id, &wf_step_name),
+            StepUpdate::failed_with_child(
+                generation,
+                format!(
+                    "Sub-workflow '{}': its suspended child run could not be resumed",
+                    node.workflow
+                ),
+                0,
+                child_run_id.clone(),
+            ),
+        )?;
+    }
+
     // No resumable child — load the workflow definition and execute fresh
     // We can't load the workflow definition directly here since that's conductor-core's job.
     // Instead, we need to get the child_def from somewhere.
@@ -584,6 +646,18 @@ pub fn execute_call_workflow(
             return cancelled;
         }
         match outcome {
+            // The child suspended on a pool: this run suspends with it, leaving the step
+            // row waiting so the resumed run reuses it and resumes the child.
+            Ok(crate::types::WorkflowResult {
+                suspended: Some(suspension),
+                workflow_run_id,
+                ..
+            }) => {
+                return super::suspend_step(state, &step_id, Some(workflow_run_id), suspension);
+            }
+            Err(EngineError::Suspended(suspension)) => {
+                return super::suspend_step(state, &step_id, None, suspension);
+            }
             Ok(result) => {
                 if result.all_succeeded {
                     {

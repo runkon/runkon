@@ -32,8 +32,10 @@ struct Occurrence {
     /// The latest failed row that has a `child_run_id`, kept only when the occurrence
     /// did not complete.
     last_failed: Option<PriorStepAttempt>,
-    /// The latest `waiting` gate row (one that carries a `gate_type`), kept only when the
-    /// occurrence did not complete. A gate resumed after a takeover reuses it.
+    /// The latest `waiting` row, kept only when the occurrence did not complete: a gate
+    /// (one that carries a `gate_type`), or a `call workflow` or `foreach` step whose child
+    /// run suspended. A gate resumed after a takeover, or a resumed `call workflow` or
+    /// `foreach`, reuses it.
     waiting: Option<WorkflowRunStep>,
 }
 
@@ -95,10 +97,7 @@ impl ResumeContext {
                                 let last_failed = latest_failed_attempt(&rows);
                                 let waiting = rows
                                     .iter()
-                                    .filter(|r| {
-                                        r.status == WorkflowStepStatus::Waiting
-                                            && r.gate_type.is_some()
-                                    })
+                                    .filter(|r| r.status == WorkflowStepStatus::Waiting)
                                     .max_by(|a, b| {
                                         (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id))
                                     })
@@ -166,8 +165,8 @@ impl ResumeContext {
         self.any_occurrence(|o| o.last_failed.is_some())
     }
 
-    /// True when any recorded occurrence is a gate still waiting (its run stopped, or its
-    /// engine lost the lease, at the gate).
+    /// True when any recorded occurrence is still waiting: a gate (its run stopped, or its
+    /// engine lost the lease, at the gate), or a step whose child run suspended.
     pub(crate) fn has_waiting(&self) -> bool {
         self.any_occurrence(|o| o.waiting.is_some())
     }
@@ -210,8 +209,9 @@ impl ResumeContext {
         self.next_slot(name, iteration)?.last_failed.as_ref()
     }
 
-    /// The waiting gate row of the next unclaimed occurrence (one that did not complete),
-    /// without claiming it. A resumed gate reuses this row instead of inserting another.
+    /// The waiting row of the next unclaimed occurrence (one that did not complete), without
+    /// claiming it. A resumed gate, `call workflow` or `foreach` reuses this row instead of
+    /// inserting another.
     pub(crate) fn next_waiting(&self, name: &str, iteration: u32) -> Option<&WorkflowRunStep> {
         self.next_slot(name, iteration)?.waiting.as_ref()
     }
@@ -390,6 +390,9 @@ pub struct ExecutionState {
     /// Used by PRs 3–5 for refresh and generation checks.
     pub owner_token: Option<String>,
     pub lease_generation: Option<i64>,
+    /// The run's pool places (#284). The engine fills in its pool store when the run
+    /// starts; hosts building the struct by hand write `pools: Default::default()`.
+    pub pools: crate::pools::RunPools,
 }
 
 /// Input parameters for child workflow execution.
@@ -426,6 +429,17 @@ pub struct ChildWorkflowContext {
     pub exec_config: WorkflowExecConfig,
     pub inputs: HashMap<String, String>,
     pub event_sinks: Arc<[Arc<dyn EventSink>]>,
+    /// The pools the parent run and its ancestors hold places in. A child step that needs
+    /// one of them uses that place instead of taking its own, so a parent holding a
+    /// capacity-1 pool never blocks its child. [`FlowEngine::run_child`] and
+    /// [`FlowEngine::resume_child`] copy it into the child run.
+    ///
+    /// [`FlowEngine::run_child`]: crate::FlowEngine::run_child
+    /// [`FlowEngine::resume_child`]: crate::FlowEngine::resume_child
+    pub held_pools: Vec<crate::types::PoolKey>,
+    /// Set when the parent runs its `always` block: the child waits in-process for a full
+    /// pool instead of suspending.
+    pub never_suspend: bool,
 }
 
 impl ChildWorkflowContext {
@@ -446,7 +460,23 @@ impl ChildWorkflowContext {
             exec_config,
             inputs,
             event_sinks,
+            held_pools: Vec::new(),
+            never_suspend: false,
         }
+    }
+
+    /// Set the pools the parent run tree holds places in (see
+    /// [`held_pools`](Self::held_pools)).
+    pub fn with_held_pools(mut self, held_pools: Vec<crate::types::PoolKey>) -> Self {
+        self.held_pools = held_pools;
+        self
+    }
+
+    /// Set whether the child waits in-process for a full pool instead of suspending (see
+    /// [`never_suspend`](Self::never_suspend)).
+    pub fn with_never_suspend(mut self, never_suspend: bool) -> Self {
+        self.never_suspend = never_suspend;
+        self
     }
 }
 
@@ -459,6 +489,11 @@ pub trait ChildWorkflowRunner: Send + Sync {
         params: ChildWorkflowInput,
     ) -> Result<WorkflowResult>;
 
+    /// Resume the child run `workflow_run_id`. Implementations that use
+    /// [`FlowEngine`](crate::FlowEngine) call
+    /// [`FlowEngine::resume_child`](crate::FlowEngine::resume_child), which carries the
+    /// pools the parent holds into the child; calling `FlowEngine::resume` instead loses
+    /// that, and a child could suspend on a pool its parent holds.
     fn resume_child(
         &self,
         workflow_run_id: &str,
@@ -468,8 +503,9 @@ pub trait ChildWorkflowRunner: Send + Sync {
 
     /// The prior child run of `parent_run_id` for `workflow_name` that a resumed parent
     /// should pick up with [`resume_child`](Self::resume_child), or `None` to start a new
-    /// one. Offer a failed, stopped or unfinished run: a stopped child is resumed and
-    /// re-runs its stopping step. The engine starts a new child run instead of resuming
+    /// one. Offer a failed, stopped, waiting or unfinished run: a stopped child is resumed
+    /// and re-runs its stopping step, and a waiting child (one suspended on a pool) goes
+    /// on from its waiting step. The engine starts a new child run instead of resuming
     /// one whose status is not [resumable](crate::status::WorkflowRunStatus::is_resumable)
     /// (a completed or cancelled run).
     fn find_resumable_child(
@@ -672,6 +708,8 @@ impl ExecutionState {
             exec_config: self.exec_config.clone(),
             inputs: self.inputs.clone(),
             event_sinks: Arc::clone(&self.event_sinks),
+            held_pools: self.pools.held_for_children(),
+            never_suspend: self.pools.never_suspend(),
         }
     }
 
@@ -705,6 +743,7 @@ impl ExecutionState {
         child.current_execution_id = Arc::new(std::sync::Mutex::new(None));
         child.owner_token = None;
         child.lease_generation = None;
+        child.pools = self.pools.fork();
         child
     }
 
@@ -878,7 +917,31 @@ pub fn run_workflow_engine(
     // Execute main body
     let mut body_error: Option<String> = None;
     let mut stop_cause: Option<RunStopCause> = None;
-    let body_result = execute_nodes(state, &workflow.body, true);
+    let mut body_result = execute_nodes(state, &workflow.body, true);
+    // A run that must wait for a pool place suspends: no `always` block, no final status.
+    // A run already cancelling finishes cancelled instead.
+    if let Err(EngineError::Suspended(ref suspension)) = body_result {
+        let cancelled = state.cancellation.is_cancelled()
+            || state
+                .persistence
+                .is_run_cancelled(&state.workflow_run_id)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        "Workflow '{}': could not check for a cancel before suspending: {e}",
+                        workflow.name
+                    );
+                    false
+                });
+        if !cancelled {
+            let suspension = suspension.clone();
+            return Ok(suspend_run(state, workflow, suspension));
+        }
+        let reason = state
+            .cancellation
+            .reason()
+            .unwrap_or(crate::cancellation_reason::CancellationReason::UserRequested(None));
+        body_result = Err(EngineError::Cancelled(reason));
+    }
     if let Err(EngineError::Stopped(ref cause)) = body_result {
         if state.all_succeeded {
             // A deliberate stop: the run ends Stopped, not Failed.
@@ -921,7 +984,10 @@ pub fn run_workflow_engine(
             .insert("workflow_status".to_string(), workflow_status.to_string());
         // Snapshot all_succeeded so the always block cannot change the terminal status.
         let saved_all_succeeded = state.all_succeeded;
-        let always_result = execute_nodes(state, &workflow.always, false);
+        // An `always` step that needs a full pool waits in-process: it never suspends.
+        let always_result = with_never_suspend(state, |state| {
+            execute_nodes(state, &workflow.always, false)
+        });
         state.all_succeeded = saved_all_succeeded;
         if let Err(ref e) = always_result {
             tracing::warn!("Always block error (non-fatal): {e}");
@@ -1064,6 +1130,107 @@ pub fn run_workflow_engine(
     if let Some(cause) = stop_cause {
         result_extensions.insert(cause);
     }
+    if let Some(metrics) = llm_run_metrics(state) {
+        result_extensions.insert(metrics);
+    }
+
+    Ok(WorkflowResult {
+        workflow_run_id: wf_run_id,
+        workflow_name: workflow.name.clone(),
+        all_succeeded: state.all_succeeded,
+        total_duration_ms: state.total_duration_ms,
+        extensions: result_extensions,
+        suspended: None,
+    })
+}
+
+/// Run `f` with the run's pools in never-suspend mode (an `always` block), restoring the
+/// previous mode after.
+fn with_never_suspend<R>(
+    state: &mut ExecutionState,
+    f: impl FnOnce(&mut ExecutionState) -> R,
+) -> R {
+    let saved = state.pools.never_suspend();
+    state.pools.set_never_suspend(true);
+    let out = f(state);
+    state.pools.set_never_suspend(saved);
+    out
+}
+
+/// Leave a run that must wait for a pool place `waiting` on the resource, and build its
+/// suspended result. The engine (`FlowEngine::run_inner`) releases the run's places and
+/// lease after the lease-refresh thread has stopped.
+fn suspend_run(
+    state: &mut ExecutionState,
+    workflow: &WorkflowDef,
+    suspension: crate::types::RunSuspension,
+) -> WorkflowResult {
+    let wait = crate::types::WaitingOn::from(&suspension);
+    match state.lease_fence() {
+        Ok((token, generation)) => {
+            match state.persistence.set_run_waiting(
+                &state.workflow_run_id,
+                token,
+                generation,
+                &wait,
+            ) {
+                Ok(true) => {}
+                Ok(false) => tracing::warn!(
+                    "Workflow '{}': run {} was not set waiting on pool {} (cancelled, ended \
+                     or taken over)",
+                    workflow.name,
+                    state.workflow_run_id,
+                    suspension.pool
+                ),
+                Err(e) => tracing::warn!(
+                    "Workflow '{}': could not set run {} waiting on pool {}: {e}",
+                    workflow.name,
+                    state.workflow_run_id,
+                    suspension.pool
+                ),
+            }
+        }
+        Err(e) => tracing::warn!("Workflow '{}': not setting the run waiting: {e}", workflow.name),
+    }
+    tracing::info!(
+        "Workflow '{}' suspended: run {} waits for pool {} at step '{}'",
+        workflow.name,
+        suspension.run_id,
+        suspension.pool,
+        suspension.step
+    );
+    emit_event(
+        state,
+        EngineEvent::MetricsUpdated {
+            total_cost: state.total_cost,
+            total_turns: state.total_turns,
+            total_duration_ms: state.total_duration_ms,
+        },
+    );
+    emit_event(
+        state,
+        EngineEvent::RunSuspended {
+            run_id: suspension.run_id.clone(),
+            pool: suspension.pool.clone(),
+            step: suspension.step.clone(),
+        },
+    );
+    let mut extensions = Extensions::default();
+    if let Some(metrics) = llm_run_metrics(state) {
+        extensions.insert(metrics);
+    }
+    WorkflowResult {
+        workflow_run_id: state.workflow_run_id.clone(),
+        workflow_name: workflow.name.clone(),
+        all_succeeded: false,
+        total_duration_ms: state.total_duration_ms,
+        extensions,
+        suspended: Some(suspension),
+    }
+}
+
+/// The run's LLM metrics, when it recorded any.
+fn llm_run_metrics(state: &ExecutionState) -> Option<LlmRunMetrics> {
     if state.has_llm_metrics {
         let metrics = LlmRunMetrics {
             total_input_tokens: (state.total_input_tokens != 0).then_some(state.total_input_tokens),
@@ -1085,17 +1252,10 @@ pub fn run_workflow_engine(
             || metrics.total_cost_usd.is_some()
             || metrics.model.is_some()
         {
-            result_extensions.insert(metrics);
+            return Some(metrics);
         }
     }
-
-    Ok(WorkflowResult {
-        workflow_run_id: wf_run_id,
-        workflow_name: workflow.name.clone(),
-        all_succeeded: state.all_succeeded,
-        total_duration_ms: state.total_duration_ms,
-        extensions: result_extensions,
-    })
+    None
 }
 
 /// Walk a list of workflow nodes, dispatching to the appropriate handler.
@@ -1123,8 +1283,9 @@ pub fn execute_single_node(
             crate::executors::foreach::execute_foreach(state, n, iteration)?
         }
         WorkflowNode::Always(n) => {
-            // Nested always — just execute body
-            execute_nodes(state, &n.body, false)?;
+            // Nested always — just execute body. Like the top-level block, it never
+            // suspends: a full pool is waited for in-process.
+            with_never_suspend(state, |state| execute_nodes(state, &n.body, false))?;
         }
         WorkflowNode::Stop(n) => crate::executors::control_flow::execute_stop(state, n)?,
     }
@@ -1285,7 +1446,7 @@ pub fn run_on_fail_agent(
     last_error: &str,
     retries: u32,
     iteration: u32,
-) {
+) -> Result<()> {
     tracing::warn!(
         "All retries exhausted for '{}', running on_fail agent '{}'",
         step_label,
@@ -1313,14 +1474,23 @@ pub fn run_on_fail_agent(
         timeout: None,
         max_turns: None,
         require_output: None,
+        resource: None,
     };
-    if let Err(e) = crate::executors::call::execute_call(state, &on_fail_node, iteration) {
-        tracing::warn!("on_fail agent '{}' also failed: {e}", on_fail_agent.label(),);
-    }
+    let outcome = crate::executors::call::execute_call(state, &on_fail_node, iteration);
 
     state.inputs.remove("failed_step");
     state.inputs.remove("failure_reason");
     state.inputs.remove("retry_count");
+
+    match outcome {
+        // A suspension is not a failure of the on_fail agent: it unwinds the run.
+        Err(e @ EngineError::Suspended(_)) => Err(e),
+        Err(e) => {
+            tracing::warn!("on_fail agent '{}' also failed: {e}", on_fail_agent.label(),);
+            Ok(())
+        }
+        Ok(()) => Ok(()),
+    }
 }
 
 /// Dispatch `on_fail` after all retries are exhausted, then record the failure.
@@ -1348,7 +1518,7 @@ pub fn handle_on_fail(
                 &last_error,
                 retries,
                 iteration,
-            );
+            )?;
         }
         None => {}
     }
@@ -2249,6 +2419,7 @@ mod tests {
             current_execution_id: Arc::new(std::sync::Mutex::new(None)),
             owner_token: None,
             lease_generation: None,
+            pools: Default::default(),
         };
 
         let child_cancellation = CancellationToken::new();
@@ -2388,6 +2559,7 @@ mod tests {
             current_execution_id: Arc::new(std::sync::Mutex::new(None)),
             owner_token: None,
             lease_generation: None,
+            pools: Default::default(),
         };
 
         let ctx = parent.child_workflow_context();

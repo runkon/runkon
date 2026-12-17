@@ -165,6 +165,48 @@ enum ChildOutcome {
     Failed,
     /// The child was user-cancelled; the run is cancelled with this reason.
     Cancelled(crate::cancellation_reason::CancellationReason),
+    /// The child suspended, waiting for a pool place. Not terminal: the item stays
+    /// `running` with its child run id and is resumed when the run resumes.
+    Suspended(crate::types::RunSuspension),
+}
+
+/// The placeholder `child_run_id` an item carries while its child run is being started.
+const DISPATCHING: &str = "dispatching";
+
+/// Classify how a child run ended, with its run id when known. `child_token` is the
+/// child's cancellation token (`None` for a resumed child, which has none of its own).
+fn child_outcome(
+    res: Result<crate::types::WorkflowResult>,
+    child_token: Option<&crate::cancellation::CancellationToken>,
+    item_db_id: &str,
+) -> (ChildOutcome, Option<String>) {
+    let cancel = match child_token {
+        Some(token) => super::child_user_cancel(&res, token),
+        None => super::child_user_cancel(&res, &crate::cancellation::CancellationToken::new()),
+    };
+    match res {
+        Ok(r) => {
+            let outcome = match (cancel, r.suspended) {
+                (Some(reason), _) => ChildOutcome::Cancelled(reason),
+                (None, Some(s)) => ChildOutcome::Suspended(s),
+                (None, None) if r.all_succeeded => ChildOutcome::Succeeded,
+                (None, None) => ChildOutcome::Failed,
+            };
+            (outcome, Some(r.workflow_run_id))
+        }
+        Err(EngineError::Suspended(s)) => (ChildOutcome::Suspended(s), None),
+        Err(e) => match cancel {
+            Some(reason) => (ChildOutcome::Cancelled(reason), None),
+            None => {
+                tracing::error!(
+                    item_db_id = %item_db_id,
+                    error = %e,
+                    "foreach: child workflow execution error; treating item as failed"
+                );
+                (ChildOutcome::Failed, None)
+            }
+        },
+    }
 }
 
 /// Execute a `foreach` step: fan out a child workflow over a collection of items.
@@ -178,13 +220,35 @@ pub fn execute_foreach(
 
     let step_key = format!("foreach:{}", node.name);
 
+    // A run resumed after a child of this step suspended on a pool still has the step's
+    // waiting row, which its fan-out items are keyed by. Peek it before the skip check
+    // claims the occurrence, so the step reuses it.
+    let waiting_row = super::peek_waiting_row(state, &step_key, iteration);
+
     // Skip on resume if already completed.
     if super::skip_if_already_completed(state, &step_key, iteration, &node.name) {
         return Ok(());
     }
 
-    // Insert the step record
-    let step_id = super::insert_step_record(state, &step_key, "foreach", pos, iteration, Some(0))?;
+    // The step boundary: the step takes a place only in a pool it declares, held for the
+    // whole fan-out; its child runs use it instead of taking their own.
+    crate::pools::enter_step(
+        state,
+        &step_key,
+        crate::pools::StepPool::Declared(node.resource.as_deref()),
+    )?;
+
+    // Reuse the waiting row, or insert the step record.
+    let step_id = match waiting_row {
+        Some((row_id, _)) => {
+            super::set_step_status(state, &row_id, WorkflowStepStatus::Running, None)?;
+            // The descendant this run waited on is resumed here and takes its granted
+            // place itself.
+            state.pools.clear_descendant_grant();
+            row_id
+        }
+        None => super::insert_step_record(state, &step_key, "foreach", pos, iteration, Some(0))?,
+    };
 
     // Validate the provider exists
     let provider = state.registry.get(&node.over).ok_or_else(|| {
@@ -300,10 +364,22 @@ pub fn execute_foreach(
         node.max_parallel as usize
     };
 
-    let pending_items = state
+    let mut pending_items = state
         .persistence
         .get_fan_out_items(&step_id, Some(FanOutItemStatus::Pending))
         .map_err(p_err)?;
+    // Items left `running` by an earlier attempt of this step (its children suspended).
+    // One with a child run is resumed; one whose child never started starts again.
+    let mut to_resume: std::collections::VecDeque<(crate::types::FanOutItemRow, String)> =
+        std::collections::VecDeque::new();
+    for item in existing_items.iter().filter(|i| i.status == "running") {
+        match item.child_run_id.as_deref() {
+            Some(id) if id != DISPATCHING && !id.is_empty() => {
+                to_resume.push_back((item.clone(), id.to_string()))
+            }
+            _ => pending_items.push(item.clone()),
+        }
+    }
 
     // Build dependency maps when ordered execution is requested.
     // edges: (blocker_item_id, dependent_item_id) — blocker must finish before dependent starts.
@@ -330,7 +406,7 @@ pub fn execute_foreach(
     let mut db_id_to_item_id: HashMap<String, String> = HashMap::with_capacity(cap);
     let mut item_id_to_db_id: HashMap<String, String> = HashMap::with_capacity(cap);
     let mut item_ref_map: HashMap<String, String> = HashMap::with_capacity(cap);
-    for i in &pending_items {
+    for i in pending_items.iter().chain(to_resume.iter().map(|(i, _)| i)) {
         db_id_to_item_id.insert(i.id.clone(), i.item_id.clone());
         item_id_to_db_id.insert(i.item_id.clone(), i.id.clone());
         item_ref_map.insert(i.item_id.clone(), i.item_ref.clone());
@@ -338,7 +414,16 @@ pub fn execute_foreach(
 
     // Channel: spawned threads send (fan_out_item_db_id, outcome, child_run_id).
     let (tx, rx) = mpsc::channel::<(String, ChildOutcome, Option<String>)>();
-    let mut child_run_id_by_item: HashMap<String, String> = HashMap::new();
+    // Items that ended before this attempt keep their child runs in the aggregate output.
+    let mut child_run_id_by_item: HashMap<String, String> = existing_items
+        .iter()
+        .filter_map(|i| match i.child_run_id.as_deref() {
+            Some(id) if id != DISPATCHING && !id.is_empty() => {
+                Some((i.item_id.clone(), id.to_string()))
+            }
+            _ => None,
+        })
+        .collect();
 
     // Snapshot the parent context once; shared via Arc across all thread spawns.
     let parent_ctx = Arc::new(ForeachParentCtx::from_state(
@@ -370,9 +455,19 @@ pub fn execute_foreach(
     // Split pending items into ready (all deps met) and waiting (deps outstanding).
     // At the start terminal_ids is empty, so items with no deps are immediately ready.
     let mut in_flight: usize = 0;
-    let mut halt = false;
-    // item_ids that have reached a terminal state (completed, failed, or skipped)
-    let mut terminal_ids: HashSet<String> = HashSet::new();
+    // A resumed step whose earlier attempt already failed an item under `halt` only
+    // resumes its suspended children.
+    let mut halt = failed_count > 0 && matches!(node.on_child_fail, OnChildFail::Halt);
+    // The first child that suspended on a pool; once set, nothing new is dispatched and
+    // the step suspends after the running children end.
+    let mut suspension: Option<crate::types::RunSuspension> = None;
+    // item_ids that have reached a terminal state (completed, failed, or skipped),
+    // including those that ended before a resume.
+    let mut terminal_ids: HashSet<String> = existing_items
+        .iter()
+        .filter(|i| matches!(i.status.as_str(), "completed" | "failed" | "skipped"))
+        .map(|i| i.item_id.clone())
+        .collect();
 
     let (ready_vec, mut waiting): (Vec<_>, Vec<_>) = pending_items
         .into_iter()
@@ -381,10 +476,11 @@ pub fn execute_foreach(
         ready_vec.into_iter().collect();
 
     tracing::info!(
-        "foreach '{}': starting parallel dispatch (max_slots={}, items={})",
+        "foreach '{}': starting parallel dispatch (max_slots={}, items={}, resumed={})",
         node.name,
         max_slots,
         ready.len() + waiting.len(),
+        to_resume.len(),
     );
 
     let pool = threadpool::ThreadPool::new(max_slots);
@@ -433,6 +529,27 @@ pub fn execute_foreach(
                 );
                 String::new()
             });
+
+            // A child that suspended on a pool keeps its item `running` with its child run
+            // id, to be resumed after the run resumes. The first suspension is reported.
+            if let ChildOutcome::Suspended(s) = outcome {
+                tracing::info!(
+                    "foreach '{}': item '{}' → suspended (pool {})",
+                    node.name,
+                    item_ref,
+                    s.pool
+                );
+                if let Some(run_id) = child_run_id_by_item.get(&item_id) {
+                    batch.push((
+                        item_db_id,
+                        FanOutItemUpdate::Running {
+                            child_run_id: run_id.clone(),
+                        },
+                    ));
+                }
+                suspension.get_or_insert(s);
+                continue;
+            }
 
             // A user cancel in the child cancels the run. The item is skipped (there is no
             // cancelled item status) and is neither a failure nor subject to on_child_fail.
@@ -562,9 +679,37 @@ pub fn execute_foreach(
             break;
         }
 
-        // 3. Dispatch new items while slots are available and we're not halted.
+        // 3. Resume children that had suspended, then dispatch new items while slots are
+        //    available and we're not halted or suspending.
+        while suspension.is_none() && in_flight < max_slots {
+            let Some((item, child_run_id)) = to_resume.pop_front() else {
+                break;
+            };
+            tracing::info!(
+                "foreach '{}': resuming item '{}' (child run {child_run_id})",
+                node.name,
+                item.item_ref
+            );
+            let ctx = Arc::clone(&parent_ctx);
+            let model = state.model.clone();
+            let item_db_id = item.id.clone();
+            let tx_clone = tx.clone();
+            pool.execute(move || {
+                let res = ctx.child_runner.resume_child(
+                    &child_run_id,
+                    model.as_deref(),
+                    &ctx.parent_workflow_ctx,
+                );
+                let (outcome, run_id) = child_outcome(res, None, &item_db_id);
+                let run_id = run_id.or(Some(child_run_id));
+                if let Err(e) = tx_clone.send((item_db_id, outcome, run_id)) {
+                    tracing::error!("foreach: result channel broken (main thread dropped): {}", e);
+                }
+            });
+            in_flight += 1;
+        }
         let mut no_more_eligible = false;
-        if !halt {
+        if !halt && suspension.is_none() && to_resume.is_empty() {
             while in_flight < max_slots {
                 let item = match ready.pop_front() {
                     Some(item) => item,
@@ -632,28 +777,8 @@ pub fn execute_foreach(
                             cancellation: child_cancellation,
                         },
                     );
-                    let cancel = super::child_user_cancel(&res, &child_token);
-                    let (outcome, child_run_id) = match res {
-                        Ok(r) => {
-                            let outcome = match cancel {
-                                Some(reason) => ChildOutcome::Cancelled(reason),
-                                None if r.all_succeeded => ChildOutcome::Succeeded,
-                                None => ChildOutcome::Failed,
-                            };
-                            (outcome, Some(r.workflow_run_id))
-                        }
-                        Err(e) => match cancel {
-                            Some(reason) => (ChildOutcome::Cancelled(reason), None),
-                            None => {
-                                tracing::error!(
-                                    item_db_id = %item_db_id,
-                                    error = %e,
-                                    "foreach: child workflow execution error; treating item as failed"
-                                );
-                                (ChildOutcome::Failed, None)
-                            }
-                        },
-                    };
+                    let (outcome, child_run_id) =
+                        child_outcome(res, Some(&child_token), &item_db_id);
 
                     if let Err(e) = tx_clone.send((item_db_id, outcome, child_run_id)) {
                         tracing::error!(
@@ -667,9 +792,23 @@ pub fn execute_foreach(
             }
         }
 
-        // 4. Exit when all work is done.
-        if in_flight == 0 && (halt || no_more_eligible) {
+        // 4. Exit when all work is done: every child ended, or the running children ended
+        //    after one suspended.
+        if in_flight == 0 && (halt || no_more_eligible || suspension.is_some()) {
             break;
+        }
+    }
+
+    // A child suspended on a pool: leave the step waiting (its items keep their state,
+    // and children not started yet start after the resume) and suspend this run with the
+    // first suspension. A cancel wins over a suspension.
+    if let Some(suspension) = suspension {
+        if !state.cancellation.is_cancelled() {
+            tracing::info!(
+                "foreach '{}': suspending ({completed_count} completed, {failed_count} failed)",
+                node.name
+            );
+            return super::suspend_step(state, &step_id, None, suspension);
         }
     }
 
@@ -1133,6 +1272,7 @@ mod tests {
                     all_succeeded: true,
                     total_duration_ms: 0,
                     extensions: Default::default(),
+                    suspended: None,
                 })
             }
             fn resume_child(
@@ -1187,6 +1327,7 @@ mod tests {
             workflow: "child-wf".into(),
             inputs: HashMap::new(),
             on_child_fail: OnChildFail::Continue,
+            resource: None,
         };
 
         super::execute_foreach(&mut state, &node, 0).unwrap();
@@ -1313,6 +1454,7 @@ mod tests {
                     all_succeeded: true,
                     total_duration_ms: 0,
                     extensions: Default::default(),
+                    suspended: None,
                 })
             }
             fn resume_child(
@@ -1371,6 +1513,7 @@ mod tests {
             workflow: "child-wf".into(),
             inputs: HashMap::new(),
             on_child_fail: OnChildFail::Continue,
+            resource: None,
         };
 
         super::execute_foreach(&mut state, &node, 0).unwrap();
@@ -1512,6 +1655,7 @@ mod tests {
                         all_succeeded: true,
                         total_duration_ms: 0,
                         extensions: Default::default(),
+                        suspended: None,
                     })
                 } else {
                     // item-b: failed child with no structured_output
@@ -1521,6 +1665,7 @@ mod tests {
                         all_succeeded: false,
                         total_duration_ms: 0,
                         extensions: Default::default(),
+                        suspended: None,
                     })
                 }
             }
@@ -1580,6 +1725,7 @@ mod tests {
             workflow: "child-wf".into(),
             inputs: HashMap::new(),
             on_child_fail: OnChildFail::Continue,
+            resource: None,
         };
 
         let result = super::execute_foreach(&mut state, &node, 0);
@@ -1684,6 +1830,7 @@ mod tests {
                     all_succeeded: false,
                     total_duration_ms: 0,
                     extensions: Default::default(),
+                    suspended: None,
                 })
             }
             fn resume_child(
@@ -1739,6 +1886,7 @@ mod tests {
             workflow: "child-wf".into(),
             inputs: HashMap::new(),
             on_child_fail: OnChildFail::SkipDependents,
+            resource: None,
         };
 
         let result = super::execute_foreach(&mut state, &node, 0);
@@ -1824,6 +1972,7 @@ mod tests {
                     all_succeeded: true,
                     total_duration_ms: 0,
                     extensions: Default::default(),
+                    suspended: None,
                 })
             }
             fn resume_child(
@@ -1879,6 +2028,7 @@ mod tests {
             workflow: "child-wf".into(),
             inputs: HashMap::new(),
             on_child_fail: OnChildFail::Continue,
+            resource: None,
         };
 
         super::execute_foreach(&mut state, &node, 0).unwrap();
