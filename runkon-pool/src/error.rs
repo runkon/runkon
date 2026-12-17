@@ -22,6 +22,16 @@ pub enum PoolError {
     #[error("invalid lease: {0}")]
     InvalidLease(String),
 
+    /// A `transfer` whose new holder already holds a place in the pool (or is the
+    /// place's own holder), so handing the place over would give it two.
+    #[error("invalid transfer in pool {pool}: {reason}")]
+    InvalidTransfer {
+        /// The pool of the place.
+        pool: PoolKey,
+        /// Why the transfer is refused.
+        reason: String,
+    },
+
     /// The database's pool schema is newer than this build's; upgrade runkon-pool.
     #[error(
         "pool schema version {stored} is newer than this build's {expected}; upgrade runkon-pool"

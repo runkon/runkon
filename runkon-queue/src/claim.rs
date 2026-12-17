@@ -715,6 +715,33 @@ mod tests {
             &self.phases
         }
 
+        fn create_run(
+            &self,
+            _item: &QueueItem<()>,
+            _phase: &PhaseDef,
+            _launch: &crate::host::PhaseLaunch,
+        ) -> Result<String, QueueError> {
+            Ok("run".into())
+        }
+
+        fn start_run(
+            &self,
+            _item: &QueueItem<()>,
+            _phase: &PhaseDef,
+            _run_id: &str,
+            _start: &crate::host::RunStart,
+        ) -> Result<(), QueueError> {
+            Ok(())
+        }
+
+        fn resume_run(
+            &self,
+            _run_id: &str,
+            _resume: &crate::host::RunResume,
+        ) -> Result<(), QueueError> {
+            Ok(())
+        }
+
         fn admit(
             &self,
             _item: &QueueItem<()>,

@@ -161,6 +161,77 @@ impl PoolStore for InMemoryPoolStore {
         Ok(Fenced::Applied(()))
     }
 
+    fn join(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
+        self.capacities.capacity_for(pool)?;
+        let now = spec::truncate(now);
+        let mut pools = self.lock()?;
+        let state = pools.entry(pool.clone()).or_default();
+        let key = holder_key(holder);
+        if state.places.contains_key(&key) || state.waiters.contains_key(&key) {
+            if state.is_empty() {
+                pools.remove(pool);
+            }
+            return Ok(false);
+        }
+        state.waiters.insert(
+            key,
+            Waiter {
+                holder: holder.clone(),
+                priority,
+                waiting_since: now,
+            },
+        );
+        Ok(true)
+    }
+
+    fn transfer(
+        &self,
+        place: &Place,
+        to: &Holder,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<Place>, PoolError> {
+        let lease_until = spec::lease_until(now, lease)?;
+        let mut pools = self.lock()?;
+        if current_place(&mut pools, place).is_none() {
+            return Ok(Fenced::Stale);
+        }
+        let Some(state) = pools.get_mut(&place.pool) else {
+            return Ok(Fenced::Stale);
+        };
+        let to_key = holder_key(to);
+        if to.same_as(&place.holder) || state.places.contains_key(&to_key) {
+            return Err(PoolError::InvalidTransfer {
+                pool: place.pool.clone(),
+                reason: format!("{} {:?} already holds a place in it", to.kind(), to.id()),
+            });
+        }
+        let generation = state
+            .places
+            .values()
+            .map(|p| p.generation)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        state.places.remove(&holder_key(&place.holder));
+        state.waiters.remove(&to_key);
+        let moved = Place {
+            pool: place.pool.clone(),
+            holder: to.clone(),
+            token: ulid::Ulid::new().to_string(),
+            generation,
+            lease_until,
+        };
+        state.places.insert(to_key, moved.clone());
+        Ok(Fenced::Applied(moved))
+    }
+
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
         let mut pools = self.lock()?;
         let Some(state) = pools.get_mut(pool) else {

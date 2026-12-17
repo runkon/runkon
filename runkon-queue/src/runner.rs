@@ -1,0 +1,663 @@
+//! The [`Runner`]: the one scheduler per database.
+//!
+//! A runner polls. Each poll, in a fixed order:
+//!
+//! 0. **Heartbeat.** Renew the runner's lease in the [`RunnerStore`] (with its admission
+//!    holds). A lease another runner took over stops the runner with
+//!    [`QueueError::RunnerHeld`]; a stop asked for ([`RunnerStore::request_stop`] or
+//!    [`RunnerStop::stop`]) ends it.
+//! 1. **Reap:** expired pool places, expired claims, and dead runs. A run whose
+//!    engine died (it has an owner and its lease ran out) is marked `needs_resume` and its
+//!    root resumed through [`QueueHost::resume_run`], at most
+//!    [`max_resumes`](RunnerConfig::max_resumes) times; after that it is failed and its
+//!    item parked with [`ParkReason::RunDied`](crate::ParkReason::RunDied).
+//! 2. **Grant:** put ready items in their phase pool's line
+//!    ([`PoolStore::join`]), then, for each pool with a free place, take its
+//!    [`grantable`](PoolStore::grantable) holders in order: a suspended run is granted the
+//!    place and its root resumed; an item is claimed through the host's admission check
+//!    and its phase's run created and started. A refused admission holds every grant in
+//!    that pool (an agent-running pool) until the host's time, while other pools go on.
+//! 3. **Advance:** items whose phase run ended move to the next phase, done,
+//!    another attempt, or parked; suspensions are reported; claims and item-held places
+//!    are renewed; `queue.empty` fires when nothing is left.
+//!
+//! A phase that [runs agents](crate::PhaseDef::runs_agents) hands its item's place to its
+//! run ([`RunStart::start_place`](crate::RunStart::start_place)): the engine takes it over
+//! when the run starts, so two runs never hold more places in the pool than it has. Any other phase (`merge:*`) keeps
+//! its item's place for the whole phase. The runner never holds a place itself, and never
+//! cancels a run: stopping it leaves runs going.
+//!
+//! `docs/queue-runner.md` is the guide for a host adopting the runner.
+
+mod advance;
+mod grant;
+mod reap;
+
+use std::collections::{HashMap, HashSet};
+use std::marker::PhantomData;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use chrono::{DateTime, Duration, NaiveDateTime, Utc};
+use runkon_flow::status::WorkflowRunStatus;
+use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::types::{WaitingOn, WorkflowRun};
+use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore};
+use serde::de::DeserializeOwned;
+
+use crate::claim::Claimant;
+use crate::error::QueueError;
+use crate::event::QueueEvent;
+use crate::host::QueueHost;
+use crate::item::{ItemId, QueueItem, StoredItem};
+use crate::phase::{PhaseDef, PhaseName};
+use crate::runner_store::{PoolHold, RunnerClaim, RunnerInfo, RunnerLease, RunnerStore};
+use crate::state::PhaseState;
+use crate::store::QueueStore;
+use crate::Fenced;
+
+/// The claimant id the runner claims items as. One runner runs per database, so every
+/// runner uses the same id, and a runner started after another one crashed carries on
+/// with the claims it left.
+pub const RUNNER_CLAIMANT: &str = "runkon-queue-runner";
+
+/// How a [`Runner`] polls and leases.
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    /// How long [`Runner::run`] sleeps between polls. Default 5 seconds.
+    pub poll_interval: std::time::Duration,
+    /// The runner's own lease, renewed every poll. A runner that stops polling for longer
+    /// lets another one start. Default 60 seconds.
+    pub runner_lease: Duration,
+    /// The lease of the claim the runner takes on an item for a phase, renewed every poll
+    /// while the phase runs. Default 10 minutes.
+    pub claim_lease: Duration,
+    /// The lease of a place the runner takes for a holder (an item starting a phase, a
+    /// suspended run it resumes), renewed every poll while an item holds it. A run renews
+    /// its own places with its run lease. Default 2 minutes.
+    pub place_lease: Duration,
+    /// How many times the runner resumes a run whose engine died before it fails the run
+    /// and parks its item. Default 3.
+    pub max_resumes: u32,
+    /// How long a run the runner started or resumed may take to show its engine (a run
+    /// still `pending` and unleased after it is started again). Default 2 minutes.
+    pub start_grace: Duration,
+    /// Pools that run agents besides the pools of the phases that
+    /// [run agents](crate::PhaseDef::runs_agents): admission is asked before a run
+    /// resumes in them, and a refusal holds them.
+    pub extra_agent_pools: Vec<PoolKey>,
+}
+
+impl Default for RunnerConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval: std::time::Duration::from_secs(5),
+            runner_lease: Duration::seconds(60),
+            claim_lease: Duration::minutes(10),
+            place_lease: Duration::minutes(2),
+            max_resumes: 3,
+            start_grace: Duration::minutes(2),
+            extra_agent_pools: Vec::new(),
+        }
+    }
+}
+
+/// The stores a runner works on. Each may be a separate store or the same database; the
+/// runner orders its calls itself and never needs a transaction across them.
+#[derive(Clone)]
+pub struct RunnerStores {
+    /// The queue's items.
+    pub queue: Arc<dyn QueueStore>,
+    /// The runner's lease, stop flag and resume counts (usually the queue store itself).
+    pub runner: Arc<dyn RunnerStore>,
+    /// The pools, the same store the host's engines use.
+    pub pools: Arc<dyn PoolStore>,
+    /// The workflow runs, the same store the host's engines use.
+    pub runs: Arc<dyn WorkflowPersistence>,
+}
+
+/// A handle that stops a [`Runner`] at its next poll, from any thread.
+#[derive(Debug, Clone, Default)]
+pub struct RunnerStop(Arc<AtomicBool>);
+
+impl RunnerStop {
+    /// Ask the runner to stop. Runs keep going.
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a stop was asked for.
+    pub fn is_stopped(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// What one poll did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PollReport {
+    /// Places whose lease ran out, reaped.
+    pub reaped_places: usize,
+    /// Claims whose lease ran out, ended as expired attempts.
+    pub reaped_claims: usize,
+    /// Runs (roots) resumed after their engine died.
+    pub resumed_dead: Vec<String>,
+    /// Runs (roots) failed because they died more often than `max_resumes`.
+    pub failed_dead: Vec<String>,
+    /// Runs started for item phases.
+    pub started: Vec<String>,
+    /// Runs (roots) resumed after a place was granted to them.
+    pub resumed: Vec<String>,
+    /// Items moved on because their phase run ended.
+    pub advanced: usize,
+    /// Whether the runner stops: a stop was asked for. Nothing else ran.
+    pub stop: bool,
+}
+
+/// What the runner remembers between polls. Nothing here is needed for correctness after
+/// a restart: it avoids repeating events and starts.
+#[derive(Debug)]
+struct Memory {
+    lease: RunnerLease,
+    holds: HashMap<PoolKey, PoolHold>,
+    /// Suspensions already reported, as `(run, pool, step)`.
+    suspended_seen: HashSet<(String, String, String)>,
+    /// When the runner last started or resumed each run, for `start_grace`.
+    started_at: HashMap<String, DateTime<Utc>>,
+    /// Failed or stopped runs a person's retry resumed, by when: their ending is old news
+    /// until their new engine reopens them.
+    reopening: HashMap<String, DateTime<Utc>>,
+    empty_fired: bool,
+    released: bool,
+}
+
+/// The one scheduler per database: it starts items' phases and resumes suspended and dead
+/// runs as pool places free up. See the [module](self) for what each poll does.
+///
+/// `P` is the host's item payload, `H` its [`QueueHost`].
+pub struct Runner<P, H> {
+    stores: RunnerStores,
+    host: Arc<H>,
+    config: RunnerConfig,
+    info: RunnerInfo,
+    agent_pools: HashSet<PoolKey>,
+    memory: Mutex<Memory>,
+    stop: RunnerStop,
+    _payload: PhantomData<fn() -> P>,
+}
+
+impl<P, H> std::fmt::Debug for Runner<P, H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Runner")
+            .field("info", &self.info)
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What to do with the rest of a pool's line after one holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Go on to the next holder.
+    Continue,
+    /// Grant nothing more in this pool this poll (an admission hold, or no place).
+    StopPool,
+}
+
+impl<P, H> Runner<P, H>
+where
+    P: DeserializeOwned,
+    H: QueueHost<P>,
+{
+    /// Become the database's runner: take the runner lease at `now` and emit
+    /// `queue.runner_started`.
+    ///
+    /// Errors: [`QueueError::RunnerHeld`], naming the live runner, when another runner
+    /// holds the lease; and the store's errors.
+    pub fn start(
+        stores: RunnerStores,
+        host: Arc<H>,
+        info: RunnerInfo,
+        config: RunnerConfig,
+        now: DateTime<Utc>,
+    ) -> Result<Self, QueueError> {
+        let lease = match stores
+            .runner
+            .acquire_runner(&info, config.runner_lease, now)?
+        {
+            RunnerClaim::Granted(lease) => lease,
+            RunnerClaim::Held(record) => {
+                return Err(QueueError::RunnerHeld {
+                    runner: Box::new(record),
+                })
+            }
+        };
+        let mut agent_pools: HashSet<PoolKey> = host
+            .phases()
+            .as_slice()
+            .iter()
+            .filter(|def| def.runs_agents)
+            .map(|def| def.pool.clone())
+            .collect();
+        agent_pools.extend(config.extra_agent_pools.iter().cloned());
+        let runner = Self {
+            stores,
+            host,
+            config,
+            agent_pools,
+            memory: Mutex::new(Memory {
+                lease,
+                holds: HashMap::new(),
+                suspended_seen: HashSet::new(),
+                started_at: HashMap::new(),
+                reopening: HashMap::new(),
+                empty_fired: false,
+                released: false,
+            }),
+            stop: RunnerStop::default(),
+            info,
+            _payload: PhantomData,
+        };
+        // Suspensions that happened before this runner started were reported by the one
+        // before it, or are old news: don't report them again.
+        match runner.own_resource_waits() {
+            Ok(waits) => runner.memory().suspended_seen.extend(waits),
+            Err(e) => tracing::warn!("runner: could not read the runs that wait for pools: {e}"),
+        }
+        runner.notify(vec![QueueEvent::RunnerStarted {
+            runner: runner.info.id.clone(),
+        }]);
+        Ok(runner)
+    }
+
+    /// The runner's identity.
+    pub fn info(&self) -> &RunnerInfo {
+        &self.info
+    }
+
+    /// Its configuration.
+    pub fn config(&self) -> &RunnerConfig {
+        &self.config
+    }
+
+    /// A handle that stops the runner at its next poll.
+    pub fn stop_handle(&self) -> RunnerStop {
+        self.stop.clone()
+    }
+
+    /// The admission holds the runner keeps now, one per held pool.
+    pub fn holds(&self) -> Vec<PoolHold> {
+        let mut holds: Vec<PoolHold> = self.memory().holds.values().cloned().collect();
+        holds.sort_by(|a, b| a.pool.cmp(&b.pool));
+        holds
+    }
+
+    /// Run one poll at `now`: heartbeat, reap, grant, advance. Tests drive the runner with
+    /// it and a fixed clock; [`run`](Self::run) calls it in a loop.
+    ///
+    /// A failure on one item, run or pool is logged and the poll goes on. Errors:
+    /// [`QueueError::RunnerHeld`] when another runner took the lease over (the runner must
+    /// stop), and the runner store's errors on the heartbeat.
+    pub fn poll_once(&self, now: DateTime<Utc>) -> Result<PollReport, QueueError> {
+        let mut report = PollReport::default();
+        if self.stop.is_stopped() || self.memory().released {
+            report.stop = true;
+            return Ok(report);
+        }
+
+        let (lease, holds) = {
+            let mut memory = self.memory();
+            memory
+                .holds
+                .retain(|_, hold| hold.until.is_some_and(|until| until > now));
+            let holds: Vec<PoolHold> = memory.holds.values().cloned().collect();
+            (memory.lease.clone(), holds)
+        };
+        match self
+            .stores
+            .runner
+            .heartbeat(&lease, self.config.runner_lease, &holds, now)?
+        {
+            Fenced::Applied(beat) => {
+                self.memory().lease = beat.lease;
+                if beat.stop_requested {
+                    tracing::info!("runner {}: a stop was asked for", self.info.id);
+                    report.stop = true;
+                    return Ok(report);
+                }
+            }
+            Fenced::Stale => {
+                self.memory().released = true;
+                return Err(match self.stores.runner.runner()? {
+                    Some(record) => QueueError::RunnerHeld {
+                        runner: Box::new(record),
+                    },
+                    None => QueueError::backend("the runner record vanished"),
+                });
+            }
+        }
+
+        self.reap(now, &mut report);
+        self.grant(now, &mut report);
+        self.advance(now, &mut report);
+        Ok(report)
+    }
+
+    /// Poll every [`poll_interval`](RunnerConfig::poll_interval) until stopped (by
+    /// [`RunnerStop::stop`] or [`RunnerStore::request_stop`]), then give the lease up with
+    /// [`shutdown`](Self::shutdown). Runs keep going.
+    ///
+    /// Errors: those of [`poll_once`](Self::poll_once), after giving the lease up.
+    pub fn run(&self) -> Result<(), QueueError> {
+        let result = loop {
+            match self.poll_once(Utc::now()) {
+                Ok(report) if report.stop => break Ok(()),
+                Ok(_) => {}
+                Err(e) => break Err(e),
+            }
+            if self.sleep_until_next_poll() {
+                break Ok(());
+            }
+        };
+        let shutdown = self.shutdown(Utc::now());
+        result.and(shutdown)
+    }
+
+    /// Give the runner lease up at `now`, so another runner may start at once, and emit
+    /// `queue.runner_stopped`. Runs it started keep going, with their places. A second
+    /// call does nothing.
+    pub fn shutdown(&self, now: DateTime<Utc>) -> Result<(), QueueError> {
+        let lease = {
+            let mut memory = self.memory();
+            self.stop.stop();
+            // Released already, or lost to another runner: nothing to give up.
+            if memory.released {
+                return Ok(());
+            }
+            memory.released = true;
+            memory.lease.clone()
+        };
+        if self
+            .stores
+            .runner
+            .release_runner(&lease, now)?
+            .is_stale()
+        {
+            tracing::warn!(
+                "runner {}: its lease was already gone when it stopped",
+                self.info.id
+            );
+        }
+        self.notify(vec![QueueEvent::RunnerStopped {
+            runner: self.info.id.clone(),
+        }]);
+        Ok(())
+    }
+
+    /// Sleep for the poll interval in short slices; `true` when a stop was asked for.
+    fn sleep_until_next_poll(&self) -> bool {
+        let slice = std::time::Duration::from_millis(50).min(self.config.poll_interval);
+        let started = std::time::Instant::now();
+        while started.elapsed() < self.config.poll_interval {
+            if self.stop.is_stopped() {
+                return true;
+            }
+            std::thread::sleep(slice);
+        }
+        self.stop.is_stopped()
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared helpers
+    // -----------------------------------------------------------------------
+
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The claimant the runner claims items as.
+    fn claimant(&self) -> Claimant {
+        Claimant::agent(RUNNER_CLAIMANT)
+    }
+
+    /// Deliver `events` through the host, in order. A failure is logged.
+    fn notify(&self, events: Vec<QueueEvent>) {
+        for event in events {
+            if let Err(e) = self.host.notify(&event) {
+                tracing::warn!("runner: could not deliver {}: {e}", event.name());
+            }
+        }
+    }
+
+    fn phase_def(&self, name: &PhaseName) -> Result<PhaseDef, QueueError> {
+        self.host
+            .phases()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| QueueError::UnknownPhase(name.clone()))
+    }
+
+    fn decode(&self, item: &StoredItem) -> Result<QueueItem<P>, QueueError> {
+        item.decode::<P>()
+    }
+
+    fn is_agent_pool(&self, pool: &PoolKey) -> bool {
+        self.agent_pools.contains(pool)
+    }
+
+    /// Whether grants in `pool` are held by an admission refusal at `now`.
+    fn hold_active(&self, pool: &PoolKey, now: DateTime<Utc>) -> bool {
+        self.memory()
+            .holds
+            .get(pool)
+            .is_some_and(|hold| hold.until.is_none_or(|until| until > now))
+    }
+
+    /// Hold grants in `pool`: the host refused admission.
+    fn set_hold(&self, pool: &PoolKey, until: Option<DateTime<Utc>>, reason: String) {
+        tracing::info!(
+            "runner: admission held for pool {pool}{}: {reason}",
+            until.map_or(String::new(), |u| format!(" until {u}"))
+        );
+        self.memory().holds.insert(
+            pool.clone(),
+            PoolHold {
+                pool: pool.clone(),
+                until,
+                reason,
+            },
+        );
+    }
+
+    /// Note that the runner started or resumed `run_id` at `now`.
+    fn mark_started(&self, run_id: &str, now: DateTime<Utc>) {
+        self.memory().started_at.insert(run_id.to_string(), now);
+    }
+
+    /// Whether the runner started or resumed `run_id` less than `start_grace` before `now`.
+    fn recently_started(&self, run_id: &str, now: DateTime<Utc>) -> bool {
+        self.memory()
+            .started_at
+            .get(run_id)
+            .is_some_and(|t| now - *t < self.config.start_grace)
+    }
+
+    /// Note that a person's retry resumed the ended run `run_id` at `now`.
+    fn mark_reopening(&self, run_id: &str, now: DateTime<Utc>) {
+        self.memory().reopening.insert(run_id.to_string(), now);
+    }
+
+    /// Whether `run_id` is an ended run a retry resumed less than `start_grace` before
+    /// `now`, so its ending is from before the resume.
+    fn reopening(&self, run_id: &str, now: DateTime<Utc>) -> bool {
+        let mut memory = self.memory();
+        let grace = self.config.start_grace;
+        memory.reopening.retain(|_, t| now - *t < grace);
+        memory.reopening.contains_key(run_id)
+    }
+
+    /// Apply `change` to `item` and store it, with up to two retries on a stale revision
+    /// (re-reading the item each time), then deliver the change's events. `None` when the
+    /// item is gone or stayed stale.
+    fn update_item(
+        &self,
+        item: &StoredItem,
+        now: DateTime<Utc>,
+        mut change: impl FnMut(&mut StoredItem) -> Result<Vec<QueueEvent>, QueueError>,
+    ) -> Result<Option<StoredItem>, QueueError> {
+        let mut current = item.clone();
+        for _ in 0..3 {
+            let mut next = current.clone();
+            let events = change(&mut next)?;
+            match self.stores.queue.update(&next, now)? {
+                Fenced::Applied(stored) => {
+                    self.notify(events);
+                    return Ok(Some(stored));
+                }
+                Fenced::Stale => match self.stores.queue.get(&item.id)? {
+                    Some(fresh) => current = fresh,
+                    None => return Ok(None),
+                },
+            }
+        }
+        tracing::warn!("runner: item {} kept changing under it; trying next poll", item.id);
+        Ok(None)
+    }
+
+    fn get_run(&self, run_id: &str) -> Result<Option<WorkflowRun>, QueueError> {
+        self.stores.runs.get_run(run_id).map_err(flow_err)
+    }
+
+    /// The root of `run_id`'s run tree, through `parent_workflow_run_id`.
+    fn root_of(&self, run_id: &str) -> Result<String, QueueError> {
+        let mut id = run_id.to_string();
+        // A bound, in case a store holds a cycle.
+        for _ in 0..64 {
+            let Some(run) = self.get_run(&id)? else {
+                break;
+            };
+            match run.parent_workflow_run_id {
+                Some(parent) if !parent.is_empty() && parent != id => id = parent,
+                _ => break,
+            }
+        }
+        Ok(id)
+    }
+
+    /// The item whose current phase run is `root`, if any.
+    fn item_of_root(&self, root: &str) -> Result<Option<StoredItem>, QueueError> {
+        Ok(self
+            .stores
+            .queue
+            .list()?
+            .into_iter()
+            .find(|item| phase_run(item) == Some(root)))
+    }
+
+    /// The runs waiting on a pool themselves (not through a descendant), as
+    /// `(run, pool, step)`.
+    fn own_resource_waits(&self) -> Result<Vec<(String, String, String)>, QueueError> {
+        Ok(self
+            .stores
+            .runs
+            .list_active_runs(&[WorkflowRunStatus::Waiting])
+            .map_err(flow_err)?
+            .into_iter()
+            .filter_map(|run| own_resource_wait(&run))
+            .map(|(run_id, pool, step)| (run_id, pool.to_string(), step))
+            .collect())
+    }
+}
+
+/// The run of the item's current phase, if it has started one.
+fn phase_run(item: &StoredItem) -> Option<&str> {
+    match &item.phase {
+        PhaseState::InPhase {
+            run_id: Some(run_id),
+            ..
+        } => Some(run_id),
+        _ => None,
+    }
+}
+
+/// The pool wait `run` shows for itself: `(run, pool, step)`.
+fn own_resource_wait(run: &WorkflowRun) -> Option<(String, PoolKey, String)> {
+    match &run.waiting_on {
+        Some(WaitingOn::Resource {
+            run_id, pool, step, ..
+        }) if *run_id == run.id && run.status == WorkflowRunStatus::Waiting => {
+            Some((run_id.clone(), pool.clone(), step.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// The place `item` holds in `pool`, from a `status()` read.
+fn item_place(statuses: &[PoolStatus], pool: &PoolKey, item: &ItemId) -> Option<Place> {
+    let id = item.to_string();
+    statuses
+        .iter()
+        .filter(|s| &s.pool == pool)
+        .flat_map(|s| s.places.iter())
+        .find(|p| matches!(&p.holder, Holder::QueueItem { item_id, .. } if *item_id == id))
+        .cloned()
+}
+
+/// A workflow store error as a queue error.
+fn flow_err(e: runkon_flow::engine_error::EngineError) -> QueueError {
+    QueueError::backend(format!("workflow store: {e}"))
+}
+
+/// A pool store error as a queue error.
+fn pool_err(e: runkon_pool::PoolError) -> QueueError {
+    QueueError::backend_source("pool store", e)
+}
+
+/// A time a workflow store wrote: RFC 3339 (in memory) or SQLite's `YYYY-MM-DD HH:MM:SS`.
+fn flow_time(s: &str) -> Option<DateTime<Utc>> {
+    if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+        return Some(t.with_timezone(&Utc));
+    }
+    ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(s, format).ok())
+        .map(|t| t.and_utc())
+}
+
+/// Whether `run`'s lease ran out before `now`. A run with no readable lease counts as
+/// expired.
+fn lease_ran_out(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
+    run.lease_until
+        .as_deref()
+        .and_then(flow_time)
+        .is_none_or(|until| until < now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_times_in_both_store_formats_are_read() {
+        let t = flow_time("2031-01-01T00:00:30+00:00").unwrap();
+        assert_eq!(flow_time("2031-01-01 00:00:30"), Some(t));
+        assert_eq!(flow_time("2031-01-01 00:00:30.000"), Some(t));
+        assert_eq!(flow_time("soon"), None);
+    }
+
+    #[test]
+    fn a_stop_handle_is_shared() {
+        let stop = RunnerStop::default();
+        let other = stop.clone();
+        assert!(!other.is_stopped());
+        stop.stop();
+        assert!(other.is_stopped());
+    }
+
+    #[test]
+    fn defaults_match_the_design() {
+        let config = RunnerConfig::default();
+        assert_eq!(config.max_resumes, 3);
+        assert_eq!(config.poll_interval, std::time::Duration::from_secs(5));
+        assert_eq!(config.runner_lease, Duration::seconds(60));
+    }
+}

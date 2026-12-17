@@ -234,6 +234,29 @@ impl<P> QueueItem<P> {
         Err(self.refuse("resume past a gate"))
     }
 
+    /// The phase's run failed and the item has attempts left: running or gated → waiting,
+    /// with no run and nothing to resume, so the runner starts the phase again in a new
+    /// run. No event (the claim's end reports the attempt).
+    ///
+    /// Errors: [`QueueError::InvalidTransition`] unless the item is running or gated and
+    /// not parked.
+    pub(crate) fn phase_retry(
+        &mut self,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
+        self.ensure_movable("retry a phase")?;
+        if let PhaseState::InPhase {
+            name,
+            step: PhaseStep::Running | PhaseStep::Gated { .. },
+            ..
+        } = &self.phase
+        {
+            self.phase = PhaseState::in_phase(name.clone(), PhaseStep::Waiting);
+            return Ok(Vec::new());
+        }
+        Err(self.refuse("retry a phase"))
+    }
+
     /// The phase's run finished: running or gated → done. The phase's `run_id` is kept;
     /// [`advance`](Self::advance) moves on.
     ///
@@ -390,6 +413,30 @@ mod tests {
         let err = done.advance(t0()).unwrap_err();
         assert!(err.to_string().contains("done"), "{err}");
         assert!(done.phase_started("r", t0()).is_err());
+    }
+
+    #[test]
+    fn a_failed_phase_waits_again_with_no_run() {
+        let mut it = item();
+        it.advance(t0()).unwrap();
+        assert!(it.phase_retry(t0()).is_err(), "waiting can't retry");
+        it.phase_started("r", t0()).unwrap();
+        assert!(it.phase_retry(t0()).unwrap().is_empty());
+        assert_eq!(it.phase, PhaseState::in_phase("check", PhaseStep::Waiting));
+
+        it.phase_started("r2", t0()).unwrap();
+        it.phase_gated(None, t0()).unwrap();
+        it.phase_retry(t0()).unwrap();
+        assert_eq!(step(&it), Some(&PhaseStep::Waiting));
+
+        it.park(
+            ParkReason::Held {
+                note: "wait".into(),
+            },
+            t0(),
+        )
+        .unwrap();
+        assert!(it.phase_retry(t0()).is_err(), "a parked item can't retry");
     }
 
     #[test]

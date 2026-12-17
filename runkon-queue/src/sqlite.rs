@@ -1,4 +1,5 @@
-//! A SQLite queue store (`sqlite` feature). All of the crate's SQL lives in this module.
+//! A SQLite queue store and runner store (`sqlite` feature). All of the crate's SQL lives
+//! in this module.
 //!
 //! Each writing method runs in one `BEGIN IMMEDIATE` transaction: it reads the whole item,
 //! applies the crate's own rules ([`claim_on`](crate::claim_on),
@@ -31,6 +32,10 @@ use crate::claim::{
 use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
 use crate::park::Park;
+use crate::runner_store::{
+    acquire_runner_on, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
+    RunnerStore,
+};
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::state::PhaseState;
 use crate::store::QueueStore;
@@ -117,7 +122,35 @@ CREATE TABLE IF NOT EXISTS runkon_queue_schema_versions (
     description TEXT    NOT NULL,
     applied_at  TEXT    NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS runkon_queue_runner (
+    id             TEXT    NOT NULL PRIMARY KEY CHECK (id = 'runner'),
+    runner_id      TEXT    NOT NULL,
+    label          TEXT    NOT NULL,
+    token          TEXT    NOT NULL,
+    generation     INTEGER NOT NULL,
+    started_at     TEXT    NOT NULL,
+    heartbeat_at   TEXT    NOT NULL,
+    lease_until    TEXT    NOT NULL,
+    stopped_at     TEXT,
+    stop_requested INTEGER NOT NULL CHECK (stop_requested IN (0, 1)),
+    holds          TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runkon_queue_run_resumes (
+    run_id          TEXT    NOT NULL PRIMARY KEY,
+    resumes         INTEGER NOT NULL CHECK (resumes >= 0),
+    last_resumed_at TEXT    NOT NULL
+);
 ";
+
+/// The migrations [`SchemaStore::migrate`] records, by version. Every table in
+/// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on a version-1 database
+/// adds only the version-2 tables.
+const MIGRATIONS: [(i64, &str); 2] = [(1, "queue tables"), (2, "runner tables")];
+
+const RUNNER_COLUMNS: &str = "runner_id, label, token, generation, started_at, heartbeat_at, \
+     lease_until, stopped_at, stop_requested, holds";
 
 const ITEM_COLUMNS: &str = "id, position, payload, phases, phase, depends_on, max_attempts, \
      claim_generation, revision, created_at, updated_at";
@@ -766,7 +799,9 @@ fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), QueueError> {
 /// a database whose queue schema is newer than this build's and never migrate, then call
 /// [`SchemaStore::migrate`] at startup to create the tables (`runkon_queue_items`,
 /// `runkon_queue_parks`, `runkon_queue_after`, `runkon_queue_claims`,
-/// `runkon_queue_attempts`, `runkon_queue_schema_versions`).
+/// `runkon_queue_attempts`, `runkon_queue_schema_versions`, and the runner's
+/// `runkon_queue_runner` and `runkon_queue_run_resumes`). It is also the
+/// [`RunnerStore`] the [`Runner`](crate::Runner) keeps its lease and resume counts in.
 ///
 /// A host that keeps the queue, pool and workflow stores in one SQLite file can open each
 /// on one shared `Arc<Mutex<Connection>>`; no method joins a transaction of another store.
@@ -1083,26 +1118,271 @@ impl QueueStore for SqliteQueueStore {
     }
 }
 
+type RunnerRow = (
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    Option<String>,
+    bool,
+    String,
+);
+
+/// The runner record and its token, if a runner ever started.
+fn runner_row(conn: &Connection, op: &str) -> Result<Option<(RunnerRecord, String)>, QueueError> {
+    let rows = query_all(
+        conn,
+        op,
+        "read the runner",
+        &format!("SELECT {RUNNER_COLUMNS} FROM runkon_queue_runner WHERE id = 'runner'"),
+        [],
+        |r| -> rusqlite::Result<RunnerRow> {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        },
+    )?;
+    let Some(row) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let (runner_id, label, token, generation, started, beat, until, stopped, stop, holds) = row;
+    let at = format!("runner row of {runner_id:?}");
+    let record = RunnerRecord {
+        generation: u64_from_sql(generation, &at)?,
+        started_at: parse_time(&started, &at)?,
+        heartbeat_at: parse_time(&beat, &at)?,
+        lease_until: parse_time(&until, &at)?,
+        stopped_at: stopped.map(|s| parse_time(&s, &at)).transpose()?,
+        stop_requested: stop,
+        holds: from_json::<Vec<PoolHold>>(&holds, &at)?,
+        runner_id,
+        label,
+    };
+    Ok(Some((record, token)))
+}
+
+/// Write the runner record and its token over the one row.
+fn save_runner(
+    conn: &Connection,
+    op: &str,
+    record: &RunnerRecord,
+    token: &str,
+) -> Result<(), QueueError> {
+    conn.execute(
+        &format!(
+            "INSERT OR REPLACE INTO runkon_queue_runner (id, {RUNNER_COLUMNS}) \
+             VALUES ('runner', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
+        params![
+            record.runner_id,
+            record.label,
+            token,
+            u64_to_sql(record.generation, op, "generation")?,
+            sqlite_time(record.started_at),
+            sqlite_time(record.heartbeat_at),
+            sqlite_time(record.lease_until),
+            record.stopped_at.map(sqlite_time),
+            record.stop_requested,
+            to_json(&record.holds, op, "holds")?,
+        ],
+    )
+    .map_err(db_err(op, "write the runner"))?;
+    Ok(())
+}
+
+impl SqliteQueueStore {
+    /// Run `body` on the runner record `lease` fences, in a write transaction, and write
+    /// the record back; [`Fenced::Stale`] when the lease isn't current or was released.
+    fn fenced_runner<T>(
+        &self,
+        op: &str,
+        lease: &RunnerLease,
+        body: impl FnOnce(&mut RunnerRecord) -> T,
+    ) -> Result<Fenced<T>, QueueError> {
+        self.write(op, |conn| {
+            let Some((mut record, token)) = runner_row(conn, op)? else {
+                return Ok(Fenced::Stale);
+            };
+            if token != lease.token
+                || record.generation != lease.generation
+                || record.stopped_at.is_some()
+            {
+                return Ok(Fenced::Stale);
+            }
+            let value = body(&mut record);
+            save_runner(conn, op, &record, &token)?;
+            Ok(Fenced::Applied(value))
+        })
+    }
+}
+
+impl RunnerStore for SqliteQueueStore {
+    fn acquire_runner(
+        &self,
+        info: &RunnerInfo,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<RunnerClaim, QueueError> {
+        let op = "acquire_runner";
+        self.write(op, |conn| {
+            let previous = runner_row(conn, op)?;
+            Ok(
+                match acquire_runner_on(previous.as_ref().map(|(r, _)| r), info, lease, now)? {
+                    Ok((record, token)) => {
+                        save_runner(conn, op, &record, &token)?;
+                        RunnerClaim::Granted(RunnerLease::of(&record, token))
+                    }
+                    Err(live) => RunnerClaim::Held(live),
+                },
+            )
+        })
+    }
+
+    fn heartbeat(
+        &self,
+        lease: &RunnerLease,
+        ttl: Duration,
+        holds: &[PoolHold],
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<RunnerBeat>, QueueError> {
+        let now = truncate(now);
+        let until = claim::lease_until(now, ttl)?;
+        self.fenced_runner("heartbeat", lease, |record| {
+            record.lease_until = until;
+            record.heartbeat_at = now;
+            record.holds = holds.to_vec();
+            RunnerBeat {
+                lease: RunnerLease {
+                    lease_until: until,
+                    ..lease.clone()
+                },
+                stop_requested: record.stop_requested,
+            }
+        })
+    }
+
+    fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        let op = "request_stop";
+        let now = truncate(now);
+        self.write(op, |conn| {
+            let Some((mut record, token)) = runner_row(conn, op)? else {
+                return Ok(false);
+            };
+            if !record.is_live(now) {
+                return Ok(false);
+            }
+            record.stop_requested = true;
+            save_runner(conn, op, &record, &token)?;
+            Ok(true)
+        })
+    }
+
+    fn release_runner(
+        &self,
+        lease: &RunnerLease,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<()>, QueueError> {
+        let now = truncate(now);
+        self.fenced_runner("release_runner", lease, |record| {
+            record.stopped_at = Some(now);
+            record.stop_requested = false;
+            record.holds.clear();
+        })
+    }
+
+    fn runner(&self) -> Result<Option<RunnerRecord>, QueueError> {
+        let op = "runner";
+        self.read(op, |conn| Ok(runner_row(conn, op)?.map(|(record, _)| record)))
+    }
+
+    fn run_resumes(&self, run_id: &str) -> Result<u32, QueueError> {
+        let op = format!("run_resumes of run {run_id}");
+        self.read(&op, |conn| {
+            let rows = query_all(
+                conn,
+                &op,
+                "read the count",
+                "SELECT resumes FROM runkon_queue_run_resumes WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get::<_, i64>(0),
+            )?;
+            rows.into_iter()
+                .next()
+                .map_or(Ok(0), |n| u32_from_sql(n, &op))
+        })
+    }
+
+    fn record_resume(&self, run_id: &str, now: DateTime<Utc>) -> Result<u32, QueueError> {
+        let op = format!("record_resume of run {run_id}");
+        self.write(&op, |conn| {
+            conn.execute(
+                "INSERT INTO runkon_queue_run_resumes (run_id, resumes, last_resumed_at) \
+                 VALUES (?1, 1, ?2) \
+                 ON CONFLICT (run_id) DO UPDATE SET resumes = resumes + 1, \
+                 last_resumed_at = excluded.last_resumed_at",
+                params![run_id, sqlite_time(truncate(now))],
+            )
+            .map_err(db_err(&op, "count the resume"))?;
+            let n: i64 = conn
+                .query_row(
+                    "SELECT resumes FROM runkon_queue_run_resumes WHERE run_id = ?1",
+                    params![run_id],
+                    |r| r.get(0),
+                )
+                .map_err(db_err(&op, "read the count"))?;
+            u32_from_sql(n, &op)
+        })
+    }
+
+    fn clear_resumes(&self, run_id: &str) -> Result<bool, QueueError> {
+        let op = format!("clear_resumes of run {run_id}");
+        self.write(&op, |conn| {
+            let n = conn
+                .execute(
+                    "DELETE FROM runkon_queue_run_resumes WHERE run_id = ?1",
+                    params![run_id],
+                )
+                .map_err(db_err(&op, "delete the count"))?;
+            Ok(n > 0)
+        })
+    }
+}
+
 impl SchemaStore for SqliteQueueStore {
     fn schema_version(&self) -> Result<SchemaVersions, QueueError> {
         let conn = self.lock()?;
         schema_versions(&conn, "schema_version")
     }
 
-    /// Refuse a newer schema, then create the tables and record version 1, in one
-    /// transaction. Idempotent.
+    /// Refuse a newer schema, then create the tables and record versions 1 (the queue
+    /// tables) and 2 (the runner tables), in one transaction. Upgrades a version-1
+    /// database. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
         self.write(op, |conn| {
             refuse_newer_schema(conn, op)?;
             conn.execute_batch(QUEUE_SCHEMA_DDL)
                 .map_err(db_err(op, "create the tables"))?;
-            conn.execute(
-                "INSERT OR IGNORE INTO runkon_queue_schema_versions \
-                 (version, description, applied_at) VALUES (?1, ?2, ?3)",
-                params![1_i64, "queue tables", sqlite_time(Utc::now())],
-            )
-            .map_err(db_err(op, "record the schema version"))?;
+            for (version, description) in MIGRATIONS {
+                conn.execute(
+                    "INSERT OR IGNORE INTO runkon_queue_schema_versions \
+                     (version, description, applied_at) VALUES (?1, ?2, ?3)",
+                    params![version, description, sqlite_time(Utc::now())],
+                )
+                .map_err(db_err(op, "record the schema version"))?;
+            }
             Ok(())
         })
     }
@@ -1217,9 +1497,36 @@ mod tests {
         let conn = in_memory();
         let store = migrated(&conn);
         store.migrate().unwrap();
-        assert_eq!(table_count(&conn), 6);
-        assert_eq!(version_rows(&conn), vec![QUEUE_SCHEMA_VERSION]);
+        assert_eq!(table_count(&conn), 8);
+        assert_eq!(version_rows(&conn), vec![1, QUEUE_SCHEMA_VERSION]);
         assert!(store.schema_version().unwrap().is_current());
+    }
+
+    #[test]
+    fn migrate_upgrades_a_version_1_database_and_keeps_its_items() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let item = store.enqueue(new_item(), t0()).unwrap();
+        // Turn it back into a database a version-1 build left.
+        conn.lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE runkon_queue_runner; \
+                 DROP TABLE runkon_queue_run_resumes; \
+                 DELETE FROM runkon_queue_schema_versions WHERE version = 2;",
+            )
+            .unwrap();
+        assert_eq!(table_count(&conn), 6);
+        assert_eq!(store.schema_version().unwrap().stored, Some(1));
+        assert!(!store.schema_version().unwrap().is_current());
+
+        store.migrate().unwrap();
+        assert_eq!(table_count(&conn), 8);
+        assert_eq!(version_rows(&conn), vec![1, 2]);
+        assert!(store.schema_version().unwrap().is_current());
+        assert_eq!(store.get(&item.id).unwrap(), Some(item));
+        assert_eq!(store.run_resumes("r").unwrap(), 0);
+        assert_eq!(store.record_resume("r", t0()).unwrap(), 1);
     }
 
     #[test]
@@ -1255,7 +1562,7 @@ mod tests {
         ));
         assert_eq!(
             version_rows(&conn),
-            vec![QUEUE_SCHEMA_VERSION, QUEUE_SCHEMA_VERSION + 1]
+            vec![1, QUEUE_SCHEMA_VERSION, QUEUE_SCHEMA_VERSION + 1]
         );
     }
 

@@ -460,6 +460,18 @@ pub struct WorkflowExecConfig {
     /// The priority this run asks for pool places with (`PoolStore::acquire`): lower values
     /// are granted first. Defaults to 0. Children inherit it with the rest of the config.
     pub pool_priority: i64,
+    /// A pool place the run takes over when it starts, before its first step: the engine
+    /// hands it to the run with `PoolStore::transfer` (fenced by the place's token and
+    /// generation), so a queue item's place passes to the run that starts its phase. When
+    /// the place is stale or the transfer fails, the run goes on and takes places as
+    /// usual. Only the run it is given to adopts it; children never do. Defaults to
+    /// `None`, and does nothing without a pool store.
+    pub start_place: Option<runkon_pool::Place>,
+    /// The pool agent `call` steps and `parallel` blocks with no `resource` take a place
+    /// in, overriding the engine's agent pool (`FlowEngineBuilder::agent_pool`) for this
+    /// run and its children. Defaults to `None` (the engine's agent pool). A queue sets it
+    /// to `check` for a check run, so the check's agent steps use the `check` pool.
+    pub agent_pool: Option<PoolKey>,
 }
 
 impl std::fmt::Debug for WorkflowExecConfig {
@@ -477,6 +489,8 @@ impl std::fmt::Debug for WorkflowExecConfig {
             .field("lease_ttl_secs", &self.lease_ttl_secs)
             .field("lease_refresh_interval", &self.lease_refresh_interval)
             .field("pool_priority", &self.pool_priority)
+            .field("start_place", &self.start_place)
+            .field("agent_pool", &self.agent_pool)
             .finish()
     }
 }
@@ -493,6 +507,8 @@ impl Default for WorkflowExecConfig {
             lease_ttl_secs: 30,
             lease_refresh_interval: Duration::from_secs(10),
             pool_priority: 0,
+            start_place: None,
+            agent_pool: None,
         }
     }
 }

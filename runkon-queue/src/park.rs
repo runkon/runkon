@@ -67,6 +67,16 @@ pub enum ParkReason {
         /// Why.
         note: String,
     },
+    /// The phase's run died (its engine's lease ran out) more often than the runner's
+    /// `max_resumes` allows, so the runner stopped resuming it and failed it.
+    RunDied {
+        /// The phase.
+        phase: PhaseName,
+        /// The run (the root of its run tree).
+        run_id: String,
+        /// How many times the runner resumed it before giving up.
+        resumes: u32,
+    },
 }
 
 impl ParkReason {
@@ -77,6 +87,7 @@ impl ParkReason {
             Self::AttemptsExhausted { attempts } => {
                 attempts.iter().rev().find_map(|a| a.run_id.as_deref())
             }
+            Self::RunDied { run_id, .. } => Some(run_id),
             Self::AfterEnded { .. } | Self::Held { .. } => None,
         }
     }
@@ -470,6 +481,29 @@ mod tests {
             ],
         };
         assert_eq!(reason.run_id(), Some("second"));
+    }
+
+    #[test]
+    fn a_run_that_died_too_often_recommends_resuming_it_first() {
+        let it = running_item();
+        let reason = ParkReason::RunDied {
+            phase: "check".into(),
+            run_id: "root-1".into(),
+            resumes: 3,
+        };
+        assert_eq!(reason.run_id(), Some("root-1"));
+        let options = recommended_options(&reason, &it.phase);
+        assert_eq!(
+            options[0],
+            RetryOption::ResumeFrom {
+                run_id: "root-1".into(),
+                step: None
+            }
+        );
+        assert_eq!(options.len(), 4);
+        let json = serde_json::to_value(&reason).unwrap();
+        assert_eq!(json["reason"], "run_died");
+        assert_eq!(serde_json::from_value::<ParkReason>(json).unwrap(), reason);
     }
 
     #[test]

@@ -705,7 +705,11 @@ impl ExecutionState {
             extra_plugin_dirs: self.extra_plugin_dirs.clone(),
             workflow_run_id: self.workflow_run_id.clone(),
             model: self.model.clone(),
-            exec_config: self.exec_config.clone(),
+            // A start place belongs to the run it was given to, never to a child.
+            exec_config: crate::types::WorkflowExecConfig {
+                start_place: None,
+                ..self.exec_config.clone()
+            },
             inputs: self.inputs.clone(),
             event_sinks: Arc::clone(&self.event_sinks),
             held_pools: self.pools.held_for_children(),
@@ -744,6 +748,7 @@ impl ExecutionState {
         child.owner_token = None;
         child.lease_generation = None;
         child.pools = self.pools.fork();
+        child.exec_config.start_place = None;
         child
     }
 

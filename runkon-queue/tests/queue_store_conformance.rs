@@ -1,10 +1,13 @@
 //! The queue store conformance suite (`runkon_test_support::queue_store_conformance!`) run
-//! against every backend: the backend contract in `runkon_queue::store`.
+//! against every backend: the backend contract in `runkon_queue::store`; and the runner
+//! store suite (`runkon_test_support::runner_store_conformance!`), the contract in
+//! `runkon_queue::runner_store`.
 
 mod in_memory {
     use runkon_queue::InMemoryQueueStore;
 
     runkon_test_support::queue_store_conformance!(InMemoryQueueStore::new);
+    runkon_test_support::runner_store_conformance!(InMemoryQueueStore::new);
 }
 
 // What `support/sqlite.rs` takes from the module that declares it.
@@ -41,6 +44,38 @@ mod sqlite {
         sqlite_store,
         newer_schema: sqlite_newer_schema
     );
+    runkon_test_support::runner_store_conformance!(sqlite_store);
+
+    /// Two runners on one database file, each with its own connection: the second is
+    /// refused while the first is live, because both read the one runner row.
+    #[test]
+    fn a_second_runner_on_another_connection_is_refused() {
+        use chrono::Duration;
+        use runkon_queue::{RunnerClaim, RunnerInfo, RunnerStore, SchemaStore};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("queue.db");
+        let first = SqliteQueueStore::open(&path).expect("open");
+        first.migrate().expect("migrate");
+        let second = SqliteQueueStore::open(&path).expect("open");
+        let now = runkon_test_support::FakeClock::new().now();
+        let a = RunnerInfo {
+            id: "a".into(),
+            label: "host-a".into(),
+        };
+        let b = RunnerInfo {
+            id: "b".into(),
+            label: "host-b".into(),
+        };
+        assert!(matches!(
+            first.acquire_runner(&a, Duration::seconds(60), now),
+            Ok(RunnerClaim::Granted(_))
+        ));
+        match second.acquire_runner(&b, Duration::seconds(60), now) {
+            Ok(RunnerClaim::Held(record)) => assert_eq!(record.runner_id, "a"),
+            other => panic!("expected the second runner to be refused: {other:?}"),
+        }
+    }
 
     /// Two stores on one database file, each with its own connection: concurrent `claim`s
     /// on one item through both grant exactly one, because each runs in a

@@ -7,7 +7,10 @@ use crate::error::QueueError;
 
 /// The queue schema version this build of runkon-queue expects: the highest version
 /// [`migrate`](SchemaStore::migrate) records for the queue's tables.
-pub const QUEUE_SCHEMA_VERSION: i64 = 1;
+///
+/// - 1: the queue tables (items, parks, `after` holds, claims, attempts).
+/// - 2: the runner tables (the runner's lease and the dead-run resume counts).
+pub const QUEUE_SCHEMA_VERSION: i64 = 2;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

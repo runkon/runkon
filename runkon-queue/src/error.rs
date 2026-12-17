@@ -74,6 +74,19 @@ pub enum QueueError {
         expected: i64,
     },
 
+    /// Another runner holds the runner lease on this database: a second runner refuses to
+    /// start (or a runner whose lease was taken over stops). Names the live runner.
+    #[error(
+        "a runner is already running on this queue: {} ({}), lease until {}",
+        runner.runner_id,
+        runner.label,
+        runner.lease_until
+    )]
+    RunnerHeld {
+        /// The live runner's record.
+        runner: Box<crate::runner_store::RunnerRecord>,
+    },
+
     /// A [`QueueHost`](crate::QueueHost) method failed.
     #[error("queue host error: {message}")]
     Host {

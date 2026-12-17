@@ -1,6 +1,6 @@
 //! An in-memory queue store, for tests and hosts that need no persistence.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
@@ -8,15 +8,28 @@ use chrono::{DateTime, Duration, Utc};
 use crate::claim::{self, holds_claim, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed};
 use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
+use crate::runner_store::{
+    acquire_runner_on, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
+    RunnerStore,
+};
 use crate::schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::store::QueueStore;
 use crate::Fenced;
 
-/// A [`QueueStore`] that keeps everything in memory behind one mutex, so each call is
-/// atomic. Its [`SchemaStore`] always reports the current version; `migrate` does nothing.
+/// A [`QueueStore`] and [`RunnerStore`] that keeps everything in memory behind a mutex
+/// each, so each call is atomic. Its [`SchemaStore`] always reports the current version;
+/// `migrate` does nothing.
 #[derive(Debug, Default)]
 pub struct InMemoryQueueStore {
     items: Mutex<BTreeMap<ItemId, StoredItem>>,
+    runner: Mutex<RunnerTables>,
+}
+
+/// The runner record (with its lease token) and the resume counts.
+#[derive(Debug, Default)]
+struct RunnerTables {
+    record: Option<(RunnerRecord, String)>,
+    resumes: HashMap<String, u32>,
 }
 
 impl InMemoryQueueStore {
@@ -29,6 +42,125 @@ impl InMemoryQueueStore {
         self.items
             .lock()
             .map_err(|_| QueueError::backend("InMemoryQueueStore: mutex poisoned"))
+    }
+
+    fn lock_runner(&self) -> Result<MutexGuard<'_, RunnerTables>, QueueError> {
+        self.runner
+            .lock()
+            .map_err(|_| QueueError::backend("InMemoryQueueStore: runner mutex poisoned"))
+    }
+}
+
+/// The record `lease` fences, when it is current and not released.
+fn leased<'a>(
+    tables: &'a mut RunnerTables,
+    lease: &RunnerLease,
+) -> Option<&'a mut RunnerRecord> {
+    match tables.record.as_mut() {
+        Some((record, token))
+            if *token == lease.token
+                && record.generation == lease.generation
+                && record.stopped_at.is_none() =>
+        {
+            Some(record)
+        }
+        _ => None,
+    }
+}
+
+impl RunnerStore for InMemoryQueueStore {
+    fn acquire_runner(
+        &self,
+        info: &RunnerInfo,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<RunnerClaim, QueueError> {
+        let mut tables = self.lock_runner()?;
+        let previous = tables.record.as_ref().map(|(r, _)| r);
+        Ok(match acquire_runner_on(previous, info, lease, now)? {
+            Ok((record, token)) => {
+                let granted = RunnerLease::of(&record, token.clone());
+                tables.record = Some((record, token));
+                RunnerClaim::Granted(granted)
+            }
+            Err(live) => RunnerClaim::Held(live),
+        })
+    }
+
+    fn heartbeat(
+        &self,
+        lease: &RunnerLease,
+        ttl: Duration,
+        holds: &[PoolHold],
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<RunnerBeat>, QueueError> {
+        let now = truncate(now);
+        let until = claim::lease_until(now, ttl)?;
+        let mut tables = self.lock_runner()?;
+        let Some(record) = leased(&mut tables, lease) else {
+            return Ok(Fenced::Stale);
+        };
+        record.lease_until = until;
+        record.heartbeat_at = now;
+        record.holds = holds.to_vec();
+        Ok(Fenced::Applied(RunnerBeat {
+            lease: RunnerLease {
+                lease_until: until,
+                ..lease.clone()
+            },
+            stop_requested: record.stop_requested,
+        }))
+    }
+
+    fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        let now = truncate(now);
+        let mut tables = self.lock_runner()?;
+        Ok(match tables.record.as_mut() {
+            Some((record, _)) if record.is_live(now) => {
+                record.stop_requested = true;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    fn release_runner(
+        &self,
+        lease: &RunnerLease,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<()>, QueueError> {
+        let mut tables = self.lock_runner()?;
+        let Some(record) = leased(&mut tables, lease) else {
+            return Ok(Fenced::Stale);
+        };
+        record.stopped_at = Some(truncate(now));
+        record.stop_requested = false;
+        record.holds.clear();
+        Ok(Fenced::Applied(()))
+    }
+
+    fn runner(&self) -> Result<Option<RunnerRecord>, QueueError> {
+        Ok(self.lock_runner()?.record.as_ref().map(|(r, _)| r.clone()))
+    }
+
+    fn run_resumes(&self, run_id: &str) -> Result<u32, QueueError> {
+        Ok(self
+            .lock_runner()?
+            .resumes
+            .get(run_id)
+            .copied()
+            .unwrap_or(0))
+    }
+
+    fn record_resume(&self, run_id: &str, _now: DateTime<Utc>) -> Result<u32, QueueError> {
+        let mut tables = self.lock_runner()?;
+        let count = tables.resumes.entry(run_id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        Ok(*count)
+    }
+
+    fn clear_resumes(&self, run_id: &str) -> Result<bool, QueueError> {
+        Ok(self.lock_runner()?.resumes.remove(run_id).is_some())
     }
 }
 

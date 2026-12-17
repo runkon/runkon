@@ -1557,3 +1557,112 @@ fn without_a_pool_store_resource_keys_are_ignored() {
     assert_eq!(h.probe.seen("a").len(), 1);
     assert!(store.status().unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// Starting with a place, and the run's agent pool (#287)
+// ---------------------------------------------------------------------------
+
+/// A place a queue item holds, as the queue's runner takes it before starting the run.
+fn item_place(store: &InMemoryPoolStore, pool: &str, item: &str) -> Place {
+    store
+        .acquire(
+            &PoolKey::new(pool),
+            &Holder::queue_item(item, "run"),
+            0,
+            chrono::Duration::minutes(5),
+            chrono::Utc::now(),
+        )
+        .expect("acquire")
+        .expect("the pool has room")
+}
+
+#[test]
+fn a_run_started_with_a_place_takes_it_over_before_its_first_step() {
+    let store = pool_store(&[("agent", 1)]);
+    let place = item_place(&store, "agent", "item-1");
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.exec.start_place = Some(place);
+    let (run_id, result) = h.start(&make_def("wf", vec![call("a", None), call("b", None)]));
+    assert!(
+        result.all_succeeded && result.suspended.is_none(),
+        "the run's first agent step keeps the place it was given"
+    );
+    for name in ["a", "b"] {
+        let seen = &h.probe.seen(name)[0];
+        assert_eq!(holders_of(seen, "agent"), vec![run_id.clone()], "{name}");
+        assert!(
+            seen.places
+                .iter()
+                .all(|p| matches!(p.holder, Holder::Run { .. })),
+            "the item's place became the run's: {:?}",
+            seen.places
+        );
+    }
+    assert!(places(&store).is_empty(), "released when the run ends");
+}
+
+#[test]
+fn a_stale_start_place_is_ignored_and_the_run_takes_places_as_usual() {
+    let store = pool_store(&[("agent", 1)]);
+    let place = item_place(&store, "agent", "item-1");
+    assert!(store.release(&place).expect("release").is_applied());
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.exec.start_place = Some(place);
+    let (run_id, result) = h.start(&make_def("wf", vec![call("a", None)]));
+    assert!(result.all_succeeded && result.suspended.is_none());
+    assert_eq!(holders_of(&h.probe.seen("a")[0], "agent"), vec![run_id]);
+    assert!(places(&store).is_empty());
+}
+
+#[test]
+fn a_start_place_is_never_adopted_by_a_child() {
+    let store = pool_store(&[("agent", 2)]);
+    let place = item_place(&store, "agent", "item-1");
+    let child = make_def("child", vec![call("c", None)]);
+    let mut h = Harness::new(memory(), &store, &[child]);
+    h.exec.start_place = Some(place);
+    // The parent's first step needs no place, so it releases the adopted place before
+    // the child starts; the child then takes its own.
+    let (run_id, result) = h.start(&make_def("wf", vec![call_wf("child", None)]));
+    assert!(result.all_succeeded && result.suspended.is_none());
+    let agent = holders_of(&h.probe.seen("c")[0], "agent");
+    assert_eq!(agent.len(), 1);
+    assert_ne!(agent[0], run_id);
+    assert!(places(&store).is_empty());
+}
+
+#[test]
+fn the_runs_agent_pool_overrides_the_engines_for_it_and_its_children() {
+    let store = pool_store(&[("agent", 1), ("check", 1)]);
+    occupy(&store, "agent", "a-ticket-run");
+    let child = make_def("child", vec![call("c", None)]);
+    let mut h = Harness::new(memory(), &store, &[child]);
+    h.exec.agent_pool = Some(PoolKey::new("check"));
+    let (run_id, result) = h.start(&make_def(
+        "wf",
+        vec![call("a", None), call_wf("child", None)],
+    ));
+    assert!(
+        result.all_succeeded && result.suspended.is_none(),
+        "a check run never waits for the agent pool"
+    );
+    assert_eq!(holders_of(&h.probe.seen("a")[0], "check"), vec![run_id.clone()]);
+    let c = &h.probe.seen("c")[0];
+    let check = holders_of(c, "check");
+    assert_eq!(check.len(), 1, "the child's agent step used the check pool");
+    assert_ne!(check[0], run_id);
+    assert_eq!(holders_of(c, "agent"), vec!["a-ticket-run".to_string()]);
+}
+
+#[test]
+fn a_check_run_started_with_a_check_place_keeps_it() {
+    let store = pool_store(&[("agent", 1), ("check", 1)]);
+    occupy(&store, "agent", "a-ticket-run");
+    let place = item_place(&store, "check", "item-1");
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.exec.start_place = Some(place);
+    h.exec.agent_pool = Some(PoolKey::new("check"));
+    let (run_id, result) = h.start(&make_def("wf", vec![call("a", None)]));
+    assert!(result.all_succeeded && result.suspended.is_none());
+    assert_eq!(holders_of(&h.probe.seen("a")[0], "check"), vec![run_id]);
+}

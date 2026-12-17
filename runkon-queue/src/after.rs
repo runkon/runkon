@@ -93,7 +93,9 @@ pub fn after_status<Q>(
         return AfterStatus::Holding;
     }
     match park.reason {
-        ParkReason::Failed { .. } => AfterStatus::Ended(AfterEnd::OtherFailed),
+        ParkReason::Failed { .. } | ParkReason::RunDied { .. } => {
+            AfterStatus::Ended(AfterEnd::OtherFailed)
+        }
         _ => AfterStatus::Ended(AfterEnd::OtherNeedsPerson),
     }
 }
