@@ -526,9 +526,7 @@ fn item_from(op: &str, row: ItemRow, children: ChildRows) -> Result<StoredItem, 
     attempt_rows.sort_by_key(|(ordinal, _)| *ordinal);
     let attempts = attempt_rows
         .into_iter()
-        .map(|(ordinal, a)| {
-            attempt_from(a, &child_at(op, &format!("attempt row {ordinal}"), &key))
-        })
+        .map(|(ordinal, a)| attempt_from(a, &child_at(op, &format!("attempt row {ordinal}"), &key)))
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(StoredItem {
@@ -561,9 +559,7 @@ fn load_items(
         conn,
         op,
         select.step(),
-        &format!(
-            "SELECT {ITEM_COLUMNS} FROM runkon_queue_items {filter} ORDER BY position, id"
-        ),
+        &format!("SELECT {ITEM_COLUMNS} FROM runkon_queue_items {filter} ORDER BY position, id"),
         params_from_iter(select.param()),
         read_item_row,
     )?;
@@ -846,8 +842,8 @@ impl SqliteQueueStore {
         body: impl FnOnce(&Connection) -> Result<T, QueueError>,
     ) -> Result<T, QueueError> {
         let conn = self.lock()?;
-        let tx = Transaction::new_unchecked(&conn, behavior)
-            .map_err(db_err(op, "begin transaction"))?;
+        let tx =
+            Transaction::new_unchecked(&conn, behavior).map_err(db_err(op, "begin transaction"))?;
         let value = body(&tx)?;
         tx.commit().map_err(db_err(op, "commit"))?;
         Ok(value)
