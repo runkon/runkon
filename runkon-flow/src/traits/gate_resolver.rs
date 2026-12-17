@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::dsl::ApprovalMode;
+use crate::dsl::{ApprovalMode, GateKind};
 use crate::engine_error::EngineError;
 use crate::traits::run_context::RunContext;
 
@@ -47,7 +47,9 @@ pub struct GateParams {
 // ---------------------------------------------------------------------------
 
 pub trait GateResolver: Send + Sync {
-    fn gate_type(&self) -> &str;
+    /// The gate kind this resolver decides. A custom gate type is
+    /// `GateKind::parse("my_gate")` (or `GateKind::Custom`).
+    fn gate_kind(&self) -> GateKind;
     /// Decide a waiting gate. The engine calls this synchronously on the executor thread, so
     /// the gate's `timeout_secs` and run cancellation are not checked while a call is in
     /// flight. Implementations must bound their own I/O (for example, a timeout on any
@@ -71,14 +73,14 @@ pub trait GateResolver: Send + Sync {
 // GateResolverRegistry
 // ---------------------------------------------------------------------------
 
-/// Registry mapping gate type strings to `GateResolver` implementations.
+/// Registry mapping gate kinds to `GateResolver` implementations.
 ///
 /// Mirrors the pattern of `ItemProviderRegistry`. Used by `FlowEngine::validate()`
-/// to check that every `gate <type>` node (excluding `QualityGate`) has a
-/// registered resolver before execution starts, and by the gate executor, which polls
-/// the node's resolver while the gate waits.
+/// to check that every `gate <type>` node that uses a resolver (every kind but
+/// [`GateKind::Quality`]) has a registered resolver before execution starts, and by the
+/// gate executor, which polls the node's resolver while the gate waits.
 pub struct GateResolverRegistry {
-    resolvers: HashMap<String, Arc<dyn GateResolver>>,
+    resolvers: HashMap<GateKind, Arc<dyn GateResolver>>,
 }
 
 impl GateResolverRegistry {
@@ -88,27 +90,27 @@ impl GateResolverRegistry {
         }
     }
 
-    /// Register a resolver. The `gate_type()` string is used as the lookup key.
+    /// Register a resolver. Its `gate_kind()` is the lookup key.
     pub fn register<R: GateResolver + 'static>(&mut self, resolver: R) {
-        let gate_type = resolver.gate_type().to_string();
-        self.resolvers.insert(gate_type, Arc::new(resolver));
+        let kind = resolver.gate_kind();
+        self.resolvers.insert(kind, Arc::new(resolver));
     }
 
-    /// Returns `true` if a resolver is registered for `gate_type`.
-    pub fn has_type(&self, gate_type: &str) -> bool {
-        self.resolvers.contains_key(gate_type)
+    /// Returns `true` if a resolver is registered for `kind`.
+    pub fn has_kind(&self, kind: &GateKind) -> bool {
+        self.resolvers.contains_key(kind)
     }
 
-    /// Returns the resolver registered for `gate_type`, if any.
-    pub fn get(&self, gate_type: &str) -> Option<Arc<dyn GateResolver>> {
-        self.resolvers.get(gate_type).cloned()
+    /// Returns the resolver registered for `kind`, if any.
+    pub fn get(&self, kind: &GateKind) -> Option<Arc<dyn GateResolver>> {
+        self.resolvers.get(kind).cloned()
     }
 
-    /// Returns all registered gate type strings, sorted alphabetically.
-    pub fn registered_types(&self) -> Vec<String> {
-        let mut types: Vec<String> = self.resolvers.keys().cloned().collect();
-        types.sort();
-        types
+    /// Returns all registered gate kinds, sorted by their gate type string.
+    pub fn registered_kinds(&self) -> Vec<GateKind> {
+        let mut kinds: Vec<GateKind> = self.resolvers.keys().cloned().collect();
+        kinds.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+        kinds
     }
 }
 
@@ -123,12 +125,12 @@ mod tests {
     use super::*;
 
     struct MockResolver {
-        gate_type: &'static str,
+        kind: GateKind,
     }
 
     impl GateResolver for MockResolver {
-        fn gate_type(&self) -> &str {
-            self.gate_type
+        fn gate_kind(&self) -> GateKind {
+            self.kind.clone()
         }
         fn poll(
             &self,
@@ -140,50 +142,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn register_and_has_type_roundtrip() {
-        let mut registry = GateResolverRegistry::new();
-        registry.register(MockResolver {
-            gate_type: "human_approval",
-        });
-        assert!(registry.has_type("human_approval"));
-        assert!(!registry.has_type("pr_checks"));
+    fn mock(kind: GateKind) -> MockResolver {
+        MockResolver { kind }
     }
 
     #[test]
-    fn missing_type_returns_false() {
+    fn register_and_has_kind_roundtrip() {
+        let mut registry = GateResolverRegistry::new();
+        registry.register(mock(GateKind::HumanApproval));
+        assert!(registry.has_kind(&GateKind::HumanApproval));
+        assert!(!registry.has_kind(&GateKind::PrChecks));
+    }
+
+    #[test]
+    fn missing_kind_returns_false() {
         let registry = GateResolverRegistry::new();
-        assert!(!registry.has_type("nonexistent"));
+        assert!(!registry.has_kind(&GateKind::parse("nonexistent")));
     }
 
     #[test]
-    fn registered_types_is_sorted() {
+    fn custom_kind_is_looked_up_by_name() {
         let mut registry = GateResolverRegistry::new();
-        registry.register(MockResolver {
-            gate_type: "pr_checks",
-        });
-        registry.register(MockResolver {
-            gate_type: "human_approval",
-        });
-        let types = registry.registered_types();
-        assert_eq!(types, vec!["human_approval", "pr_checks"]);
+        registry.register(mock(GateKind::parse("slack_reaction")));
+        assert!(registry.has_kind(&GateKind::Custom("slack_reaction".to_string())));
+        assert!(!registry.has_kind(&GateKind::Custom("other".to_string())));
+    }
+
+    #[test]
+    fn registered_kinds_is_sorted() {
+        let mut registry = GateResolverRegistry::new();
+        registry.register(mock(GateKind::PrChecks));
+        registry.register(mock(GateKind::HumanApproval));
+        let kinds = registry.registered_kinds();
+        assert_eq!(kinds, vec![GateKind::HumanApproval, GateKind::PrChecks]);
     }
 
     #[test]
     fn get_returns_registered_resolver_and_default_poll_interval() {
         let mut registry = GateResolverRegistry::new();
-        registry.register(MockResolver {
-            gate_type: "pr_checks",
-        });
-        let r = registry.get("pr_checks").expect("registered");
-        assert_eq!(r.gate_type(), "pr_checks");
+        registry.register(mock(GateKind::PrChecks));
+        let r = registry.get(&GateKind::PrChecks).expect("registered");
+        assert_eq!(r.gate_kind(), GateKind::PrChecks);
         assert_eq!(r.poll_interval(), None);
-        assert!(registry.get("other").is_none());
+        assert!(registry.get(&GateKind::parse("other")).is_none());
     }
 
     #[test]
     fn default_registry_is_empty() {
         let registry = GateResolverRegistry::default();
-        assert!(registry.registered_types().is_empty());
+        assert!(registry.registered_kinds().is_empty());
     }
 }

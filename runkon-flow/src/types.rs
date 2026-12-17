@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
+use crate::dsl::GateKind;
 use crate::extensions::Extensions;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 
@@ -11,16 +12,226 @@ use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 #[allow(dead_code)]
 pub(crate) type StepKey = (String, u32);
 
-/// Describes what a workflow run is currently blocked on when in `Waiting` status.
-///
-/// `gate_name` is the gate step's `step_name`. Hosts find the step row by run id plus
-/// `step_name` with status `waiting`: a run has at most one waiting row per gate, because
-/// a gate resumed after a takeover reuses its waiting row, and a cancelled run settles
-/// its waiting rows as `failed`.
+/// The name of a resource pool a run can wait on (a pool place, another merge, a usage
+/// window). Pools themselves live outside this crate; runkon-flow only reports the wait.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PoolKey(pub String);
+
+impl PoolKey {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self(key.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for PoolKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<String> for PoolKey {
+    fn from(key: String) -> Self {
+        Self(key)
+    }
+}
+
+impl From<&str> for PoolKey {
+    fn from(key: &str) -> Self {
+        Self(key.to_string())
+    }
+}
+
+/// A gate a run is waiting at.
+///
+/// `run_id` is the run that owns the gate, which is a descendant when the wait was
+/// inherited from a child run. `gate_name` is the gate step's `step_name`. Hosts find the
+/// step row by `run_id` plus `step_name` with status `waiting`: a run has at most one
+/// waiting row per gate, because a gate resumed after a takeover reuses its waiting row,
+/// and a cancelled run settles its waiting rows as `failed`.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateWait {
+    /// The run that owns the gate.
+    pub run_id: String,
+    pub gate_name: String,
+    pub kind: GateKind,
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    /// For a `pr_approval` gate, the approvals it needs.
+    #[serde(default)]
+    pub approvals_needed: Option<u32>,
+    /// When the wait began, as an RFC 3339 UTC timestamp. Orders equal waits.
+    #[serde(default)]
+    pub since: String,
+}
+
+impl GateWait {
+    /// The wait of a gate from its `waiting` step row, as a run's own gate wait is rebuilt
+    /// when a child's wait no longer hides it. `None` for a row without a `gate_type`.
+    /// A `pr_approval` row does not store its approvals, so `approvals_needed` is `None`.
+    /// A row without `started_at` takes `fallback_since` (the run's start). Malformed
+    /// `gate_options` are logged and read as no options.
+    pub(crate) fn from_waiting_gate_row(
+        step: &WorkflowRunStep,
+        fallback_since: &str,
+    ) -> Option<Self> {
+        let kind = step.gate_kind()?;
+        let options = step
+            .gate_options
+            .as_deref()
+            .map(|json| gate_option_values(json, step))
+            .unwrap_or_default();
+        Some(Self {
+            run_id: step.workflow_run_id.clone(),
+            gate_name: step.step_name.clone(),
+            kind,
+            prompt: step.gate_prompt.clone(),
+            options,
+            approvals_needed: None,
+            since: step
+                .started_at
+                .clone()
+                .unwrap_or_else(|| fallback_since.to_string()),
+        })
+    }
+
+    /// The waits of a run's own `waiting` gate rows, as `Person` or `Automatic` waits.
+    pub(crate) fn waits_from_rows<'a>(
+        steps: impl IntoIterator<Item = &'a WorkflowRunStep>,
+        fallback_since: &str,
+    ) -> Vec<WaitingOn> {
+        steps
+            .into_iter()
+            .filter_map(|s| Self::from_waiting_gate_row(s, fallback_since))
+            .map(WaitingOn::for_gate)
+            .collect()
+    }
+}
+
+/// The `value` of each option in a stored `gate_options` JSON array. A malformed array or
+/// an option without a string `value` is logged with the run and step, and skipped.
+fn gate_option_values(json: &str, step: &WorkflowRunStep) -> Vec<String> {
+    let opts = match serde_json::from_str::<Vec<serde_json::Value>>(json) {
+        Ok(opts) => opts,
+        Err(e) => {
+            tracing::warn!(
+                run_id = %step.workflow_run_id,
+                step = %step.step_name,
+                "Malformed gate_options JSON on a waiting gate step: {e}"
+            );
+            return Vec::new();
+        }
+    };
+    opts.iter()
+        .filter_map(|o| {
+            let value = o["value"].as_str().map(String::from);
+            if value.is_none() {
+                tracing::warn!(
+                    run_id = %step.workflow_run_id,
+                    step = %step.step_name,
+                    "Gate option without a string `value` skipped"
+                );
+            }
+            value
+        })
+        .collect()
+}
+
+/// What a run in `Waiting` status waits for.
+///
+/// - `Person`: a person answers a gate (human gates and custom resolver gates).
+/// - `Automatic`: a resolver decides a gate on its own (`pr_approval`, `pr_checks`).
+/// - `Resource`: the run waits for a place in a resource pool.
+///
+/// A child run's wait also shows on every ancestor in the same store, so `run_id` names
+/// the run that is actually waiting. `since` is an RFC 3339 UTC timestamp.
+///
+/// Values stored by earlier versions (the removed `BlockedOn`) read through
+/// [`WaitingOn::from_stored_json`]: human gates and custom gates as `Person`, PR gates as
+/// `Automatic`, with an empty `run_id` and `since` that the backends fill from the run row.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-pub enum BlockedOn {
+pub enum WaitingOn {
+    Person(GateWait),
+    Automatic(GateWait),
+    Resource {
+        /// The run that waits for the pool.
+        run_id: String,
+        pool: PoolKey,
+        /// The step that waits.
+        step: String,
+        /// When the wait began, as an RFC 3339 UTC timestamp.
+        #[serde(default)]
+        since: String,
+    },
+}
+
+impl WaitingOn {
+    /// The wait for a gate: `Person` or `Automatic` by the gate's kind.
+    pub fn for_gate(wait: GateWait) -> Self {
+        if wait.kind.waits_on_person() {
+            Self::Person(wait)
+        } else {
+            Self::Automatic(wait)
+        }
+    }
+
+    /// The run that is actually waiting.
+    pub fn run_id(&self) -> &str {
+        match self {
+            Self::Person(w) | Self::Automatic(w) => &w.run_id,
+            Self::Resource { run_id, .. } => run_id,
+        }
+    }
+
+    /// When the wait began (RFC 3339 UTC).
+    pub fn since(&self) -> &str {
+        match self {
+            Self::Person(w) | Self::Automatic(w) => &w.since,
+            Self::Resource { since, .. } => since,
+        }
+    }
+
+    pub fn is_person(&self) -> bool {
+        matches!(self, Self::Person(_))
+    }
+
+    /// The wait an ancestor shows when several descendants wait: a `Person` wait over an
+    /// `Automatic` or `Resource` one, then the earliest `since`, then the lowest `run_id`.
+    pub fn most_pressing<'a>(waits: impl IntoIterator<Item = &'a WaitingOn>) -> Option<&'a Self> {
+        waits.into_iter().min_by(|a, b| {
+            (!a.is_person(), a.since(), a.run_id()).cmp(&(!b.is_person(), b.since(), b.run_id()))
+        })
+    }
+
+    /// Fill an empty `run_id` and `since`, as a value stored before they existed reads.
+    #[cfg_attr(not(any(test, feature = "sqlite")), allow(dead_code))]
+    pub(crate) fn fill_missing(&mut self, run_id: &str, since: &str) {
+        let (id, at) = match self {
+            Self::Person(w) | Self::Automatic(w) => (&mut w.run_id, &mut w.since),
+            Self::Resource { run_id, since, .. } => (run_id, since),
+        };
+        if id.is_empty() {
+            *id = run_id.to_string();
+        }
+        if at.is_empty() {
+            *at = since.to_string();
+        }
+    }
+}
+
+/// The removed `BlockedOn`, as values stored before `WaitingOn` read.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum LegacyBlockedOn {
     HumanApproval {
         gate_name: String,
         prompt: Option<String>,
@@ -40,7 +251,6 @@ pub enum BlockedOn {
     PrChecks {
         gate_name: String,
     },
-    /// A gate whose type has no dedicated variant (for example a custom resolver type).
     Gate {
         gate_name: String,
         gate_type: String,
@@ -48,6 +258,90 @@ pub enum BlockedOn {
         #[serde(default)]
         options: Vec<String>,
     },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredWaitingOn {
+    Current(WaitingOn),
+    Legacy(LegacyBlockedOn),
+}
+
+impl From<LegacyBlockedOn> for WaitingOn {
+    fn from(b: LegacyBlockedOn) -> Self {
+        let wait = |gate_name, kind, prompt, options, approvals_needed| GateWait {
+            run_id: String::new(),
+            gate_name,
+            kind,
+            prompt,
+            options,
+            approvals_needed,
+            since: String::new(),
+        };
+        match b {
+            LegacyBlockedOn::HumanApproval {
+                gate_name,
+                prompt,
+                options,
+            } => Self::Person(wait(
+                gate_name,
+                GateKind::HumanApproval,
+                prompt,
+                options,
+                None,
+            )),
+            LegacyBlockedOn::HumanReview {
+                gate_name,
+                prompt,
+                options,
+            } => Self::Person(wait(
+                gate_name,
+                GateKind::HumanReview,
+                prompt,
+                options,
+                None,
+            )),
+            LegacyBlockedOn::PrApproval {
+                gate_name,
+                approvals_needed,
+            } => Self::Automatic(wait(
+                gate_name,
+                GateKind::PrApproval,
+                None,
+                Vec::new(),
+                Some(approvals_needed),
+            )),
+            LegacyBlockedOn::PrChecks { gate_name } => {
+                Self::Automatic(wait(gate_name, GateKind::PrChecks, None, Vec::new(), None))
+            }
+            // Old `Gate` values were custom resolver gates; parsing also normalises one
+            // whose type was a known name.
+            LegacyBlockedOn::Gate {
+                gate_name,
+                gate_type,
+                prompt,
+                options,
+            } => Self::for_gate(wait(
+                gate_name,
+                GateKind::parse(&gate_type),
+                prompt,
+                options,
+                None,
+            )),
+        }
+    }
+}
+
+impl WaitingOn {
+    /// Read a stored `blocked_on` value: the current shape, or one written before
+    /// `WaitingOn` existed (the removed `BlockedOn`), which reads as the matching
+    /// `Person` or `Automatic` case with an empty `run_id` and `since`.
+    pub fn from_stored_json(json: &str) -> Result<Self, serde_json::Error> {
+        Ok(match serde_json::from_str::<StoredWaitingOn>(json)? {
+            StoredWaitingOn::Current(w) => w,
+            StoredWaitingOn::Legacy(b) => b.into(),
+        })
+    }
 }
 
 /// A workflow run record from the database.
@@ -72,7 +366,9 @@ pub struct WorkflowRun {
     pub inputs: HashMap<String, String>,
     pub parent_workflow_run_id: Option<String>,
     pub iteration: i64,
-    pub blocked_on: Option<BlockedOn>,
+    /// What the run waits for while `Waiting`: its own gate, or a descendant's wait.
+    /// Stored in the `blocked_on` column.
+    pub waiting_on: Option<WaitingOn>,
     pub workflow_title: Option<String>,
     pub total_duration_ms: Option<i64>,
     pub dismissed: bool,
@@ -155,6 +451,13 @@ pub struct WorkflowRunStep {
     pub fan_out_failed: i64,
     pub fan_out_skipped: i64,
     pub step_error: Option<String>,
+}
+
+impl WorkflowRunStep {
+    /// The gate kind of a gate row, parsed from its stored `gate_type`.
+    pub fn gate_kind(&self) -> Option<GateKind> {
+        self.gate_type.as_deref().map(GateKind::parse)
+    }
 }
 
 /// Lightweight summary of the currently-running step for a workflow run.
@@ -410,8 +713,166 @@ pub struct FanOutItemRow {
 mod tests {
     use std::collections::HashMap;
 
-    use super::{StepResult, StepSuccess, WorkflowRunStep};
+    use super::{GateWait, PoolKey, StepResult, StepSuccess, WaitingOn, WorkflowRunStep};
+    use crate::dsl::GateKind;
     use crate::status::WorkflowStepStatus;
+
+    fn gate_wait(run_id: &str, kind: GateKind, since: &str) -> GateWait {
+        GateWait {
+            run_id: run_id.to_string(),
+            gate_name: "g".to_string(),
+            kind,
+            prompt: Some("ok?".to_string()),
+            options: vec!["a".to_string()],
+            approvals_needed: None,
+            since: since.to_string(),
+        }
+    }
+
+    #[test]
+    fn waiting_on_serde_round_trip() {
+        let waits = [
+            WaitingOn::Person(gate_wait(
+                "r1",
+                GateKind::HumanApproval,
+                "2026-01-01T00:00:00+00:00",
+            )),
+            WaitingOn::Person(gate_wait(
+                "r1",
+                GateKind::Custom("slack".into()),
+                "2026-01-01T00:00:00+00:00",
+            )),
+            WaitingOn::Automatic(GateWait {
+                approvals_needed: Some(2),
+                ..gate_wait("r2", GateKind::PrApproval, "2026-01-01T00:00:00+00:00")
+            }),
+            WaitingOn::Resource {
+                run_id: "r3".to_string(),
+                pool: PoolKey::new("merge"),
+                step: "merge".to_string(),
+                since: "2026-01-01T00:00:00+00:00".to_string(),
+            },
+        ];
+        for w in waits {
+            let json = serde_json::to_string(&w).unwrap();
+            let back: WaitingOn = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, w, "{json}");
+        }
+        let json = serde_json::to_value(WaitingOn::Resource {
+            run_id: "r".to_string(),
+            pool: PoolKey::new("p"),
+            step: "s".to_string(),
+            since: String::new(),
+        })
+        .unwrap();
+        assert_eq!(json["type"], "resource");
+        assert_eq!(json["pool"], "p");
+    }
+
+    #[test]
+    fn legacy_blocked_on_reads_as_person_or_automatic() {
+        let read = |json: &str| WaitingOn::from_stored_json(json).unwrap();
+
+        let w = read(r#"{"type":"human_approval","gate_name":"g","prompt":"ok?","options":["a"]}"#);
+        let WaitingOn::Person(g) = &w else {
+            panic!("{w:?}")
+        };
+        assert_eq!(g.kind, GateKind::HumanApproval);
+        assert_eq!(g.prompt.as_deref(), Some("ok?"));
+        assert_eq!(g.options, vec!["a"]);
+        assert_eq!(g.run_id, "");
+        assert_eq!(g.since, "");
+
+        let w = read(r#"{"type":"human_review","gate_name":"g","prompt":null}"#);
+        assert!(matches!(&w, WaitingOn::Person(g) if g.kind == GateKind::HumanReview));
+
+        let w = read(r#"{"type":"pr_approval","gate_name":"g","approvals_needed":2}"#);
+        assert!(matches!(&w, WaitingOn::Automatic(g)
+            if g.kind == GateKind::PrApproval && g.approvals_needed == Some(2)));
+
+        let w = read(r#"{"type":"pr_checks","gate_name":"g"}"#);
+        assert!(matches!(&w, WaitingOn::Automatic(g) if g.kind == GateKind::PrChecks));
+
+        let w = read(r#"{"type":"gate","gate_name":"g","gate_type":"slack","prompt":null}"#);
+        assert!(matches!(&w, WaitingOn::Person(g)
+            if g.kind == GateKind::Custom("slack".into()) && g.gate_name == "g"));
+
+        let mut w = w;
+        w.fill_missing("run-1", "2026-01-01T00:00:00+00:00");
+        assert_eq!(w.run_id(), "run-1");
+        assert_eq!(w.since(), "2026-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn gate_wait_from_row_logs_bad_options_and_falls_back_on_since() {
+        let row = |options: Option<&str>, started_at: Option<&str>| WorkflowRunStep {
+            workflow_run_id: "r".to_string(),
+            step_name: "g".to_string(),
+            gate_type: Some("human_approval".to_string()),
+            gate_options: options.map(String::from),
+            started_at: started_at.map(String::from),
+            ..WorkflowRunStep::default()
+        };
+        let run_start = "2026-01-01T00:00:00+00:00";
+
+        // Malformed options read as none; a missing start takes the run's.
+        let w = GateWait::from_waiting_gate_row(&row(Some("not json"), None), run_start).unwrap();
+        assert!(w.options.is_empty());
+        assert_eq!(w.since, run_start);
+
+        // An option without a string value is skipped; the others stay. The row's own
+        // start wins over the fallback.
+        let w = GateWait::from_waiting_gate_row(
+            &row(
+                Some(r#"[{"value":"a"},{"value":3},{"label":"x"}]"#),
+                Some("2026-02-02T00:00:00+00:00"),
+            ),
+            run_start,
+        )
+        .unwrap();
+        assert_eq!(w.options, vec!["a"]);
+        assert_eq!(w.since, "2026-02-02T00:00:00+00:00");
+    }
+
+    #[test]
+    fn for_gate_picks_person_or_automatic_by_kind() {
+        let t = "2026-01-01T00:00:00+00:00";
+        assert!(WaitingOn::for_gate(gate_wait("r", GateKind::HumanReview, t)).is_person());
+        assert!(WaitingOn::for_gate(gate_wait("r", GateKind::Custom("x".into()), t)).is_person());
+        assert!(matches!(
+            WaitingOn::for_gate(gate_wait("r", GateKind::PrChecks, t)),
+            WaitingOn::Automatic(_)
+        ));
+    }
+
+    #[test]
+    fn most_pressing_prefers_person_then_oldest() {
+        let early = "2026-01-01T00:00:00+00:00";
+        let late = "2026-01-02T00:00:00+00:00";
+        let auto_early = WaitingOn::Automatic(gate_wait("a", GateKind::PrChecks, early));
+        let auto_late = WaitingOn::Automatic(gate_wait("b", GateKind::PrChecks, late));
+        let person_late = WaitingOn::Person(gate_wait("c", GateKind::HumanApproval, late));
+        let resource_early = WaitingOn::Resource {
+            run_id: "d".to_string(),
+            pool: PoolKey::new("p"),
+            step: "s".to_string(),
+            since: early.to_string(),
+        };
+
+        assert_eq!(WaitingOn::most_pressing([]), None);
+        assert_eq!(
+            WaitingOn::most_pressing([&auto_late, &person_late, &auto_early, &resource_early]),
+            Some(&person_late)
+        );
+        assert_eq!(
+            WaitingOn::most_pressing([&auto_late, &auto_early]),
+            Some(&auto_early)
+        );
+        assert_eq!(
+            WaitingOn::most_pressing([&auto_late, &resource_early]),
+            Some(&resource_early)
+        );
+    }
 
     #[test]
     fn step_result_failed_sets_status_and_text() {

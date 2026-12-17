@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 
-use runkon_flow::dsl::ApprovalMode;
+use runkon_flow::dsl::{ApprovalMode, GateKind};
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::run_context::RunContext;
@@ -11,8 +11,8 @@ use runkon_flow::traits::run_context::RunContext;
 struct AlwaysApproveGateResolver;
 
 impl GateResolver for AlwaysApproveGateResolver {
-    fn gate_type(&self) -> &str {
-        "always-approve"
+    fn gate_kind(&self) -> GateKind {
+        GateKind::parse("always-approve")
     }
 
     fn poll(

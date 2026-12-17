@@ -1088,7 +1088,7 @@ mod tests {
     fn leaf_keys_from_gate_node() {
         let node = WorkflowNode::Gate(GateNode {
             name: "human_approval".to_string(),
-            gate_type: "human_approval".to_string(),
+            gate_type: crate::dsl::GateKind::HumanApproval,
             prompt: None,
             min_approvals: 1,
             approval_mode: Default::default(),

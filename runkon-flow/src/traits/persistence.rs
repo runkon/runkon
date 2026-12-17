@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 
 use crate::cancellation_reason::CancellationReason;
+use crate::dsl::GateKind;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
-use crate::types::{BlockedOn, WorkflowRun, WorkflowRunStep};
+use crate::types::{WaitingOn, WorkflowRun, WorkflowRunStep};
 
 pub use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
@@ -43,7 +44,7 @@ pub(crate) fn fence_holds(
     owner == Some(token) && generation == expected_generation
 }
 
-/// Run-status writes never set `Waiting`; `set_run_waiting` does, with its `blocked_on`.
+/// Run-status writes never set `Waiting`; `set_run_waiting` does, with its `waiting_on`.
 pub(crate) fn refuse_waiting_status(status: &WorkflowRunStatus) -> Result<(), EngineError> {
     if matches!(status, WorkflowRunStatus::Waiting) {
         return Err(EngineError::Persistence(
@@ -51,6 +52,117 @@ pub(crate) fn refuse_waiting_status(status: &WorkflowRunStatus) -> Result<(), En
         ));
     }
     Ok(())
+}
+
+/// How many ancestors a backend's ancestor-wait recompute walks before it stops, a guard
+/// against a `parent_workflow_run_id` cycle.
+pub(crate) const MAX_ANCESTOR_DEPTH: usize = 64;
+
+/// What an ancestor-wait recompute writes on one ancestor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AncestorWait {
+    /// Leave the ancestor as it is.
+    Keep,
+    /// Set the ancestor `waiting` with this wait.
+    Show(WaitingOn),
+    /// Return the ancestor to `running` and clear its wait.
+    Clear,
+}
+
+/// The wait an ancestor shows, by the rule [`WorkflowPersistence::set_run_waiting`]
+/// documents. `status` and `current` are the ancestor's; `child_waits` are the waits of
+/// its direct children in `waiting` status. `own_gate_waits` rebuilds the ancestor's own
+/// gate waits from its waiting gate rows; it is called only when the ancestor shows an
+/// inherited wait, which may have hidden its own gate.
+pub(crate) fn ancestor_wait(
+    ancestor_id: &str,
+    status: &WorkflowRunStatus,
+    current: Option<&WaitingOn>,
+    child_waits: &[WaitingOn],
+    own_gate_waits: impl FnOnce() -> Result<Vec<WaitingOn>, EngineError>,
+) -> Result<AncestorWait, EngineError> {
+    if !matches!(
+        status,
+        WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
+    ) {
+        return Ok(AncestorWait::Keep);
+    }
+    let waiting = *status == WorkflowRunStatus::Waiting;
+    let inherited = waiting && current.is_some_and(|w| w.run_id() != ancestor_id);
+    let own: Vec<WaitingOn> = match current {
+        Some(w) if waiting && w.run_id() == ancestor_id => vec![w.clone()],
+        _ if inherited => own_gate_waits()?,
+        _ => Vec::new(),
+    };
+    match WaitingOn::most_pressing(own.iter().chain(child_waits)) {
+        Some(best) if waiting && current == Some(best) => Ok(AncestorWait::Keep),
+        Some(best) => Ok(AncestorWait::Show(best.clone())),
+        None if inherited => Ok(AncestorWait::Clear),
+        None => Ok(AncestorWait::Keep),
+    }
+}
+
+/// What the ancestor-wait walk reads of one run.
+pub(crate) struct AncestorState {
+    pub parent: Option<String>,
+    pub started_at: String,
+    pub status: WorkflowRunStatus,
+    pub waiting_on: Option<WaitingOn>,
+}
+
+/// The reads and writes of the ancestor-wait walk that differ by backend. The walk itself,
+/// [`recompute_ancestor_waits`], is shared.
+pub(crate) trait AncestorWaitStore {
+    /// The run's state, or `None` when it is missing.
+    fn ancestor(&mut self, run_id: &str) -> Result<Option<AncestorState>, EngineError>;
+    /// The waits of `run_id`'s direct children in `waiting` status.
+    fn child_waits(&mut self, run_id: &str) -> Result<Vec<WaitingOn>, EngineError>;
+    /// The waits of `run_id`'s own `waiting` gate rows (see `GateWait::waits_from_rows`).
+    /// `started_at` is the run's start, for a row without one.
+    fn own_gate_waits(
+        &mut self,
+        run_id: &str,
+        started_at: &str,
+    ) -> Result<Vec<WaitingOn>, EngineError>;
+    /// Write the decision on the run; `Keep` writes nothing.
+    fn apply(&mut self, run_id: &str, decision: AncestorWait) -> Result<(), EngineError>;
+}
+
+/// Recompute the waits of `run_id`'s ancestors after its wait changed, by the rule
+/// [`WorkflowPersistence::set_run_waiting`] documents. Stops at a missing run or a
+/// `parent_workflow_run_id` cycle, and after [`MAX_ANCESTOR_DEPTH`] ancestors.
+pub(crate) fn recompute_ancestor_waits<S: AncestorWaitStore>(
+    store: &mut S,
+    run_id: &str,
+) -> Result<(), EngineError> {
+    let mut visited = std::collections::HashSet::from([run_id.to_string()]);
+    let mut next = store.ancestor(run_id)?.and_then(|r| r.parent);
+    while let Some(id) = next {
+        if !visited.insert(id.clone()) || visited.len() > MAX_ANCESTOR_DEPTH {
+            break;
+        }
+        let Some(ancestor) = store.ancestor(&id)? else {
+            break;
+        };
+        next = ancestor.parent.clone();
+        let child_waits = store.child_waits(&id)?;
+        let decision = ancestor_wait(
+            &id,
+            &ancestor.status,
+            ancestor.waiting_on.as_ref(),
+            &child_waits,
+            || store.own_gate_waits(&id, &ancestor.started_at),
+        )?;
+        store.apply(&id, decision)?;
+    }
+    Ok(())
+}
+
+/// A wait as the JSON stored in the `blocked_on` column.
+#[cfg(feature = "sqlite")]
+pub(crate) fn waiting_on_json(waiting_on: &WaitingOn) -> Result<String, EngineError> {
+    serde_json::to_string(waiting_on)
+        .map_err(|e| EngineError::Persistence(format!("serialize waiting_on: {e}")))
 }
 
 /// Parameters for creating a new workflow run.
@@ -99,7 +211,8 @@ pub struct GateOption {
 /// Metadata describing a human gate step, carried on [`NewStep::gate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateStepInfo {
-    pub gate_type: String,
+    /// The gate's kind; backends write `gate_type.as_str()` to the `gate_type` column.
+    pub gate_type: GateKind,
     pub prompt: Option<String>,
     pub timeout_secs: u64,
     /// Resolved options; empty when the gate defines none.
@@ -122,7 +235,7 @@ impl NewStep {
     pub fn gate_columns(&self) -> GateColumns {
         match &self.gate {
             Some(g) => GateColumns {
-                gate_type: Some(g.gate_type.clone()),
+                gate_type: Some(g.gate_type.as_str().to_string()),
                 gate_prompt: g.prompt.clone(),
                 gate_timeout: Some(g.timeout_text()),
                 gate_options: g.options_json(),
@@ -337,10 +450,11 @@ pub trait WorkflowPersistence: GateApprovalStore + Send + Sync {
     /// returns [`RunStatusWrite::Kept`] with the status the run keeps. A missing run is
     /// an `EngineError::Persistence`.
     ///
-    /// An applied write always clears `blocked_on`, and sets `ended_at` when `status` is
+    /// An applied write always clears `waiting_on`, and sets `ended_at` when `status` is
     /// terminal. When it applies `Cancelled`, the run's `waiting` step rows become
     /// `failed` with `step_error = "cancelled"` in the same write, so a cancelled run
-    /// never leaves a gate waiting.
+    /// never leaves a gate waiting. An applied write also recomputes the run's ancestors'
+    /// waits, as [`set_run_waiting`](Self::set_run_waiting) describes, in the same write.
     ///
     /// NOTE: must not be called with `WorkflowRunStatus::Waiting` — use
     /// [`set_run_waiting`](Self::set_run_waiting) instead.
@@ -377,32 +491,54 @@ pub trait WorkflowPersistence: GateApprovalStore + Send + Sync {
     ///
     /// The only way out of a terminal status. Changes the run only when its status is
     /// `failed`: it becomes `running` and `ended_at`, `error`, `result_summary` and
-    /// `blocked_on` are cleared. Returns whether the run was reopened.
+    /// `waiting_on` are cleared, and its ancestors' waits are recomputed. Returns whether
+    /// the run was reopened.
     fn reopen_failed_run(
         &self,
         run_id: &str,
         token: &str,
         generation: i64,
     ) -> Result<bool, EngineError>;
-    /// Move a run to `Waiting` and record what it is blocked on.
+    /// Move a run to `Waiting` and record what it waits on: a gate (`Person` or
+    /// `Automatic`) or a resource pool (`Resource`). `waiting_on.run_id()` is normally
+    /// `run_id`, and `since` an RFC 3339 UTC timestamp. SQLite stores the value as JSON
+    /// in the `blocked_on` column.
     ///
     /// This is the only way into `Waiting`. Fenced by the lease: it changes the run only
     /// when its `owner_token` is `token`, its `generation` is `generation`, and its status
     /// is `pending`, `running` or `waiting`, so it never overwrites a cancel, a terminal
     /// status or another engine's run. Returns `Ok(false)` when no row changed (run
     /// missing, fence mismatch, `cancelling` or terminal); callers treat it as best effort.
+    ///
+    /// **Ancestors.** In the same write (lock or transaction), the backend recomputes
+    /// every ancestor reached through `parent_workflow_run_id`, from the direct parent up.
+    /// An ancestor's candidates are the waits of its direct children in `waiting` status
+    /// plus its own gate wait (one whose `run_id` is the ancestor's id); it shows the most
+    /// pressing one ([`WaitingOn::most_pressing`]: `Person` first, then the oldest
+    /// `since`) with status `waiting`. An ancestor left with no candidate that waited on an
+    /// inherited wait goes back to `running`. Only `running` and `waiting` ancestors are
+    /// changed: a `pending`, `cancelling` or terminal ancestor is left alone. Ancestor
+    /// writes are not fenced by the ancestor's lease. The walk stops at a run with no
+    /// parent, or whose parent is not in this store, so propagation needs hosts to set
+    /// `parent_workflow_run_id` on child runs in the same store. The writes that clear a
+    /// wait ([`clear_run_waiting`](Self::clear_run_waiting), an applied
+    /// [`update_run_status`](Self::update_run_status) or
+    /// [`update_run_status_fenced`](Self::update_run_status_fenced), and
+    /// [`reopen_failed_run`](Self::reopen_failed_run)) recompute ancestors the same way.
+    /// Implementors must maintain this.
     fn set_run_waiting(
         &self,
         run_id: &str,
         token: &str,
         generation: i64,
-        blocked_on: &BlockedOn,
+        waiting_on: &WaitingOn,
     ) -> Result<bool, EngineError>;
-    /// Move a `Waiting` run back to `Running` and clear `blocked_on`.
+    /// Move a `Waiting` run back to `Running` and clear `waiting_on`.
     ///
     /// Fenced like [`set_run_waiting`](Self::set_run_waiting), and changes the run only
     /// when its status is `waiting`; a `cancelling` written while a gate waited is left
-    /// alone. Returns whether a row changed.
+    /// alone. Returns whether a row changed. A changed row recomputes the run's ancestors'
+    /// waits in the same write, as `set_run_waiting` describes.
     fn clear_run_waiting(
         &self,
         run_id: &str,
@@ -500,10 +636,22 @@ mod tests {
     }
 
     #[test]
-    fn approved_when_status_completed_and_no_approved_at() {
-        let selections = vec!["option-a".to_string()];
+    fn pending_when_status_completed_and_no_approved_at() {
+        // A completed step is not an approval: only `gate_approved_at` is.
         let state = gate_approval_state_from_fields(
             None,
+            WorkflowStepStatus::Completed,
+            None,
+            Some(vec!["option-a".to_string()]),
+        );
+        assert!(matches!(state, GateApprovalState::Pending), "{state:?}");
+    }
+
+    #[test]
+    fn approved_when_status_completed_and_approved_at_is_set() {
+        let selections = vec!["option-a".to_string()];
+        let state = gate_approval_state_from_fields(
+            Some("2025-01-01T00:00:00Z"),
             WorkflowStepStatus::Completed,
             None,
             Some(selections.clone()),
@@ -618,7 +766,7 @@ mod gate_info_tests {
 
     fn info(options: Vec<GateOption>) -> GateStepInfo {
         GateStepInfo {
-            gate_type: "human".into(),
+            gate_type: GateKind::parse("human"),
             prompt: Some("ok?".into()),
             timeout_secs: 90,
             options,

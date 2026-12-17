@@ -171,7 +171,7 @@ pub fn make_def_with_always(
 pub fn gate_node(name: &str) -> WorkflowNode {
     WorkflowNode::Gate(GateNode {
         name: name.to_string(),
-        gate_type: "human_approval".to_string(),
+        gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
         prompt: None,
         min_approvals: 1,
         approval_mode: ApprovalMode::default(),
@@ -189,7 +189,7 @@ pub fn gate_node(name: &str) -> WorkflowNode {
 pub fn timeout_gate(on_timeout: OnTimeout) -> WorkflowNode {
     WorkflowNode::Gate(GateNode {
         name: "approval".to_string(),
-        gate_type: "human_approval".to_string(),
+        gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
         prompt: None,
         min_approvals: 1,
         approval_mode: ApprovalMode::default(),
