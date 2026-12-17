@@ -334,7 +334,8 @@ mod tests {
         );
         assert!(host.describe(&it).title.starts_with("item "));
         assert_eq!(
-            host.admit_run("r", &def.pool, crate::test_util::t0()).unwrap(),
+            host.admit_run("r", &def.pool, crate::test_util::t0())
+                .unwrap(),
             Admission::Admitted
         );
     }

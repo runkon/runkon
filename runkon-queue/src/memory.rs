@@ -52,10 +52,7 @@ impl InMemoryQueueStore {
 }
 
 /// The record `lease` fences, when it is current and not released.
-fn leased<'a>(
-    tables: &'a mut RunnerTables,
-    lease: &RunnerLease,
-) -> Option<&'a mut RunnerRecord> {
+fn leased<'a>(tables: &'a mut RunnerTables, lease: &RunnerLease) -> Option<&'a mut RunnerRecord> {
     match tables.record.as_mut() {
         Some((record, token))
             if *token == lease.token

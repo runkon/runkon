@@ -106,9 +106,7 @@ where
             WorkflowRunStatus::Waiting => match &run.waiting_on {
                 Some(WaitingOn::Person(gate) | WaitingOn::Automatic(gate)) if !gated => {
                     let gate = gate.clone();
-                    self.update_item(&item, now, |it| {
-                        it.phase_gated(Some(gate.clone()), now)
-                    })?;
+                    self.update_item(&item, now, |it| it.phase_gated(Some(gate.clone()), now))?;
                 }
                 // Suspensions are reported for every run, in `report_suspensions`.
                 _ => {}

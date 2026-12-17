@@ -14,11 +14,10 @@ use runkon_flow::traits::persistence::NewRun;
 use runkon_flow::types::WaitingOn;
 use runkon_pool::{Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore};
 use runkon_queue::{
-    Admission, AfterTarget, BlockerStatus, InMemoryQueueStore, ItemId, ItemLabel, ItemRef,
-    NewItem, ParkReason, PhaseDef, PhaseLaunch, PhaseState, PhaseStep, Phases, PollReport,
-    QueueError, QueueEvent, QueueHost, QueueItem, QueueStore, ResumeReason, RetryOption,
-    RunResume, RunStart, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores,
-    StoredItem,
+    Admission, AfterTarget, BlockerStatus, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem,
+    ParkReason, PhaseDef, PhaseLaunch, PhaseState, PhaseStep, Phases, PollReport, QueueError,
+    QueueEvent, QueueHost, QueueItem, QueueStore, ResumeReason, RetryOption, RunResume, RunStart,
+    Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StoredItem,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -512,7 +511,10 @@ fn phases_start_in_queue_order_through_their_pools() {
     let report = w.poll(&runner);
     let run_b = w.run_of(b);
     assert_eq!(report.started, vec![run_b]);
-    assert_eq!(w.item(a).current_phase().map(|p| p.as_str()), Some("finish"));
+    assert_eq!(
+        w.item(a).current_phase().map(|p| p.as_str()),
+        Some("finish")
+    );
 
     // a's next phase starts in its merge lane.
     let report = w.poll(&runner);
@@ -525,8 +527,7 @@ fn an_earlier_item_that_joins_the_line_later_still_goes_first() {
     let w = world(1);
     let first = w.enqueue(&["run"]);
     let second = w.enqueue_item(
-        NewItem::new(Value::Null, plan(&["run"]))
-            .depending_on(vec![ItemRef::external("pr", "7")]),
+        NewItem::new(Value::Null, plan(&["run"])).depending_on(vec![ItemRef::external("pr", "7")]),
     );
     let third = w.enqueue(&["run"]);
     let runner = w.runner();
@@ -594,12 +595,19 @@ fn a_check_runs_in_the_check_pool_beside_a_run_phase() {
     let runner = w.runner();
 
     let report = w.poll(&runner);
-    assert_eq!(report.started.len(), 2, "the check doesn't wait for the agent pool");
+    assert_eq!(
+        report.started.len(),
+        2,
+        "the check doesn't wait for the agent pool"
+    );
     let run_a = w.run_of(a);
     let check_b = w.run_of(b);
     let start = w.start_of(&check_b);
     assert_eq!(start.agent_pool, Some(PoolKey::new("check")));
-    assert_eq!(start.start_place.expect("place").pool, PoolKey::new("check"));
+    assert_eq!(
+        start.start_place.expect("place").pool,
+        PoolKey::new("check")
+    );
     assert_eq!(start.launch.workflow, "check-ticket");
 
     w.engine_takes(&run_a);
@@ -659,13 +667,19 @@ fn a_merge_place_is_held_by_the_item_for_the_whole_phase() {
         w.poll(&runner);
         let holders = w.holders("merge:main");
         assert_eq!(holders.len(), 1);
-        assert!(is_item(&holders[0], a), "renewed, never reaped: {holders:?}");
+        assert!(
+            is_item(&holders[0], a),
+            "renewed, never reaped: {holders:?}"
+        );
     }
 
     w.complete(&run_a);
     w.poll(&runner);
     assert!(w.item(a).is_done());
-    assert!(w.places("merge:main").is_empty(), "released when the phase ends");
+    assert!(
+        w.places("merge:main").is_empty(),
+        "released when the phase ends"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -711,7 +725,10 @@ fn a_suspended_run_is_resumed_when_a_place_frees_up() {
             pool: PoolKey::new("agent")
         }
     );
-    assert!(is_run(&w.holders("agent")[0], &run_a), "granted for the run");
+    assert!(
+        is_run(&w.holders("agent")[0], &run_a),
+        "granted for the run"
+    );
     assert!(w.events().contains(&"pool.granted"));
     assert!(w.events().contains(&"run.resumed"));
 
@@ -999,7 +1016,11 @@ fn blockers_and_after_holds_keep_items_out_of_line() {
     let runner = w.runner();
 
     let report = w.poll(&runner);
-    assert_eq!(report.started, vec![w.run_of(first)], "only the free item starts");
+    assert_eq!(
+        report.started,
+        vec![w.run_of(first)],
+        "only the free item starts"
+    );
     assert_eq!(w.step_of(blocked), Some(PhaseStep::Waiting));
     assert_eq!(w.step_of(later), Some(PhaseStep::Waiting));
     assert!(w.waiters("agent").is_empty());
@@ -1206,7 +1227,10 @@ fn a_second_runner_is_refused_and_stop_leaves_runs_going() {
     first.stop_handle().stop();
     first.run().expect("run ends at the next poll");
     assert_eq!(w.status(&run_a), WorkflowRunStatus::Running);
-    assert!(is_run(&w.holders("agent")[0], &run_a), "the run keeps its place");
+    assert!(
+        is_run(&w.holders("agent")[0], &run_a),
+        "the run keeps its place"
+    );
     assert!(w.events().contains(&"queue.runner_stopped"));
 
     // Another runner may start now, and a stop asked for from elsewhere ends it.
@@ -1214,7 +1238,12 @@ fn a_second_runner_is_refused_and_stop_leaves_runs_going() {
     assert!(w.queue.request_stop(w.clock.now()).expect("request_stop"));
     assert!(w.poll(&second).stop);
     second.shutdown(w.clock.now()).expect("shutdown");
-    assert!(!w.queue.runner().unwrap().expect("record").is_live(w.clock.now()));
+    assert!(!w
+        .queue
+        .runner()
+        .unwrap()
+        .expect("record")
+        .is_live(w.clock.now()));
     assert_eq!(w.status(&run_a), WorkflowRunStatus::Running);
 }
 

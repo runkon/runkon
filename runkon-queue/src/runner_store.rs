@@ -287,9 +287,11 @@ mod tests {
         record.stopped_at = Some(t0());
         assert!(!record.is_live(t0()));
         assert_eq!(record.state_at(t0()), RunnerState::Stopped);
-        assert!(acquire_runner_on(Some(&record), &info("b"), Duration::seconds(1), t0())
-            .unwrap()
-            .is_ok());
+        assert!(
+            acquire_runner_on(Some(&record), &info("b"), Duration::seconds(1), t0())
+                .unwrap()
+                .is_ok()
+        );
     }
 
     #[test]

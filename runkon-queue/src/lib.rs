@@ -106,17 +106,13 @@ pub use claim::{
 };
 pub use error::QueueError;
 pub use event::QueueEvent;
-pub use host::{
-    Admission, ItemLabel, PhaseLaunch, QueueHost, ResumeReason, RunResume, RunStart,
-};
+pub use host::{Admission, ItemLabel, PhaseLaunch, QueueHost, ResumeReason, RunResume, RunStart};
 pub use item::{ItemId, ItemRef, NewItem, QueueItem, StoredItem, DEFAULT_MAX_ATTEMPTS};
 pub use memory::InMemoryQueueStore;
 pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
 pub use phase::{PhaseDef, PhaseName, Phases};
 pub use runkon_pool::{Fenced, PoolKey};
-pub use runner::{
-    PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT,
-};
+pub use runner::{PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT};
 pub use runner_store::{
     PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore,
 };

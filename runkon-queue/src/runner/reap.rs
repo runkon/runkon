@@ -8,9 +8,7 @@ use runkon_flow::types::WorkflowRun;
 use runkon_pool::{Holder, Place};
 use serde::de::DeserializeOwned;
 
-use super::{
-    flow_err, item_place, lease_ran_out, own_resource_wait, pool_err, PollReport, Runner,
-};
+use super::{flow_err, item_place, lease_ran_out, own_resource_wait, pool_err, PollReport, Runner};
 use crate::claim::ClaimEnd;
 use crate::error::QueueError;
 use crate::event::QueueEvent;
@@ -107,7 +105,11 @@ where
 
     /// Find the runs whose engine died, mark them `needs_resume`, and resume each run
     /// tree's root, up to `max_resumes` times.
-    fn reap_dead_runs(&self, now: DateTime<Utc>, report: &mut PollReport) -> Result<(), QueueError> {
+    fn reap_dead_runs(
+        &self,
+        now: DateTime<Utc>,
+        report: &mut PollReport,
+    ) -> Result<(), QueueError> {
         let runs = self
             .stores
             .runs
@@ -157,13 +159,7 @@ where
                 let _ = self
                     .stores
                     .runs
-                    .update_run_status(
-                        &run.id,
-                        WorkflowRunStatus::NeedsResume,
-                        None,
-                        None,
-                        now,
-                    )
+                    .update_run_status(&run.id, WorkflowRunStatus::NeedsResume, None, None, now)
                     .map_err(flow_err)?;
             }
         }

@@ -376,12 +376,7 @@ where
             memory.released = true;
             memory.lease.clone()
         };
-        if self
-            .stores
-            .runner
-            .release_runner(&lease, now)?
-            .is_stale()
-        {
+        if self.stores.runner.release_runner(&lease, now)?.is_stale() {
             tracing::warn!(
                 "runner {}: its lease was already gone when it stopped",
                 self.info.id
@@ -519,7 +514,10 @@ where
                 },
             }
         }
-        tracing::warn!("runner: item {} kept changing under it; trying next poll", item.id);
+        tracing::warn!(
+            "runner: item {} kept changing under it; trying next poll",
+            item.id
+        );
         Ok(None)
     }
 

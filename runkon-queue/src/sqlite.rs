@@ -1304,7 +1304,9 @@ impl RunnerStore for SqliteQueueStore {
 
     fn runner(&self) -> Result<Option<RunnerRecord>, QueueError> {
         let op = "runner";
-        self.read(op, |conn| Ok(runner_row(conn, op)?.map(|(record, _)| record)))
+        self.read(op, |conn| {
+            Ok(runner_row(conn, op)?.map(|(record, _)| record))
+        })
     }
 
     fn run_resumes(&self, run_id: &str) -> Result<u32, QueueError> {

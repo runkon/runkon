@@ -60,7 +60,10 @@ macro_rules! runner_store_conformance {
                 let store = ($make_store)();
                 let s: &dyn RunnerStore = &store;
                 let clock = FakeClock::new();
-                let first = granted(s.acquire_runner(&info("a"), lease(), clock.now()).expect("acquire"));
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
                 assert_eq!(first.runner_id, "a");
                 assert_eq!(first.generation, 1);
                 assert_eq!(first.lease_until, clock.now() + lease());
@@ -90,12 +93,21 @@ macro_rules! runner_store_conformance {
                 let store = ($make_store)();
                 let s: &dyn RunnerStore = &store;
                 let clock = FakeClock::new();
-                let first = granted(s.acquire_runner(&info("a"), lease(), clock.now()).expect("acquire"));
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
                 let later = first.lease_until + ::chrono::Duration::microseconds(1);
-                let second = granted(s.acquire_runner(&info("b"), lease(), later).expect("acquire"));
+                let second = granted(
+                    s.acquire_runner(&info("b"), lease(), later)
+                        .expect("acquire"),
+                );
                 assert_eq!(second.generation, 2);
                 assert_ne!(second.token, first.token);
-                assert!(s.heartbeat(&first, lease(), &[], later).expect("heartbeat").is_stale());
+                assert!(s
+                    .heartbeat(&first, lease(), &[], later)
+                    .expect("heartbeat")
+                    .is_stale());
                 assert!(s.release_runner(&first, later).expect("release").is_stale());
                 assert_eq!(s.runner().expect("runner").expect("record").runner_id, "b");
             }
@@ -130,7 +142,10 @@ macro_rules! runner_store_conformance {
                 let store = ($make_store)();
                 let s: &dyn RunnerStore = &store;
                 let clock = FakeClock::new();
-                let lease0 = granted(s.acquire_runner(&info("a"), lease(), clock.now()).expect("acquire"));
+                let lease0 = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
                 let holds = vec![PoolHold {
                     pool: ::runkon_pool::PoolKey::new("agent"),
                     until: Some(clock.now() + ::chrono::Duration::minutes(30)),
@@ -154,12 +169,18 @@ macro_rules! runner_store_conformance {
                     token: ::ulid::Ulid::new().to_string(),
                     ..beat.lease.clone()
                 };
-                assert!(s.heartbeat(&forged, lease(), &[], now).expect("heartbeat").is_stale());
+                assert!(s
+                    .heartbeat(&forged, lease(), &[], now)
+                    .expect("heartbeat")
+                    .is_stale());
                 let forged = RunnerLease {
                     generation: beat.lease.generation + 1,
                     ..beat.lease.clone()
                 };
-                assert!(s.heartbeat(&forged, lease(), &[], now).expect("heartbeat").is_stale());
+                assert!(s
+                    .heartbeat(&forged, lease(), &[], now)
+                    .expect("heartbeat")
+                    .is_stale());
 
                 assert!(s.request_stop(now).expect("request_stop"));
                 let beat = s
@@ -168,7 +189,12 @@ macro_rules! runner_store_conformance {
                     .applied()
                     .expect("current");
                 assert!(beat.stop_requested);
-                assert!(s.runner().expect("runner").expect("record").holds.is_empty());
+                assert!(s
+                    .runner()
+                    .expect("runner")
+                    .expect("record")
+                    .holds
+                    .is_empty());
             }
 
             /// Releasing marks the record stopped and lets another runner start at once; a
@@ -178,20 +204,35 @@ macro_rules! runner_store_conformance {
                 let store = ($make_store)();
                 let s: &dyn RunnerStore = &store;
                 let clock = FakeClock::new();
-                assert!(!s.request_stop(clock.now()).expect("request_stop"), "no runner");
+                assert!(
+                    !s.request_stop(clock.now()).expect("request_stop"),
+                    "no runner"
+                );
                 assert_eq!(s.runner().expect("runner"), None);
 
-                let first = granted(s.acquire_runner(&info("a"), lease(), clock.now()).expect("acquire"));
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
                 assert!(s.request_stop(clock.now()).expect("request_stop"));
                 let now = clock.advance(5);
-                assert_eq!(s.release_runner(&first, now).expect("release"), Fenced::Applied(()));
+                assert_eq!(
+                    s.release_runner(&first, now).expect("release"),
+                    Fenced::Applied(())
+                );
                 assert!(s.release_runner(&first, now).expect("release").is_stale());
-                assert!(s.heartbeat(&first, lease(), &[], now).expect("heartbeat").is_stale());
+                assert!(s
+                    .heartbeat(&first, lease(), &[], now)
+                    .expect("heartbeat")
+                    .is_stale());
                 let record = s.runner().expect("runner").expect("record");
                 assert_eq!(record.stopped_at, Some(now));
                 assert!(!record.stop_requested);
                 assert!(!record.is_live(now));
-                assert!(!s.request_stop(now).expect("request_stop"), "nobody is live");
+                assert!(
+                    !s.request_stop(now).expect("request_stop"),
+                    "nobody is live"
+                );
 
                 let second = granted(s.acquire_runner(&info("b"), lease(), now).expect("acquire"));
                 assert_eq!(second.generation, 2);

@@ -79,7 +79,10 @@ where
                 continue;
             }
             if let Err(e) = self.grant_pool(&status, now, report) {
-                tracing::warn!("runner: could not grant places in pool {}: {e}", status.pool);
+                tracing::warn!(
+                    "runner: could not grant places in pool {}: {e}",
+                    status.pool
+                );
             }
         }
     }

@@ -1646,7 +1646,10 @@ fn the_runs_agent_pool_overrides_the_engines_for_it_and_its_children() {
         result.all_succeeded && result.suspended.is_none(),
         "a check run never waits for the agent pool"
     );
-    assert_eq!(holders_of(&h.probe.seen("a")[0], "check"), vec![run_id.clone()]);
+    assert_eq!(
+        holders_of(&h.probe.seen("a")[0], "check"),
+        vec![run_id.clone()]
+    );
     let c = &h.probe.seen("c")[0];
     let check = holders_of(c, "check");
     assert_eq!(check.len(), 1, "the child's agent step used the check pool");
