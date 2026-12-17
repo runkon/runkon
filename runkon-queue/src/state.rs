@@ -25,8 +25,8 @@ pub enum PhaseStep {
     Running,
     /// The phase's run waits at a gate a person answers.
     Gated {
-        /// The gate, when the run reported it.
-        gate: Option<GateWait>,
+        /// The gate, when the run reported it. Boxed to keep [`PhaseState`] small.
+        gate: Option<Box<GateWait>>,
     },
     /// The phase is done; [`advance`](QueueItem::advance) moves to the next one.
     Done,
@@ -206,7 +206,9 @@ impl<P> QueueItem<P> {
             ..
         } = &mut self.phase
         {
-            *step = PhaseStep::Gated { gate: gate.clone() };
+            *step = PhaseStep::Gated {
+                gate: gate.clone().map(Box::new),
+            };
             return Ok(vec![QueueEvent::ItemGated {
                 item: self.id,
                 phase: name.clone(),
@@ -404,7 +406,7 @@ mod tests {
             PhaseState::in_phase(
                 "run",
                 PhaseStep::Gated {
-                    gate: Some(gate("r")),
+                    gate: Some(Box::new(gate("r"))),
                 },
             ),
             PhaseState::Done {

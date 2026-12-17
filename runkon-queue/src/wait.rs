@@ -171,7 +171,7 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
         } => {
             return Some(Wait::Person(PersonRequest::Gate {
                 phase: name.clone(),
-                gate: gate.clone(),
+                gate: gate.as_deref().cloned(),
             }));
         }
         PhaseState::InPhase {
