@@ -135,6 +135,7 @@ fn handle_child_stop(
 /// When the parent was cancelled, or the child was user-cancelled (which cancels the
 /// parent too), record the step as cancelled and return the cancel error. `None` means
 /// the outcome is an ordinary success or failure.
+#[allow(clippy::too_many_arguments)]
 fn handle_child_cancel(
     state: &ExecutionState,
     step_id: &str,

@@ -46,6 +46,7 @@ pub(crate) fn child_user_cancel(
 
 /// Mark a step row as cancelled. There is no Cancelled step status, so the row is `Failed`
 /// with no `step_error`, as `call.rs` does on a cancel.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn record_step_cancelled(
     state: &crate::engine::ExecutionState,
     step_id: &str,
