@@ -1498,7 +1498,7 @@ mod tests {
     use super::validate_cron;
     use super::{parse_duration_str, parse_workflow_str};
     use crate::dsl::{
-        AgentRef, Condition, GateNode, InputType, OnChildStop, OnMaxIter, OnReject, ScheduleSpec,
+        AgentRef, Condition, GateKind, GateNode, InputType, OnChildStop, OnMaxIter, OnReject, ScheduleSpec,
         WorkflowDef, WorkflowNode, WorkflowTrigger,
     };
 
