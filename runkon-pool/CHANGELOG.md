@@ -1,1 +1,8 @@
 # Changelog — runkon-pool
+
+## 0.18.0 — Breaking
+
+- **Added:** the `runkon-pool` crate, for pools of places that runs and queue items take and give back, so one mechanism limits agent steps, simulators and merge lanes. It has the types `PoolKey`, `PoolSpec` (a key or a pattern such as `merge:*`, sized per concrete key), `Holder`, `Place`, `Waiter`, `PoolStatus` and `Fenced`; the `PoolStore` trait (`acquire`, `renew`, `release`, `cancel_wait`, `grantable`, `reap_expired`, `status`), whose rustdoc states its atomicity, fencing by token and generation, grant order (lower priority value, then waiting since, then holder id), idempotency and caller-supplied time; `InMemoryPoolStore`; `SqlitePoolStore` behind the `sqlite` feature; and `SchemaStore` with `migrate`, which a host calls at startup (opening never migrates, and a newer schema is refused). Capacity comes from the specs given at open and isn't stored. The tables are described in `docs/storage/pool-tables.md`, and `runkon_test_support::pool_store_conformance!` checks a backend.
+
+- **Added:** `PoolStore::join`, which puts a holder in a pool's line without granting it a place (so a host can check admission before it takes one), and `PoolStore::transfer`, a fenced hand-over of a place to another holder with a fresh token, the next generation and a new lease, as a queue item passes its place to the run that starts its phase. A transfer to a holder that already holds a place in the pool is the new `PoolError::InvalidTransfer`. Both are implemented by `InMemoryPoolStore` and `SqlitePoolStore` and checked by `pool_store_conformance!`; a host with its own `PoolStore` backend must implement them.
+
