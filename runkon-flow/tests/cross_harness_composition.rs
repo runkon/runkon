@@ -57,7 +57,7 @@ impl ChildWorkflowRunner for CrossHarnessChildRunner {
             dry_run: false,
             trigger: "cross-harness".to_string(),
             definition_snapshot: None,
-        })?;
+        }, chrono::Utc::now())?;
 
         // 2. Build child ExecutionState wired to persistence_b.
         let mut child_state = runkon_flow::test_helpers::make_test_execution_state(
@@ -171,7 +171,7 @@ fn parent_in_harness_a_can_invoke_child_in_harness_b() {
             dry_run: false,
             trigger: "test".to_string(),
             definition_snapshot: None,
-        })
+        }, chrono::Utc::now())
         .expect("create parent run failed");
 
     let mut parent_state = runkon_flow::test_helpers::make_test_execution_state(

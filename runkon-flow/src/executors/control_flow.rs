@@ -450,7 +450,7 @@ mod tests {
             definition_snapshot: None,
             parent_workflow_run_id: None,
         };
-        let run = persistence.create_run(new_run).unwrap();
+        let run = persistence.create_run(new_run, chrono::Utc::now()).unwrap();
         let mut state = crate::test_helpers::make_test_execution_state(persistence, run.id);
         state.workflow_name = "test-wf".to_string();
         state.run_ctx = Arc::new(NoopRunContext::default().with_working_dir("/tmp"))

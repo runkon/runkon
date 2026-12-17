@@ -116,7 +116,7 @@ fn new_run(p: &InMemoryWorkflowPersistence, name: &str, parent: Option<&str>) ->
         dry_run: false,
         trigger: "test".to_string(),
         definition_snapshot: None,
-    })
+    }, chrono::Utc::now())
     .expect("create_run")
 }
 

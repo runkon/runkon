@@ -191,7 +191,7 @@ fn approval_while_polling_runs_next_step_once() {
     let gate_id = wait_for_waiting_gate(&persistence, &run_id);
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None)
+            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -227,7 +227,7 @@ fn approval_then_resume_runs_next_step_once() {
                 timeout_secs: 60,
                 options: vec![],
             }),
-        })
+        }, chrono::Utc::now())
         .unwrap();
     persistence
         .update_step(
@@ -244,17 +244,18 @@ fn approval_then_resume_runs_next_step_once() {
                 step_error: None,
                 output_file: None,
             },
+            chrono::Utc::now(),
         )
         .unwrap();
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None)
+            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
     assert_eq!(
         persistence
-            .update_run_status(&run_id, WorkflowRunStatus::Running, None, None)
+            .update_run_status(&run_id, WorkflowRunStatus::Running, None, None, chrono::Utc::now())
             .unwrap(),
         RunStatusWrite::Applied
     );
@@ -288,7 +289,7 @@ fn resume_while_another_engine_polls_is_refused() {
 
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None)
+            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -310,7 +311,7 @@ fn resume_after_lease_owner_cleared_runs_next_step_once() {
 
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None)
+            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -362,7 +363,7 @@ fn lease_verification_error_fails_the_run_and_skips_next_step() {
     persistence.set_fail_acquire_lease(true);
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None)
+            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );

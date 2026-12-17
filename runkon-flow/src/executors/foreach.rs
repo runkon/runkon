@@ -548,7 +548,7 @@ pub fn execute_foreach(
         if !batch.is_empty() {
             state
                 .persistence
-                .batch_update_fan_out_items(&batch)
+                .batch_update_fan_out_items(&batch, chrono::Utc::now())
                 .map_err(p_err)?;
         }
 
@@ -588,6 +588,7 @@ pub fn execute_foreach(
                         FanOutItemUpdate::Running {
                             child_run_id: "dispatching".to_string(),
                         },
+                        chrono::Utc::now(),
                     )
                     .map_err(p_err)?;
 
@@ -1160,7 +1161,7 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap()
             .id;
         let cp_for_state: Arc<dyn WorkflowPersistence> = Arc::clone(&cp) as _;
@@ -1261,7 +1262,7 @@ mod tests {
                         trigger: "foreach".into(),
                         definition_snapshot: None,
                         parent_workflow_run_id: None,
-                    })
+                    }, chrono::Utc::now())
                     .unwrap();
                 let step_id = self
                     .persistence
@@ -1275,7 +1276,7 @@ mod tests {
                         iteration: 0,
                         retry_count: Some(0),
                         gate: None,
-                    })
+                    }, chrono::Utc::now())
                     .unwrap();
                 self.persistence
                     .update_step(
@@ -1294,6 +1295,7 @@ mod tests {
                             step_error: None,
                             output_file: None,
                         },
+                        chrono::Utc::now(),
                     )
                     .unwrap();
                 Ok(WorkflowResult {
@@ -1330,7 +1332,7 @@ mod tests {
                 trigger: "manual".into(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap()
             .id;
         let mem_dyn: Arc<dyn WorkflowPersistence> = mem;
@@ -1451,7 +1453,7 @@ mod tests {
                         trigger: "foreach".into(),
                         definition_snapshot: None,
                         parent_workflow_run_id: None,
-                    })
+                    }, chrono::Utc::now())
                     .unwrap();
                 if item_id == "item-a" {
                     let step_id = self
@@ -1466,7 +1468,7 @@ mod tests {
                             iteration: 0,
                             retry_count: Some(0),
                             gate: None,
-                        })
+                        }, chrono::Utc::now())
                         .unwrap();
                     self.persistence
                         .update_step(
@@ -1483,6 +1485,7 @@ mod tests {
                                 step_error: None,
                                 output_file: None,
                             },
+                            chrono::Utc::now(),
                         )
                         .unwrap();
                     Ok(WorkflowResult {
@@ -1529,7 +1532,7 @@ mod tests {
                 trigger: "manual".into(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap()
             .id;
         let mem_dyn: Arc<dyn WorkflowPersistence> = mem;
@@ -1688,7 +1691,7 @@ mod tests {
                 trigger: "manual".into(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap()
             .id;
         let mem_dyn: Arc<dyn WorkflowPersistence> = mem;
@@ -1825,7 +1828,7 @@ mod tests {
                 trigger: "manual".into(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap()
             .id;
         let mem_dyn: Arc<dyn WorkflowPersistence> = mem;

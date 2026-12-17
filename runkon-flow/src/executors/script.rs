@@ -1065,7 +1065,7 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         (p, run.id)
     }

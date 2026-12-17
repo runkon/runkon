@@ -604,7 +604,7 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         (p, run.id)
     }
@@ -1291,7 +1291,7 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap()
             .id;
         let cp_for_state: Arc<dyn WorkflowPersistence> = Arc::clone(&cp) as _;
@@ -1566,7 +1566,7 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         let run_id = run.id;
 
@@ -1651,7 +1651,7 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         let state = crate::test_helpers::make_test_execution_state(
             Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>,

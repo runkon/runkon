@@ -59,7 +59,7 @@ fn new_run(
         dry_run: false,
         trigger: "test".to_string(),
         definition_snapshot: None,
-    })
+    }, chrono::Utc::now())
     .expect("create_run")
 }
 
@@ -370,6 +370,7 @@ fn resolve_cause_falls_back_to_run_error() {
             WorkflowRunStatus::Failed,
             None,
             Some("run level error"),
+            chrono::Utc::now(),
         )
         .unwrap(),
         RunStatusWrite::Applied

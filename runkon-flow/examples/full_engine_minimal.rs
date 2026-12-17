@@ -102,7 +102,7 @@ fn main() {
             trigger: "example".into(),
             definition_snapshot: None,
             parent_workflow_run_id: None,
-        })
+        }, chrono::Utc::now())
         .expect("create_run failed");
 
     // 6. Run the workflow via the production entry point — no test_helpers needed.

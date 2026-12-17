@@ -69,7 +69,7 @@ fn new_run(
         dry_run: false,
         trigger: "test".to_string(),
         definition_snapshot: None,
-    })
+    }, chrono::Utc::now())
     .expect("create_run")
 }
 

@@ -142,7 +142,7 @@ pub(super) fn finish_step(
     update: crate::traits::persistence::StepUpdate,
 ) -> crate::engine_error::Result<()> {
     let status = update.status.clone();
-    state.persistence.update_step(step.id, update)?;
+    state.persistence.update_step(step.id, update, chrono::Utc::now())?;
     emit_step_lifecycle(state, step.name, status, false);
     Ok(())
 }
@@ -186,7 +186,7 @@ fn insert_step_inner(
             iteration: iteration as i64,
             retry_count,
             gate,
-        })
+        }, chrono::Utc::now())
         // Keep a lost lease as a cancellation; wrapping it would turn it into a step failure.
         .map_err(|e| match e {
             EngineError::Cancelled(_) => e,
@@ -248,6 +248,7 @@ pub(super) fn insert_step_with_status(
             step_error: None,
             output_file: None,
         },
+        chrono::Utc::now(),
     )?;
     if status != crate::status::WorkflowStepStatus::Skipped {
         emit_step_lifecycle(state, step_name, status, true);
@@ -692,11 +693,11 @@ mod tests {
                 trigger: "test".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         // Another engine took the lease over: the generation is now 2.
-        persistence.acquire_lease(&run.id, "a", -1).unwrap();
-        persistence.acquire_lease(&run.id, "b", 60).unwrap();
+        persistence.acquire_lease(&run.id, "a", -1, chrono::Utc::now()).unwrap();
+        persistence.acquire_lease(&run.id, "b", 60, chrono::Utc::now()).unwrap();
 
         let mut state =
             crate::test_helpers::make_test_execution_state(persistence.clone(), run.id.clone());

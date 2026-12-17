@@ -515,7 +515,7 @@ pub(crate) fn lease_still_held(
     expected_generation: Option<i64>,
 ) -> Result<bool> {
     Ok(
-        match persistence.acquire_lease(run_id, token, ttl_seconds)? {
+        match persistence.acquire_lease(run_id, token, ttl_seconds, chrono::Utc::now())? {
             Some(gen) => expected_generation.is_none_or(|e| gen == e),
             None => false,
         },
@@ -818,7 +818,7 @@ fn write_final_status(
     let write = |status: WorkflowRunStatus| {
         state
             .persistence
-            .update_run_status_fenced(run_id, token, generation, status, summary, error)
+            .update_run_status_fenced(run_id, token, generation, status, summary, error, chrono::Utc::now())
     };
     let mut requested = status.clone();
     let mut outcome = FinalWrite::Written;
@@ -2003,7 +2003,7 @@ mod schema_layers_tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         let mut state = crate::test_helpers::make_test_execution_state(persistence, run.id);
         state.schema_resolver = Some(resolver);
@@ -2032,9 +2032,9 @@ mod tests {
                 trigger: "manual".into(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
-        let generation = p.acquire_lease(&run.id, "tok", 60).unwrap().unwrap();
+        let generation = p.acquire_lease(&run.id, "tok", 60, chrono::Utc::now()).unwrap().unwrap();
         (p, run.id, generation)
     }
 
@@ -2830,7 +2830,7 @@ mod tests {
                 iteration: 0,
                 retry_count: Some(0),
                 gate: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         let step_a = p
             .insert_step(NewStep {
@@ -2843,7 +2843,7 @@ mod tests {
                 iteration: 0,
                 retry_count: Some(0),
                 gate: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
 
         p.update_step(
@@ -2857,6 +2857,7 @@ mod tests {
                 0,
                 Some(r#"{"k":"a"}"#.into()),
             ),
+            chrono::Utc::now(),
         )
         .unwrap();
         p.update_step(
@@ -2870,6 +2871,7 @@ mod tests {
                 0,
                 Some(r#"{"k":"b"}"#.into()),
             ),
+            chrono::Utc::now(),
         )
         .unwrap();
 

@@ -133,7 +133,7 @@ fn new_run(p: &InMemoryWorkflowPersistence) -> String {
         dry_run: false,
         trigger: "test".to_string(),
         definition_snapshot: None,
-    })
+    }, chrono::Utc::now())
     .unwrap()
     .id
 }
@@ -160,10 +160,11 @@ fn approve_seeded_row(
             step_error: None,
             output_file: None,
         },
+        chrono::Utc::now(),
     )
     .unwrap();
     assert_eq!(
-        p.approve_gate(id, approved_by, feedback, selections)
+        p.approve_gate(id, approved_by, feedback, selections, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -194,7 +195,7 @@ fn seed_decided_gate(
                 timeout_secs: 60,
                 options: vec![],
             }),
-        })
+        }, chrono::Utc::now())
         .unwrap();
     approve_seeded_row(p, &id, "tester", feedback, selections);
 }
@@ -317,7 +318,7 @@ fn seed_dry_run_gate_row(p: &InMemoryWorkflowPersistence, run_id: &str, name: &s
             iteration: 0,
             retry_count: None,
             gate: None,
-        })
+        }, chrono::Utc::now())
         .unwrap();
     approve_seeded_row(p, &id, "dry-run", None, None);
 }

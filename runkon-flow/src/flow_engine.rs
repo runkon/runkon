@@ -448,7 +448,7 @@ impl FlowEngine {
             .as_str();
         match state
             .persistence
-            .acquire_lease(&state.workflow_run_id, token, lease_ttl_secs)
+            .acquire_lease(&state.workflow_run_id, token, lease_ttl_secs, chrono::Utc::now())
         {
             Ok(Some(gen)) => {
                 state.lease_generation = Some(gen);
@@ -478,6 +478,7 @@ impl FlowEngine {
                 WorkflowRunStatus::Running,
                 None,
                 None,
+                chrono::Utc::now(),
             )? {
                 RunStatusWrite::Applied
                 | RunStatusWrite::Kept {
@@ -708,7 +709,7 @@ impl FlowEngine {
         let lease_ttl_secs = state.exec_config.lease_ttl_secs;
         match state
             .persistence
-            .acquire_lease(&state.workflow_run_id, &token, lease_ttl_secs)
+            .acquire_lease(&state.workflow_run_id, &token, lease_ttl_secs, chrono::Utc::now())
         {
             Ok(Some(gen)) => {
                 state.owner_token = Some(token);
@@ -778,7 +779,7 @@ impl FlowEngine {
 
         // Mark DB as Cancelling so cross-process engines also observe the signal. A run
         // that has already ended keeps its status.
-        match persistence.update_run_status(run_id, WorkflowRunStatus::Cancelling, None, None) {
+        match persistence.update_run_status(run_id, WorkflowRunStatus::Cancelling, None, None, chrono::Utc::now()) {
             Ok(RunStatusWrite::Applied) => {}
             Ok(RunStatusWrite::Kept { status }) => tracing::debug!(
                 "cancel_run: run {run_id} is {status}; its status was not changed to cancelling"
@@ -1279,7 +1280,7 @@ mod tests {
             trigger: "manual".to_string(),
             definition_snapshot: None,
             parent_workflow_run_id: None,
-        })
+        }, chrono::Utc::now())
         .unwrap()
     }
 
@@ -2094,7 +2095,7 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
 
         let mut state = make_bare_state(wf_name);
@@ -2352,7 +2353,7 @@ mod tests {
         let run = make_test_run(&persistence);
         assert_eq!(
             persistence
-                .update_run_status(&run.id, WorkflowRunStatus::Running, None, None)
+                .update_run_status(&run.id, WorkflowRunStatus::Running, None, None, chrono::Utc::now())
                 .unwrap(),
             crate::traits::persistence::RunStatusWrite::Applied
         );
@@ -2592,7 +2593,7 @@ mod tests {
                 iteration: 0,
                 retry_count: Some(0),
                 gate: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         persistence
             .update_step(
@@ -2609,6 +2610,7 @@ mod tests {
                     step_error: None,
                     output_file: None,
                 },
+                chrono::Utc::now(),
             )
             .unwrap();
 
@@ -2703,7 +2705,7 @@ mod tests {
                 iteration,
                 retry_count: Some(0),
                 gate: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         persistence
             .update_step(
@@ -2720,6 +2722,7 @@ mod tests {
                     step_error: None,
                     output_file: None,
                 },
+                chrono::Utc::now(),
             )
             .unwrap();
     }
@@ -2879,7 +2882,7 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: Some(parent.id.clone()),
-            })
+            }, chrono::Utc::now())
             .unwrap();
 
         let seed = |run_id: &str,
@@ -2898,7 +2901,7 @@ mod tests {
                     iteration: 0,
                     retry_count: Some(0),
                     gate: None,
-                })
+                }, chrono::Utc::now())
                 .unwrap();
             persistence
                 .update_step(
@@ -2915,6 +2918,7 @@ mod tests {
                         step_error: None,
                         output_file: None,
                     },
+                    chrono::Utc::now(),
                 )
                 .unwrap();
         };
@@ -3024,7 +3028,7 @@ mod tests {
                 iteration: 0,
                 retry_count: Some(0),
                 gate: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         persistence
             .update_step(
@@ -3041,6 +3045,7 @@ mod tests {
                     step_error: None,
                     output_file: None,
                 },
+                chrono::Utc::now(),
             )
             .unwrap();
 
@@ -3116,7 +3121,7 @@ mod tests {
                 iteration: 0,
                 retry_count: Some(0),
                 gate: None,
-            })
+            }, chrono::Utc::now())
             .unwrap();
         persistence
             .update_step(
@@ -3133,6 +3138,7 @@ mod tests {
                     step_error: None,
                     output_file: None,
                 },
+                chrono::Utc::now(),
             )
             .unwrap();
 
@@ -3150,7 +3156,7 @@ mod tests {
                         iteration: iter,
                         retry_count: Some(0),
                         gate: None,
-                    })
+                    }, chrono::Utc::now())
                     .unwrap();
                 persistence
                     .update_step(
@@ -3167,6 +3173,7 @@ mod tests {
                             step_error: None,
                             output_file: None,
                         },
+                        chrono::Utc::now(),
                     )
                     .unwrap();
             }
@@ -3768,7 +3775,7 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: Some(run.id.clone()),
-            })
+            }, chrono::Utc::now())
             .unwrap();
         seed_step(
             &persistence,
@@ -4000,7 +4007,7 @@ mod tests {
 
         // Manually acquire the lease for another token (TTL = 1 hour, won't expire).
         persistence
-            .acquire_lease(&run.id, "other-engine-token", 3600)
+            .acquire_lease(&run.id, "other-engine-token", 3600, chrono::Utc::now())
             .unwrap();
 
         let engine = FlowEngineBuilder::new()
@@ -4031,7 +4038,7 @@ mod tests {
         let run = make_test_run(&persistence);
         // An earlier engine set the run waiting, then went away and released the lease.
         let generation = persistence
-            .acquire_lease(&run.id, "earlier-engine", 3600)
+            .acquire_lease(&run.id, "earlier-engine", 3600, chrono::Utc::now())
             .unwrap()
             .unwrap();
         assert!(persistence
@@ -4273,7 +4280,7 @@ mod tests {
         // Simulate cross-process cancel by directly writing Cancelling to DB.
         assert_eq!(
             persistence
-                .update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None)
+                .update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None, chrono::Utc::now())
                 .unwrap(),
             crate::traits::persistence::RunStatusWrite::Applied
         );

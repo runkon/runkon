@@ -75,7 +75,7 @@ impl ChildWorkflowRunner for LayeredChildRunner {
             dry_run: false,
             trigger: "test".to_string(),
             definition_snapshot: None,
-        })?;
+        }, chrono::Utc::now())?;
         let input = ChildRunInput::new(
             run.id,
             Arc::clone(&self.persistence) as Arc<dyn WorkflowPersistence>,
@@ -161,7 +161,7 @@ fn child_workflow_and_its_script_resolve_through_fallback_roots() {
             dry_run: false,
             trigger: "test".to_string(),
             definition_snapshot: None,
-        })
+        }, chrono::Utc::now())
         .unwrap();
     let parent_run_id = run.id.clone();
     let mut state = runkon_flow::test_helpers::make_test_execution_state(

@@ -16,7 +16,7 @@ use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::traits::persistence::NewRun;
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::types::WorkflowExecConfig;
-use runkon_flow::{create_canonical_schema, FlowEngineBuilder, SqliteWorkflowPersistence};
+use runkon_flow::{FlowEngineBuilder, SqliteWorkflowPersistence};
 
 use common::{call_node, make_def, named_executors, MockExecutor};
 
@@ -83,18 +83,17 @@ fn parallel_node(calls: &[&str]) -> WorkflowNode {
 }
 
 /// Canonical schema on an in-memory connection with foreign keys on and CHECK
-/// constraints enforced.
+/// constraints enforced, opened as a host does: `open_checked`, then `migrate`.
 fn sqlite_persistence() -> Arc<SqliteWorkflowPersistence> {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-    create_canonical_schema(&conn).unwrap();
     let ignoring: i64 = conn
         .query_row("PRAGMA ignore_check_constraints", [], |r| r.get(0))
         .unwrap();
     assert_eq!(ignoring, 0, "CHECK constraints must be enforced");
-    Arc::new(SqliteWorkflowPersistence::from_shared_connection(Arc::new(
-        Mutex::new(conn),
-    )))
+    let p = SqliteWorkflowPersistence::open_checked(Arc::new(Mutex::new(conn))).unwrap();
+    p.migrate().unwrap();
+    Arc::new(p)
 }
 
 /// A run record in `persistence` and an engine state for it, with mock executors for
@@ -112,7 +111,7 @@ fn sqlite_run_state(
             trigger: "test".to_string(),
             definition_snapshot: None,
             parent_workflow_run_id: None,
-        })
+        }, chrono::Utc::now())
         .unwrap();
     let mut state = runkon_flow::test_helpers::make_test_execution_state(
         Arc::clone(persistence) as Arc<dyn WorkflowPersistence>,
@@ -314,7 +313,7 @@ fn manual_rejection_with_on_reject_continue_completes_the_gate_on_sqlite() {
     };
     assert_eq!(
         persistence
-            .reject_gate(&gate_id, "alice", Some("fix the DRY finding"))
+            .reject_gate(&gate_id, "alice", Some("fix the DRY finding"), chrono::Utc::now())
             .unwrap(),
         runkon_flow::traits::GateAnswer::Recorded
     );

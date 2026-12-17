@@ -117,7 +117,7 @@ pub fn make_state(
             trigger: "test".to_string(),
             definition_snapshot: None,
             parent_workflow_run_id: None,
-        })
+        }, chrono::Utc::now())
         .expect("create_run failed");
 
     let mut state = runkon_flow::test_helpers::make_test_execution_state(

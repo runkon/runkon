@@ -377,7 +377,7 @@ fn seed(
             iteration: 0,
             retry_count: Some(0),
             gate: None,
-        })
+        }, chrono::Utc::now())
         .unwrap();
     p.update_step(
         &id,
@@ -393,6 +393,7 @@ fn seed(
             step_error: None,
             output_file: None,
         },
+        chrono::Utc::now(),
     )
     .unwrap();
 }
@@ -407,7 +408,7 @@ fn resume(known_workflows: &[&'static str], def: &WorkflowDef) -> (Outcome, Arc<
             dry_run: false,
             trigger: "test".to_string(),
             definition_snapshot: None,
-        })
+        }, chrono::Utc::now())
         .unwrap()
         .id;
     // First run: the hook was skipped, then `flaky` failed.

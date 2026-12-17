@@ -110,7 +110,7 @@ impl ChildWorkflowRunner for ResumingRunner {
             dry_run: false,
             trigger: "test".to_string(),
             definition_snapshot: None,
-        })?;
+        }, chrono::Utc::now())?;
         *h.child_run_id.lock().unwrap() = Some(run.id.clone());
         let mut state = h.state(&run.id, workflow_name);
         h.engine.run(&h.child_def, &mut state)
@@ -199,7 +199,7 @@ fn parent_resumed_after_child_exhausted_loop_reruns_it_and_continues() {
             dry_run: false,
             trigger: "test".to_string(),
             definition_snapshot: None,
-        })
+        }, chrono::Utc::now())
         .unwrap();
     let mut state = harness.state(&parent_run.id, "parent");
     state.child_runner = Some(Arc::new(ResumingRunner(Arc::clone(&harness))));

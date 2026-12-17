@@ -375,7 +375,7 @@ fn poll_resolver(
             let recorded =
                 state
                     .persistence
-                    .approve_gate(step_id, &actor, feedback.as_deref(), None);
+                    .approve_gate(step_id, &actor, feedback.as_deref(), None, chrono::Utc::now());
             if !resolver_decision_recorded(node, recorded, "approval") {
                 return None;
             }
@@ -387,7 +387,7 @@ fn poll_resolver(
         GatePoll::Rejected(reason) => {
             let recorded = state
                 .persistence
-                .reject_gate(step_id, &actor, Some(&reason));
+                .reject_gate(step_id, &actor, Some(&reason), chrono::Utc::now());
             if !resolver_decision_recorded(node, recorded, "rejection") {
                 return None;
             }
@@ -892,12 +892,12 @@ mod tests {
                 trigger: "manual".to_string(),
                 definition_snapshot: None,
                 parent_workflow_run_id: None,
-            })
+            }, chrono::Utc::now())
             .unwrap()
             .id;
         // Hold the run's lease, as run_inner does, so the fenced run-status writes apply.
         let generation = cp
-            .acquire_lease(&run_id, "gate-test-owner", 3600)
+            .acquire_lease(&run_id, "gate-test-owner", 3600, chrono::Utc::now())
             .unwrap()
             .unwrap();
         let p: Arc<dyn WorkflowPersistence> = Arc::clone(&cp) as _;
@@ -1019,7 +1019,7 @@ mod tests {
         use crate::status::WorkflowRunStatus;
         let (state, cp, run_id) = make_state(VecSink::new());
         assert_eq!(
-            cp.update_run_status(&run_id, WorkflowRunStatus::Cancelling, None, None)
+            cp.update_run_status(&run_id, WorkflowRunStatus::Cancelling, None, None, chrono::Utc::now())
                 .unwrap(),
             crate::traits::persistence::RunStatusWrite::Applied
         );
@@ -1035,7 +1035,7 @@ mod tests {
         // stays running.
         let (mut state, cp, run_id) = make_state(VecSink::new());
         assert_eq!(
-            cp.update_run_status(&run_id, WorkflowRunStatus::Running, None, None)
+            cp.update_run_status(&run_id, WorkflowRunStatus::Running, None, None, chrono::Utc::now())
                 .unwrap(),
             crate::traits::persistence::RunStatusWrite::Applied
         );
@@ -1306,7 +1306,7 @@ mod tests {
         // The resolver's poll lets "alice" approve, then reports Rejected.
         let (polls, _seen) = install_resolver(&mut state, move |_, params| {
             assert_eq!(
-                cp2.approve_gate(&params.step_id, "alice", None, None)
+                cp2.approve_gate(&params.step_id, "alice", None, None, chrono::Utc::now())
                     .unwrap(),
                 GateAnswer::Recorded
             );

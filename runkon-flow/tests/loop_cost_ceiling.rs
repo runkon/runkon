@@ -410,7 +410,7 @@ impl ChildWorkflowRunner for ChildRunner {
             dry_run: false,
             trigger: "test".to_string(),
             definition_snapshot: None,
-        })?;
+        }, chrono::Utc::now())?;
         let mut state = runkon_flow::test_helpers::make_test_execution_state(
             Arc::clone(&self.persistence) as Arc<dyn WorkflowPersistence>,
             run.id,

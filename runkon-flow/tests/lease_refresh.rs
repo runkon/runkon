@@ -30,7 +30,7 @@ fn make_run(persistence: &Arc<InMemoryWorkflowPersistence>) -> String {
             trigger: "test".to_string(),
             definition_snapshot: None,
             parent_workflow_run_id: None,
-        })
+        }, chrono::Utc::now())
         .unwrap()
         .id
 }
