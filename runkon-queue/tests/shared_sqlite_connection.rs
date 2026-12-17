@@ -10,11 +10,11 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chrono::Duration;
-use rusqlite::Connection;
 use runkon_flow::SqliteWorkflowPersistence;
 use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{ClaimEnd, Claimant, NewItem, QueueStore, SqliteQueueStore};
 use runkon_test_support::FakeClock;
+use rusqlite::Connection;
 
 // The three crates each define a trait named `SchemaStore`; call each by its own path.
 use runkon_flow::traits::schema::SchemaStore as FlowSchemaStore;
@@ -98,7 +98,12 @@ fn flow_pool_and_queue_stores_share_one_connection_to_one_file() {
             )
             .expect("enqueue");
         let claim = queue
-            .claim(&item.id, &Claimant::agent("runner"), Duration::minutes(10), now)
+            .claim(
+                &item.id,
+                &Claimant::agent("runner"),
+                Duration::minutes(10),
+                now,
+            )
             .expect("claim")
             .into_granted()
             .expect("the item is free");
@@ -125,7 +130,10 @@ fn flow_pool_and_queue_stores_share_one_connection_to_one_file() {
     let pool = SqlitePoolStore::open(&path, pools()).expect("reopen the pool store");
     let flow = SqliteWorkflowPersistence::open(&path).expect("reopen the flow store");
 
-    let item = queue.get(&item_id).expect("get").expect("the item is stored");
+    let item = queue
+        .get(&item_id)
+        .expect("get")
+        .expect("the item is stored");
     assert_eq!(item.payload, serde_json::json!({ "ticket": 286 }));
     assert_eq!(item.claim, None);
     assert_eq!(item.claim_generation, 1);

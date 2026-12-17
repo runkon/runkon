@@ -355,7 +355,12 @@ fn item_from(conn: &Connection, op: &str, row: ItemRow) -> Result<StoredItem, Qu
         .optional()
         .map_err(db_err(op, "read the park"))?;
     let park = park
-        .map(|p| park_from(p, &format!("SQLite queue store: {op}: park row of item {key}")))
+        .map(|p| {
+            park_from(
+                p,
+                &format!("SQLite queue store: {op}: park row of item {key}"),
+            )
+        })
         .transpose()?;
 
     let after: Option<AfterRow> = conn
@@ -368,7 +373,12 @@ fn item_from(conn: &Connection, op: &str, row: ItemRow) -> Result<StoredItem, Qu
         .optional()
         .map_err(db_err(op, "read the after hold"))?;
     let after = after
-        .map(|a| after_from(a, &format!("SQLite queue store: {op}: after row of item {key}")))
+        .map(|a| {
+            after_from(
+                a,
+                &format!("SQLite queue store: {op}: after row of item {key}"),
+            )
+        })
         .transpose()?;
 
     let claim: Option<ClaimRow> = conn
@@ -514,7 +524,10 @@ fn save_item(conn: &Connection, op: &str, item: &StoredItem) -> Result<(), Queue
 
     if let Some(park) = &item.park {
         let reason = serde_json::to_value(&park.reason).map_err(|e| {
-            QueueError::backend_source(format!("SQLite queue store: {op}: encode the park reason"), e)
+            QueueError::backend_source(
+                format!("SQLite queue store: {op}: encode the park reason"),
+                e,
+            )
         })?;
         conn.execute(
             "INSERT INTO runkon_queue_parks \
@@ -851,10 +864,7 @@ impl QueueStore for SqliteQueueStore {
         // tables' ON DELETE CASCADE can't be relied on.
         delete_children(&tx, &op, &key)?;
         let changed = tx
-            .execute(
-                "DELETE FROM runkon_queue_items WHERE id = ?1",
-                params![key],
-            )
+            .execute("DELETE FROM runkon_queue_items WHERE id = ?1", params![key])
             .map_err(db_err(&op, "delete the item"))?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(changed > 0)
@@ -1076,7 +1086,12 @@ mod tests {
             since: t0(),
         });
         edited
-            .park(ParkReason::Held { note: "wait".into() }, t0())
+            .park(
+                ParkReason::Held {
+                    note: "wait".into(),
+                },
+                t0(),
+            )
             .unwrap();
         store.update(&edited, t0()).unwrap().applied().unwrap()
     }
@@ -1208,7 +1223,10 @@ mod tests {
         let msg = message(store.enqueue(item, t0()));
         assert!(msg.contains(&format!("enqueue item {id}: ")), "{msg}");
         let msg = message(store.reap_expired_claims(t0()));
-        assert!(msg.contains("reap_expired_claims: read expired claims"), "{msg}");
+        assert!(
+            msg.contains("reap_expired_claims: read expired claims"),
+            "{msg}"
+        );
     }
 
     #[test]
@@ -1224,7 +1242,10 @@ mod tests {
         let err = store.get(&item.id).unwrap_err();
         assert!(matches!(err, QueueError::Backend { .. }), "{err}");
         let msg = err.to_string();
-        assert!(msg.contains(&format!("items row of item {}", item.id)), "{msg}");
+        assert!(
+            msg.contains(&format!("items row of item {}", item.id)),
+            "{msg}"
+        );
         assert!(msg.contains("payload"), "{msg}");
 
         conn.lock()
@@ -1237,7 +1258,10 @@ mod tests {
         let err = store.list().unwrap_err();
         assert!(matches!(err, QueueError::Backend { .. }), "{err}");
         let msg = err.to_string();
-        assert!(msg.contains(&format!("items row of item {}", item.id)), "{msg}");
+        assert!(
+            msg.contains(&format!("items row of item {}", item.id)),
+            "{msg}"
+        );
         assert!(msg.contains("updated_at"), "{msg}");
     }
 
