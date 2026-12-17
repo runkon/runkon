@@ -48,7 +48,7 @@ mod sqlite {
     #[test]
     fn two_connections_grant_one_claim() {
         use chrono::Duration;
-        use runkon_queue::{Claimant, NewItem, QueueStore};
+        use runkon_queue::{Claimant, NewItem, QueueStore, SchemaStore};
 
         let dir = tempfile::tempdir().expect("temp dir");
         let path = dir.path().join("queue.db");
