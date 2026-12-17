@@ -3,8 +3,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::dsl::{
-    GateNode, GateOptions, OnFailAction, OnReject, OnTimeout, GATE_REJECTED_MARKER,
-    QUALITY_GATE_TYPE,
+    GateKind, GateNode, GateOptions, OnFailAction, OnReject, OnTimeout, GATE_REJECTED_MARKER,
 };
 use crate::engine::{emit_event, ExecutionState};
 use crate::engine_error::{EngineError, Result};
@@ -14,38 +13,29 @@ use crate::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use crate::traits::persistence::{
     GateAnswer, GateApprovalState, GateOption, GateStepInfo, StepUpdate,
 };
-use crate::types::BlockedOn;
+use crate::types::{GateWait, WaitingOn};
 
-/// Map a gate to the `blocked_on` value recorded while its run waits.
-fn blocked_on_for(node: &GateNode, prompt: Option<String>, options: &[GateOption]) -> BlockedOn {
-    let gate_name = node.name.clone();
-    let options: Vec<String> = options.iter().map(|o| o.value.clone()).collect();
-    match node.gate_type.as_str() {
-        "human_approval" => BlockedOn::HumanApproval {
-            gate_name,
-            prompt,
-            options,
-        },
-        "human_review" => BlockedOn::HumanReview {
-            gate_name,
-            prompt,
-            options,
-        },
-        "pr_approval" => BlockedOn::PrApproval {
-            gate_name,
-            approvals_needed: node.min_approvals,
-        },
-        "pr_checks" => BlockedOn::PrChecks { gate_name },
-        other => BlockedOn::Gate {
-            gate_name,
-            gate_type: other.to_string(),
-            prompt,
-            options,
-        },
-    }
+/// The wait recorded on the run while this gate waits: `Person` or `Automatic` by the
+/// gate's kind. `since` is when the gate began waiting (the reused row's start on resume).
+fn waiting_on_for(
+    run_id: &str,
+    node: &GateNode,
+    prompt: Option<String>,
+    options: &[GateOption],
+    since: String,
+) -> WaitingOn {
+    WaitingOn::for_gate(GateWait {
+        run_id: run_id.to_string(),
+        gate_name: node.name.clone(),
+        kind: node.gate_type.clone(),
+        prompt,
+        options: options.iter().map(|o| o.value.clone()).collect(),
+        approvals_needed: (node.gate_type == GateKind::PrApproval).then_some(node.min_approvals),
+        since,
+    })
 }
 
-/// Return a waiting run to `Running` and clear `blocked_on`, fenced by this engine's
+/// Return a waiting run to `Running` and clear `waiting_on`, fenced by this engine's
 /// lease. Leaves a `cancelling` or terminal status, and another engine's run, alone.
 fn clear_run_waiting(state: &ExecutionState, gate_name: &str, context: &str) {
     let (token, generation) = match state.lease_fence() {
@@ -439,14 +429,14 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
         .resume_ctx
         .as_ref()
         .and_then(|c| c.next_waiting(&node.name, iteration))
-        .map(|row| row.id.clone());
+        .map(|row| (row.id.clone(), row.started_at.clone()));
 
     // Skip completed gates on resume — restore feedback for downstream steps
     if super::skip_if_already_completed_with(state, &node.name, iteration, &node.name, |s, row| {
         crate::engine::restore_step_row(s, row, &node.name, iteration);
         // `restore_step_row` records rows that carry a gate_type. Dry-run gate rows carry
         // none, so record those here, once; quality-gate rows never set gate feedback.
-        if row.gate_type.is_none() && node.gate_type != QUALITY_GATE_TYPE {
+        if row.gate_type.is_none() && node.gate_type != GateKind::Quality {
             record_gate_feedback(s, &node.name, gate_feedback_from_row(row));
         }
         Ok(())
@@ -455,7 +445,7 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
     }
 
     // Quality gates evaluate immediately — no blocking/waiting.
-    if node.gate_type == QUALITY_GATE_TYPE {
+    if node.gate_type == GateKind::Quality {
         return execute_quality_gate(state, node, pos, iteration);
     }
 
@@ -490,7 +480,19 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
         let vars = crate::prompt_builder::build_variable_map(state);
         crate::prompt_builder::substitute_variables_keep_literal(p, &vars)
     });
-    let blocked_on = blocked_on_for(node, prompt.clone(), &options);
+    // A resumed gate keeps the time it began waiting, so the oldest-wait order survives a
+    // takeover.
+    let since = reusable_row
+        .as_ref()
+        .and_then(|(_, started_at)| started_at.clone())
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    let waiting_on = waiting_on_for(
+        &state.workflow_run_id,
+        node,
+        prompt.clone(),
+        &options,
+        since,
+    );
     let gate_info = GateStepInfo {
         gate_type: node.gate_type.clone(),
         prompt: prompt.clone(),
@@ -502,7 +504,7 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
     // and mark it waiting. The reused row is written nothing: it is already waiting with
     // its gate metadata, and a decision recorded on it since must not be overwritten.
     let step_id = match reusable_row {
-        Some(id) => {
+        Some((id, _)) => {
             tracing::info!("Gate '{}': resuming on its waiting row {id}", node.name);
             id
         }
@@ -526,7 +528,7 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
     let set_waiting = state.lease_fence().and_then(|(token, generation)| {
         state
             .persistence
-            .set_run_waiting(&state.workflow_run_id, token, generation, &blocked_on)
+            .set_run_waiting(&state.workflow_run_id, token, generation, &waiting_on)
     });
     match set_waiting {
         Ok(true) => {}
@@ -922,7 +924,7 @@ mod tests {
     }
 
     #[test]
-    fn blocked_on_for_maps_each_gate_type() {
+    fn waiting_on_for_maps_each_kind() {
         let opts = vec![GateOption {
             value: "a".into(),
             label: "Alpha".into(),
@@ -930,40 +932,51 @@ mod tests {
         let mut node = gate_node(None, 0);
         node.min_approvals = 2;
         let p = || Some("ship it?".to_string());
+        let t = "2026-01-01T00:00:00+00:00";
+        let wait = |node: &GateNode| waiting_on_for("run-1", node, p(), &opts, t.to_string());
 
-        node.gate_type = "human_approval".into();
+        node.gate_type = GateKind::HumanApproval;
         assert!(matches!(
-            blocked_on_for(&node, p(), &opts),
-            BlockedOn::HumanApproval { gate_name, prompt, options }
-                if gate_name == "approve" && prompt.as_deref() == Some("ship it?") && options == ["a"]
+            wait(&node),
+            WaitingOn::Person(GateWait { run_id, gate_name, kind: GateKind::HumanApproval, prompt, options, approvals_needed: None, since })
+                if run_id == "run-1" && gate_name == "approve" && prompt.as_deref() == Some("ship it?")
+                    && options == ["a"] && since == t
         ));
-        node.gate_type = "human_review".into();
+        node.gate_type = GateKind::HumanReview;
         assert!(matches!(
-            blocked_on_for(&node, p(), &opts),
-            BlockedOn::HumanReview { .. }
-        ));
-        node.gate_type = "pr_approval".into();
-        assert!(matches!(
-            blocked_on_for(&node, p(), &opts),
-            BlockedOn::PrApproval {
-                approvals_needed: 2,
+            wait(&node),
+            WaitingOn::Person(GateWait {
+                kind: GateKind::HumanReview,
                 ..
-            }
+            })
         ));
-        node.gate_type = "pr_checks".into();
+        node.gate_type = GateKind::PrApproval;
         assert!(matches!(
-            blocked_on_for(&node, p(), &opts),
-            BlockedOn::PrChecks { .. }
+            wait(&node),
+            WaitingOn::Automatic(GateWait {
+                kind: GateKind::PrApproval,
+                approvals_needed: Some(2),
+                ..
+            })
         ));
-        node.gate_type = "slack_reaction".into();
+        node.gate_type = GateKind::PrChecks;
         assert!(matches!(
-            blocked_on_for(&node, p(), &opts),
-            BlockedOn::Gate { gate_type, .. } if gate_type == "slack_reaction"
+            wait(&node),
+            WaitingOn::Automatic(GateWait {
+                kind: GateKind::PrChecks,
+                approvals_needed: None,
+                ..
+            })
+        ));
+        node.gate_type = GateKind::parse("slack_reaction");
+        assert!(matches!(
+            wait(&node),
+            WaitingOn::Person(GateWait { kind: GateKind::Custom(name), .. }) if name == "slack_reaction"
         ));
     }
 
     #[test]
-    fn timeout_returns_the_run_to_running_with_blocked_on_cleared() {
+    fn timeout_returns_the_run_to_running_with_waiting_on_cleared() {
         use crate::status::WorkflowRunStatus;
         for on_timeout in [OnTimeout::Fail, OnTimeout::Continue] {
             let (mut state, cp, run_id) = make_state(VecSink::new());
@@ -972,7 +985,7 @@ mod tests {
             let _ = execute_gate(&mut state, &node, 0);
             let run = cp.get_run(&run_id).unwrap().unwrap();
             assert_eq!(run.status, WorkflowRunStatus::Running);
-            assert!(run.blocked_on.is_none());
+            assert!(run.waiting_on.is_none());
         }
     }
 
@@ -1005,7 +1018,7 @@ mod tests {
         execute_gate(&mut state, &gate_node(None, 0), 0).unwrap();
         let run = cp.get_run(&run_id).unwrap().unwrap();
         assert_eq!(run.status, WorkflowRunStatus::Running);
-        assert!(run.blocked_on.is_none());
+        assert!(run.waiting_on.is_none());
     }
 
     #[test]
@@ -1162,8 +1175,8 @@ mod tests {
     }
 
     impl GateResolver for HookResolver {
-        fn gate_type(&self) -> &str {
-            "pr_checks"
+        fn gate_kind(&self) -> GateKind {
+            GateKind::PrChecks
         }
         fn poll(
             &self,

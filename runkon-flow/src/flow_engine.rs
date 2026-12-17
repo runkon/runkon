@@ -8,7 +8,7 @@ use crate::cancellation_reason::CancellationReason;
 use crate::dsl::validation::{report_missing_target, CallTarget};
 use crate::dsl::{
     detect_workflow_cycles, ValidationError, ValidationReport, WorkflowDef, WorkflowLoadError,
-    WorkflowNode, QUALITY_GATE_TYPE,
+    WorkflowNode,
 };
 use crate::engine::{
     lease_still_held, run_workflow_engine, ChildWorkflowContext, ChildWorkflowRunner,
@@ -965,16 +965,16 @@ fn validate_nodes_impl(
             }
             WorkflowNode::Gate(n) => {
                 // QualityGate is evaluated inline and never goes through a GateResolver.
-                if n.gate_type != QUALITY_GATE_TYPE {
+                if n.gate_type.uses_resolver() {
                     let type_str = n.gate_type.as_str();
-                    if !ctx.gate_resolver_registry.has_type(type_str) {
+                    if !ctx.gate_resolver_registry.has_kind(&n.gate_type) {
                         report.errors.push(ValidationError {
                             message: format!(
                                 "gate '{}': no registered GateResolver for type '{}'",
                                 n.name, type_str
                             ),
                             hint: Some(format!(
-                                "register a resolver with gate_type() == '{}' via FlowEngineBuilder::gate_resolver()",
+                                "register a resolver with gate_kind() == GateKind::parse(\"{}\") via FlowEngineBuilder::gate_resolver()",
                                 type_str
                             )),
                         });
@@ -1195,8 +1195,8 @@ impl Drop for FlowEngine {
 mod tests {
     use super::*;
     use crate::dsl::{
-        ApprovalMode, CallWorkflowNode, ForEachNode, GateNode, OnChildFail, OnCycle, OnTimeout,
-        QUALITY_GATE_TYPE,
+        ApprovalMode, CallWorkflowNode, ForEachNode, GateKind, GateNode, OnChildFail, OnCycle,
+        OnTimeout,
     };
     use crate::engine_error::EngineError;
     use crate::test_helpers::{
@@ -1333,8 +1333,8 @@ mod tests {
 
     struct HumanApprovalResolver;
     impl crate::traits::gate_resolver::GateResolver for HumanApprovalResolver {
-        fn gate_type(&self) -> &str {
-            "human_approval"
+        fn gate_kind(&self) -> GateKind {
+            GateKind::HumanApproval
         }
         fn poll(
             &self,
@@ -1366,7 +1366,7 @@ mod tests {
     fn gate_node(name: &str, gate_type: &str) -> WorkflowNode {
         WorkflowNode::Gate(GateNode {
             name: name.to_string(),
-            gate_type: gate_type.to_string(),
+            gate_type: GateKind::parse(gate_type),
             prompt: None,
             min_approvals: 1,
             approval_mode: ApprovalMode::default(),
@@ -1562,7 +1562,7 @@ mod tests {
         use crate::dsl::{GateNode, OnFailAction, OnTimeout, QualityGateConfig};
         let gate = WorkflowNode::Gate(GateNode {
             name: "qg".to_string(),
-            gate_type: QUALITY_GATE_TYPE.to_string(),
+            gate_type: GateKind::Quality,
             prompt: None,
             min_approvals: 1,
             approval_mode: ApprovalMode::default(),
@@ -1623,8 +1623,8 @@ mod tests {
     fn validate_open_registry_custom_gate_type_accepted() {
         struct SlackReactionResolver;
         impl crate::traits::gate_resolver::GateResolver for SlackReactionResolver {
-            fn gate_type(&self) -> &str {
-                "slack_reaction"
+            fn gate_kind(&self) -> GateKind {
+                GateKind::parse("slack_reaction")
             }
             fn poll(
                 &self,
@@ -3714,7 +3714,7 @@ mod tests {
         let gate = || {
             WorkflowNode::Gate(GateNode {
                 name: "approve".to_string(),
-                gate_type: "human_approval".to_string(),
+                gate_type: GateKind::HumanApproval,
                 prompt: None,
                 min_approvals: 1,
                 approval_mode: ApprovalMode::default(),
@@ -4016,7 +4016,7 @@ mod tests {
     fn resume_clears_a_stale_waiting_status() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
         use crate::traits::persistence::WorkflowPersistence;
-        use crate::types::BlockedOn;
+        use crate::types::{GateWait, WaitingOn};
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
@@ -4030,9 +4030,15 @@ mod tests {
                 &run.id,
                 "earlier-engine",
                 generation,
-                &BlockedOn::PrChecks {
+                &WaitingOn::Automatic(GateWait {
+                    run_id: run.id.clone(),
                     gate_name: "g".to_string(),
-                },
+                    kind: GateKind::PrChecks,
+                    prompt: None,
+                    options: vec![],
+                    approvals_needed: None,
+                    since: chrono::Utc::now().to_rfc3339(),
+                }),
             )
             .unwrap());
         persistence.clear_lease_owner(&run.id, 0);
@@ -4046,7 +4052,7 @@ mod tests {
         engine.resume(&def, &mut state).unwrap();
         let got = persistence.get_run(&run.id).unwrap().unwrap();
         assert_eq!(got.status, WorkflowRunStatus::Completed);
-        assert!(got.blocked_on.is_none());
+        assert!(got.waiting_on.is_none());
     }
 
     // AC: existing single-engine workflow still completes normally.

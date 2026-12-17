@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use super::types::{
-    Condition, InputType, OnChildFail, ScriptNode, WorkflowDef, WorkflowNode, QUALITY_GATE_TYPE,
+    Condition, InputType, OnChildFail, ScriptNode, WorkflowDef, WorkflowNode,
 };
 use crate::traits::item_provider::ItemProviderRegistry;
 
@@ -336,12 +336,12 @@ fn validate_nodes<F>(
                 // later conditions may test it.
                 if n.on_reject == super::types::OnReject::Continue {
                     // The parser refuses this too; a definition built in code skips it.
-                    if !super::types::ON_REJECT_GATE_TYPES.contains(&n.gate_type.as_str()) {
+                    if !n.gate_type.accepts_on_reject_continue() {
                         report.errors.push(ValidationError {
                             message: format!(
                                 "Gate '{}' has `on_reject = continue`, which is valid only on {} gates, not {}",
                                 n.name,
-                                super::types::ON_REJECT_GATE_TYPES.join(" and "),
+                                super::types::GateKind::on_reject_continue_kinds(),
                                 n.gate_type
                             ),
                             hint: Some("Remove `on_reject`, or use a human_approval or human_review gate".to_string()),
@@ -349,7 +349,7 @@ fn validate_nodes<F>(
                     }
                     produced.insert(n.name.clone());
                 }
-                if n.gate_type == QUALITY_GATE_TYPE && n.quality_gate.is_none() {
+                if n.gate_type == super::types::GateKind::Quality && n.quality_gate.is_none() {
                     report.errors.push(ValidationError {
                         message: format!(
                             "Quality gate '{}' is missing required `source` and `threshold` fields",
@@ -1320,7 +1320,9 @@ workflow wf {{
             )
             .unwrap();
             match &mut def.body[0] {
-                crate::dsl::WorkflowNode::Gate(g) => g.gate_type = gate_type.to_string(),
+                crate::dsl::WorkflowNode::Gate(g) => {
+                    g.gate_type = crate::dsl::GateKind::parse(gate_type)
+                }
                 other => panic!("expected Gate node, got {other:?}"),
             }
             let registry = ItemProviderRegistry::new();

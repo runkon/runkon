@@ -5,10 +5,10 @@ use std::path::Path;
 use super::lexer::{Lexer, Token};
 use super::types::{
     AgentRef, AlwaysNode, CallNode, CallWorkflowNode, Condition, DoNode, DoWhileNode, ForEachNode,
-    GateNode, GateOptions, IfNode, InputDecl, InputType, OnChildFail, OnChildStop, OnCycle, OnFail,
+    GateKind, GateNode, GateOptions, IfNode, InputDecl, InputType, OnChildFail, OnChildStop, OnCycle, OnFail,
     OnFailAction, OnMaxIter, OnReject, OnTimeout, ParallelNode, QualityGateConfig, Schedule,
     ScheduleSpec, ScriptNode, StopNode, UnlessNode, WhileNode, WorkflowDef, WorkflowNode,
-    WorkflowTrigger, ON_REJECT_GATE_TYPES, QUALITY_GATE_TYPE,
+    WorkflowTrigger,
 };
 
 // ---------------------------------------------------------------------------
@@ -970,14 +970,15 @@ impl Parser {
         self.expect(&Token::Gate)?;
         let name = self.expect_ident()?;
 
-        let gate_type = name.clone(); // any identifier accepted; validated at runtime
+        // Any identifier is accepted (unknown names are custom kinds, validated at runtime).
+        let gate_type = GateKind::parse(&name);
 
         self.expect(&Token::LBrace)?;
         let kvs = self.parse_kvs()?;
         self.expect(&Token::RBrace)?;
         Self::reject_optional(&kvs, "`gate`")?;
 
-        if gate_type == QUALITY_GATE_TYPE {
+        if gate_type == GateKind::Quality {
             let source = kvs
                 .get("source")
                 .ok_or("quality_gate requires a `source` field referencing a prior step")?
@@ -1067,10 +1068,10 @@ impl Parser {
             Some("fail") | None => OnReject::Fail,
             Some(other) => return Err(format!("Invalid on_reject: {other}")),
         };
-        if on_reject == OnReject::Continue && !ON_REJECT_GATE_TYPES.contains(&gate_type.as_str()) {
+        if on_reject == OnReject::Continue && !gate_type.accepts_on_reject_continue() {
             return Err(format!(
                 "`on_reject = continue` is valid only on {} gates, not {gate_type}",
-                ON_REJECT_GATE_TYPES.join(" and ")
+                GateKind::on_reject_continue_kinds()
             ));
         }
 
@@ -1871,7 +1872,7 @@ workflow wf {
         let def = parse_workflow_str(src, "t.wf").unwrap();
         match &def.body[0] {
             WorkflowNode::Gate(g) => {
-                assert_eq!(g.gate_type, "human_approval");
+                assert_eq!(g.gate_type, GateKind::HumanApproval);
                 assert_eq!(g.prompt.as_deref(), Some("Approve deployment?"));
                 assert_eq!(g.timeout_secs, 3600);
             }
@@ -2334,7 +2335,7 @@ workflow wf {
         let def = parse_workflow_str(src, "t.wf").expect("quality_gate without options must parse");
         match &def.body[0] {
             WorkflowNode::Gate(g) => {
-                assert_eq!(g.gate_type, "quality_gate");
+                assert_eq!(g.gate_type, GateKind::Quality);
                 assert!(g.options.is_none(), "options should be absent");
             }
             other => panic!("expected Gate node, got {other:?}"),
@@ -2355,7 +2356,7 @@ workflow wf {
             parse_workflow_str(src, "t.wf").expect("custom gate type with options must parse");
         match &def.body[0] {
             WorkflowNode::Gate(g) => {
-                assert_eq!(g.gate_type, "slack_reaction");
+                assert_eq!(g.gate_type, GateKind::Custom("slack_reaction".to_string()));
                 assert!(g.options.is_some(), "options should be parsed");
             }
             other => panic!("expected Gate node, got {other:?}"),

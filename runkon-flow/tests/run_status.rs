@@ -228,8 +228,8 @@ impl ActionExecutor for Counting {
 struct ManualOnly;
 
 impl GateResolver for ManualOnly {
-    fn gate_type(&self) -> &str {
-        "human_approval"
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("human_approval")
     }
     fn poll(
         &self,
@@ -745,7 +745,7 @@ fn run_to_gate(b: &Backend) -> (Arc<FlowEngine>, String, String, Handle, Arc<Ato
 /// `step_error = "cancelled"`, no row waits, and an answer to the gate changes nothing.
 fn assert_cancelled_at_gate(b: &Backend, run_id: &str, gate_id: &str, count: &AtomicUsize) {
     assert_eq!(status(b, run_id), WorkflowRunStatus::Cancelled);
-    assert!(b.p.get_run(run_id).unwrap().unwrap().blocked_on.is_none());
+    assert!(b.p.get_run(run_id).unwrap().unwrap().waiting_on.is_none());
     assert_no_waiting_row(b, run_id);
     let gate = rows(b, run_id, "approval");
     assert_eq!(gate.len(), 1);

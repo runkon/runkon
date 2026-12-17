@@ -1,5 +1,5 @@
-//! #207: a run waiting at a gate has status `Waiting` with `blocked_on` naming the gate,
-//! and returns to `Running` or a terminal status with `blocked_on` cleared afterwards.
+//! #207: a run waiting at a gate has status `Waiting` with `waiting_on` naming the gate,
+//! and returns to `Running` or a terminal status with `waiting_on` cleared afterwards.
 //!
 //! Workflow: script-like step -> `human_review` gate -> script-like step.
 
@@ -18,7 +18,8 @@ use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::persistence::{GateAnswer, WorkflowPersistence};
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::traits::GateApprovalStore;
-use runkon_flow::types::{BlockedOn, WorkflowExecConfig};
+use runkon_flow::dsl::GateKind;
+use runkon_flow::types::{GateWait, WaitingOn, WorkflowExecConfig};
 use runkon_flow::FlowEngineBuilder;
 
 use common::{call_node, gate_node, make_def, make_persistence, make_state, named_executors};
@@ -50,8 +51,8 @@ impl ActionExecutor for Counting {
 struct StubReviewResolver;
 
 impl GateResolver for StubReviewResolver {
-    fn gate_type(&self) -> &str {
-        "human_review"
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("human_review")
     }
     fn poll(
         &self,
@@ -92,7 +93,7 @@ fn spawn_run(
             WorkflowNode::Gate(g) => g,
             _ => unreachable!(),
         };
-        gate.gate_type = "human_review".to_string();
+        gate.gate_type = runkon_flow::dsl::GateKind::HumanReview;
         gate.timeout_secs = timeout_secs;
         gate.on_timeout = on_timeout;
         gate.prompt = Some("looks good?".to_string());
@@ -146,14 +147,21 @@ fn wait_for_waiting_gate(p: &InMemoryWorkflowPersistence, run_id: &str) -> Strin
 fn assert_waiting_on_gate(p: &InMemoryWorkflowPersistence, run_id: &str) {
     let run = p.get_run(run_id).unwrap().unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Waiting);
-    match run.blocked_on {
-        Some(BlockedOn::HumanReview {
-            gate_name, prompt, ..
-        }) => {
+    match run.waiting_on {
+        Some(WaitingOn::Person(GateWait {
+            run_id: wait_run,
+            gate_name,
+            kind: GateKind::HumanReview,
+            prompt,
+            since,
+            ..
+        })) => {
+            assert_eq!(wait_run, run_id);
             assert_eq!(gate_name, GATE);
             assert_eq!(prompt.as_deref(), Some("looks good?"));
+            assert!(!since.is_empty());
         }
-        other => panic!("unexpected blocked_on: {other:?}"),
+        other => panic!("unexpected waiting_on: {other:?}"),
     }
 }
 
@@ -173,12 +181,12 @@ fn approved_gate_waits_then_completes() {
     handle.join().unwrap().expect("run should succeed");
     let run = p.get_run(&run_id).unwrap().unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Completed);
-    assert!(run.blocked_on.is_none());
+    assert!(run.waiting_on.is_none());
     assert_eq!(second.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn rejected_gate_fails_the_run_and_clears_blocked_on() {
+fn rejected_gate_fails_the_run_and_clears_waiting_on() {
     let p = make_persistence();
     let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (run_id, handle) = spawn_run(&p, &first, &second, 60, OnTimeout::Fail);
@@ -193,12 +201,12 @@ fn rejected_gate_fails_the_run_and_clears_blocked_on() {
     let _ = handle.join().unwrap();
     let run = p.get_run(&run_id).unwrap().unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Failed);
-    assert!(run.blocked_on.is_none());
+    assert!(run.waiting_on.is_none());
     assert_eq!(second.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn timed_out_gate_with_continue_completes_and_clears_blocked_on() {
+fn timed_out_gate_with_continue_completes_and_clears_waiting_on() {
     let p = make_persistence();
     let (first, second) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (run_id, handle) = spawn_run(&p, &first, &second, 1, OnTimeout::Continue);
@@ -207,6 +215,6 @@ fn timed_out_gate_with_continue_completes_and_clears_blocked_on() {
     handle.join().unwrap().expect("run should succeed");
     let run = p.get_run(&run_id).unwrap().unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Completed);
-    assert!(run.blocked_on.is_none());
+    assert!(run.waiting_on.is_none());
     assert_eq!(second.load(Ordering::SeqCst), 1);
 }

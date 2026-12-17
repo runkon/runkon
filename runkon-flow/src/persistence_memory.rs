@@ -13,11 +13,11 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
 };
 use crate::traits::persistence::{
-    fence_holds, lease_lost, refuse_waiting_status, run_not_found, FanOutItemStatus,
-    FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate, WorkflowPersistence,
+    ancestor_wait, fence_holds, lease_lost, refuse_waiting_status, run_not_found, AncestorWait,
+    FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate,
+    WorkflowPersistence, MAX_ANCESTOR_DEPTH,
 };
-use crate::types::BlockedOn;
-use crate::types::{FanOutItemRow, WorkflowRun, WorkflowRunStep};
+use crate::types::{FanOutItemRow, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 
 struct InMemoryStore {
     runs: HashMap<String, WorkflowRun>,
@@ -127,7 +127,7 @@ impl InMemoryWorkflowPersistence {
             inputs: std::collections::HashMap::new(),
             parent_workflow_run_id: None,
             iteration: 0,
-            blocked_on: None,
+            waiting_on: None,
             workflow_title: None,
             total_duration_ms: None,
             dismissed: false,
@@ -225,7 +225,7 @@ impl InMemoryStore {
         run.status = status;
         run.result_summary = result_summary.map(String::from);
         run.error = error.map(String::from);
-        run.blocked_on = None;
+        run.waiting_on = None;
         if is_terminal {
             run.ended_at = Some(now.clone());
         }
@@ -240,7 +240,68 @@ impl InMemoryStore {
                 step.ended_at = Some(now.clone());
             }
         }
+        self.recompute_ancestor_waits(run_id)?;
         Ok(RunStatusWrite::Applied)
+    }
+
+    /// Recompute the waits of `run_id`'s ancestors after its wait changed, by the rule
+    /// `WorkflowPersistence::set_run_waiting` documents. The caller holds the store lock.
+    fn recompute_ancestor_waits(&mut self, run_id: &str) -> Result<(), EngineError> {
+        let mut visited = std::collections::HashSet::from([run_id.to_string()]);
+        let mut next = self
+            .runs
+            .get(run_id)
+            .and_then(|r| r.parent_workflow_run_id.clone());
+        while let Some(id) = next {
+            if !visited.insert(id.clone()) || visited.len() > MAX_ANCESTOR_DEPTH {
+                break;
+            }
+            let Some(ancestor) = self.runs.get(&id) else {
+                break;
+            };
+            next = ancestor.parent_workflow_run_id.clone();
+            let child_waits: Vec<WaitingOn> = self
+                .runs
+                .values()
+                .filter(|c| {
+                    c.parent_workflow_run_id.as_deref() == Some(id.as_str())
+                        && c.status == WorkflowRunStatus::Waiting
+                })
+                .filter_map(|c| c.waiting_on.clone())
+                .collect();
+            let decision = ancestor_wait(
+                &id,
+                &ancestor.status,
+                ancestor.waiting_on.as_ref(),
+                &child_waits,
+                || {
+                    Ok(self
+                        .steps
+                        .values()
+                        .filter(|s| {
+                            s.workflow_run_id == id && s.status == WorkflowStepStatus::Waiting
+                        })
+                        .filter_map(GateWait::from_waiting_gate_row)
+                        .map(WaitingOn::for_gate)
+                        .collect())
+                },
+            )?;
+            let Some(ancestor) = self.runs.get_mut(&id) else {
+                break;
+            };
+            match decision {
+                AncestorWait::Keep => {}
+                AncestorWait::Show(wait) => {
+                    ancestor.status = WorkflowRunStatus::Waiting;
+                    ancestor.waiting_on = Some(wait);
+                }
+                AncestorWait::Clear => {
+                    ancestor.status = WorkflowRunStatus::Running;
+                    ancestor.waiting_on = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The run, when `token` and `generation` still hold its lease; `Ok(None)` on a
@@ -364,7 +425,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
             inputs: HashMap::new(),
             parent_workflow_run_id: new_run.parent_workflow_run_id,
             iteration: 0,
-            blocked_on: None,
+            waiting_on: None,
             workflow_title: None,
             total_duration_ms: None,
             dismissed: false,
@@ -449,7 +510,8 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         run.ended_at = None;
         run.error = None;
         run.result_summary = None;
-        run.blocked_on = None;
+        run.waiting_on = None;
+        store.recompute_ancestor_waits(run_id)?;
         Ok(true)
     }
 
@@ -458,7 +520,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         run_id: &str,
         token: &str,
         generation: i64,
-        blocked_on: &BlockedOn,
+        waiting_on: &WaitingOn,
     ) -> Result<bool, EngineError> {
         let mut store = self.lock()?;
         match store.runs.get_mut(run_id) {
@@ -472,7 +534,8 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
                     ) =>
             {
                 run.status = WorkflowRunStatus::Waiting;
-                run.blocked_on = Some(blocked_on.clone());
+                run.waiting_on = Some(waiting_on.clone());
+                store.recompute_ancestor_waits(run_id)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -492,7 +555,8 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
                     && run.status == WorkflowRunStatus::Waiting =>
             {
                 run.status = WorkflowRunStatus::Running;
-                run.blocked_on = None;
+                run.waiting_on = None;
+                store.recompute_ancestor_waits(run_id)?;
                 Ok(true)
             }
             _ => Ok(false),

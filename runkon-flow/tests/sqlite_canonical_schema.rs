@@ -22,8 +22,8 @@ use common::{call_node, make_def, named_executors, MockExecutor};
 struct ApprovingResolver;
 
 impl GateResolver for ApprovingResolver {
-    fn gate_type(&self) -> &str {
-        "human_approval"
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("human_approval")
     }
     fn poll(
         &self,
@@ -38,7 +38,7 @@ impl GateResolver for ApprovingResolver {
 fn approval_gate() -> WorkflowNode {
     WorkflowNode::Gate(GateNode {
         name: "approval".to_string(),
-        gate_type: "human_approval".to_string(),
+        gate_type: runkon_flow::dsl::GateKind::parse("human_approval"),
         prompt: None,
         min_approvals: 1,
         approval_mode: ApprovalMode::default(),
@@ -214,8 +214,8 @@ workflow reject-continues {
 struct FixedReviewResolver(Option<String>);
 
 impl GateResolver for FixedReviewResolver {
-    fn gate_type(&self) -> &str {
-        "human_review"
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("human_review")
     }
     fn poll(
         &self,

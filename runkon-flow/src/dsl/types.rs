@@ -731,7 +731,9 @@ pub enum GateOptions {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateNode {
     pub name: String,
-    pub gate_type: String,
+    /// The gate's kind, parsed once from the `.wf` gate type. It serializes as the
+    /// gate type string, so definition snapshots keep their stored shape.
+    pub gate_type: GateKind,
     pub prompt: Option<String>,
     #[serde(default = "default_one")]
     pub min_approvals: u32,
@@ -745,7 +747,8 @@ pub struct GateNode {
     pub on_reject: OnReject,
     /// Named GitHub App bot identity used for `gh` calls inside this gate.
     pub as_identity: Option<String>,
-    /// Quality gate-specific configuration. Present only when `gate_type == QUALITY_GATE_TYPE`.
+    /// Quality gate-specific configuration. Present only when `gate_type` is
+    /// [`GateKind::Quality`].
     #[serde(flatten)]
     pub quality_gate: Option<QualityGateConfig>,
     /// Optional multi-select options for human_approval / human_review gates.
@@ -756,7 +759,123 @@ fn default_one() -> u32 {
     1
 }
 
+/// The `.wf` spelling of a quality gate ([`GateKind::Quality`]).
 pub const QUALITY_GATE_TYPE: &str = "quality_gate";
+
+const HUMAN_APPROVAL_GATE_TYPE: &str = "human_approval";
+const HUMAN_REVIEW_GATE_TYPE: &str = "human_review";
+const PR_APPROVAL_GATE_TYPE: &str = "pr_approval";
+const PR_CHECKS_GATE_TYPE: &str = "pr_checks";
+
+/// What a gate waits for, parsed once from its `.wf` gate type.
+///
+/// This is the one place a gate type string is matched: the run's wait
+/// ([`crate::types::WaitingOn`]), the resolver lookup, validation and the
+/// `on_reject = continue` rule all read the kind. It serializes as the gate type
+/// string (`"human_approval"`, `"pr_checks"`, a custom name, …).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "String", into = "String")]
+pub enum GateKind {
+    /// `human_approval`: a person approves or rejects.
+    HumanApproval,
+    /// `human_review`: a person reviews and approves or rejects.
+    HumanReview,
+    /// `pr_approval`: a resolver waits for pull-request approvals.
+    PrApproval,
+    /// `pr_checks`: a resolver waits for pull-request checks.
+    PrChecks,
+    /// `quality_gate`: evaluated inline from a prior step's output; never waits.
+    Quality,
+    /// Any other gate type, decided by a host-registered resolver.
+    Custom(String),
+}
+
+impl GateKind {
+    /// Parse a `.wf` gate type. Unknown names become [`GateKind::Custom`].
+    pub fn parse(s: &str) -> Self {
+        match s {
+            HUMAN_APPROVAL_GATE_TYPE => Self::HumanApproval,
+            HUMAN_REVIEW_GATE_TYPE => Self::HumanReview,
+            PR_APPROVAL_GATE_TYPE => Self::PrApproval,
+            PR_CHECKS_GATE_TYPE => Self::PrChecks,
+            QUALITY_GATE_TYPE => Self::Quality,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+
+    /// The gate type string, the inverse of [`GateKind::parse`].
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::HumanApproval => HUMAN_APPROVAL_GATE_TYPE,
+            Self::HumanReview => HUMAN_REVIEW_GATE_TYPE,
+            Self::PrApproval => PR_APPROVAL_GATE_TYPE,
+            Self::PrChecks => PR_CHECKS_GATE_TYPE,
+            Self::Quality => QUALITY_GATE_TYPE,
+            Self::Custom(s) => s,
+        }
+    }
+
+    /// True when a person answers the gate (human gates and custom resolver gates);
+    /// false when a resolver decides on its own (`pr_approval`, `pr_checks`).
+    pub fn waits_on_person(&self) -> bool {
+        match self {
+            Self::HumanApproval | Self::HumanReview | Self::Custom(_) => true,
+            Self::PrApproval | Self::PrChecks | Self::Quality => false,
+        }
+    }
+
+    /// True for the kinds that accept `on_reject = continue`: `human_approval` and
+    /// `human_review`.
+    pub fn accepts_on_reject_continue(&self) -> bool {
+        matches!(self, Self::HumanApproval | Self::HumanReview)
+    }
+
+    /// The kinds that accept `on_reject = continue`, for error messages.
+    pub(crate) fn on_reject_continue_kinds() -> String {
+        format!("{HUMAN_APPROVAL_GATE_TYPE} and {HUMAN_REVIEW_GATE_TYPE}")
+    }
+
+    /// True when a [`crate::traits::gate_resolver::GateResolver`] decides the gate;
+    /// false for quality gates, which the engine evaluates inline.
+    pub fn uses_resolver(&self) -> bool {
+        !matches!(self, Self::Quality)
+    }
+}
+
+impl From<String> for GateKind {
+    fn from(s: String) -> Self {
+        Self::parse(&s)
+    }
+}
+
+impl From<&str> for GateKind {
+    fn from(s: &str) -> Self {
+        Self::parse(s)
+    }
+}
+
+impl From<GateKind> for String {
+    fn from(kind: GateKind) -> Self {
+        kind.as_str().to_string()
+    }
+}
+
+// The OpenAPI schema is the plain string the kind serializes as.
+#[cfg(feature = "utoipa")]
+impl utoipa::PartialSchema for GateKind {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        <String as utoipa::PartialSchema>::schema()
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl utoipa::ToSchema for GateKind {}
+
+impl std::fmt::Display for GateKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -800,9 +919,6 @@ pub(crate) fn parse_cost_ceiling(raw: &str) -> std::result::Result<f64, String> 
 pub(crate) fn is_cost_template(raw: &str) -> bool {
     raw.contains("{{")
 }
-
-/// Gate types that accept `on_reject = continue`.
-pub const ON_REJECT_GATE_TYPES: &[&str] = &["human_approval", "human_review"];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AlwaysNode {
@@ -1027,6 +1143,78 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn gate_kind_parse_and_as_str_round_trip() {
+        let cases = [
+            ("human_approval", GateKind::HumanApproval),
+            ("human_review", GateKind::HumanReview),
+            ("pr_approval", GateKind::PrApproval),
+            ("pr_checks", GateKind::PrChecks),
+            ("quality_gate", GateKind::Quality),
+            (
+                "slack_reaction",
+                GateKind::Custom("slack_reaction".to_string()),
+            ),
+        ];
+        for (name, kind) in cases {
+            assert_eq!(GateKind::parse(name), kind, "{name}");
+            assert_eq!(kind.as_str(), name);
+            assert_eq!(kind.to_string(), name);
+            assert_eq!(
+                serde_json::to_string(&kind).unwrap(),
+                format!("\"{name}\"")
+            );
+            let back: GateKind = serde_json::from_str(&format!("\"{name}\"")).unwrap();
+            assert_eq!(back, kind);
+        }
+    }
+
+    #[test]
+    fn gate_kind_rules() {
+        assert!(GateKind::HumanApproval.waits_on_person());
+        assert!(GateKind::HumanReview.waits_on_person());
+        assert!(GateKind::Custom("slack".into()).waits_on_person());
+        assert!(!GateKind::PrApproval.waits_on_person());
+        assert!(!GateKind::PrChecks.waits_on_person());
+
+        assert!(GateKind::HumanApproval.accepts_on_reject_continue());
+        assert!(GateKind::HumanReview.accepts_on_reject_continue());
+        assert!(!GateKind::PrApproval.accepts_on_reject_continue());
+        assert!(!GateKind::PrChecks.accepts_on_reject_continue());
+        assert!(!GateKind::Custom("slack".into()).accepts_on_reject_continue());
+
+        assert!(!GateKind::Quality.uses_resolver());
+        assert!(GateKind::PrChecks.uses_resolver());
+        assert!(GateKind::Custom("slack".into()).uses_resolver());
+    }
+
+    /// A definition snapshot stored before `GateKind` (gate_type as a plain string)
+    /// still deserializes, and serializes back to the same string.
+    #[test]
+    fn gate_node_snapshot_keeps_the_gate_type_string() {
+        for name in ["human_review", "pr_checks", "quality_gate", "slack_reaction"] {
+            let mut stored = serde_json::json!({
+                "name": "g",
+                "gate_type": name,
+                "prompt": null,
+                "timeout_secs": 60,
+                "on_timeout": "fail",
+                "as_identity": null,
+                "options": null,
+            });
+            if name == "quality_gate" {
+                stored["source"] = serde_json::json!("review");
+                stored["threshold"] = serde_json::json!(70);
+            }
+            let node: GateNode = serde_json::from_value(stored).unwrap();
+            assert_eq!(node.gate_type, GateKind::parse(name));
+            let back = serde_json::to_value(&node).unwrap();
+            assert_eq!(back["gate_type"], serde_json::json!(name));
+            let again: GateNode = serde_json::from_value(back).unwrap();
+            assert_eq!(again.gate_type, node.gate_type);
+        }
+    }
 
     #[test]
     fn input_decl_expects_value() {
