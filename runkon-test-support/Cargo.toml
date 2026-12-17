@@ -9,3 +9,8 @@ publish = false
 
 [dependencies]
 chrono = "0.4"
+
+[dev-dependencies]
+# For tests/store_conformance.rs, which builds the conformance suite in this crate.
+runkon-flow = { path = "../runkon-flow" }
+ulid = "1"

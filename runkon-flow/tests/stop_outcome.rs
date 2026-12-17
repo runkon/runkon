@@ -222,7 +222,7 @@ impl ChildWorkflowRunner for ChildRunner {
             .into_iter()
             .filter(|s| s.step_name == step_name)
             .filter_map(|s| s.child_run_id)
-            .last();
+            .next_back();
         match latest {
             Some(id) => self.persistence.get_run(&id),
             None => Ok(None),
