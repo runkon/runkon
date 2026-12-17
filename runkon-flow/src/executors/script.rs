@@ -705,8 +705,10 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         tracing::info!("script '{}': dry-run, skipping execution", node.name);
         super::persist_completed_step(
             state,
-            &step_id,
-            &node.name,
+            super::StepRef {
+                id: &step_id,
+                name: &node.name,
+            },
             None,
             Some("dry-run: script not executed".to_string()),
             None,
@@ -887,8 +889,10 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                 // stays `None` so `{{prior_output_file}}` is unchanged.
                 super::persist_completed_step(
                     state,
-                    &step_id,
-                    &node.name,
+                    super::StepRef {
+                        id: &step_id,
+                        name: &node.name,
+                    },
                     None,
                     Some(format!("Script '{}' completed", node.name)),
                     Some(context.clone()),
@@ -939,8 +943,10 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                 let generation = state.expect_lease_generation();
                 super::finish_step(
                     state,
-                    &step_id,
-                    &node.name,
+                    super::StepRef {
+                        id: &step_id,
+                        name: &node.name,
+                    },
                     StepUpdate::stopped(generation, reason.clone(), attempt, None)
                         .with_output_file(log_file),
                 )?;
@@ -964,8 +970,10 @@ fn mark_attempt_failed(
     let generation = state.expect_lease_generation();
     super::finish_step(
         state,
-        step_id,
-        step_name,
+        super::StepRef {
+            id: step_id,
+            name: step_name,
+        },
         StepUpdate::failed(generation, err_msg.to_string(), retry_count)
             .with_output_file(output_file),
     )

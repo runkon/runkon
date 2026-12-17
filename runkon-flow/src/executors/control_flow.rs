@@ -164,8 +164,10 @@ fn record_over_budget_row(
         .map_err(|e| EngineError::Persistence(format!("serialize markers: {e}")))?;
     super::persist_completed_step(
         state,
-        &step_id,
-        row_name,
+        super::StepRef {
+            id: &step_id,
+            name: row_name,
+        },
         None,
         Some(reason),
         None,

@@ -95,7 +95,14 @@ fn save_branch_result(
                 }
                 None => StepUpdate::failed(generation, e.to_string(), pr.attempt),
             };
-            super::finish_step(state, &pr.step_id, &pr.agent_name, update)?;
+            super::finish_step(
+                state,
+                super::StepRef {
+                    id: &pr.step_id,
+                    name: &pr.agent_name,
+                },
+                update,
+            )?;
             *failures += 1;
         }
     }
@@ -206,7 +213,7 @@ pub fn execute_parallel(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    super::emit_step_started(state, &block_name);
+    super::emit_step_lifecycle(state, &block_name, WorkflowStepStatus::Running, true);
 
     // Pre-dispatch pass: evaluate per-call `if` conditions, create step records, and build
     // the dispatch queue. All records are created before any thread is spawned so the DB
@@ -468,7 +475,12 @@ pub fn execute_parallel(
                         _ => CancellationReason::EngineShutdown,
                     };
                     scope_token.cancel(reason);
-                    super::emit_step_completed(state, &block_name, WorkflowStepStatus::Failed);
+                    super::emit_step_lifecycle(
+                        state,
+                        &block_name,
+                        WorkflowStepStatus::Failed,
+                        false,
+                    );
                     return Err(e);
                 }
             }
@@ -490,7 +502,7 @@ pub fn execute_parallel(
         tracing::info!(
             "parallel: run cancelled; {successes} succeeded, {cancelled_branches} cancelled"
         );
-        super::emit_step_completed(state, &block_name, WorkflowStepStatus::Failed);
+        super::emit_step_lifecycle(state, &block_name, WorkflowStepStatus::Failed, false);
         return state.cancellation.error_if_cancelled();
     }
 
@@ -516,7 +528,7 @@ pub fn execute_parallel(
     } else {
         WorkflowStepStatus::Failed
     };
-    super::emit_step_completed(state, &block_name, block_status.clone());
+    super::emit_step_lifecycle(state, &block_name, block_status.clone(), false);
 
     // Store merged markers as a synthetic result
     let synthetic_result = StepResult {

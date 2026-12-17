@@ -187,8 +187,7 @@ pub(crate) fn record_gate_feedback(
 /// goes through here.
 fn update_gate_step(
     state: &ExecutionState,
-    step_id: &str,
-    step_name: &str,
+    step: super::StepRef<'_>,
     status: WorkflowStepStatus,
     result_text: &str,
     markers: &[String],
@@ -198,8 +197,7 @@ fn update_gate_step(
         .then(|| serde_json::to_string(markers).expect("Vec<String> serialization is infallible"));
     super::finish_step(
         state,
-        step_id,
-        step_name,
+        step,
         StepUpdate {
             generation: state.expect_lease_generation(),
             status,
@@ -285,7 +283,7 @@ fn finish_approved(
 ) -> Result<()> {
     tracing::info!("Gate '{}' approved", node.name);
     // `approve_gate` wrote the row's terminal status.
-    super::emit_step_completed(state, &node.name, WorkflowStepStatus::Completed);
+    super::emit_step_lifecycle(state, &node.name, WorkflowStepStatus::Completed, false);
     conclude_decision(state, node, gate_feedback_value(feedback, selections), true);
     Ok(())
 }
@@ -302,7 +300,7 @@ fn finish_rejected(
     tracing::warn!("Gate '{}' rejected", node.name);
     state.all_succeeded = false;
     // `reject_gate` wrote the row's terminal status.
-    super::emit_step_completed(state, &node.name, WorkflowStepStatus::Failed);
+    super::emit_step_lifecycle(state, &node.name, WorkflowStepStatus::Failed, false);
     conclude_decision(state, node, feedback.clone(), false);
     let reason = feedback.unwrap_or_else(|| format!("Gate '{}' rejected", node.name));
     Err(EngineError::Workflow(reason))
@@ -321,8 +319,10 @@ fn finish_rejected_continue(
     tracing::info!("Gate '{}' rejected (continuing)", node.name);
     update_gate_step(
         state,
-        step_id,
-        &node.name,
+        super::StepRef {
+            id: step_id,
+            name: &node.name,
+        },
         WorkflowStepStatus::Completed,
         REJECTED_CONTINUING,
         &[GATE_REJECTED_MARKER.to_string()],
@@ -664,7 +664,17 @@ pub fn execute_quality_gate(
     let step_id = super::insert_step_record(state, &node.name, "gate", pos, iteration, None)?;
 
     let set_step_status = |status: WorkflowStepStatus, context: &str| -> Result<()> {
-        update_gate_step(state, &step_id, &node.name, status, context, &[], None)
+        update_gate_step(
+            state,
+            super::StepRef {
+                id: &step_id,
+                name: &node.name,
+            },
+            status,
+            context,
+            &[],
+            None,
+        )
     };
 
     // Look up the source step's structured output
@@ -768,8 +778,10 @@ pub fn handle_gate_timeout(
         OnTimeout::Fail => {
             update_gate_step(
                 state,
-                step_id,
-                &node.name,
+                super::StepRef {
+                    id: step_id,
+                    name: &node.name,
+                },
                 WorkflowStepStatus::Failed,
                 "gate timed out",
                 &[],
@@ -786,8 +798,10 @@ pub fn handle_gate_timeout(
         OnTimeout::Continue => {
             update_gate_step(
                 state,
-                step_id,
-                &node.name,
+                super::StepRef {
+                    id: step_id,
+                    name: &node.name,
+                },
                 WorkflowStepStatus::TimedOut,
                 "gate timed out (continuing)",
                 &[],

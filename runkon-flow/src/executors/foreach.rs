@@ -268,8 +268,10 @@ pub fn execute_foreach(
         let empty_output = Some(r#"{"items":[]}"#.to_string());
         super::persist_completed_step(
             state,
-            &step_id,
-            &step_key,
+            super::StepRef {
+                id: &step_id,
+                name: &step_key,
+            },
             None,
             Some(context.clone()),
             Some(context.clone()),
@@ -704,8 +706,10 @@ pub fn execute_foreach(
         tracing::info!("foreach '{}': cancelled ({context})", node.name);
         super::record_step_cancelled(
             state,
-            &step_id,
-            &step_key,
+            super::StepRef {
+                id: &step_id,
+                name: &step_key,
+            },
             format!("foreach '{}' cancelled", node.name),
             None,
             0,
@@ -718,8 +722,10 @@ pub fn execute_foreach(
     if step_succeeded {
         super::finish_step(
             state,
-            &step_id,
-            &step_key,
+            super::StepRef {
+                id: &step_id,
+                name: &step_key,
+            },
             StepUpdate {
                 generation,
                 status: WorkflowStepStatus::Completed,
@@ -750,8 +756,10 @@ pub fn execute_foreach(
 
         super::finish_step(
             state,
-            &step_id,
-            &step_key,
+            super::StepRef {
+                id: &step_id,
+                name: &step_key,
+            },
             StepUpdate {
                 generation,
                 status: WorkflowStepStatus::Failed,

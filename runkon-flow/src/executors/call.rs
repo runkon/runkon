@@ -266,8 +266,10 @@ fn execute_call_inner(
                 let generation = state.expect_lease_generation();
                 super::finish_step(
                     state,
-                    &step_id,
-                    agent_label,
+                    super::StepRef {
+                        id: &step_id,
+                        name: agent_label,
+                    },
                     StepUpdate {
                         generation,
                         status: WorkflowStepStatus::TimedOut,
@@ -341,8 +343,10 @@ fn execute_call_inner(
                 let generation = state.expect_lease_generation();
                 super::finish_step(
                     state,
-                    &step_id,
-                    agent_label,
+                    super::StepRef {
+                        id: &step_id,
+                        name: agent_label,
+                    },
                     StepUpdate::failed_with_child(
                         generation,
                         message.clone(),
@@ -356,8 +360,10 @@ fn execute_call_inner(
                 let generation = state.expect_lease_generation();
                 super::finish_step(
                     state,
-                    &step_id,
-                    agent_label,
+                    super::StepRef {
+                        id: &step_id,
+                        name: agent_label,
+                    },
                     StepUpdate {
                         generation,
                         status: WorkflowStepStatus::Failed,
