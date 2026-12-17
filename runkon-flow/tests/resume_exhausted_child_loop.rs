@@ -16,7 +16,8 @@ use runkon_flow::status::WorkflowStepStatus;
 use runkon_flow::traits::action_executor::{
     ActionExecutor, ActionOutput, ActionParams, ActionRegistry, StepInfo,
 };
-use runkon_flow::traits::persistence::{NewRun, WorkflowPersistence};
+use runkon_flow::traits::persistence::prelude::*;
+use runkon_flow::traits::persistence::NewRun;
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::types::{WorkflowResult, WorkflowRun};
 use runkon_flow::{FlowEngine, FlowEngineBuilder};

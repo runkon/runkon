@@ -269,6 +269,7 @@ pub fn execute_foreach(
         super::persist_completed_step(
             state,
             &step_id,
+            &step_key,
             None,
             Some(context.clone()),
             Some(context.clone()),
@@ -704,6 +705,7 @@ pub fn execute_foreach(
         super::record_step_cancelled(
             state,
             &step_id,
+            &step_key,
             format!("foreach '{}' cancelled", node.name),
             None,
             0,
@@ -714,8 +716,10 @@ pub fn execute_foreach(
     }
 
     if step_succeeded {
-        state.persistence.update_step(
+        super::finish_step(
+            state,
             &step_id,
+            &step_key,
             StepUpdate {
                 generation,
                 status: WorkflowStepStatus::Completed,
@@ -744,8 +748,10 @@ pub fn execute_foreach(
             node.name
         );
 
-        state.persistence.update_step(
+        super::finish_step(
+            state,
             &step_id,
+            &step_key,
             StepUpdate {
                 generation,
                 status: WorkflowStepStatus::Failed,
@@ -1078,7 +1084,8 @@ mod tests {
         use crate::traits::item_provider::{
             FanOutItem, ItemProvider, ItemProviderRegistry, ProviderInfo,
         };
-        use crate::traits::persistence::{NewRun, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::NewRun;
         use crate::types::WorkflowResult;
 
         struct OneItemProvider;
@@ -1187,7 +1194,8 @@ mod tests {
         use crate::traits::item_provider::{
             FanOutItem, ItemProvider, ItemProviderRegistry, ProviderInfo,
         };
-        use crate::traits::persistence::{NewRun, NewStep, StepUpdate, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::{NewRun, NewStep, StepUpdate};
         use crate::types::WorkflowResult;
 
         struct ThreeItemProvider;
@@ -1382,7 +1390,8 @@ mod tests {
         use crate::traits::item_provider::{
             FanOutItem, ItemProvider, ItemProviderRegistry, ProviderInfo,
         };
-        use crate::traits::persistence::{NewRun, NewStep, StepUpdate, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::{NewRun, NewStep, StepUpdate};
         use crate::types::WorkflowResult;
 
         struct TwoItemProvider;
@@ -1580,7 +1589,8 @@ mod tests {
         use crate::traits::item_provider::{
             FanOutItem, ItemProvider, ItemProviderRegistry, ProviderInfo,
         };
-        use crate::traits::persistence::{NewRun, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::NewRun;
         use crate::types::WorkflowResult;
 
         struct OrderedThreeProvider;
@@ -1739,7 +1749,8 @@ mod tests {
         use crate::traits::item_provider::{
             FanOutItem, ItemProvider, ItemProviderRegistry, ProviderInfo,
         };
-        use crate::traits::persistence::{NewRun, WorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::NewRun;
         use crate::types::WorkflowResult;
 
         struct OneItemProvider;

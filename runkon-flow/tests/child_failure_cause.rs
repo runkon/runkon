@@ -14,7 +14,8 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::test_helpers::seed_step_with;
 use runkon_flow::traits::action_executor::ActionRegistry;
-use runkon_flow::traits::persistence::{NewRun, RunStatusWrite, StepUpdate, WorkflowPersistence};
+use runkon_flow::traits::persistence::prelude::*;
+use runkon_flow::traits::persistence::{NewRun, RunStatusWrite, StepUpdate};
 use runkon_flow::types::{WorkflowResult, WorkflowRun};
 use runkon_flow::{FlowEngine, FlowEngineBuilder, RunFailureCause};
 

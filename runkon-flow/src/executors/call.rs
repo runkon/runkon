@@ -3,9 +3,8 @@ use std::sync::Arc;
 
 use crate::cancellation_reason::CancellationReason;
 use crate::dsl::CallNode;
-use crate::engine::{emit_event, handle_on_fail, resolve_schema, ExecutionState};
+use crate::engine::{handle_on_fail, resolve_schema, ExecutionState};
 use crate::engine_error::{EngineError, Result};
-use crate::events::EngineEvent;
 use crate::status::WorkflowStepStatus;
 use crate::traits::action_executor::ActionOutput;
 use crate::traits::persistence::StepUpdate;
@@ -115,16 +114,10 @@ fn execute_call_inner(
     let mut last_error = String::new();
 
     for attempt in 0..max_attempts {
-        // Insert step record as running (also emits StepRetrying when attempt > 0)
+        // Insert step record as running (emits StepRetrying when attempt > 0, then
+        // StepStarted)
         let step_id =
             super::begin_retry_attempt(state, agent_label, "actor", pos, iteration, attempt)?;
-
-        emit_event(
-            state,
-            EngineEvent::StepStarted {
-                step_name: agent_label.to_string(),
-            },
-        );
 
         // Build variable map and inputs for this attempt
         let inputs = super::build_inputs_map(state);
@@ -271,8 +264,10 @@ fn execute_call_inner(
                     node.timeout,
                 );
                 let generation = state.expect_lease_generation();
-                state.persistence.update_step(
+                super::finish_step(
+                    state,
                     &step_id,
+                    agent_label,
                     StepUpdate {
                         generation,
                         status: WorkflowStepStatus::TimedOut,
@@ -331,13 +326,6 @@ fn execute_call_inner(
                     attempt,
                     None,
                 )?;
-                emit_event(
-                    state,
-                    EngineEvent::StepCompleted {
-                        step_name: agent_label.to_string(),
-                        succeeded: true,
-                    },
-                );
                 return Ok(());
             }
             AttemptOutcome::Failed {
@@ -351,8 +339,10 @@ fn execute_call_inner(
                     max_attempts,
                 );
                 let generation = state.expect_lease_generation();
-                state.persistence.update_step(
+                super::finish_step(
+                    state,
                     &step_id,
+                    agent_label,
                     StepUpdate::failed_with_child(
                         generation,
                         message.clone(),
@@ -364,8 +354,10 @@ fn execute_call_inner(
             }
             AttemptOutcome::Cancelled(reason) => {
                 let generation = state.expect_lease_generation();
-                state.persistence.update_step(
+                super::finish_step(
+                    state,
                     &step_id,
+                    agent_label,
                     StepUpdate {
                         generation,
                         status: WorkflowStepStatus::Failed,
@@ -403,7 +395,7 @@ mod tests {
 
     use crate::dsl::{AgentRef, CallNode};
     use crate::traits::action_executor::{ActionExecutor, ActionOutput, ActionParams};
-    use crate::traits::persistence::WorkflowPersistence;
+    use crate::traits::persistence::prelude::*;
 
     use super::execute_call;
 

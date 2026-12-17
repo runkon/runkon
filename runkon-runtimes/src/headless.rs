@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 
 use crate::run::{RunHandle, RunStatus};
 use crate::runtime::PollError;
-use crate::tracker::{EventSink, RunEventSink, RunTracker, RuntimeEvent};
+use crate::tracker::{RunEventSink, RunTracker, RuntimeEvent, RuntimeEventSink};
 
 /// Handle to a headless agent subprocess.
 #[cfg(unix)]
@@ -173,7 +173,7 @@ pub enum ParseSignal {
 /// `stdout` must be `Send + 'static` because it is moved into an inner reader
 /// thread so that the blocking `BufReader::lines()` loop can be interrupted by
 /// a `recv_timeout` in the outer loop.
-pub fn drain_stream_json<S: EventSink + ?Sized>(
+pub fn drain_stream_json<S: RuntimeEventSink + ?Sized>(
     stdout: impl std::io::Read + Send + 'static,
     run_id: &str,
     log_file: &std::path::Path,
@@ -282,7 +282,7 @@ pub fn drain_stream_json<S: EventSink + ?Sized>(
 /// Event sink wrapper that keeps the terminal event (`Completed` or `Failed`)
 /// while forwarding every event to the host's sink.
 ///
-/// `EventSink::on_event` returns `()`, so a host whose write of the terminal event
+/// `RuntimeEventSink::on_event` returns `()`, so a host whose write of the terminal event
 /// fails cannot report it. Keeping the event here lets `poll` fall back to it
 /// (see [`resolve_completed_run`]).
 pub struct TerminalEventCapture {
@@ -307,7 +307,7 @@ impl TerminalEventCapture {
     }
 }
 
-impl EventSink for TerminalEventCapture {
+impl RuntimeEventSink for TerminalEventCapture {
     fn on_event(&self, run_id: &str, event: RuntimeEvent) {
         if matches!(
             event,
@@ -438,7 +438,7 @@ mod capture_tests {
     #[derive(Default)]
     struct CountingSink(Mutex<usize>);
 
-    impl EventSink for CountingSink {
+    impl RuntimeEventSink for CountingSink {
         fn on_event(&self, _: &str, _: RuntimeEvent) {
             *self.0.lock().unwrap() += 1;
         }
@@ -676,7 +676,7 @@ mod tests {
         events: Arc<Mutex<Vec<crate::tracker::RuntimeEvent>>>,
     }
 
-    impl crate::tracker::EventSink for RecordingSink {
+    impl crate::tracker::RuntimeEventSink for RecordingSink {
         fn on_event(&self, _run_id: &str, event: crate::tracker::RuntimeEvent) {
             self.events.lock().unwrap().push(event);
         }

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use runkon_flow::status::WorkflowStepStatus;
-use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::FlowEngineBuilder;
 
 use common::{

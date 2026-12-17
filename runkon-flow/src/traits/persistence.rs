@@ -8,12 +8,13 @@ use crate::types::{WaitingOn, WorkflowRun, WorkflowRunStep};
 
 pub use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
+    GateDecisionStore,
 };
 pub use crate::types::FanOutItemRow;
 
 /// Outcome of a guarded run-status write
-/// ([`update_run_status`](WorkflowPersistence::update_run_status) and
-/// [`update_run_status_fenced`](WorkflowPersistence::update_run_status_fenced)).
+/// ([`update_run_status`](RunStore::update_run_status) and
+/// [`update_run_status_fenced`](RunStore::update_run_status_fenced)).
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunStatusWrite {
@@ -69,7 +70,7 @@ pub(crate) enum AncestorWait {
     Clear,
 }
 
-/// The wait an ancestor shows, by the rule [`WorkflowPersistence::set_run_waiting`]
+/// The wait an ancestor shows, by the rule [`RunStore::set_run_waiting`]
 /// documents. `status` and `current` are the ancestor's; `child_waits` are the waits of
 /// its direct children in `waiting` status. `own_gate_waits` rebuilds the ancestor's own
 /// gate waits from its waiting gate rows; it is called only when the ancestor shows an
@@ -129,7 +130,7 @@ pub(crate) trait AncestorWaitStore {
 }
 
 /// Recompute the waits of `run_id`'s ancestors after its wait changed, by the rule
-/// [`WorkflowPersistence::set_run_waiting`] documents. Stops at a missing run or a
+/// [`RunStore::set_run_waiting`] documents. Stops at a missing run or a
 /// `parent_workflow_run_id` cycle, and after [`MAX_ANCESTOR_DEPTH`] ancestors.
 pub(crate) fn recompute_ancestor_waits<S: AncestorWaitStore>(
     store: &mut S,
@@ -424,16 +425,11 @@ pub enum FanOutItemUpdate {
     Terminal { status: FanOutItemStatus },
 }
 
-/// Abstracts all persistence reads and writes needed by the workflow engine.
+/// Run rows: creating and reading runs, their status, and what a waiting run waits on.
 ///
-/// `GateApprovalStore + Send + Sync` are required bounds; `GateApprovalStore`
-/// carries the gate-approval read/write methods as a supertrait so engine code
-/// calling `state.persistence.get_gate_approval()` compiles without changes to
-/// `ExecutionState`. All methods acquire a lock internally; no external
-/// synchronization is needed.
-pub trait WorkflowPersistence: GateApprovalStore + Send + Sync {
-    // --- Run lifecycle ---
-
+/// One of the five stores whose union is [`WorkflowPersistence`]. All methods acquire a
+/// lock internally; no external synchronization is needed.
+pub trait RunStore: Send + Sync {
     fn create_run(&self, new_run: NewRun) -> Result<WorkflowRun, EngineError>;
     fn get_run(&self, run_id: &str) -> Result<Option<WorkflowRun>, EngineError>;
     fn list_active_runs(
@@ -545,9 +541,12 @@ pub trait WorkflowPersistence: GateApprovalStore + Send + Sync {
         token: &str,
         generation: i64,
     ) -> Result<bool, EngineError>;
+}
 
-    // --- Steps ---
-
+/// Step rows: one per step attempt of a run.
+///
+/// One of the five stores whose union is [`WorkflowPersistence`].
+pub trait StepStore: Send + Sync {
     /// Insert a step row, fenced by lease generation.
     ///
     /// The generation check and the insert must be atomic: if
@@ -557,9 +556,12 @@ pub trait WorkflowPersistence: GateApprovalStore + Send + Sync {
     fn insert_step(&self, new_step: NewStep) -> Result<String, EngineError>;
     fn update_step(&self, step_id: &str, update: StepUpdate) -> Result<(), EngineError>;
     fn get_steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, EngineError>;
+}
 
-    // --- Fan-out ---
-
+/// Fan-out item rows: the items a `foreach` step dispatches.
+///
+/// One of the five stores whose union is [`WorkflowPersistence`].
+pub trait FanOutStore: Send + Sync {
     /// Insert a new fan-out item row. Backends serialize `context` as JSON.
     fn insert_fan_out_item(
         &self,
@@ -592,9 +594,13 @@ pub trait WorkflowPersistence: GateApprovalStore + Send + Sync {
         step_run_id: &str,
         status_filter: Option<FanOutItemStatus>,
     ) -> Result<Vec<FanOutItemRow>, EngineError>;
+}
 
-    // --- Engine lifecycle hooks ---
-
+/// Run ownership: acquiring and releasing the lease that fences an engine's writes, and
+/// reading whether a run was cancelled.
+///
+/// One of the five stores whose union is [`WorkflowPersistence`].
+pub trait LeaseStore: Send + Sync {
     /// Atomically claim ownership of a workflow run. Returns the new generation on
     /// success, or `None` if another engine already holds the lease.
     fn acquire_lease(
@@ -604,8 +610,56 @@ pub trait WorkflowPersistence: GateApprovalStore + Send + Sync {
         ttl_seconds: i64,
     ) -> Result<Option<i64>, EngineError>;
 
+    /// Give up a lease held by `token` at `generation`, so another engine (or the same
+    /// token) can take the run over at once instead of waiting for the lease to expire.
+    ///
+    /// Fenced like the other lease writes. When the run's `owner_token` is `token` and its
+    /// `generation` is `generation`, the backend clears `owner_token` and `lease_until`
+    /// and returns `Ok(true)`. The run's `generation` and status are left unchanged: the
+    /// next [`acquire_lease`](Self::acquire_lease), by any token, bumps the generation,
+    /// so writes fenced by the released `(token, generation)` fail with `LeaseLost`
+    /// afterwards.
+    ///
+    /// On a fence mismatch (another token holds the run, or `generation` is stale) or a
+    /// missing run, nothing changes and the result is `Ok(false)`: releasing is best
+    /// effort, and a stale holder's release is harmless.
+    fn release_lease(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, EngineError>;
+
     /// Returns true if the run has been cancelled (e.g. via external request).
     fn is_run_cancelled(&self, run_id: &str) -> Result<bool, EngineError>;
+}
+
+/// All persistence reads and writes the workflow engine needs: the union of
+/// [`RunStore`], [`StepStore`], [`FanOutStore`], [`LeaseStore`] and
+/// [`GateDecisionStore`].
+///
+/// The trait has no methods of its own and a blanket impl for every type that implements
+/// the five stores, so the engine can keep holding an `Arc<dyn WorkflowPersistence>`.
+/// Implementers implement the five store traits, not this one. Callers that call store
+/// methods on a concrete store (`InMemoryWorkflowPersistence`,
+/// `SqliteWorkflowPersistence`) import the trait that defines the method, or
+/// [`prelude`]`::*`.
+pub trait WorkflowPersistence:
+    RunStore + StepStore + FanOutStore + LeaseStore + GateDecisionStore + Send + Sync
+{
+}
+
+impl<T> WorkflowPersistence for T where
+    T: ?Sized + RunStore + StepStore + FanOutStore + LeaseStore + GateDecisionStore
+{
+}
+
+/// The six persistence traits, for callers that call store methods on a concrete store:
+/// `use runkon_flow::traits::persistence::prelude::*;`.
+pub mod prelude {
+    pub use super::{
+        FanOutStore, GateDecisionStore, LeaseStore, RunStore, StepStore, WorkflowPersistence,
+    };
 }
 
 #[cfg(test)]

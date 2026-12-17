@@ -23,4 +23,6 @@ pub use headless::{
 pub use permission::PermissionMode;
 pub use run::{RunHandle, RunStatus};
 pub use runtime::{AgentRuntime, PollError, RuntimeOptions, RuntimeRequest, RuntimeResolver};
-pub use tracker::{EventSink, NoopEventSink, RunEventSink, RunTracker, RuntimeEvent};
+pub use tracker::{
+    EventSink, NoopEventSink, RunEventSink, RunTracker, RuntimeEvent, RuntimeEventSink,
+};

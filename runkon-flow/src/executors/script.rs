@@ -706,6 +706,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         super::persist_completed_step(
             state,
             &step_id,
+            &node.name,
             None,
             Some("dry-run: script not executed".to_string()),
             None,
@@ -742,7 +743,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         )?;
         let err_msg = format!("Script '{}': {e}", node.name);
         tracing::warn!("{}", err_msg);
-        mark_attempt_failed(state, &step_id, &err_msg, 0, None)?;
+        mark_attempt_failed(state, &step_id, &node.name, &err_msg, 0, None)?;
         return fail_step(state, node, err_msg, iteration, 1);
     }
 
@@ -770,7 +771,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             )?;
             let err_msg = format!("Script '{}': {e}", node.name);
             tracing::warn!("{}", err_msg);
-            mark_attempt_failed(state, &step_id, &err_msg, 0, None)?;
+            mark_attempt_failed(state, &step_id, &node.name, &err_msg, 0, None)?;
             return fail_step(state, node, err_msg, iteration, 1);
         }
     };
@@ -887,6 +888,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                 super::persist_completed_step(
                     state,
                     &step_id,
+                    &node.name,
                     None,
                     Some(format!("Script '{}' completed", node.name)),
                     Some(context.clone()),
@@ -928,15 +930,17 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                     max_attempts,
                     err_msg
                 );
-                mark_attempt_failed(state, &step_id, &err_msg, attempt, log_file)?;
+                mark_attempt_failed(state, &step_id, &node.name, &err_msg, attempt, log_file)?;
                 last_error = err_msg;
             }
             ScriptAttempt::Stopped { reason, output } => {
                 // A deliberate stop: no retry and no on_fail.
                 let log_file = write_attempt_log(log_path.as_deref(), Some(&output));
                 let generation = state.expect_lease_generation();
-                state.persistence.update_step(
+                super::finish_step(
+                    state,
                     &step_id,
+                    &node.name,
                     StepUpdate::stopped(generation, reason.clone(), attempt, None)
                         .with_output_file(log_file),
                 )?;
@@ -952,17 +956,19 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
 fn mark_attempt_failed(
     state: &ExecutionState,
     step_id: &str,
+    step_name: &str,
     err_msg: &str,
     retry_count: u32,
     output_file: Option<String>,
 ) -> Result<()> {
     let generation = state.expect_lease_generation();
-    state.persistence.update_step(
+    super::finish_step(
+        state,
         step_id,
+        step_name,
         StepUpdate::failed(generation, err_msg.to_string(), retry_count)
             .with_output_file(output_file),
-    )?;
-    Ok(())
+    )
 }
 
 /// Route a step that has failed for good through its `on_fail` policy.
@@ -1034,7 +1040,8 @@ mod tests {
     use crate::persistence_memory::InMemoryWorkflowPersistence;
     use crate::status::WorkflowStepStatus;
 
-    use crate::traits::persistence::{NewRun, WorkflowPersistence};
+    use crate::traits::persistence::prelude::*;
+    use crate::traits::persistence::NewRun;
     use crate::traits::run_context::NoopRunContext;
 
     use std::collections::HashMap;

@@ -165,6 +165,7 @@ fn record_over_budget_row(
     super::persist_completed_step(
         state,
         &step_id,
+        row_name,
         None,
         Some(reason),
         None,
@@ -429,7 +430,8 @@ mod tests {
     use crate::engine::ExecutionState;
     use crate::persistence_memory::InMemoryWorkflowPersistence;
 
-    use crate::traits::persistence::{NewRun, WorkflowPersistence};
+    use crate::traits::persistence::prelude::*;
+    use crate::traits::persistence::NewRun;
     use crate::traits::run_context::NoopRunContext;
 
     use crate::types::StepResult;
