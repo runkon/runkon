@@ -1,5 +1,168 @@
 # Changelog — runkon-flow
 
+## 0.16.0 — Breaking
+
+- **Changed (breaking):** store methods that write or compare a time take the time from the
+  caller, as a last `now: chrono::DateTime<Utc>` parameter: `RunStore::create_run`,
+  `update_run_status` and `update_run_status_fenced`; `StepStore::insert_step` and
+  `update_step`; `FanOutStore::update_fan_out_item` and `batch_update_fan_out_items`;
+  `LeaseStore::acquire_lease`; and `GateDecisionStore::approve_gate` and `reject_gate`. Hosts
+  that call them pass `chrono::Utc::now()`; implementers of the store traits write and compare
+  that `now` instead of reading their own clock, and wrappers forward it. The SQLite lease
+  takeover check now compares `lease_until` with the caller's `now`, not the database's
+  `datetime('now')`, and `lease_until` keeps its `YYYY-MM-DD HH:MM:SS` text form. Each store
+  trait now documents the backend contract (atomic methods, compare-and-set on owner token and
+  generation, idempotent calls, times from the caller, crate-made ULID ids).
+- **Changed:** `acquire_lease` on both stores returns `EngineError::Persistence`, instead of
+  accepting or panicking on it, for a `ttl_seconds` that puts the lease expiry past year 9999.
+- **Added:** `traits::schema::SchemaStore` (`schema_version()` and `migrate()`), with
+  `SchemaVersions` (the version this build expects and the one stored) and
+  `FLOW_SCHEMA_VERSION`, implemented by both stores and in the persistence prelude. It is not
+  part of `WorkflowPersistence`. `SqliteWorkflowPersistence::open_checked(conn)` wraps a shared
+  connection and refuses a database whose schema is newer than the build's, without migrating.
+  `migrate()` runs what `create_canonical_schema` does after the same check; call it once at
+  startup. It is idempotent. A host that let runkon-flow own the tables moves from
+  `from_shared_connection` plus `create_canonical_schema` to `open_checked` plus `migrate()`.
+- **Changed:** `SqliteWorkflowPersistence::open` refuses a database whose schema is newer than
+  the build's, and never migrates. `from_shared_connection` stays unchecked, for hosts that own
+  the workflow tables and their migrations (#131). `runkon_flow_schema_versions.applied_at` is
+  written by the crate instead of the column default.
+- **Added:** `docs/storage/workflow-tables.md` describes the workflow tables without SQLite's
+  syntax, and `runkon-test-support`'s `flow_store_conformance!` checks a store against the
+  contract; a new backend is done when it passes. `runkon-test-support` is not published to
+  crates.io: add it as a git dev-dependency on the runkon repository, as that page shows.
+
+- **Changed (breaking):** run-status writes are guarded. `WorkflowPersistence::update_run_status`
+  returns `RunStatusWrite` instead of `()`: nothing leaves a terminal status (`completed`,
+  `failed`, `cancelled`, `stopped`) and a `cancelling` run can only become `cancelled`; a
+  refused write changes nothing and returns `RunStatusWrite::Kept { status }` with the status
+  the run keeps (`WorkflowRunStatus::can_transition_to` is the shared rule). Writing
+  `Cancelled` also settles the run's `waiting` step rows as `failed` with
+  `step_error = "cancelled"`. The SQLite backend now returns an error for a missing run, as
+  the in-memory one did. Callers must handle the result (it is `#[must_use]`); a host that
+  wrote a status to reopen a finished run must go through `FlowEngine::resume` instead.
+- **Changed (breaking):** `WorkflowPersistence` has two new required methods:
+  `update_run_status_fenced(run_id, token, generation, status, summary, error)`, the engine's
+  run-status write, fenced by owner token and generation like step writes (a stale engine
+  gets `EngineError::Cancelled(LeaseLost)` and writes nothing), and
+  `reopen_failed_run(run_id, token, generation)`, which `resume` uses to move a `failed` run
+  back to `running`. `set_run_waiting` and `clear_run_waiting` take the lease's token and
+  generation and change nothing on a mismatch. Implementors must add the two methods and
+  the fence; wrappers delegate them.
+- **Changed (breaking):** `GateApprovalStore::approve_gate` and `reject_gate` return
+  `GateAnswer` instead of `()`. They apply only to a step that is still `waiting`; otherwise
+  they write nothing (not even the actor or feedback) and return
+  `GateAnswer::NotWaiting { status }`. A host answering a gate should report `NotWaiting` to
+  the person who answered, since the gate was already decided, timed out or cancelled.
+- **Changed (breaking):** `FlowEngine::resume` refuses a run that is `completed`, `cancelled`
+  or `stopped` with an `EngineError::Workflow`, and reopens a `failed` run (a resume that
+  errors before it starts leaves the run `failed` with its cause). This replaces
+  0.15.0's "resuming a stopped run re-runs the stopping step": a stopped run is final, so
+  start a new run once its cause is fixed. A host's `ChildWorkflowRunner::find_resumable_child`
+  should offer only a failed or unfinished child: given a `completed`, `cancelled` or
+  `stopped` one, `call workflow` now starts a new child run instead of resuming it
+  (`WorkflowRunStatus::is_resumable` is the shared rule).
+- **Changed (breaking):** when a run already ended with another status before the engine
+  could finish it (a host or reaper wrote it mid-run), `FlowEngine::run` and `resume` return
+  an `EngineError::Workflow` naming both statuses instead of reporting their own outcome.
+- **Fixed:** the engine writes `Running` when it starts or resumes a run, so a run with no
+  gate no longer reads `pending` until it ends.
+- **Fixed:** a run marked `cancelling` finishes `cancelled`, even when its steps succeed; the
+  engine no longer overwrites a cancel or a terminal status with its own final status.
+- **Fixed:** cancelling a run at a gate no longer leaves the gate's step row `waiting`.
+- **Fixed:** a run taken over by another engine while it waited at a gate keeps one gate
+  row: the resumed gate reuses the waiting row instead of inserting a second one.
+- **Fixed:** the SQLite backend sets `ended_at` when a run ends `stopped`.
+
+- **Changed (breaking):** `types::WaitingOn` replaces `BlockedOn`. It has three cases:
+  `Person(GateWait)` for `human_approval`, `human_review` and custom resolver gates;
+  `Automatic(GateWait)` for `pr_approval` and `pr_checks`, which a resolver decides; and
+  `Resource { run_id, pool: PoolKey, step, since }` for a run waiting on a resource pool.
+  `GateWait` carries `run_id`, `gate_name`, `kind: GateKind`, `prompt`, `options`,
+  `approvals_needed` (for `pr_approval`) and `since` (RFC 3339 UTC). `WorkflowRun.blocked_on`
+  is renamed `waiting_on`, and `WorkflowPersistence::set_run_waiting` takes `&WaitingOn`.
+  The SQLite column is still `blocked_on`, so host schemas need no migration; values
+  stored before this release still read, as `Person` or `Automatic`, with the run's own
+  id and start time. A host that reads a stored `blocked_on` value itself uses
+  `WaitingOn::from_stored_json`, since `Deserialize` reads only the current shape. Hosts update their matches on the wait and find the gate's step row
+  by `run_id` (which names a descendant when the wait was inherited, see below) and
+  `gate_name`.
+- **Changed (breaking):** a gate's kind is typed. `dsl::GateKind` (`HumanApproval`,
+  `HumanReview`, `PrApproval`, `PrChecks`, `Quality`, `Custom(String)`) is parsed once
+  from the `.wf` gate type and serializes as the same string, so stored definition
+  snapshots still load. `GateNode.gate_type` and `GateStepInfo.gate_type` are
+  `GateKind`; build one with `GateKind::parse("…")` or a variant.
+  `GateResolver::gate_type() -> &str` is replaced by `gate_kind() -> GateKind`, and
+  `GateResolverRegistry`'s `has_type`, `get(&str)` and `registered_types` by
+  `has_kind(&GateKind)`, `get(&GateKind)` and `registered_kinds`. `ON_REJECT_GATE_TYPES`
+  is removed; use `GateKind::accepts_on_reject_continue`. `WorkflowRunStep::gate_kind()`
+  parses a row's stored `gate_type`.
+- **Changed (breaking):** a gate is approved only when its `gate_approved_at` is set
+  (`gate_approval_state_from_fields`); a `completed` gate step without it is pending.
+  Hosts must answer gates through `GateApprovalStore::approve_gate` rather than writing
+  the step `completed`.
+- **Added:** a child run's wait shows on every ancestor in the same store. While a
+  child waits, its parent, grandparent and so on are `waiting` with the child's
+  `WaitingOn` (a `Person` wait over an `Automatic` or `Resource` one, then the oldest
+  `since`), and they are recomputed when a child's wait clears or the child ends. Only
+  `running` and `waiting` ancestors change. This needs `parent_workflow_run_id` set on
+  child runs. Implementors of `WorkflowPersistence` must do the same in `set_run_waiting`,
+  `clear_run_waiting`, `update_run_status`, `update_run_status_fenced` and
+  `reopen_failed_run`; the trait docs give the rule.
+- **Added:** `types::PoolKey`, a pool name, and `WaitingOn::Resource`, so a host can
+  report a run waiting for a resource pool with `set_run_waiting`.
+
+- **Changed (breaking):** `WorkflowPersistence` is split into five store traits in
+  `traits::persistence`, and is now an empty trait with a blanket impl for every type
+  that implements all five. Code that holds an `Arc<dyn WorkflowPersistence>` or a
+  `P: WorkflowPersistence` bound compiles unchanged. Code that calls store methods on a
+  concrete store (`InMemoryWorkflowPersistence`, `SqliteWorkflowPersistence` or your own
+  type) imports the trait that defines each method, or all six with
+  `use runkon_flow::traits::persistence::prelude::*;`. Implementers replace
+  `impl WorkflowPersistence for T` (and `impl GateApprovalStore for T`) with impls of the
+  five traits, moving each method into its trait, and add `release_lease`:
+  - `RunStore`: `create_run`, `get_run`, `list_active_runs`, `update_run_status`,
+    `update_run_status_fenced`, `reopen_failed_run`, `set_run_waiting`,
+    `clear_run_waiting`;
+  - `StepStore`: `insert_step`, `update_step`, `get_steps`;
+  - `FanOutStore`: `insert_fan_out_item`, `update_fan_out_item`,
+    `batch_update_fan_out_items` (still with its default body), `get_fan_out_items`;
+  - `LeaseStore`: `acquire_lease`, `release_lease` (new, below), `is_run_cancelled`;
+  - `GateDecisionStore`: `get_gate_approval`, `approve_gate`, `reject_gate`.
+- **Changed (breaking):** `GateApprovalStore` is renamed `GateDecisionStore`. The old name
+  stays as an alias (`traits::GateApprovalStore`,
+  `traits::gate_approval_store::GateApprovalStore`) and is removed in the next breaking
+  release.
+- **Added:** `LeaseStore::release_lease(run_id, token, generation)` gives up a lease
+  without waiting for it to expire, for a host or engine handing a run to another engine.
+  When `token` and `generation` still hold the run it clears the owner and lease expiry
+  and returns `Ok(true)`, leaving the run's status and generation unchanged; the next
+  `acquire_lease`, by any token, takes the run at once at the next generation, so writes
+  fenced by the released lease fail with `LeaseLost`. A stale holder's release (another
+  token, or an older generation) and a release of a missing run change nothing and return
+  `Ok(false)`. Both backends implement it.
+- **Changed (breaking):** every step kind emits `EngineEvent::StepStarted` and
+  `StepCompleted`, not only `call` steps, and `StepCompleted` gains
+  `status: WorkflowStepStatus` (`succeeded` stays, and is `status == Completed`). Sinks
+  that build the variant or match all its fields add `status` or `..`. The rules:
+  - one `StepStarted` per attempt, after the step row is written, and one
+    `StepCompleted` with the terminal status (`Completed`, `Failed`, `TimedOut`,
+    `Stopped`, or `Skipped` for a `call workflow` whose child stopped under
+    `on_child_stop = continue`); a failed `call` now emits `StepCompleted` too. A retry
+    emits `StepRetrying` and then a new `StepStarted`;
+  - `script`, quality gates, dry-run gates and `call workflow` steps emit like `call`;
+  - a human or custom gate emits `StepStarted` when it starts waiting and `StepCompleted`
+    when the engine sees it approved, rejected or timed out. A gate resumed on its waiting
+    row emits no second `StepStarted`. A waiting gate settled because its run was
+    cancelled, or answered while no engine was running it, emits no `StepCompleted`;
+  - a `parallel` block emits a `StepStarted` before its calls and a `StepCompleted`
+    (`Completed` when `min_success` is met, `Failed` otherwise) after them, named
+    `parallel(<label>, …)` from its calls; each call emits its own events;
+  - a `foreach` step emits for its row (`foreach:<name>`), and each item's child run
+    emits for its own steps under the child run's id, as a `call workflow` child does;
+  - a step skipped by its `if`, a missing `optional` target, and a step already completed
+    on resume emit nothing.
+
 ## 0.15.0 — Breaking
 
 - **Added:** a stop outcome, separate from failure, for a workflow that refuses to go on
