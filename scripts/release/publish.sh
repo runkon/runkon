@@ -18,7 +18,7 @@ if [[ "${1:-}" == "--dry-run" ]]; then
   dry_run=(--dry-run)
 fi
 
-crates=(runkon-pool runkon-runtimes runkon-flow runkon-flow-executors runkon-anthropic runkon-google runkon-notify)
+crates=(runkon-pool runkon-runtimes runkon-flow runkon-queue runkon-flow-executors runkon-anthropic runkon-google runkon-notify)
 
 version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
 [[ -n "$version" ]] || { echo "could not parse workspace version from Cargo.toml"; exit 1; }

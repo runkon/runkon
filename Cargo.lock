@@ -834,6 +834,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "runkon-queue"
+version = "0.17.0-alpha"
+dependencies = [
+ "chrono",
+ "runkon-flow",
+ "runkon-pool",
+ "runkon-test-support",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "ulid",
+]
+
+[[package]]
 name = "runkon-runtimes"
 version = "0.17.0-alpha"
 dependencies = [
@@ -855,6 +869,8 @@ dependencies = [
  "chrono",
  "runkon-flow",
  "runkon-pool",
+ "runkon-queue",
+ "serde_json",
  "ulid",
 ]
 
@@ -1292,6 +1308,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "470dbf6591da1b39d43c14523b2b469c86879a53e8b758c8e090a470fe7b1fbe"
 dependencies = [
  "rand",
+ "serde",
  "web-time",
 ]
 

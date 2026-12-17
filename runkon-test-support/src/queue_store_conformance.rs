@@ -1,0 +1,733 @@
+//! The conformance suite for runkon-queue's queue stores.
+
+/// Conformance tests for a runkon-queue store: the backend contract that
+/// `runkon_queue::store` documents, checked through `QueueStore` and `SchemaStore` alone.
+///
+/// ```ignore
+/// mod in_memory {
+///     use runkon_queue::InMemoryQueueStore;
+///     runkon_test_support::queue_store_conformance!(InMemoryQueueStore::new);
+/// }
+///
+/// mod sqlite {
+///     runkon_test_support::queue_store_conformance!(
+///         sqlite_store,
+///         newer_schema: sqlite_newer_schema
+///     );
+/// }
+/// ```
+///
+/// - `make_store` is a function or closure taking no arguments and returning a fresh,
+///   empty store that implements `QueueStore` and `SchemaStore`, owns its data (`'static`)
+///   and is already migrated.
+/// - `newer_schema` (optional) is a function or closure taking no arguments that builds a
+///   database whose stored queue schema version is newer than this build's, and returns
+///   `(opened, raw)`: `opened` is the result of opening it the checked way (which must be
+///   `QueueError::NewerSchema`), and `raw` a store on the same database opened before the
+///   newer version was recorded, whose `migrate` must refuse. Only a backend with a
+///   persisted schema supplies it.
+///
+/// The macro expands to a `queue_conformance` module of `#[test]` functions, so invoke it
+/// once per module. It names types by absolute path (`::runkon_queue`, `::chrono`,
+/// `::ulid`, `::serde_json`), so it expands only in a crate that depends on runkon-queue,
+/// chrono, ulid and serde_json. Times come from a [`FakeClock`](crate::FakeClock) far from
+/// the real one, which catches a backend that reads its own clock.
+///
+/// It covers: ordering by position then id, and appending after the highest position;
+/// idempotent enqueue by id; concurrent claims granting exactly one; a second claimant
+/// refused while the lease holds (at exactly `lease_until` too); claim generations and
+/// ULID tokens; fencing of `renew_claim`, `attach_run` and `end_claim` by token and
+/// generation, and a second `end_claim` being stale; expiry through `reap_expired_claims`
+/// and through a later `claim`, each an attempt; reaped claims ordered by item id; renewing
+/// an expired claim that hasn't been ended; the attempt cap parking the item with the
+/// attempts, their runs and why each ended; `update` fenced by revision, keeping the
+/// store's claim fields, and stale after an attempt; `after` holds over store reads;
+/// removing twice; times from the caller, truncated to microseconds; JSON payloads; item
+/// and lease validation; idempotent migration and, with `newer_schema`, refusing a newer
+/// schema.
+#[macro_export]
+macro_rules! queue_store_conformance {
+    (@module $make_store:expr; $($extra:item)*) => {
+        mod queue_conformance {
+            #[allow(unused_imports)]
+            use super::*;
+
+            use ::chrono::DurationRound as _;
+            use ::runkon_queue::{
+                after_status, AfterEnd, AfterStatus, AfterTarget, AttemptEnd, Claim, ClaimEnd,
+                ClaimRefusal, Claimant, Claimed, ItemId, NewItem, ParkReason,
+                PhaseState, QueueError, QueueStore, SchemaStore, StoredItem,
+            };
+            use $crate::FakeClock;
+
+            type Time = ::chrono::DateTime<::chrono::Utc>;
+
+            fn lease() -> ::chrono::Duration {
+                ::chrono::Duration::seconds(60)
+            }
+
+            fn micros(n: i64) -> ::chrono::Duration {
+                ::chrono::Duration::microseconds(n)
+            }
+
+            fn trunc(t: Time) -> Time {
+                t.duration_trunc(micros(1)).expect("a time far from the limits")
+            }
+
+            fn new_item() -> NewItem<::serde_json::Value> {
+                NewItem::new(::serde_json::json!({ "n": 1 }), vec!["run".into()])
+            }
+
+            fn id(n: u128) -> ItemId {
+                ItemId::from_ulid(::ulid::Ulid::from_parts(1_000, n))
+            }
+
+            fn enqueue(
+                p: &dyn QueueStore,
+                item: NewItem<::serde_json::Value>,
+                now: Time,
+            ) -> StoredItem {
+                p.enqueue(item, now).expect("enqueue")
+            }
+
+            fn get(p: &dyn QueueStore, id: &ItemId) -> StoredItem {
+                p.get(id).expect("get").expect("the item is stored")
+            }
+
+            fn claim(p: &dyn QueueStore, id: &ItemId, who: &str, now: Time) -> Claimed {
+                p.claim(id, &Claimant::agent(who), lease(), now)
+                    .expect("claim")
+            }
+
+            fn granted(p: &dyn QueueStore, id: &ItemId, who: &str, now: Time) -> Claim {
+                claim(p, id, who, now)
+                    .into_granted()
+                    .expect("the claim is granted")
+            }
+
+            fn update(p: &dyn QueueStore, item: &StoredItem, now: Time) -> StoredItem {
+                p.update(item, now)
+                    .expect("update")
+                    .applied()
+                    .expect("the revision is current")
+            }
+
+            fn failed(why: &str) -> ClaimEnd {
+                ClaimEnd::Failed { why: why.into() }
+            }
+
+            /// `list` orders by position, then id; an item with no position goes after the
+            /// highest one.
+            #[test]
+            fn list_orders_by_position_then_id() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let first = enqueue(p, new_item().with_id(id(9)), now);
+                let second = enqueue(p, new_item().with_id(id(8)), now);
+                assert_eq!((first.position, second.position), (0, 1));
+                // Two at the same position, enqueued in reverse id order.
+                enqueue(p, new_item().with_id(id(3)).at_position(5), now);
+                enqueue(p, new_item().with_id(id(2)).at_position(5), now);
+                enqueue(p, new_item().with_id(id(1)).at_position(-1), now);
+                let appended = enqueue(p, new_item().with_id(id(7)), now);
+                assert_eq!(appended.position, 6);
+
+                let order: Vec<ItemId> =
+                    p.list().expect("list").into_iter().map(|i| i.id).collect();
+                assert_eq!(order, vec![id(1), id(9), id(8), id(2), id(3), id(7)]);
+            }
+
+            /// Enqueuing an id already stored returns the stored item unchanged.
+            #[test]
+            fn enqueue_is_idempotent_by_id() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let first = enqueue(p, new_item().with_id(id(1)), clock.now());
+                assert_eq!(first.revision, 1);
+                assert_eq!(first.phase, PhaseState::Pending);
+
+                let again = NewItem::new(::serde_json::json!("other"), vec!["x".into()])
+                    .with_id(id(1))
+                    .at_position(40);
+                assert_eq!(enqueue(p, again, clock.advance(5)), first);
+                assert_eq!(p.list().expect("list"), vec![first]);
+            }
+
+            /// Concurrent claims on one item by distinct agents grant exactly one.
+            #[test]
+            fn concurrent_claims_grant_exactly_one() {
+                const THREADS: usize = 16;
+                let store = ::std::sync::Arc::new(($make_store)());
+                let now = FakeClock::new().now();
+                let item_id = enqueue(&*store, new_item(), now).id;
+                let barrier = ::std::sync::Arc::new(::std::sync::Barrier::new(THREADS));
+                let handles: Vec<_> = (0..THREADS)
+                    .map(|i| {
+                        let store = ::std::sync::Arc::clone(&store);
+                        let barrier = ::std::sync::Arc::clone(&barrier);
+                        ::std::thread::spawn(move || {
+                            barrier.wait();
+                            store
+                                .claim(&item_id, &Claimant::agent(format!("agent-{i}")), lease(), now)
+                                .expect("claim")
+                        })
+                    })
+                    .collect();
+                let outcomes: Vec<Claimed> = handles
+                    .into_iter()
+                    .map(|h| h.join().expect("claim thread"))
+                    .collect();
+                let winners: Vec<&Claim> =
+                    outcomes.iter().filter_map(Claimed::granted).collect();
+                assert_eq!(winners.len(), 1, "exactly one claim is granted");
+                for refused in outcomes.iter().filter_map(Claimed::refusal) {
+                    assert!(
+                        matches!(refused, ClaimRefusal::Held { by, .. } if *by == winners[0].claimant),
+                        "{refused:?}"
+                    );
+                }
+                assert_eq!(get(&*store, &item_id).claim.as_ref(), Some(winners[0]));
+            }
+
+            /// A second claimant is refused while the lease holds, at exactly
+            /// `lease_until` too; the same claimant gets its claim back.
+            #[test]
+            fn a_second_claimant_is_refused_while_the_lease_holds() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let item = enqueue(p, new_item().with_max_attempts(3), clock.now());
+                let held = granted(p, &item.id, "a", clock.now());
+
+                let refused = claim(p, &item.id, "b", held.lease_until);
+                assert_eq!(
+                    refused.refusal(),
+                    Some(&ClaimRefusal::Held {
+                        by: Claimant::agent("a"),
+                        lease_until: held.lease_until,
+                    })
+                );
+                assert!(refused.expired.is_none(), "the lease holds at exactly lease_until");
+                assert_eq!(granted(p, &item.id, "a", clock.advance(10)), held);
+                assert!(get(p, &item.id).attempts.is_empty());
+            }
+
+            /// Each grant gets a fresh ULID token and the next generation.
+            #[test]
+            fn claim_generations_increment_and_tokens_are_ulids() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let item = enqueue(p, new_item(), clock.now());
+                let first = granted(p, &item.id, "a", clock.now());
+                assert_eq!(first.generation, 1);
+                assert_eq!(first.item, item.id);
+                assert!(::ulid::Ulid::from_string(&first.token).is_ok(), "{}", first.token);
+                assert!(p
+                    .end_claim(&first, ClaimEnd::Succeeded, clock.advance(1))
+                    .expect("end_claim")
+                    .is_applied());
+                let second = granted(p, &item.id, "b", clock.advance(1));
+                assert_eq!(second.generation, 2);
+                assert_ne!(second.token, first.token);
+                assert!(::ulid::Ulid::from_string(&second.token).is_ok());
+                assert_eq!(get(p, &item.id).claim_generation, 2);
+            }
+
+            /// `renew_claim`, `attach_run` and `end_claim` apply only to the current
+            /// claim's token and generation; a second `end_claim` is stale.
+            #[test]
+            fn claim_calls_are_fenced_by_token_and_generation() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let item = enqueue(p, new_item(), clock.now());
+                let current = granted(p, &item.id, "a", clock.now());
+
+                let wrong_token = Claim {
+                    token: ::ulid::Ulid::new().to_string(),
+                    ..current.clone()
+                };
+                let wrong_generation = Claim {
+                    generation: current.generation + 1,
+                    ..current.clone()
+                };
+                for stale in [&wrong_token, &wrong_generation] {
+                    let now = clock.advance(1);
+                    assert!(p.renew_claim(stale, lease(), now).expect("renew").is_stale());
+                    assert!(p.attach_run(stale, "run-x", now).expect("attach").is_stale());
+                    assert!(p
+                        .end_claim(stale, ClaimEnd::Succeeded, now)
+                        .expect("end_claim")
+                        .is_stale());
+                }
+                assert_eq!(get(p, &item.id).claim.as_ref(), Some(&current));
+
+                let now = clock.advance(5);
+                let renewed = p
+                    .renew_claim(&current, lease(), now)
+                    .expect("renew")
+                    .applied()
+                    .expect("current");
+                assert_eq!(renewed.lease_until, now + lease());
+                let attached = p
+                    .attach_run(&current, "run-1", now)
+                    .expect("attach")
+                    .applied()
+                    .expect("current");
+                assert_eq!(attached.run_id.as_deref(), Some("run-1"));
+                assert_eq!(attached.lease_until, renewed.lease_until);
+
+                let ended = p
+                    .end_claim(&current, ClaimEnd::Succeeded, now)
+                    .expect("end_claim")
+                    .applied()
+                    .expect("current");
+                assert_eq!(ended.claim, attached);
+                assert!(ended.attempt.is_none() && ended.parked.is_none());
+                assert!(p
+                    .end_claim(&current, ClaimEnd::Succeeded, now)
+                    .expect("end_claim")
+                    .is_stale());
+                assert!(p.renew_claim(&current, lease(), now).expect("renew").is_stale());
+                assert!(p.attach_run(&current, "run-2", now).expect("attach").is_stale());
+                let stored = get(p, &item.id);
+                assert_eq!(stored.claim, None);
+                assert!(stored.attempts.is_empty(), "success is not an attempt");
+            }
+
+            /// `reap_expired_claims` ends claims whose lease ran out before `now` as
+            /// expired attempts; a second call at the same `now` returns nothing.
+            #[test]
+            fn an_expired_claim_is_reaped_as_an_attempt() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let item = enqueue(p, new_item().with_max_attempts(2), clock.now());
+                let held = granted(p, &item.id, "a", clock.now());
+                assert!(p.attach_run(&held, "run-1", clock.now()).expect("attach").is_applied());
+
+                assert!(p
+                    .reap_expired_claims(held.lease_until)
+                    .expect("reap")
+                    .is_empty());
+                let after_lease = held.lease_until + micros(1);
+                let reaped = p.reap_expired_claims(after_lease).expect("reap");
+                assert_eq!(reaped.len(), 1);
+                let attempt = reaped[0].attempt.clone().expect("an attempt");
+                assert_eq!(attempt.end, AttemptEnd::Expired);
+                assert_eq!(attempt.run_id.as_deref(), Some("run-1"));
+                assert_eq!(attempt.claimant, Claimant::agent("a"));
+                assert!(reaped[0].parked.is_none(), "one attempt of two");
+                assert!(p.reap_expired_claims(after_lease).expect("reap").is_empty());
+                assert!(p.renew_claim(&held, lease(), after_lease).expect("renew").is_stale());
+
+                let stored = get(p, &item.id);
+                assert_eq!(stored.claim, None);
+                assert_eq!(stored.attempts, vec![attempt]);
+            }
+
+            /// `reap_expired_claims` returns the claims it ends ordered by item id, not
+            /// by position or claim order.
+            #[test]
+            fn reaped_claims_are_ordered_by_item_id() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let mut lease_end = now;
+                for n in [2, 3, 1] {
+                    enqueue(p, new_item().with_id(id(n)), now);
+                    lease_end = granted(p, &id(n), "a", now).lease_until;
+                }
+
+                let order: Vec<ItemId> = p
+                    .reap_expired_claims(lease_end + micros(1))
+                    .expect("reap")
+                    .into_iter()
+                    .map(|ended| ended.claim.item)
+                    .collect();
+                assert_eq!(order, vec![id(1), id(2), id(3)]);
+            }
+
+            /// A claim whose lease ran out but that hasn't been ended can still be
+            /// renewed.
+            #[test]
+            fn an_expired_claim_that_has_not_been_ended_can_be_renewed() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let item = enqueue(p, new_item(), clock.now());
+                let held = granted(p, &item.id, "a", clock.now());
+
+                let after_lease = held.lease_until + micros(1);
+                let renewed = p
+                    .renew_claim(&held, lease(), after_lease)
+                    .expect("renew")
+                    .applied()
+                    .expect("not ended");
+                assert_eq!(renewed.lease_until, after_lease + lease());
+                assert!(p.reap_expired_claims(after_lease).expect("reap").is_empty());
+                let stored = get(p, &item.id);
+                assert_eq!(stored.claim, Some(renewed));
+                assert!(stored.attempts.is_empty());
+            }
+
+            /// A claim whose lease ran out is ended as an expired attempt by the next
+            /// claimant's `claim`, which is then granted.
+            #[test]
+            fn an_expired_claim_counts_when_another_claims() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let item = enqueue(p, new_item().with_max_attempts(2), clock.now());
+                let held = granted(p, &item.id, "a", clock.now());
+
+                let claimed = claim(p, &item.id, "b", held.lease_until + micros(1));
+                let expired = claimed.expired.clone().expect("the old claim expired");
+                assert_eq!(expired.claim.token, held.token);
+                assert_eq!(
+                    expired.attempt.as_ref().map(|a| &a.end),
+                    Some(&AttemptEnd::Expired)
+                );
+                let next = claimed.into_granted().expect("granted to b");
+                assert_eq!(next.claimant, Claimant::agent("b"));
+                assert_eq!(next.generation, held.generation + 1);
+                assert_eq!(get(p, &item.id).attempts.len(), 1);
+            }
+
+            /// At `max_attempts` attempts the item is parked for a person, in the same
+            /// write, with every attempt, its run and why it ended; claims are then refused.
+            #[test]
+            fn reaching_the_attempt_cap_parks_the_item_with_the_attempts_listed() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+
+                // The default cap is one attempt.
+                let item = enqueue(p, new_item(), clock.now());
+                assert_eq!(item.max_attempts, 1);
+                let held = granted(p, &item.id, "a", clock.now());
+                assert!(p.attach_run(&held, "run-1", clock.now()).expect("attach").is_applied());
+                let ended = p
+                    .end_claim(&held, failed("tests failed"), clock.advance(30))
+                    .expect("end_claim")
+                    .applied()
+                    .expect("current");
+                let park = ended.parked.clone().expect("parked at the cap");
+                let ParkReason::AttemptsExhausted { attempts } = &park.reason else {
+                    panic!("parked for {:?}", park.reason);
+                };
+                assert_eq!(attempts.len(), 1);
+                assert_eq!(attempts[0].run_id.as_deref(), Some("run-1"));
+                assert_eq!(
+                    attempts[0].end,
+                    AttemptEnd::Failed {
+                        why: "tests failed".into()
+                    }
+                );
+                assert_eq!(get(p, &item.id).park, Some(park));
+                assert_eq!(
+                    claim(p, &item.id, "b", clock.advance(1)).refusal(),
+                    Some(&ClaimRefusal::Parked)
+                );
+
+                // A cap of two takes an expired and a failed attempt, listed in order.
+                let item = enqueue(p, new_item().with_max_attempts(2), clock.now());
+                let first = granted(p, &item.id, "a", clock.now());
+                assert!(p.attach_run(&first, "run-a", clock.now()).expect("attach").is_applied());
+                let claimed = claim(p, &item.id, "b", first.lease_until + micros(1));
+                assert!(claimed.expired.as_ref().is_some_and(|e| e.parked.is_none()));
+                let second = claimed.into_granted().expect("a second claim is allowed");
+                assert!(p.attach_run(&second, "run-b", clock.now()).expect("attach").is_applied());
+                let ended = p
+                    .end_claim(&second, failed("lint"), second.since + micros(5))
+                    .expect("end_claim")
+                    .applied()
+                    .expect("current");
+                let Some(ParkReason::AttemptsExhausted { attempts }) =
+                    ended.parked.map(|park| park.reason)
+                else {
+                    panic!("parked at the cap");
+                };
+                let listed: Vec<_> = attempts
+                    .iter()
+                    .map(|a| (a.run_id.clone(), a.end.clone()))
+                    .collect();
+                assert_eq!(
+                    listed,
+                    vec![
+                        (Some("run-a".to_string()), AttemptEnd::Expired),
+                        (
+                            Some("run-b".to_string()),
+                            AttemptEnd::Failed { why: "lint".into() }
+                        ),
+                    ]
+                );
+            }
+
+            /// `update` applies only at the stored revision, bumps it, and keeps the
+            /// store's own claim fields; a stale copy changes nothing.
+            #[test]
+            fn update_is_fenced_by_revision_and_keeps_the_claim() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let item = enqueue(p, new_item(), clock.now());
+                let held = granted(p, &item.id, "a", clock.now());
+
+                let mut edited = get(p, &item.id);
+                let old = edited.clone();
+                edited.position = 12;
+                edited.payload = ::serde_json::json!({ "n": 2 });
+                edited.claim = None;
+                edited.claim_generation = 40;
+                let stored = update(p, &edited, clock.advance(1));
+                assert_eq!(stored.revision, old.revision + 1);
+                assert_eq!(stored.position, 12);
+                assert_eq!(stored.payload, ::serde_json::json!({ "n": 2 }));
+                assert_eq!(stored.claim, Some(held));
+                assert_eq!(stored.claim_generation, 1);
+                assert_eq!(get(p, &item.id), stored);
+
+                let mut stale = old;
+                stale.position = 99;
+                assert!(p.update(&stale, clock.advance(1)).expect("update").is_stale());
+                assert_eq!(get(p, &item.id), stored, "a stale update changes nothing");
+            }
+
+            /// Recording an attempt bumps the revision, so a copy read before it is stale.
+            #[test]
+            fn an_attempt_makes_an_earlier_copy_stale() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let item = enqueue(p, new_item().with_max_attempts(3), clock.now());
+                let held = granted(p, &item.id, "a", clock.now());
+                let copy = get(p, &item.id);
+                assert!(p
+                    .end_claim(&held, failed("x"), clock.advance(1))
+                    .expect("end_claim")
+                    .is_applied());
+                assert!(p.update(&copy, clock.advance(1)).expect("update").is_stale());
+                assert_eq!(get(p, &item.id).attempts.len(), 1);
+            }
+
+            /// An `after` hold round-trips through `update`, and `after_status` over store
+            /// reads holds, ends when the other fails, holds again while it is being
+            /// fixed, releases when it is done and ends when it leaves.
+            #[test]
+            fn after_holds_over_store_reads() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let mut waiting = enqueue(p, new_item(), clock.now());
+                let other = enqueue(p, new_item(), clock.now());
+
+                let lookup = |id: &ItemId| {
+                    p.get(id).map(|item| item.as_ref().map(AfterTarget::of))
+                };
+                waiting
+                    .set_after(other.id, lookup, clock.now())
+                    .expect("set_after");
+                let waiting = update(p, &waiting, clock.advance(1));
+                let after = get(p, &waiting.id).after.expect("the hold is stored");
+                assert_eq!(after.item, other.id);
+                assert_eq!(after.since, clock.now() - ::chrono::Duration::seconds(1));
+
+                let status = |now: Time| {
+                    after_status(&after, p.get(&other.id).expect("get").as_ref(), now)
+                };
+                assert_eq!(status(clock.now()), AfterStatus::Holding);
+
+                let mut failing = get(p, &other.id);
+                failing
+                    .park(
+                        ParkReason::Failed {
+                            phase: None,
+                            run_id: None,
+                            error: "boom".into(),
+                        },
+                        clock.now(),
+                    )
+                    .expect("park");
+                let mut failing = update(p, &failing, clock.advance(1));
+                assert_eq!(status(clock.now()), AfterStatus::Ended(AfterEnd::OtherFailed));
+
+                failing
+                    .mark_being_fixed("on it", None, clock.now() + lease(), clock.now())
+                    .expect("mark");
+                let mut fixed = update(p, &failing, clock.advance(1));
+                assert_eq!(status(clock.now()), AfterStatus::Holding);
+
+                fixed.close_as_done(clock.now()).expect("close");
+                update(p, &fixed, clock.advance(1));
+                assert_eq!(status(clock.now()), AfterStatus::Released);
+
+                assert!(p.remove(&other.id).expect("remove"));
+                assert_eq!(status(clock.now()), AfterStatus::Ended(AfterEnd::OtherLeft));
+            }
+
+            /// `remove` returns whether the item was stored; a second call returns false.
+            #[test]
+            fn removing_twice_is_a_no_op() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let item = enqueue(p, new_item(), now);
+                granted(p, &item.id, "a", now);
+                assert!(p.remove(&item.id).expect("remove"));
+                assert!(!p.remove(&item.id).expect("remove"));
+                assert_eq!(p.get(&item.id).expect("get"), None);
+                assert!(p.list().expect("list").is_empty());
+                assert!(matches!(
+                    p.claim(&item.id, &Claimant::agent("a"), lease(), now),
+                    Err(QueueError::NotFound(_))
+                ));
+                assert!(matches!(p.update(&item, now), Err(QueueError::NotFound(_))));
+            }
+
+            /// Every stored time comes from the caller's `now`, truncated to whole
+            /// microseconds.
+            #[test]
+            fn times_come_from_the_caller() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                clock.set(clock.now() + ::chrono::Duration::nanoseconds(123_456_789));
+                let now = clock.now();
+                let item = enqueue(p, new_item().with_max_attempts(2), now);
+                assert_eq!(item.created_at, trunc(now));
+                assert_eq!(item.updated_at, trunc(now));
+
+                let later = now + ::chrono::Duration::nanoseconds(7_777);
+                let held = granted(p, &item.id, "a", later);
+                assert_eq!(held.since, trunc(later));
+                assert_eq!(held.lease_until, trunc(later) + lease());
+
+                let renewed_at = later + ::chrono::Duration::seconds(3);
+                let renewed = p
+                    .renew_claim(&held, lease(), renewed_at)
+                    .expect("renew")
+                    .applied()
+                    .expect("current");
+                assert_eq!(renewed.lease_until, trunc(renewed_at) + lease());
+
+                let ended_at = renewed_at + ::chrono::Duration::nanoseconds(999);
+                let ended = p
+                    .end_claim(&held, failed("x"), ended_at)
+                    .expect("end_claim")
+                    .applied()
+                    .expect("current");
+                let attempt = ended.attempt.expect("an attempt");
+                assert_eq!(attempt.started, trunc(later));
+                assert_eq!(attempt.ended, trunc(ended_at));
+
+                let updated_at = ended_at + ::chrono::Duration::seconds(1);
+                let stored = update(p, &get(p, &item.id), updated_at);
+                assert_eq!(stored.updated_at, trunc(updated_at));
+                assert_eq!(stored.created_at, trunc(now));
+            }
+
+            /// JSON payloads come back as they went in.
+            #[test]
+            fn payloads_round_trip() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let payloads = [
+                    ::serde_json::json!(null),
+                    ::serde_json::json!(42),
+                    ::serde_json::json!("ünïcødé ✓"),
+                    ::serde_json::json!({
+                        "ticket": { "key": "ABC-1", "labels": ["a", "b"] },
+                        "ratio": 0.25,
+                        "big": 9_007_199_254_740_993_u64,
+                        "nested": [[1, 2], { "x": false }],
+                    }),
+                ];
+                for payload in payloads {
+                    let item = enqueue(p, NewItem::new(payload.clone(), vec!["run".into()]), now);
+                    assert_eq!(item.payload, payload);
+                    assert_eq!(get(p, &item.id).payload, payload);
+                }
+            }
+
+            /// Malformed items and leases are refused and change nothing.
+            #[test]
+            fn items_and_leases_are_validated() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                assert!(matches!(
+                    p.enqueue(NewItem::new(::serde_json::json!(1), vec![]), now),
+                    Err(QueueError::InvalidItem(_))
+                ));
+                assert!(matches!(
+                    p.enqueue(new_item().with_max_attempts(0), now),
+                    Err(QueueError::InvalidItem(_))
+                ));
+                assert!(p.list().expect("list").is_empty());
+
+                let item = enqueue(p, new_item(), now);
+                let mut emptied = item.clone();
+                emptied.phases.clear();
+                assert!(matches!(p.update(&emptied, now), Err(QueueError::InvalidItem(_))));
+
+                assert!(matches!(
+                    p.claim(&item.id, &Claimant::agent("a"), ::chrono::Duration::zero(), now),
+                    Err(QueueError::InvalidLease(_))
+                ));
+                let held = granted(p, &item.id, "a", now);
+                assert!(matches!(
+                    p.renew_claim(&held, ::chrono::Duration::seconds(-1), now),
+                    Err(QueueError::InvalidLease(_))
+                ));
+                assert_eq!(get(p, &item.id).claim, Some(held));
+            }
+
+            /// `migrate` on a current schema changes nothing and can run again.
+            #[test]
+            fn migrate_is_idempotent() {
+                let store = ($make_store)();
+                store.migrate().expect("first migrate");
+                store.migrate().expect("second migrate");
+                let v = store.schema_version().expect("schema_version");
+                assert!(v.is_current(), "{v:?}");
+                assert!(!v.is_newer());
+
+                // The store still works after a repeated migrate.
+                let p: &dyn QueueStore = &store;
+                let item = enqueue(p, new_item(), FakeClock::new().now());
+                assert_eq!(get(p, &item.id), item);
+            }
+
+            $($extra)*
+        }
+    };
+    ($make_store:expr $(,)?) => {
+        $crate::queue_store_conformance!(@module $make_store;);
+    };
+    ($make_store:expr, newer_schema: $open_newer:expr $(,)?) => {
+        $crate::queue_store_conformance!(@module $make_store;
+            /// A database migrated by a newer build is refused when opened the checked
+            /// way, and `migrate` won't touch it.
+            #[test]
+            fn newer_schema_is_refused() {
+                let (opened, raw) = ($open_newer)();
+                assert!(
+                    matches!(opened, Err(QueueError::NewerSchema { .. })),
+                    "opening a newer schema must be refused"
+                );
+                let v = raw.schema_version().expect("schema_version");
+                assert!(v.is_newer(), "the database must hold a newer version: {v:?}");
+                assert!(
+                    matches!(raw.migrate(), Err(QueueError::NewerSchema { .. })),
+                    "migrate must refuse a newer schema"
+                );
+                assert_eq!(raw.schema_version().expect("schema_version"), v, "unchanged");
+            }
+        );
+    };
+}
