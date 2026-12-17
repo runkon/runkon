@@ -251,14 +251,19 @@ impl ActionExecutor for Probe {
                 .unwrap()
                 .clone()
                 .expect("run to cancel");
-            p.update_run_status(
-                &run,
-                WorkflowRunStatus::Cancelling,
-                None,
-                None,
-                chrono::Utc::now(),
-            )
-            .expect("mark cancelling");
+            let write = p
+                .update_run_status(
+                    &run,
+                    WorkflowRunStatus::Cancelling,
+                    None,
+                    None,
+                    chrono::Utc::now(),
+                )
+                .expect("mark cancelling");
+            assert_eq!(
+                write,
+                runkon_flow::traits::persistence::RunStatusWrite::Applied
+            );
         }
         if params.name == "fail" {
             return Err(EngineError::Workflow("intentional failure".into()));
@@ -961,7 +966,7 @@ fn a_child_that_suspends_suspends_its_parent_and_resumes_with_it(p: Arc<dyn Work
     assert_eq!(wf_rows(&h)[0].status, WorkflowStepStatus::Waiting);
 
     // Grant y to the child and resume the root, which resumes the child.
-    store.release(&blocker).unwrap();
+    assert!(store.release(&blocker).unwrap().is_applied());
     assert_eq!(grant(&store, "y"), vec![Holder::run(child_id.clone(), "a")]);
     let resumed = h.resume(&parent, &run_id);
     assert!(resumed.all_succeeded && resumed.suspended.is_none());
@@ -1021,7 +1026,7 @@ fn a_foreach_lets_running_children_finish_then_suspends(p: Arc<dyn WorkflowPersi
     assert_eq!(status("i1"), "running", "the suspended child waits");
     assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Waiting);
 
-    store.release(&blocker).unwrap();
+    assert!(store.release(&blocker).unwrap().is_applied());
     grant(&store, "y");
     let resumed = h.resume(&def, &run_id);
     assert!(resumed.all_succeeded && resumed.suspended.is_none());
@@ -1066,7 +1071,7 @@ fn a_resumed_foreach_starts_its_pending_items(p: Arc<dyn WorkflowPersistence>) {
     assert_eq!(h.child_starts.load(Ordering::SeqCst), 2);
 
     for blocker in &blockers {
-        store.release(blocker).unwrap();
+        assert!(store.release(blocker).unwrap().is_applied());
     }
     assert_eq!(grant(&store, "y").len(), 2, "both suspended children");
     let resumed = h.resume(&def, &run_id);
@@ -1123,7 +1128,7 @@ fn a_resuming_root_gives_back_its_childs_place_when_its_own_pool_is_full(
 
     // While the tree waits, another run takes x; then y is granted to the child.
     occupy(&store, "x", "other-x");
-    store.release(&y_blocker).unwrap();
+    assert!(store.release(&y_blocker).unwrap().is_applied());
     assert_eq!(grant(&store, "y"), vec![Holder::run(child_id.clone(), "a")]);
 
     let resumed = h.resume(&parent, &run_id);
@@ -1166,7 +1171,7 @@ fn an_always_step_waits_in_process_for_a_full_pool() {
         let store = Arc::clone(&store);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
-            store.release(&blocker).unwrap();
+            assert!(store.release(&blocker).unwrap().is_applied());
         })
     };
     let (run_id, result) = h.start(&def);
