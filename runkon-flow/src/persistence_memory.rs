@@ -15,8 +15,8 @@ use crate::traits::gate_approval_store::{
 use crate::traits::persistence::{
     fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
     run_not_found, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus,
-    FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore, StepStore,
-    StepUpdate,
+    FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore,
+    StepStore, StepUpdate,
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{FanOutItemRow, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
