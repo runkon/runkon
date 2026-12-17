@@ -122,7 +122,10 @@ impl RetryOption {
 pub fn recommended_options(reason: &ParkReason, phase: &PhaseState) -> Vec<RetryOption> {
     match phase {
         PhaseState::InPhase { run_id, .. } => {
-            let run = reason.run_id().map(str::to_string).or_else(|| run_id.clone());
+            let run = reason
+                .run_id()
+                .map(str::to_string)
+                .or_else(|| run_id.clone());
             let mut options = Vec::with_capacity(4);
             if let Some(run_id) = run {
                 options.push(RetryOption::ResumeFrom { run_id, step: None });
@@ -250,7 +253,10 @@ impl<P> QueueItem<P> {
         if matches!(option, RetryOption::ResumeFrom { .. })
             && !matches!(self.phase, PhaseState::InPhase { .. })
         {
-            return Err(QueueError::transition(self.phase.describe(), "resume a run"));
+            return Err(QueueError::transition(
+                self.phase.describe(),
+                "resume a run",
+            ));
         }
         Ok(())
     }
@@ -268,7 +274,10 @@ impl<P> QueueItem<P> {
         match option {
             RetryOption::ResumeFrom { run_id, step } => {
                 let PhaseState::InPhase { name, .. } = &self.phase else {
-                    return Err(QueueError::transition(self.phase.describe(), "resume a run"));
+                    return Err(QueueError::transition(
+                        self.phase.describe(),
+                        "resume a run",
+                    ));
                 };
                 self.phase = PhaseState::InPhase {
                     name: name.clone(),
@@ -283,9 +292,11 @@ impl<P> QueueItem<P> {
                 }
             }
             RetryOption::StartOver => {
-                let first = self.phases.first().cloned().ok_or_else(|| {
-                    QueueError::InvalidItem("the phase plan is empty".into())
-                })?;
+                let first = self
+                    .phases
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| QueueError::InvalidItem("the phase plan is empty".into()))?;
                 self.phase = PhaseState::in_phase(first, PhaseStep::Waiting);
             }
             RetryOption::CloseAsDone => {
@@ -458,7 +469,11 @@ mod tests {
             end: AttemptEnd::Expired,
         };
         let reason = ParkReason::AttemptsExhausted {
-            attempts: vec![attempt(Some("first")), attempt(Some("second")), attempt(None)],
+            attempts: vec![
+                attempt(Some("first")),
+                attempt(Some("second")),
+                attempt(None),
+            ],
         };
         assert_eq!(reason.run_id(), Some("second"));
     }
@@ -497,9 +512,7 @@ mod tests {
     #[test]
     fn a_host_may_offer_its_own_options_but_not_none() {
         let mut it = running_item();
-        assert!(it
-            .park_with_options(failed(None), vec![], t0())
-            .is_err());
+        assert!(it.park_with_options(failed(None), vec![], t0()).is_err());
         it.park_with_options(failed(None), vec![RetryOption::CloseAsDone], t0())
             .unwrap();
         assert_eq!(it.park.unwrap().options, vec![RetryOption::CloseAsDone]);

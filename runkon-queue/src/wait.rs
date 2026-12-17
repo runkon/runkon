@@ -215,7 +215,8 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
 /// joined them.
 pub fn place_in_line(status: &PoolStatus, item: &ItemId) -> Option<PoolLine> {
     let id = item.to_string();
-    let is_item = |holder: &Holder| matches!(holder, Holder::QueueItem { item_id, .. } if *item_id == id);
+    let is_item =
+        |holder: &Holder| matches!(holder, Holder::QueueItem { item_id, .. } if *item_id == id);
     if status.places.iter().any(|p| is_item(&p.holder)) {
         return None;
     }
@@ -288,7 +289,8 @@ mod tests {
     }
 
     fn park(it: &mut QueueItem<()>) {
-        it.park(ParkReason::Held { note: "n".into() }, t0()).unwrap();
+        it.park(ParkReason::Held { note: "n".into() }, t0())
+            .unwrap();
     }
 
     #[test]
@@ -351,7 +353,10 @@ mod tests {
             blockers: vec![],
             ..all_facts()
         };
-        assert_eq!(wait_for(&it, &facts, t0()), Some(Wait::After { item: other }));
+        assert_eq!(
+            wait_for(&it, &facts, t0()),
+            Some(Wait::After { item: other })
+        );
         let unknown = WaitFacts {
             after: None,
             ..facts.clone()
@@ -411,7 +416,10 @@ mod tests {
             usage_hold: Some(hold()),
             ..WaitFacts::default()
         };
-        assert_eq!(wait_for(&waiting(), &facts, t0()), Some(Wait::RunnerStopped));
+        assert_eq!(
+            wait_for(&waiting(), &facts, t0()),
+            Some(Wait::RunnerStopped)
+        );
     }
 
     #[test]
@@ -420,7 +428,10 @@ mod tests {
             usage_hold: Some(hold()),
             ..WaitFacts::default()
         };
-        assert_eq!(wait_for(&waiting(), &facts, t0()), Some(Wait::UsageHold(hold())));
+        assert_eq!(
+            wait_for(&waiting(), &facts, t0()),
+            Some(Wait::UsageHold(hold()))
+        );
         assert_eq!(wait_for(&waiting(), &WaitFacts::default(), t0()), None);
     }
 
@@ -435,7 +446,13 @@ mod tests {
         assert_eq!(wait_for(&running, &all_facts(), t0()), None);
 
         let mut claimed = waiting();
-        claim_on(&mut claimed, &Claimant::agent("a"), Duration::seconds(60), t0()).unwrap();
+        claim_on(
+            &mut claimed,
+            &Claimant::agent("a"),
+            Duration::seconds(60),
+            t0(),
+        )
+        .unwrap();
         assert_eq!(wait_for(&claimed, &all_facts(), t0()), None);
         assert!(
             wait_for(&claimed, &all_facts(), t0() + Duration::seconds(61)).is_some(),
@@ -477,8 +494,14 @@ mod tests {
             place_in_line(&status(&[&other], &[&other, &mine]), &me),
             Some(line(Some(2)))
         );
-        assert_eq!(place_in_line(&status(&[], &[&mine]), &me), Some(line(Some(1))));
-        assert_eq!(place_in_line(&status(&[&other], &[]), &me), Some(line(None)));
+        assert_eq!(
+            place_in_line(&status(&[], &[&mine]), &me),
+            Some(line(Some(1)))
+        );
+        assert_eq!(
+            place_in_line(&status(&[&other], &[]), &me),
+            Some(line(None))
+        );
         assert_eq!(place_in_line(&status(&[&mine], &[]), &me), None);
     }
 

@@ -114,7 +114,9 @@ fn check_after(
     let target = lookup(&other)?
         .ok_or_else(|| QueueError::InvalidAfter(format!("item {other} is not in the queue")))?;
     if target.done {
-        return Err(QueueError::InvalidAfter(format!("item {other} is already done")));
+        return Err(QueueError::InvalidAfter(format!(
+            "item {other} is already done"
+        )));
     }
     let mut seen = HashSet::from([other]);
     let mut next = target.after;
@@ -239,7 +241,9 @@ mod tests {
 
     type Items = HashMap<ItemId, QueueItem<()>>;
 
-    fn lookup(items: &Items) -> impl FnMut(&ItemId) -> Result<Option<AfterTarget>, QueueError> + '_ {
+    fn lookup(
+        items: &Items,
+    ) -> impl FnMut(&ItemId) -> Result<Option<AfterTarget>, QueueError> + '_ {
         move |id: &ItemId| Ok(items.get(id).map(AfterTarget::of))
     }
 
@@ -350,7 +354,10 @@ mod tests {
     fn status_is_released_when_the_other_is_done() {
         let (_, mut b, _) = two();
         b.close_as_done(t0()).unwrap();
-        assert_eq!(after_status(&hold_on(&b), Some(&b), t0()), AfterStatus::Released);
+        assert_eq!(
+            after_status(&hold_on(&b), Some(&b), t0()),
+            AfterStatus::Released
+        );
     }
 
     #[test]
@@ -399,7 +406,10 @@ mod tests {
         b.park(failed(), t0()).unwrap();
         let until = t0() + Duration::hours(1);
         b.mark_being_fixed("fixing", None, until, t0()).unwrap();
-        assert_eq!(after_status(&hold_on(&b), Some(&b), t0()), AfterStatus::Holding);
+        assert_eq!(
+            after_status(&hold_on(&b), Some(&b), t0()),
+            AfterStatus::Holding
+        );
         assert_eq!(
             after_status(&hold_on(&b), Some(&b), until),
             AfterStatus::Ended(AfterEnd::OtherFailed)

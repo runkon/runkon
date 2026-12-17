@@ -369,7 +369,10 @@ mod tests {
     #[test]
     fn item_ids_serialize_as_text() {
         let id = ItemId::new();
-        assert_eq!(serde_json::to_value(id).unwrap(), serde_json::json!(id.to_string()));
+        assert_eq!(
+            serde_json::to_value(id).unwrap(),
+            serde_json::json!(id.to_string())
+        );
     }
 
     #[test]

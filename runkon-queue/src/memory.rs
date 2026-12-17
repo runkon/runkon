@@ -267,7 +267,12 @@ mod tests {
     fn claim_of_an_unknown_item_is_not_found() {
         let store = InMemoryQueueStore::new();
         assert!(matches!(
-            store.claim(&ItemId::new(), &Claimant::agent("a"), Duration::seconds(1), t0()),
+            store.claim(
+                &ItemId::new(),
+                &Claimant::agent("a"),
+                Duration::seconds(1),
+                t0()
+            ),
             Err(QueueError::NotFound(_))
         ));
     }

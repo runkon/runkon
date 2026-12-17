@@ -300,14 +300,13 @@ pub fn claim_on<P>(
     let now = truncate(now);
     let until = lease_until(now, lease)?;
     let expired = expire_claim_on(item, now);
-    let refuse = |refusal: ClaimRefusal,
-                  expired: Option<ClaimEnded>|
-     -> Result<Claimed, QueueError> {
-        Ok(Claimed {
-            outcome: ClaimOutcome::Refused(refusal),
-            expired,
-        })
-    };
+    let refuse =
+        |refusal: ClaimRefusal, expired: Option<ClaimEnded>| -> Result<Claimed, QueueError> {
+            Ok(Claimed {
+                outcome: ClaimOutcome::Refused(refusal),
+                expired,
+            })
+        };
     if let Some(current) = &item.claim {
         if &current.claimant == claimant {
             return Ok(Claimed {
@@ -401,9 +400,7 @@ fn finish_claim<P>(
     if let Some(attempt) = &attempt {
         item.attempts.push(attempt.clone());
         item.revision += 1;
-        if item.attempts.len() >= item.max_attempts as usize
-            && !item.is_parked()
-            && !item.is_done()
+        if item.attempts.len() >= item.max_attempts as usize && !item.is_parked() && !item.is_done()
         {
             let reason = ParkReason::AttemptsExhausted {
                 attempts: item.attempts.clone(),
@@ -522,7 +519,10 @@ mod tests {
                 lease_until: t0() + lease()
             })
         );
-        assert!(second.expired.is_none(), "the lease holds at exactly lease_until");
+        assert!(
+            second.expired.is_none(),
+            "the lease holds at exactly lease_until"
+        );
     }
 
     #[test]
@@ -636,7 +636,8 @@ mod tests {
                 .refusal(),
             Some(&ClaimRefusal::AttemptsExhausted)
         );
-        it.park(ParkReason::Held { note: "n".into() }, t0()).unwrap();
+        it.park(ParkReason::Held { note: "n".into() }, t0())
+            .unwrap();
         assert_eq!(
             claim_on(&mut it, &Claimant::agent("b"), lease(), t0())
                 .unwrap()
@@ -661,7 +662,12 @@ mod tests {
             Err(QueueError::InvalidLease(_))
         ));
         assert!(matches!(
-            claim_on(&mut it, &Claimant::agent("a"), Duration::days(365 * 8000), t0()),
+            claim_on(
+                &mut it,
+                &Claimant::agent("a"),
+                Duration::days(365 * 8000),
+                t0()
+            ),
             Err(QueueError::InvalidLease(_))
         ));
         assert_eq!(it, before);
@@ -744,9 +750,15 @@ mod tests {
         let (store, id) = store_with_item_in("run");
         let host = FakeHost::new(Some("usage at 95%"));
         let before = store.get(&id).unwrap();
-        let claimed =
-            claim_with_admission::<(), _, _>(&store, &host, &id, &Claimant::agent("a"), lease(), t0())
-                .unwrap();
+        let claimed = claim_with_admission::<(), _, _>(
+            &store,
+            &host,
+            &id,
+            &Claimant::agent("a"),
+            lease(),
+            t0(),
+        )
+        .unwrap();
         assert_eq!(
             claimed.refusal(),
             Some(&ClaimRefusal::NotAdmitted {
@@ -762,9 +774,15 @@ mod tests {
     fn an_admitted_agent_claims() {
         let (store, id) = store_with_item_in("run");
         let host = FakeHost::new(None);
-        let claimed =
-            claim_with_admission::<(), _, _>(&store, &host, &id, &Claimant::agent("a"), lease(), t0())
-                .unwrap();
+        let claimed = claim_with_admission::<(), _, _>(
+            &store,
+            &host,
+            &id,
+            &Claimant::agent("a"),
+            lease(),
+            t0(),
+        )
+        .unwrap();
         assert!(claimed.granted().is_some());
     }
 
@@ -772,15 +790,27 @@ mod tests {
     fn a_person_or_a_phase_without_agents_skips_admission() {
         let host = FakeHost::new(Some("held"));
         let (store, id) = store_with_item_in("run");
-        let claimed =
-            claim_with_admission::<(), _, _>(&store, &host, &id, &Claimant::person("p"), lease(), t0())
-                .unwrap();
+        let claimed = claim_with_admission::<(), _, _>(
+            &store,
+            &host,
+            &id,
+            &Claimant::person("p"),
+            lease(),
+            t0(),
+        )
+        .unwrap();
         assert!(claimed.granted().is_some());
 
         let (store, id) = store_with_item_in("check");
-        let claimed =
-            claim_with_admission::<(), _, _>(&store, &host, &id, &Claimant::agent("a"), lease(), t0())
-                .unwrap();
+        let claimed = claim_with_admission::<(), _, _>(
+            &store,
+            &host,
+            &id,
+            &Claimant::agent("a"),
+            lease(),
+            t0(),
+        )
+        .unwrap();
         assert!(claimed.granted().is_some());
         assert!(host.asked.lock().unwrap().is_empty());
     }

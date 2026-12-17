@@ -123,9 +123,12 @@ impl<P> QueueItem<P> {
     pub fn advance(&mut self, now: DateTime<Utc>) -> Result<Vec<QueueEvent>, QueueError> {
         self.ensure_movable("advance")?;
         let next = match &self.phase {
-            PhaseState::Pending => Some(self.phases.first().cloned().ok_or_else(|| {
-                QueueError::InvalidItem("the phase plan is empty".into())
-            })?),
+            PhaseState::Pending => Some(
+                self.phases
+                    .first()
+                    .cloned()
+                    .ok_or_else(|| QueueError::InvalidItem("the phase plan is empty".into()))?,
+            ),
             PhaseState::InPhase {
                 name,
                 step: PhaseStep::Done,
@@ -326,7 +329,10 @@ mod tests {
         it.phase_started("r", t0()).unwrap();
         let events = it.phase_gated(Some(gate("r")), t0()).unwrap();
         assert_eq!(events[0].name(), "queue.item_gated");
-        assert!(matches!(step(&it), Some(PhaseStep::Gated { gate: Some(_) })));
+        assert!(matches!(
+            step(&it),
+            Some(PhaseStep::Gated { gate: Some(_) })
+        ));
         assert!(it.phase_resumed(t0()).unwrap().is_empty());
         assert_eq!(step(&it), Some(&PhaseStep::Running));
         it.phase_gated(None, t0()).unwrap();
@@ -366,7 +372,12 @@ mod tests {
         let mut parked = item();
         parked.advance(t0()).unwrap();
         parked
-            .park(ParkReason::Held { note: "wait".into() }, t0())
+            .park(
+                ParkReason::Held {
+                    note: "wait".into(),
+                },
+                t0(),
+            )
             .unwrap();
         let err = parked.phase_started("r", t0()).unwrap_err();
         assert!(err.to_string().contains("parked"), "{err}");
@@ -390,7 +401,12 @@ mod tests {
     fn states_round_trip_through_json() {
         for state in [
             PhaseState::Pending,
-            PhaseState::in_phase("run", PhaseStep::Gated { gate: Some(gate("r")) }),
+            PhaseState::in_phase(
+                "run",
+                PhaseStep::Gated {
+                    gate: Some(gate("r")),
+                },
+            ),
             PhaseState::Done {
                 closed_by_person: true,
                 at: t0(),

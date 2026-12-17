@@ -65,8 +65,11 @@ pub trait QueueStore: Send + Sync {
     ///
     /// Errors: [`QueueError::InvalidItem`] for an empty phase plan or a `max_attempts` of 0,
     /// changing nothing.
-    fn enqueue(&self, item: NewItem<serde_json::Value>, now: DateTime<Utc>)
-        -> Result<StoredItem, QueueError>;
+    fn enqueue(
+        &self,
+        item: NewItem<serde_json::Value>,
+        now: DateTime<Utc>,
+    ) -> Result<StoredItem, QueueError>;
 
     /// The item with `id`, or `None`. Reads only.
     fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError>;
@@ -85,8 +88,11 @@ pub trait QueueStore: Send + Sync {
     /// Errors: [`QueueError::NotFound`] when no item has `item.id`, and
     /// [`QueueError::InvalidItem`] for an empty phase plan or a `max_attempts` of 0;
     /// neither changes anything.
-    fn update(&self, item: &StoredItem, now: DateTime<Utc>)
-        -> Result<Fenced<StoredItem>, QueueError>;
+    fn update(
+        &self,
+        item: &StoredItem,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<StoredItem>, QueueError>;
 
     /// Remove the item with `id`, whatever its state and claim. Returns whether it was
     /// stored; a second call returns `false`. Items holding on it with `after` see it as

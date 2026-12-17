@@ -209,7 +209,11 @@ mod tests {
         Phases::new(vec![
             PhaseDef::new("check", "check-ticket", "check").optional(),
             PhaseDef::new("run", "ticket-to-pr", "agent").running_agents(),
-            PhaseDef::new("finish", "verify-and-merge", PoolKey::scoped("merge", "repo/main")),
+            PhaseDef::new(
+                "finish",
+                "verify-and-merge",
+                PoolKey::scoped("merge", "repo/main"),
+            ),
         ])
         .expect("valid phases")
     }
@@ -220,7 +224,9 @@ mod tests {
 
     #[test]
     fn phase_def_builders() {
-        let def = PhaseDef::new("run", "wf", "agent").running_agents().optional();
+        let def = PhaseDef::new("run", "wf", "agent")
+            .running_agents()
+            .optional();
         assert!(def.runs_agents && def.optional);
         assert_eq!(def.pool, PoolKey::new("agent"));
         let def = PhaseDef::new("run", "wf", "agent");
@@ -234,7 +240,10 @@ mod tests {
             Err(QueueError::InvalidPhases(_))
         ));
         assert!(matches!(
-            Phases::new(vec![PhaseDef::new("a", "w", "p"), PhaseDef::new("a", "w", "p")]),
+            Phases::new(vec![
+                PhaseDef::new("a", "w", "p"),
+                PhaseDef::new("a", "w", "p")
+            ]),
             Err(QueueError::InvalidPhases(_))
         ));
         assert!(matches!(
@@ -250,7 +259,10 @@ mod tests {
     #[test]
     fn get_finds_a_phase_by_name() {
         let p = phases();
-        assert_eq!(p.get(&"run".into()).map(|d| d.workflow.as_str()), Some("ticket-to-pr"));
+        assert_eq!(
+            p.get(&"run".into()).map(|d| d.workflow.as_str()),
+            Some("ticket-to-pr")
+        );
         assert!(p.get(&"deploy".into()).is_none());
         assert_eq!(p.as_slice().len(), 3);
     }
@@ -259,7 +271,10 @@ mod tests {
     fn plan_skips_only_optional_phases() {
         let p = phases();
         assert_eq!(p.plan(&[]).unwrap(), names(&["check", "run", "finish"]));
-        assert_eq!(p.plan(&names(&["check"])).unwrap(), names(&["run", "finish"]));
+        assert_eq!(
+            p.plan(&names(&["check"])).unwrap(),
+            names(&["run", "finish"])
+        );
         assert!(matches!(
             p.plan(&names(&["run"])),
             Err(QueueError::InvalidPhases(_))
@@ -284,7 +299,10 @@ mod tests {
         let p = phases();
         assert!(p.check_plan(&names(&["check", "run", "finish"])).is_ok());
         assert!(p.check_plan(&names(&["run", "finish"])).is_ok());
-        assert!(matches!(p.check_plan(&[]), Err(QueueError::InvalidPhases(_))));
+        assert!(matches!(
+            p.check_plan(&[]),
+            Err(QueueError::InvalidPhases(_))
+        ));
         assert!(matches!(
             p.check_plan(&names(&["run", "deploy"])),
             Err(QueueError::UnknownPhase(_))
