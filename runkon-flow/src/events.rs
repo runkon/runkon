@@ -54,6 +54,15 @@ pub enum EngineEvent {
     RunStopped {
         reason: String,
     },
+    /// The run suspended: the pool place its next step needs was not free, so it went
+    /// `waiting` with `WaitingOn::Resource` and released its lease and places. Not an
+    /// ending; `FlowEngine::resume` continues it once the place is granted. `run_id` is
+    /// the run that waits (a descendant when the suspension came up from a child run).
+    RunSuspended {
+        run_id: String,
+        pool: crate::types::PoolKey,
+        step: String,
+    },
     // Step lifecycle
     /// A step attempt started: emitted once per attempt by every step kind (`call`,
     /// `script`, gates, `call workflow`, `parallel`, `foreach`), after its step row is

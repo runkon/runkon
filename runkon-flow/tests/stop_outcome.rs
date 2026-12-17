@@ -207,7 +207,7 @@ impl ChildWorkflowRunner for ChildRunner {
         let mut state = test_state(&self.persistence, workflow_run_id, &run.workflow_name);
         state.parent_run_id = parent_ctx.workflow_run_id.clone();
         state.child_runner = Some(Arc::new(self.clone()));
-        self.engine.resume(def, &mut state)
+        self.engine.resume_child(def, &mut state, parent_ctx)
     }
 
     fn find_resumable_child(
@@ -239,6 +239,7 @@ fn script(name: &str, run: &str) -> WorkflowNode {
         retries: 0,
         on_fail: None,
         as_identity: None,
+        resource: None,
     })
 }
 
@@ -251,6 +252,7 @@ fn call_wf(name: &str, on_child_stop: OnChildStop) -> WorkflowNode {
         on_fail: None,
         as_identity: None,
         on_child_stop,
+        resource: None,
     })
 }
 

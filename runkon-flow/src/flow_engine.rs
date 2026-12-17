@@ -65,6 +65,8 @@ struct RefreshContext {
     shutdown: Arc<AtomicBool>,
     registry: Arc<ActionRegistry>,
     exec_info: Arc<Mutex<Option<(String, String)>>>,
+    /// Renews the run's pool place after each lease refresh; `None` without a pool store.
+    places: Option<crate::pools::PlaceRenewer>,
 }
 
 fn refresh_lease_loop(ctx: RefreshContext) {
@@ -80,7 +82,13 @@ fn refresh_lease_loop(ctx: RefreshContext) {
             ctx.ttl_seconds,
             None,
         ) {
-            Ok(true) => {} // renewed successfully
+            Ok(true) => {
+                // Renewed. The run's pool place is renewed with it, so a dead run's place
+                // expires with its lease and `reap_expired` frees it.
+                if let Some(places) = &ctx.places {
+                    places.renew(&ctx.run_id);
+                }
+            }
             Ok(false) => {
                 tracing::warn!(
                     "run {}: lease reclaimed by another engine, aborting",
@@ -141,6 +149,8 @@ pub struct FlowEngine {
     pub(crate) gate_resolver_registry: Arc<GateResolverRegistry>,
     pub(crate) workflow_resolver: Option<Arc<dyn WorkflowResolver>>,
     pub(crate) event_sinks: Vec<Arc<dyn EventSink>>,
+    /// The host's pool store and agent pool; `None` runs steps without pool places.
+    pub(crate) pool_config: Option<Arc<crate::pools::PoolConfig>>,
     /// All per-run cancellation state in a single map so register/deregister
     /// are atomic (one lock covers token + shutdown + persistence + registry).
     active_runs: Mutex<HashMap<String, ActiveRunEntry>>,
@@ -354,6 +364,7 @@ fn make_fresh_execution_state(
         current_execution_id: Arc::new(Mutex::new(None)),
         owner_token: None,
         lease_generation: None,
+        pools: Default::default(),
     }
 }
 
@@ -394,7 +405,46 @@ impl FlowEngine {
 
     /// Core execution path. Validates, acquires a lease, runs the workflow, and tears down.
     /// Does **not** overwrite `state.event_sinks` — callers set it before entering.
+    ///
+    /// Whatever the outcome, the run's pool places are released once the lease-refresh
+    /// thread has stopped; a suspended run also releases its lease, so another engine can
+    /// resume it at once.
     fn run_inner(
+        &self,
+        def: &WorkflowDef,
+        state: &mut ExecutionState,
+        reopen_ended: bool,
+    ) -> crate::engine_error::Result<WorkflowResult> {
+        // Every run path (run, run_child, resume) goes through here, so steps always take
+        // places in the engine's pools.
+        if let Some(config) = &self.pool_config {
+            state.pools.set_config(Arc::clone(config));
+        }
+        let result = self.run_leased(def, state, reopen_ended);
+        crate::pools::release_all(state);
+        if matches!(&result, Ok(r) if r.suspended.is_some()) {
+            if let Ok((token, generation)) = state.lease_fence() {
+                match state
+                    .persistence
+                    .release_lease(&state.workflow_run_id, token, generation)
+                {
+                    Ok(true) => {}
+                    Ok(false) => tracing::warn!(
+                        "run {}: suspended, but its lease was no longer this engine's",
+                        state.workflow_run_id
+                    ),
+                    Err(e) => tracing::warn!(
+                        "run {}: suspended, but releasing its lease failed: {e}",
+                        state.workflow_run_id
+                    ),
+                }
+            }
+        }
+        result
+    }
+
+    /// [`run_inner`](Self::run_inner) up to the join of the lease-refresh thread.
+    fn run_leased(
         &self,
         def: &WorkflowDef,
         state: &mut ExecutionState,
@@ -522,6 +572,7 @@ impl FlowEngine {
                 shutdown: Arc::clone(&shutdown_arc),
                 registry: Arc::clone(&state.action_registry),
                 exec_info: Arc::clone(&state.current_execution_id),
+                places: state.pools.renewer(lease_ttl_secs),
             };
             std::thread::spawn(move || refresh_lease_loop(ctx))
         };
@@ -672,7 +723,25 @@ impl FlowEngine {
             input.cancellation,
             event_sinks,
         );
+        state.pools.set_inherited(parent_ctx.held_pools.clone());
+        state.pools.set_never_suspend(parent_ctx.never_suspend);
         self.run_inner(def, &mut state, false)
+    }
+
+    /// Resume a child run as part of a [`ChildWorkflowRunner::resume_child`]
+    /// implementation: [`resume`](Self::resume), carrying the pools the parent run tree
+    /// holds (`parent_ctx.held_pools`) and its never-suspend mode into the child, as
+    /// [`run_child`](Self::run_child) does for a new child. A runner that calls `resume`
+    /// instead loses that, and the child may suspend on a pool its parent holds.
+    pub fn resume_child(
+        &self,
+        def: &WorkflowDef,
+        state: &mut ExecutionState,
+        parent_ctx: &ChildWorkflowContext,
+    ) -> crate::engine_error::Result<WorkflowResult> {
+        state.pools.set_inherited(parent_ctx.held_pools.clone());
+        state.pools.set_never_suspend(parent_ctx.never_suspend);
+        self.resume(def, state)
     }
 
     /// Resume a workflow from the post-reset DB state.
@@ -680,7 +749,9 @@ impl FlowEngine {
     /// Reads completed steps from persistence, builds the skip set internally, and
     /// runs the workflow, reopening a `Failed` or `Stopped` run once setup has succeeded.
     /// Resuming a stopped run re-runs the stopping step, as resuming a failed one re-runs
-    /// the failed step. `Completed` and `Cancelled` runs are final and are refused. The
+    /// the failed step. A run suspended on a pool (`waiting` on `WaitingOn::Resource`)
+    /// goes on from its waiting step; resume the root of a run tree, which resumes the
+    /// suspended child. `Completed` and `Cancelled` runs are final and are refused. The
     /// `state.resume_ctx` must be `None` on entry — this method owns skip-set construction
     /// so that it reads the *post-reset* DB state.
     pub fn resume(
@@ -725,6 +796,15 @@ impl FlowEngine {
             Ok(None) => return Err(EngineError::AlreadyOwned(state.workflow_run_id.clone())),
             Err(e) => return Err(e),
         }
+        // A run that waited on a descendant's pool resumes with the place granted to that
+        // descendant; if it must suspend before it resumes the descendant, it gives the
+        // place back (it never waits while holding a place).
+        state
+            .pools
+            .set_descendant_grant(crate::pools::descendant_grant_from(
+                &state.workflow_run_id,
+                run.waiting_on.as_ref(),
+            ));
 
         let steps = state
             .persistence
@@ -1075,6 +1155,8 @@ pub struct FlowEngineBuilder {
     gate_resolvers: GateResolverRegistry,
     workflow_resolver: Option<Box<dyn WorkflowResolver>>,
     event_sinks: Vec<Arc<dyn EventSink>>,
+    pool_store: Option<Arc<dyn runkon_pool::PoolStore>>,
+    agent_pool: Option<crate::types::PoolKey>,
 }
 
 impl FlowEngineBuilder {
@@ -1086,7 +1168,25 @@ impl FlowEngineBuilder {
             gate_resolvers: GateResolverRegistry::new(),
             workflow_resolver: None,
             event_sinks: Vec::new(),
+            pool_store: None,
+            agent_pool: None,
         }
+    }
+
+    /// Give runs a pool store: steps then take and give back pool places at step
+    /// boundaries, and a run whose next pool is full suspends (see `docs/resource-pools.md`).
+    /// Without one, steps run without places and `resource` keys are ignored. The engine
+    /// that runs child workflows (in a [`ChildWorkflowRunner`]) needs the same store.
+    pub fn pool_store(mut self, store: Arc<dyn runkon_pool::PoolStore>) -> Self {
+        self.pool_store = Some(store);
+        self
+    }
+
+    /// The pool agent `call` steps and `parallel` blocks take a place in when they declare
+    /// no `resource`. Defaults to `agent`. Used only with a [`pool_store`](Self::pool_store).
+    pub fn agent_pool(mut self, pool: impl Into<crate::types::PoolKey>) -> Self {
+        self.agent_pool = Some(pool.into());
+        self
     }
 
     /// Register a named executor. The executor's `name()` is used as the lookup key.
@@ -1179,6 +1279,14 @@ impl FlowEngineBuilder {
             gate_resolver_registry: Arc::new(self.gate_resolvers),
             workflow_resolver: self.workflow_resolver.map(Arc::from),
             event_sinks: self.event_sinks,
+            pool_config: self.pool_store.map(|store| {
+                Arc::new(crate::pools::PoolConfig::new(
+                    store,
+                    self.agent_pool.unwrap_or_else(|| {
+                        crate::types::PoolKey::new(crate::pools::DEFAULT_AGENT_POOL)
+                    }),
+                ))
+            }),
             active_runs: Mutex::new(HashMap::new()),
         })
     }
@@ -1379,6 +1487,7 @@ mod tests {
             workflow: "child_wf".to_string(),
             inputs: HashMap::new(),
             on_child_fail: OnChildFail::Halt,
+            resource: None,
         })
     }
 
@@ -1702,6 +1811,7 @@ mod tests {
                 on_fail: None,
                 as_identity: None,
                 on_child_stop: Default::default(),
+                resource: None,
             })],
         );
 
@@ -1734,6 +1844,7 @@ mod tests {
                 on_fail: None,
                 as_identity: None,
                 on_child_stop: Default::default(),
+                resource: None,
             })],
         );
         let engine = FlowEngineBuilder::new()
@@ -1763,6 +1874,7 @@ mod tests {
             on_fail: None,
             as_identity: None,
             on_child_stop: Default::default(),
+            resource: None,
         })
     }
 
@@ -1941,6 +2053,7 @@ mod tests {
                 on_fail: None,
                 as_identity: None,
                 on_child_stop: Default::default(),
+                resource: None,
             })],
         );
 
@@ -1974,6 +2087,7 @@ mod tests {
                 on_fail: None,
                 as_identity: None,
                 on_child_stop: Default::default(),
+                resource: None,
             })],
         );
 
@@ -2308,6 +2422,7 @@ mod tests {
                 EngineEvent::RunResumed { .. } => "RunResumed",
                 EngineEvent::RunCancelled { .. } => "RunCancelled",
                 EngineEvent::RunStopped { .. } => "RunStopped",
+                EngineEvent::RunSuspended { .. } => "RunSuspended",
                 EngineEvent::StepStarted { .. } => "StepStarted",
                 EngineEvent::StepCompleted { .. } => "StepCompleted",
                 EngineEvent::StepRetrying { .. } => "StepRetrying",
@@ -2478,6 +2593,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         });
 
         let def = make_def("wf", vec![parallel]);
@@ -2559,6 +2675,7 @@ mod tests {
             timeout: Some("10ms".to_string()),
             max_turns: None,
             require_output: None,
+            resource: None,
         });
 
         let def = make_def("wf", vec![timed_out_call]);
@@ -2987,6 +3104,7 @@ mod tests {
                     on_fail: None,
                     as_identity: None,
                     on_child_stop: Default::default(),
+                    resource: None,
                 }),
                 WorkflowNode::If(IfNode {
                     condition: Condition::StepMarker {
@@ -3854,6 +3972,7 @@ mod tests {
                 on_fail: None,
                 as_identity: None,
                 on_child_stop: Default::default(),
+                resource: None,
             })
         };
         let def = make_def("wf", vec![call_wf(), call_wf()]);
@@ -4477,6 +4596,8 @@ mod tests {
             exec_config: crate::types::WorkflowExecConfig::default(),
             inputs: parent_inputs,
             event_sinks: Arc::from(vec![]),
+            held_pools: Vec::new(),
+            never_suspend: false,
         };
 
         let result = engine
@@ -4535,6 +4656,8 @@ mod tests {
             exec_config: crate::types::WorkflowExecConfig::default(),
             inputs: parent_inputs,
             event_sinks: Arc::from(vec![]),
+            held_pools: Vec::new(),
+            never_suspend: false,
         };
 
         let mut override_inputs = HashMap::new();

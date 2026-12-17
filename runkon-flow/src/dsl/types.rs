@@ -333,6 +333,12 @@ pub struct ForEachNode {
     pub inputs: HashMap<String, String>,
     /// How to handle a child workflow failure.
     pub on_child_fail: OnChildFail,
+    /// The pool this step needs a place in (`resource = "<pool key>"`), which may use the
+    /// workflow's inputs (`merge:{{repo}}`). `None` takes no place, and each child
+    /// run takes its own. A declared pool is held for the whole block and the child runs use
+    /// it. Ignored when the engine has no pool store.
+    #[serde(default)]
+    pub resource: Option<String>,
 }
 
 /// The collection type for a foreach step — the registered provider name.
@@ -385,6 +391,11 @@ pub struct ScriptNode {
     /// When set, the resolved installation token is injected as `GH_TOKEN` so the script
     /// uses that bot identity for all `gh` CLI calls.
     pub as_identity: Option<String>,
+    /// The pool this step needs a place in (`resource = "<pool key>"`), which may use the
+    /// workflow's inputs (`merge:{{repo}}`). `None` takes no place. Ignored when the
+    /// engine has no pool store.
+    #[serde(default)]
+    pub resource: Option<String>,
 }
 
 /// The action to take when all retries for a `call`, `script`, or `call workflow` step exhaust.
@@ -476,6 +487,11 @@ pub struct CallNode {
     /// root, the step is recorded as `skipped` instead of failing.
     #[serde(default)]
     pub optional: bool,
+    /// The pool this step needs a place in (`resource = "<pool key>"`), which may use the
+    /// workflow's inputs (`merge:{{repo}}`). `None` takes a place in the host's agent
+    /// pool. Ignored when the engine has no pool store.
+    #[serde(default)]
+    pub resource: Option<String>,
 }
 
 /// A sub-workflow invocation node.
@@ -498,6 +514,11 @@ pub struct CallWorkflowNode {
     /// `stop`.
     #[serde(default)]
     pub on_child_stop: OnChildStop,
+    /// The pool this step needs a place in (`resource = "<pool key>"`), which may use the
+    /// workflow's inputs (`merge:{{repo}}`). `None` takes no place. A child run uses a
+    /// place this step, or an ancestor, holds. Ignored when the engine has no pool store.
+    #[serde(default)]
+    pub resource: Option<String>,
 }
 
 /// What a `call workflow` step does when its child run stopped on purpose.
@@ -671,6 +692,12 @@ pub struct ParallelNode {
     /// Calls without an entry default to whether an output schema is in effect.
     #[serde(default)]
     pub call_require_output: HashMap<String, bool>,
+    /// The pool this step needs a place in (`resource = "<pool key>"`), which may use the
+    /// workflow's inputs (`merge:{{repo}}`). `None` takes one place in the host's
+    /// agent pool. Held for the whole block; the block's calls take no place of their own.
+    /// Ignored when the engine has no pool store.
+    #[serde(default)]
+    pub resource: Option<String>,
 }
 
 /// Resolve whether a step must produce an output block: an explicit setting wins,
@@ -1423,6 +1450,7 @@ mod tests {
             timeout: None,
             max_turns: None,
             require_output: None,
+            resource: None,
         })
     }
 
@@ -1439,6 +1467,7 @@ mod tests {
             timeout: None,
             max_turns: None,
             require_output: None,
+            resource: None,
         })
     }
 
@@ -1455,6 +1484,7 @@ mod tests {
             timeout: None,
             max_turns: None,
             require_output: None,
+            resource: None,
         })
     }
 
@@ -1471,6 +1501,7 @@ mod tests {
             timeout: None,
             max_turns: None,
             require_output: None,
+            resource: None,
         })
     }
 
@@ -1487,6 +1518,7 @@ mod tests {
             timeout: None,
             max_turns: None,
             require_output: None,
+            resource: None,
         })
     }
 
@@ -1535,6 +1567,7 @@ mod tests {
             on_fail: None,
             as_identity: None,
             on_child_stop: Default::default(),
+            resource: None,
         })
     }
 
@@ -1547,6 +1580,7 @@ mod tests {
             retries: 0,
             on_fail: None,
             as_identity: None,
+            resource: None,
         })
     }
 
@@ -1659,6 +1693,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         });
         let nodes = vec![parallel];
         assert_eq!(count_nodes(&nodes), 3); // 1 parallel node + 2 calls
@@ -1742,6 +1777,7 @@ mod tests {
             call_if: HashMap::new(),
             call_retries: HashMap::new(),
             call_require_output: Default::default(),
+            resource: None,
         });
         let refs = collect_agent_names(&[parallel]);
         let names: Vec<&str> = refs.iter().map(|r| r.label()).collect();
@@ -2031,5 +2067,47 @@ mod tests {
     fn script_node_collect_included_in_total() {
         let wf = simple_wf(vec![script_node("lint", "./scripts/lint.sh")]);
         assert_eq!(wf.total_nodes(), 1);
+    }
+
+    /// Definition snapshots stored before `resource` existed (#284) still load, with no
+    /// resource on any step.
+    #[test]
+    fn snapshot_without_resource_still_deserializes() {
+        let src = r#"workflow wf {
+  call a { resource = "x" }
+  call workflow w { resource = "y" }
+  script s { run = "x.sh" resource = "z" }
+  parallel { resource = "p"
+    call b }
+  foreach f { over = tickets max_parallel = 1 workflow = w resource = "q" }
+}"#;
+        let def = crate::dsl::parse_workflow_str(src, "t.wf").expect("parses");
+        let mut json = serde_json::to_value(&def).expect("serializes");
+        fn strip(v: &mut serde_json::Value) -> usize {
+            match v {
+                serde_json::Value::Object(m) => {
+                    let mut n = usize::from(m.remove("resource").is_some());
+                    for child in m.values_mut() {
+                        n += strip(child);
+                    }
+                    n
+                }
+                serde_json::Value::Array(a) => a.iter_mut().map(strip).sum(),
+                _ => 0,
+            }
+        }
+        assert_eq!(strip(&mut json), 5, "every step stored a resource");
+        let old: WorkflowDef = serde_json::from_value(json).expect("an old snapshot loads");
+        for node in &old.body {
+            let resource = match node {
+                WorkflowNode::Call(n) => &n.resource,
+                WorkflowNode::CallWorkflow(n) => &n.resource,
+                WorkflowNode::Script(n) => &n.resource,
+                WorkflowNode::Parallel(n) => &n.resource,
+                WorkflowNode::ForEach(n) => &n.resource,
+                other => panic!("unexpected node {other:?}"),
+            };
+            assert!(resource.is_none());
+        }
     }
 }

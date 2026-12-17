@@ -244,6 +244,7 @@ fn parallel_branch_gets_prior_attempt_on_resume() {
             call_if: Default::default(),
             call_retries: Default::default(),
             call_require_output: Default::default(),
+            resource: None,
         })],
     );
     let result = resume(

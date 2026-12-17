@@ -95,6 +95,7 @@ impl ChildWorkflowRunner for ListedRunner {
             all_succeeded: true,
             total_duration_ms: 0,
             extensions: Default::default(),
+            suspended: None,
         })
     }
 
@@ -160,6 +161,7 @@ fn call_wf(name: &str, optional: bool, on_fail: Option<OnFail>) -> WorkflowNode 
         as_identity: None,
         optional,
         on_child_stop: Default::default(),
+        resource: None,
     })
 }
 

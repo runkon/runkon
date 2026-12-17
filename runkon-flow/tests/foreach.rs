@@ -520,6 +520,7 @@ impl runkon_flow::engine::ChildWorkflowRunner for InputCapturingRunner {
             all_succeeded: true,
             total_duration_ms: 0,
             extensions: Default::default(),
+            suspended: None,
         })
     }
 
@@ -811,6 +812,7 @@ impl ChildWorkflowRunner for UserCancelRunner {
             all_succeeded: true,
             total_duration_ms: 0,
             extensions: Default::default(),
+            suspended: None,
         };
         if item_id == "b" {
             if !self.via_extension {

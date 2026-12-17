@@ -101,6 +101,7 @@ pub fn call_node(agent: &str) -> WorkflowNode {
         timeout: None,
         max_turns: None,
         require_output: None,
+        resource: None,
     })
 }
 
@@ -172,18 +173,31 @@ pub fn make_test_execution_state(
         // Runs created via CountingPersistence start at generation=0; match that
         // so update_step's generation check passes in executor-level tests.
         lease_generation: Some(0),
+        pools: Default::default(),
     }
 }
 
 /// `WorkflowPersistence` decorator that delegates to `InMemoryWorkflowPersistence`
 /// and lets tests force `is_run_cancelled` to return true at will, make the next gate
 /// approve/reject writes fail, or make gate-approval reads fail.
+/// How an injected `set_run_waiting` fails.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WaitWriteFault {
+    /// The write returns an error.
+    Error,
+    /// The write changes no row because a cancel landed first.
+    Cancelled,
+    /// The write changes no row because the lease is no longer the writer's.
+    Refused,
+}
+
 pub struct CountingPersistence {
     inner: crate::persistence_memory::InMemoryWorkflowPersistence,
     cancelled: std::sync::atomic::AtomicBool,
     failing_gate_writes: std::sync::atomic::AtomicUsize,
     failing_gate_reads: std::sync::atomic::AtomicBool,
     failing_step_reads: std::sync::atomic::AtomicBool,
+    wait_write_fault: std::sync::Mutex<Option<WaitWriteFault>>,
 }
 
 impl Default for CountingPersistence {
@@ -200,6 +214,7 @@ impl CountingPersistence {
             failing_gate_writes: std::sync::atomic::AtomicUsize::new(0),
             failing_gate_reads: std::sync::atomic::AtomicBool::new(false),
             failing_step_reads: std::sync::atomic::AtomicBool::new(false),
+            wait_write_fault: Default::default(),
         }
     }
     /// Make the next `n` `approve_gate` / `reject_gate` calls return an error.
@@ -225,6 +240,10 @@ impl CountingPersistence {
     pub fn set_step_reads_failing(&self, v: bool) {
         self.failing_step_reads
             .store(v, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Make every later `set_run_waiting` call fail as `fault` says.
+    pub fn set_wait_write_fault(&self, fault: WaitWriteFault) {
+        *self.wait_write_fault.lock().unwrap() = Some(fault);
     }
     pub fn set_cancelled(&self, v: bool) {
         self.cancelled
@@ -349,6 +368,24 @@ impl RunStore for CountingPersistence {
         generation: i64,
         b: &crate::types::WaitingOn,
     ) -> Result<bool, crate::engine_error::EngineError> {
+        match *self.wait_write_fault.lock().unwrap() {
+            Some(WaitWriteFault::Error) => {
+                return Err(crate::engine_error::EngineError::Persistence(
+                    "injected wait write failure".to_string(),
+                ))
+            }
+            Some(WaitWriteFault::Cancelled) => {
+                let _ = self.inner.update_run_status(
+                    id,
+                    crate::status::WorkflowRunStatus::Cancelling,
+                    None,
+                    None,
+                    chrono::Utc::now(),
+                )?;
+            }
+            Some(WaitWriteFault::Refused) => return Ok(false),
+            None => {}
+        }
         self.inner.set_run_waiting(id, token, generation, b)
     }
 

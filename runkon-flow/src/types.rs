@@ -12,40 +12,10 @@ use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 #[allow(dead_code)]
 pub(crate) type StepKey = (String, u32);
 
-/// The name of a resource pool a run can wait on (a pool place, another merge, a usage
-/// window). Pools themselves live outside this crate; runkon-flow only reports the wait.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct PoolKey(pub String);
-
-impl PoolKey {
-    pub fn new(key: impl Into<String>) -> Self {
-        Self(key.into())
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::fmt::Display for PoolKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl From<String> for PoolKey {
-    fn from(key: String) -> Self {
-        Self(key)
-    }
-}
-
-impl From<&str> for PoolKey {
-    fn from(key: &str) -> Self {
-        Self(key.to_string())
-    }
-}
+/// The name of a resource pool: runkon-pool's key, so the pool a run waits on
+/// ([`WaitingOn::Resource`]), the pool it suspended on ([`RunSuspension`]) and the key a
+/// host passes to a [`runkon_pool::PoolStore`] are one type. Serialized as a plain string.
+pub use runkon_pool::PoolKey;
 
 /// A gate a run is waiting at.
 ///
@@ -165,6 +135,7 @@ pub enum WaitingOn {
     Resource {
         /// The run that waits for the pool.
         run_id: String,
+        #[cfg_attr(feature = "utoipa", schema(value_type = String))]
         pool: PoolKey,
         /// The step that waits.
         step: String,
@@ -486,6 +457,9 @@ pub struct WorkflowExecConfig {
     /// How often the background refresh thread renews the lease. Defaults to 10s.
     /// Override in tests to exercise refresh behaviour without long waits.
     pub lease_refresh_interval: Duration,
+    /// The priority this run asks for pool places with (`PoolStore::acquire`): lower values
+    /// are granted first. Defaults to 0. Children inherit it with the rest of the config.
+    pub pool_priority: i64,
 }
 
 impl std::fmt::Debug for WorkflowExecConfig {
@@ -502,6 +476,7 @@ impl std::fmt::Debug for WorkflowExecConfig {
             )
             .field("lease_ttl_secs", &self.lease_ttl_secs)
             .field("lease_refresh_interval", &self.lease_refresh_interval)
+            .field("pool_priority", &self.pool_priority)
             .finish()
     }
 }
@@ -517,6 +492,39 @@ impl Default for WorkflowExecConfig {
             event_sinks: vec![],
             lease_ttl_secs: 30,
             lease_refresh_interval: Duration::from_secs(10),
+            pool_priority: 0,
+        }
+    }
+}
+
+/// A run that suspended because the pool place its next step needs was not free.
+///
+/// Suspending is not an ending: the run is `waiting` with
+/// [`WaitingOn::Resource`] (built from this value), its lease and pool places are
+/// released, and the host resumes it with `FlowEngine::resume` once the scheduler has
+/// granted the place. In a run tree, `run_id` is the run that actually waits, which is a
+/// descendant when a child run suspended and its ancestors suspended with it.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunSuspension {
+    /// The run that waits for the pool.
+    pub run_id: String,
+    /// The pool it waits for.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+    pub pool: PoolKey,
+    /// The step that needs the place.
+    pub step: String,
+    /// When the wait began, as an RFC 3339 UTC timestamp.
+    pub since: String,
+}
+
+impl From<&RunSuspension> for WaitingOn {
+    fn from(s: &RunSuspension) -> Self {
+        Self::Resource {
+            run_id: s.run_id.clone(),
+            pool: s.pool.clone(),
+            step: s.step.clone(),
+            since: s.since.clone(),
         }
     }
 }
@@ -526,9 +534,13 @@ impl Default for WorkflowExecConfig {
 pub struct WorkflowResult {
     pub workflow_run_id: String,
     pub workflow_name: String,
+    /// `false` when the run suspended: check [`suspended`](Self::suspended) first.
     pub all_succeeded: bool,
     pub total_duration_ms: i64,
     pub extensions: Extensions,
+    /// `Some` when the run did not end but suspended, waiting for a pool place. The run
+    /// is `waiting`; resume it with `FlowEngine::resume` once the place is granted.
+    pub suspended: Option<RunSuspension>,
 }
 
 /// Input describing a successfully completed step, passed to `record_step_success`.
