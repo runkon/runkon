@@ -1,6 +1,6 @@
 # Design: resource pools, suspendable runs and the queue library
 
-Status: **draft for review**. Covers #264 (the queue library), #267 (resource pools) and the engine changes from the #266 read that both depend on. Once agreed, the work splits into the numbered sub-tickets at the end.
+Status: **agreed** (owner review, 2026-12-17). Sub-tickets 1-4 shipped in runkon 0.16.0-alpha, with #279 in 0.17.0-alpha; 5-9 are filed. Covers #264 (the queue library), #267 (resource pools) and the engine changes from the #266 read that both depend on. Once agreed, the work splits into the numbered sub-tickets at the end.
 
 ## Problem
 
@@ -38,6 +38,16 @@ Non-goals for the first version:
 2. **A run holds a place for a run of same-resource steps.** Consecutive steps that need the same resource hold one place together and release it when the next step needs a different one. Build, unit tests and UI tests stay on one simulator, with no rebuild, and nothing new to write in a `.wf` file.
 3. **Pool sizes come from the host's config, per machine.** Workers announcing their own pools come later, with several machines.
 4. **A queue item carries host data as `QueueItem<P>`,** with `P: Serialize + DeserializeOwned`, stored as JSON.
+
+## Decisions from review (owner, 2026-12-17)
+
+These were the open questions; each proposed answer was accepted, with one addition (6).
+
+5. **A run releases its process only when the next pool is full.** It keeps its process when the next pool has room (*The step boundary*, step 3, "Granted"), and suspends only when it must wait, so a restart is paid only where waiting would idle a place anyway.
+6. **Pool sizes and the usage window.** A pool's capacity comes from the host's config. The host's admission check (conductor's usage check) is consulted on each grant from a pool that runs agents, and a refused admission holds that pool's grants until the window resets. **Ready checks get their own `check` pool** (capacity 1 by default), apart from the `agent` pool, so a check never waits for a running ticket and a ticket run never waits for a check. In general, a phase names its pool the way a step names its resource. A check costs about 1-3% of a ticket run ($0.14 on average over 77 checks, 2026-12-16/17), so separate pools are enough and no cost weighting is needed yet.
+7. **One runner per database** for the first version, which today means one per machine. Several machines come later (*Several machines, later*), through claims as leases.
+8. **Event names:** `queue.*` for items, keeping conductor's names, and `pool.granted`, `pool.waiting`, `run.suspended`, `run.resumed` for pools and runs.
+9. **`NeedsResume` stays, and runkon-queue's runner owns it.** The runner already reaps dead runs and resumes those whose engine died (*The runner is the scheduler*, step 1), so `NeedsResume` is its state for "found dead, resume pending", and hosts don't each re-implement that watchdog.
 
 ## Layers
 
@@ -153,7 +163,7 @@ Capacity isn't stored: it comes from the host's `PoolSpec`s at open time (decisi
 
 ## runkon-flow changes
 
-These come from the #266 read. File references are to `runkon-flow/src` at `4000936`.
+These come from the #266 read. File references are to `runkon-flow/src` at `4000936`, before 0.16.0-alpha. *Reporting waits*, *Run-status fixes* and *Splitting `WorkflowPersistence`* shipped in 0.16.0-alpha (#270, #271, #272, #269), and a stopped run became resumable again in 0.17.0-alpha (#279). They stay here for the reasoning. *Declaring a resource*, *The step boundary* and *Suspending a run* are sub-ticket 6.
 
 ### Declaring a resource
 
@@ -236,11 +246,13 @@ pub struct QueueItem<P> {
 }
 ```
 
+**Claims** (scope moved here from conductor-ai#3941): a claim is a fenced write with a lease, so an item has at most one claimant and a second is refused. A claim that fails or whose lease runs out ends and counts as an attempt. Attempts are capped per item (1 by default, from config); at the cap, the item goes back to a person with what was tried (the attempts, their run ids, why each ended). A claim by an agent goes through the host's admission check first, like any run. Who may claim what (a person, an agent or either) is the host's rule; conductor's `who` field on requests (#3941) feeds it.
+
 An item goes through the phases its host defines, each a workflow with a pool for its start:
 
 | Phase | conductor | switchboard (later) |
 |---|---|---|
-| `check` | the ticket's ready check (`qualify-ticket`), agent pool | none |
+| `check` | the ticket's ready check (`qualify-ticket`), `check` pool of size 1 (decision 6) | none |
 | `run` | `ticket-to-pr`, agent pool, with its steps using other pools inside | the agent run for an inbox item |
 | `finish` | `verify-and-merge`, pool `merge:<repo>/<base>` of size 1 | none |
 
@@ -265,10 +277,10 @@ One runner per database (the first version). Each poll:
 1. Reap expired pool places and dead runs; resume runs whose engine died, as today.
 2. For each pool with a free place, take its `grantable` holders in priority order:
    - a **suspended run**: resume it (in a new process);
-   - an **item waiting to start a phase**: check its dependencies and holds, ask the host for admission when the pool is the agent pool, then start the phase's workflow.
+   - an **item waiting to start a phase**: check its dependencies and holds, ask the host for admission when the pool runs agents (`agent`, `check`), then start the phase's workflow.
 3. Move items whose runs ended to their next phase, `done`, or parked.
 
-A run that suspends returns to step 2's waiters. The runner never holds a place itself; runs and item phases do.
+A run that suspends returns to step 2's waiters. The runner never holds a place itself; runs and item phases do. A run the runner finds dead is marked `NeedsResume` until it resumes it (decision 9).
 
 ### Waits
 
@@ -289,30 +301,20 @@ Nothing in the first version assumes one machine except the single runner per da
 
 What that still needs (#264's claims note): queue and pool state every worker can reach, a worktree and credentials story per worker, and per-worker usage limits.
 
-## Open questions
-
-Each has a proposed answer to confirm in review.
-
-1. **Release only when the next pool is full?** Proposed: yes. A run keeps its process when the next pool has room (step 3, "Granted"), and suspends only when it must wait. That keeps the restart cost to the cases where waiting would idle a slot anyway.
-2. **The agent pool's size versus the usage window.** Proposed: the pool's capacity is the most agent steps at once (from config); the host's admission check is consulted on each agent-pool grant, as the queue's usage check is today. A refused admission holds the pool's grants until the window resets.
-3. **Runner per machine or per database.** Proposed: per database for the first version, which today means per machine.
-4. **Event names.** Proposed: `queue.*` for items (conductor's names kept) and `pool.granted`, `pool.waiting`, `run.suspended`, `run.resumed` for pools and runs.
-5. **`NeedsResume`.** `WorkflowRunStatus::NeedsResume` describes a watchdog runkon doesn't have (`status.rs:19-23`). Proposed: move it to the hosts, or give runkon-queue's runner that job and keep it.
-
 ## Sub-tickets
 
-In dependency order. Engine items first, because both libraries build on them.
+In dependency order. Engine items first, because both libraries build on them. 1-4 shipped in runkon 0.16.0-alpha (2026-12-17).
 
 1. **runkon-flow: run status fixes, #270.** Write `Running`; fence run-status writes by generation and guard terminal statuses; settle gate rows on cancel and lease loss; `approve_gate`/`reject_gate` check the step is waiting. (#266 items 6, d)
 2. **runkon-flow: `WaitingOn` replaces `BlockedOn`, #271,** with `Person`, `Automatic` and `Resource`; a child run's wait marks its parent. Breaking. (#266 items 1, 3)
 3. **runkon-flow: split `WorkflowPersistence`, #272,** into the five stores with a blanket trait; add `release_lease`; rename `RuntimeEventSink`; step events from every step kind. (#266 items 4, 5)
 4. **runkon-flow: storage boundary for workflow stores, #269.** After 3: the written contract in each store trait's docs, no database-clock reads (the lease takeover check at `persistence_sqlite.rs:1412` compares `lease_until` with SQLite's `datetime('now')`), `SchemaStore` with the newer-schema refusal, a conformance suite run against the in-memory and SQLite backends, and the workflow tables described in neutral terms. The new crates build the same boundary in from the start (5 and 8).
-5. **runkon-pool: the crate.** Types, `PoolStore`, the in-memory store, the SQLite backend and its migrations, and its conformance suite.
-6. **runkon-flow: `resource` on steps and the boundary check.** The DSL key, defaults, acquire and release at boundaries, holds across same-resource steps, suspend as a non-terminal exit (`RunOutcome::Suspended`).
-7. **runkon-queue: the core.** Items, phases, dependencies, `after` holds, parking and retry, claims, `Wait`; an in-memory `QueueStore`.
-8. **runkon-queue: the SQLite backend, its migrations, its backend-neutral table description and its conformance suite.**
-9. **runkon-queue: the runner as scheduler.** Grants, resume of suspended runs, reaping, admission through the host.
-10. **Release:** one breaking runkon release with 1-9, and the changelog.
+5. **runkon-pool: the crate, #283.** Types, `PoolStore`, the in-memory store, the SQLite backend and its migrations, and its conformance suite.
+6. **runkon-flow: `resource` on steps and the boundary check, #284.** The DSL key, defaults, acquire and release at boundaries, holds across same-resource steps, suspend as a non-terminal exit (`RunOutcome::Suspended`).
+7. **runkon-queue: the core, #285.** Items, phases, dependencies, `after` holds, parking and retry, claims (with the attempt cap), `Wait`; an in-memory `QueueStore`.
+8. **runkon-queue: the SQLite backend, #286: its migrations, its backend-neutral table description and its conformance suite.**
+9. **runkon-queue: the runner as scheduler, #287.** Grants, resume of suspended runs, reaping and `NeedsResume`, admission through the host, the `check` pool.
+10. **Release:** 0.18.0-alpha with 5-9 (milestone 0.18.0-alpha), and the changelog.
 11. **conductor-ai#3915:** conductor adopts runkon-queue and runkon-pool, migrates its queue tables, declares `resource = "simulator"` in its iOS pipeline steps, and keeps its CLI, MCP and API shapes.
 
 Items 1-4 can start before this design is fully settled; they fix what the read found, or bring runkon-flow's storage up to the boundary, and are needed whichever way the pools land.
