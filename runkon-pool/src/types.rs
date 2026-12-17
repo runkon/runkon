@@ -32,7 +32,9 @@ impl PoolKey {
 
     /// The part before the first `:`, or the whole key when it has no scope.
     pub fn name(&self) -> &str {
-        self.0.split_once(':').map_or(self.0.as_str(), |(name, _)| name)
+        self.0
+            .split_once(':')
+            .map_or(self.0.as_str(), |(name, _)| name)
     }
 
     /// The part after the first `:`, or `None` when the key has no scope.

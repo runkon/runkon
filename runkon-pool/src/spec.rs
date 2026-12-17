@@ -71,7 +71,9 @@ impl Capacities {
 
     /// The exact-key specs, which `status` always lists.
     pub(crate) fn exact_keys(&self) -> impl Iterator<Item = (PoolKey, u32)> + '_ {
-        self.exact.iter().map(|(k, c)| (PoolKey::new(k.clone()), *c))
+        self.exact
+            .iter()
+            .map(|(k, c)| (PoolKey::new(k.clone()), *c))
     }
 }
 
@@ -177,7 +179,10 @@ mod tests {
             caps(&[("merge:*", 1), ("merge:*", 2)]),
             Err(PoolError::InvalidSpec(_))
         ));
-        assert!(matches!(caps(&[("me*rge", 1)]), Err(PoolError::InvalidSpec(_))));
+        assert!(matches!(
+            caps(&[("me*rge", 1)]),
+            Err(PoolError::InvalidSpec(_))
+        ));
         assert!(matches!(caps(&[("", 1)]), Err(PoolError::InvalidSpec(_))));
     }
 

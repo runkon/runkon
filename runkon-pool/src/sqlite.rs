@@ -126,7 +126,11 @@ fn read_waiter_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WaiterRow> {
 }
 
 /// The holder's place in `pool`, if it holds one.
-fn place_of(conn: &Connection, pool: &PoolKey, holder: &Holder) -> Result<Option<Place>, PoolError> {
+fn place_of(
+    conn: &Connection,
+    pool: &PoolKey,
+    holder: &Holder,
+) -> Result<Option<Place>, PoolError> {
     let row = conn
         .query_row(
             &format!(

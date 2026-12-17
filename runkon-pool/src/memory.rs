@@ -262,7 +262,8 @@ mod tests {
 
     #[test]
     fn a_poisoned_mutex_is_a_backend_error() {
-        let store = std::sync::Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("a", 1)]).unwrap());
+        let store =
+            std::sync::Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("a", 1)]).unwrap());
         let poisoner = std::sync::Arc::clone(&store);
         let _ = std::thread::spawn(move || {
             let _guard = poisoner.pools.lock().unwrap();
