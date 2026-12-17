@@ -341,7 +341,10 @@ fn wait_in_process(
         "run {}: pool {pool} is full at step '{step_name}'; waiting for a place (always)",
         state.workflow_run_id
     );
-    let poll = state.exec_config.poll_interval.max(Duration::from_millis(10));
+    let poll = state
+        .exec_config
+        .poll_interval
+        .max(Duration::from_millis(10));
     let slice = poll.min(Duration::from_millis(50));
     loop {
         let started = std::time::Instant::now();
@@ -351,8 +354,8 @@ fn wait_in_process(
             }
             std::thread::sleep(slice);
         }
-        let cancelled = state.cancellation.is_cancelled()
-            || state.check_cancellation_throttled().is_err();
+        let cancelled =
+            state.cancellation.is_cancelled() || state.check_cancellation_throttled().is_err();
         if cancelled {
             if let Err(e) = config.store.cancel_wait(pool, holder) {
                 tracing::warn!(
@@ -638,7 +641,10 @@ mod tests {
             .set_descendant_grant(Some(("child".into(), PoolKey::new("y"))));
         let err = enter_step(&mut state, "p", StepPool::Declared(Some("x"))).expect_err("full");
         assert!(matches!(err, EngineError::Suspended(_)));
-        assert!(places(&store, "y").is_empty(), "the child's place was given back");
+        assert!(
+            places(&store, "y").is_empty(),
+            "the child's place was given back"
+        );
     }
 
     #[test]

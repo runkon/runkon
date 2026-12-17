@@ -799,10 +799,12 @@ impl FlowEngine {
         // A run that waited on a descendant's pool resumes with the place granted to that
         // descendant; if it must suspend before it resumes the descendant, it gives the
         // place back (it never waits while holding a place).
-        state.pools.set_descendant_grant(crate::pools::descendant_grant_from(
-            &state.workflow_run_id,
-            run.waiting_on.as_ref(),
-        ));
+        state
+            .pools
+            .set_descendant_grant(crate::pools::descendant_grant_from(
+                &state.workflow_run_id,
+                run.waiting_on.as_ref(),
+            ));
 
         let steps = state
             .persistence

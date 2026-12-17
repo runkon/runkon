@@ -703,7 +703,10 @@ pub fn execute_foreach(
                 let (outcome, run_id) = child_outcome(res, None, &item_db_id);
                 let run_id = run_id.or(Some(child_run_id));
                 if let Err(e) = tx_clone.send((item_db_id, outcome, run_id)) {
-                    tracing::error!("foreach: result channel broken (main thread dropped): {}", e);
+                    tracing::error!(
+                        "foreach: result channel broken (main thread dropped): {}",
+                        e
+                    );
                 }
             });
             in_flight += 1;

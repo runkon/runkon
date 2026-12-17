@@ -985,9 +985,8 @@ pub fn run_workflow_engine(
         // Snapshot all_succeeded so the always block cannot change the terminal status.
         let saved_all_succeeded = state.all_succeeded;
         // An `always` step that needs a full pool waits in-process: it never suspends.
-        let always_result = with_never_suspend(state, |state| {
-            execute_nodes(state, &workflow.always, false)
-        });
+        let always_result =
+            with_never_suspend(state, |state| execute_nodes(state, &workflow.always, false));
         state.all_succeeded = saved_all_succeeded;
         if let Err(ref e) = always_result {
             tracing::warn!("Always block error (non-fatal): {e}");
@@ -1190,7 +1189,10 @@ fn suspend_run(
                 ),
             }
         }
-        Err(e) => tracing::warn!("Workflow '{}': not setting the run waiting: {e}", workflow.name),
+        Err(e) => tracing::warn!(
+            "Workflow '{}': not setting the run waiting: {e}",
+            workflow.name
+        ),
     }
     tracing::info!(
         "Workflow '{}' suspended: run {} waits for pool {} at step '{}'",
