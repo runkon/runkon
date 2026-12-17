@@ -3609,7 +3609,8 @@ mod tests {
 
         let (p, id) = make_run_db();
         let started_at = p.get_run(&id).unwrap().unwrap().started_at;
-        let cases: [(&str, fn(&WaitingOn) -> bool); 5] = [
+        type Check = fn(&WaitingOn) -> bool;
+        let cases: [(&str, Check); 5] = [
             (
                 r#"{"type":"human_approval","gate_name":"g","prompt":"ok?","options":["a"]}"#,
                 |w| matches!(w, WaitingOn::Person(GateWait { kind: GateKind::HumanApproval, prompt: Some(pr), options, .. }) if pr == "ok?" && options == &["a"]),
