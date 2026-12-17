@@ -1,5 +1,13 @@
 # Changelog — runkon-runtimes
 
+## 0.16.0 — Breaking
+
+- **Changed:** `tracker::EventSink` is renamed `RuntimeEventSink`, so it is not confused
+  with runkon-flow's engine `EventSink`. `EventSink` stays as an alias of the new name and
+  is removed in the next breaking release; move impls and bounds to `RuntimeEventSink`.
+  `RunEventSink` is unchanged for users: it is now implemented for every
+  `RuntimeEventSink + Send + Sync` type.
+
 ## 0.7.2 — Fixed
 
 - **`spawn_headless` (the `claude` runtime) and the `script` runtime no longer inherit
