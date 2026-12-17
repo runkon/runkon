@@ -1,0 +1,305 @@
+//! The host's phases: each with a workflow and the pool its start needs.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use runkon_pool::PoolKey;
+use serde::{Deserialize, Serialize};
+
+use crate::error::QueueError;
+
+/// The name of a phase, such as `check`, `run` or `finish`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PhaseName(String);
+
+impl PhaseName {
+    /// A phase name from its text.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self(name.into())
+    }
+
+    /// The name's text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PhaseName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for PhaseName {
+    fn from(name: &str) -> Self {
+        Self::new(name)
+    }
+}
+
+impl From<String> for PhaseName {
+    fn from(name: String) -> Self {
+        Self::new(name)
+    }
+}
+
+/// One phase the host defines: the workflow an item runs in it and the pool its start
+/// needs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PhaseDef {
+    /// The phase's name, unique among the host's phases.
+    pub name: PhaseName,
+    /// The workflow an item runs in this phase.
+    pub workflow: String,
+    /// The pool a phase start takes a place in.
+    pub pool: PoolKey,
+    /// Whether the phase runs agents, so a claim by an agent goes through the host's
+    /// admission check ([`QueueHost::admit`](crate::QueueHost::admit)) and a usage hold
+    /// applies.
+    pub runs_agents: bool,
+    /// Whether an item may skip the phase. A required phase is in every item's plan.
+    pub optional: bool,
+}
+
+impl PhaseDef {
+    /// A required phase that runs no agents.
+    pub fn new(
+        name: impl Into<PhaseName>,
+        workflow: impl Into<String>,
+        pool: impl Into<PoolKey>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            workflow: workflow.into(),
+            pool: pool.into(),
+            runs_agents: false,
+            optional: false,
+        }
+    }
+
+    /// The phase, marked as running agents.
+    pub fn running_agents(mut self) -> Self {
+        self.runs_agents = true;
+        self
+    }
+
+    /// The phase, marked as one an item may skip.
+    pub fn optional(mut self) -> Self {
+        self.optional = true;
+        self
+    }
+}
+
+/// The host's phases, in the order every item goes through them. Validated: at least one
+/// phase, unique names, and a workflow for each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Phases(Vec<PhaseDef>);
+
+impl Phases {
+    /// The phases, in order.
+    ///
+    /// Errors: [`QueueError::InvalidPhases`] when there are none, a name repeats, or a
+    /// workflow or name is empty.
+    pub fn new(defs: Vec<PhaseDef>) -> Result<Self, QueueError> {
+        if defs.is_empty() {
+            return Err(QueueError::InvalidPhases("no phases".into()));
+        }
+        let mut seen = HashSet::new();
+        for def in &defs {
+            if def.name.as_str().is_empty() {
+                return Err(QueueError::InvalidPhases("a phase has no name".into()));
+            }
+            if def.workflow.is_empty() {
+                return Err(QueueError::InvalidPhases(format!(
+                    "phase {} has no workflow",
+                    def.name
+                )));
+            }
+            if !seen.insert(&def.name) {
+                return Err(QueueError::InvalidPhases(format!(
+                    "phase {} is defined twice",
+                    def.name
+                )));
+            }
+        }
+        Ok(Self(defs))
+    }
+
+    /// The phase called `name`, if the host defines one.
+    pub fn get(&self, name: &PhaseName) -> Option<&PhaseDef> {
+        self.0.iter().find(|d| &d.name == name)
+    }
+
+    /// The phases, in order.
+    pub fn as_slice(&self) -> &[PhaseDef] {
+        &self.0
+    }
+
+    /// An item's phase plan: every phase in order, minus the optional ones in `skip`.
+    ///
+    /// Errors: [`QueueError::UnknownPhase`] for a name in `skip` the host doesn't define,
+    /// and [`QueueError::InvalidPhases`] for a required phase in `skip` or a plan left
+    /// empty.
+    pub fn plan(&self, skip: &[PhaseName]) -> Result<Vec<PhaseName>, QueueError> {
+        for name in skip {
+            let def = self
+                .get(name)
+                .ok_or_else(|| QueueError::UnknownPhase(name.clone()))?;
+            if !def.optional {
+                return Err(QueueError::InvalidPhases(format!(
+                    "phase {name} is required and can't be skipped"
+                )));
+            }
+        }
+        let plan: Vec<PhaseName> = self
+            .0
+            .iter()
+            .filter(|d| !skip.contains(&d.name))
+            .map(|d| d.name.clone())
+            .collect();
+        if plan.is_empty() {
+            return Err(QueueError::InvalidPhases(
+                "the plan skips every phase".into(),
+            ));
+        }
+        Ok(plan)
+    }
+
+    /// Check an item's plan against the host's phases: not empty, every name known, in the
+    /// host's order with no repeats, and every required phase present.
+    ///
+    /// Errors: [`QueueError::UnknownPhase`] or [`QueueError::InvalidPhases`].
+    pub fn check_plan(&self, plan: &[PhaseName]) -> Result<(), QueueError> {
+        if plan.is_empty() {
+            return Err(QueueError::InvalidPhases("the plan is empty".into()));
+        }
+        let mut last: Option<usize> = None;
+        for name in plan {
+            let index = self
+                .0
+                .iter()
+                .position(|d| &d.name == name)
+                .ok_or_else(|| QueueError::UnknownPhase(name.clone()))?;
+            if last.is_some_and(|l| index <= l) {
+                return Err(QueueError::InvalidPhases(format!(
+                    "phase {name} is out of order or repeated"
+                )));
+            }
+            last = Some(index);
+        }
+        if let Some(missing) = self
+            .0
+            .iter()
+            .find(|d| !d.optional && !plan.contains(&d.name))
+        {
+            return Err(QueueError::InvalidPhases(format!(
+                "required phase {} is missing",
+                missing.name
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn phases() -> Phases {
+        Phases::new(vec![
+            PhaseDef::new("check", "check-ticket", "check").optional(),
+            PhaseDef::new("run", "ticket-to-pr", "agent").running_agents(),
+            PhaseDef::new("finish", "verify-and-merge", PoolKey::scoped("merge", "repo/main")),
+        ])
+        .expect("valid phases")
+    }
+
+    fn names(names: &[&str]) -> Vec<PhaseName> {
+        names.iter().map(|n| PhaseName::new(*n)).collect()
+    }
+
+    #[test]
+    fn phase_def_builders() {
+        let def = PhaseDef::new("run", "wf", "agent").running_agents().optional();
+        assert!(def.runs_agents && def.optional);
+        assert_eq!(def.pool, PoolKey::new("agent"));
+        let def = PhaseDef::new("run", "wf", "agent");
+        assert!(!def.runs_agents && !def.optional);
+    }
+
+    #[test]
+    fn phases_are_validated() {
+        assert!(matches!(
+            Phases::new(vec![]),
+            Err(QueueError::InvalidPhases(_))
+        ));
+        assert!(matches!(
+            Phases::new(vec![PhaseDef::new("a", "w", "p"), PhaseDef::new("a", "w", "p")]),
+            Err(QueueError::InvalidPhases(_))
+        ));
+        assert!(matches!(
+            Phases::new(vec![PhaseDef::new("a", "", "p")]),
+            Err(QueueError::InvalidPhases(_))
+        ));
+        assert!(matches!(
+            Phases::new(vec![PhaseDef::new("", "w", "p")]),
+            Err(QueueError::InvalidPhases(_))
+        ));
+    }
+
+    #[test]
+    fn get_finds_a_phase_by_name() {
+        let p = phases();
+        assert_eq!(p.get(&"run".into()).map(|d| d.workflow.as_str()), Some("ticket-to-pr"));
+        assert!(p.get(&"deploy".into()).is_none());
+        assert_eq!(p.as_slice().len(), 3);
+    }
+
+    #[test]
+    fn plan_skips_only_optional_phases() {
+        let p = phases();
+        assert_eq!(p.plan(&[]).unwrap(), names(&["check", "run", "finish"]));
+        assert_eq!(p.plan(&names(&["check"])).unwrap(), names(&["run", "finish"]));
+        assert!(matches!(
+            p.plan(&names(&["run"])),
+            Err(QueueError::InvalidPhases(_))
+        ));
+        assert!(matches!(
+            p.plan(&names(&["deploy"])),
+            Err(QueueError::UnknownPhase(_))
+        ));
+    }
+
+    #[test]
+    fn plan_refuses_to_skip_everything() {
+        let p = Phases::new(vec![PhaseDef::new("only", "w", "p").optional()]).unwrap();
+        assert!(matches!(
+            p.plan(&names(&["only"])),
+            Err(QueueError::InvalidPhases(_))
+        ));
+    }
+
+    #[test]
+    fn check_plan_wants_known_ordered_complete_plans() {
+        let p = phases();
+        assert!(p.check_plan(&names(&["check", "run", "finish"])).is_ok());
+        assert!(p.check_plan(&names(&["run", "finish"])).is_ok());
+        assert!(matches!(p.check_plan(&[]), Err(QueueError::InvalidPhases(_))));
+        assert!(matches!(
+            p.check_plan(&names(&["run", "deploy"])),
+            Err(QueueError::UnknownPhase(_))
+        ));
+        assert!(matches!(
+            p.check_plan(&names(&["finish", "run"])),
+            Err(QueueError::InvalidPhases(_))
+        ));
+        assert!(matches!(
+            p.check_plan(&names(&["run", "run", "finish"])),
+            Err(QueueError::InvalidPhases(_))
+        ));
+        assert!(matches!(
+            p.check_plan(&names(&["check", "finish"])),
+            Err(QueueError::InvalidPhases(_))
+        ));
+    }
+}

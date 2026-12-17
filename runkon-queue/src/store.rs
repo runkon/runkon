@@ -1,0 +1,166 @@
+//! The [`QueueStore`] trait: the whole interface between the queue and a backend.
+//!
+//! # Backend contract
+//!
+//! Every backend gives these guarantees, and `runkon_test_support::queue_store_conformance!`
+//! checks them:
+//!
+//! - **Atomicity.** Each method is one atomic step: it reads the item, decides and writes
+//!   without another call coming between, across threads and, for a database backend,
+//!   across processes. So of two concurrent `claim`s on a free item, exactly one is granted.
+//! - **Fencing.** An item's `revision` fences [`update`](QueueStore::update): it applies
+//!   only when the caller's revision is the stored one, and returns [`Fenced::Stale`],
+//!   changing nothing, otherwise. A claim's `token` (a ULID the crate makes on every grant)
+//!   and `generation` (the item's previous claim generation plus one) fence
+//!   [`renew_claim`](QueueStore::renew_claim), [`attach_run`](QueueStore::attach_run) and
+//!   [`end_claim`](QueueStore::end_claim): they apply only while both match the item's
+//!   current claim.
+//! - **Store-owned fields.** `claim`, `claim_generation`, `revision` and `created_at` are
+//!   the store's: `update` keeps the stored values, whatever the caller's copy holds.
+//!   Recording an attempt (a failed or expired claim) bumps `revision`, so a host's copy
+//!   read before it is stale.
+//! - **Claims and attempts.** The rules of [`claim_on`](crate::claim_on),
+//!   [`end_claim_on`](crate::end_claim_on) and [`expire_claim_on`](crate::expire_claim_on):
+//!   one claimant per item; a failed or expired claim is an attempt; at `max_attempts`
+//!   attempts the same step parks the item with
+//!   [`ParkReason::AttemptsExhausted`](crate::ParkReason::AttemptsExhausted). A backend
+//!   applies them by calling those functions on the item it read, inside its atomic step.
+//!   A lease still holds at exactly `lease_until`.
+//! - **Ordering.** [`list`](QueueStore::list) orders items by `position`, then by id (ULID
+//!   order, which is the order the ids were made in, to the millisecond).
+//! - **Idempotency.** Enqueuing an id already stored returns the stored item unchanged; a
+//!   second `remove` returns `false`; a second `end_claim` is `Stale`; a second
+//!   `reap_expired_claims` at the same `now` returns nothing.
+//! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
+//!   microseconds. A backend never reads its own clock (no database time functions).
+//! - **Ids** are ULIDs the crate makes ([`ItemId::new`](crate::ItemId::new)); a backend never
+//!   makes its own.
+//! - **Payloads** are JSON ([`StoredItem`]); a backend stores them as JSON text and returns
+//!   them unchanged.
+//! - **No backend types.** Nothing in the trait or [`QueueError`] names a backend type; a
+//!   backend's own errors are boxed into [`QueueError::Backend`].
+//! - **No transactions across stores.** A queue store's methods never join a transaction of
+//!   another store (a workflow store, a pool store); a host orders the calls itself.
+
+use chrono::{DateTime, Duration, Utc};
+
+use crate::claim::{Claim, ClaimEnd, ClaimEnded, Claimant, Claimed};
+use crate::error::QueueError;
+use crate::item::{ItemId, NewItem, StoredItem};
+use crate::Fenced;
+
+/// A store of queue items. See the module's [backend contract](crate::store) for what every
+/// method guarantees.
+///
+/// Not generic over the host's payload, so it is usable as `dyn QueueStore`: items go in and
+/// out as [`StoredItem`]s with JSON payloads ([`NewItem::encode`],
+/// [`StoredItem::decode`](crate::QueueItem::decode)).
+pub trait QueueStore: Send + Sync {
+    /// Add `item` to the queue, pending, at revision 1, with `created_at = updated_at =
+    /// now`.
+    ///
+    /// Idempotent by id: when an item with `item.id` is stored, returns it unchanged and
+    /// writes nothing. A `position` of `None` puts the item after every stored item (the
+    /// highest position plus one, or 0 in an empty store).
+    ///
+    /// Errors: [`QueueError::InvalidItem`] for an empty phase plan or a `max_attempts` of 0,
+    /// changing nothing.
+    fn enqueue(&self, item: NewItem<serde_json::Value>, now: DateTime<Utc>)
+        -> Result<StoredItem, QueueError>;
+
+    /// The item with `id`, or `None`. Reads only.
+    fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError>;
+
+    /// Every item, ordered by `position` and then id. Reads only.
+    fn list(&self) -> Result<Vec<StoredItem>, QueueError>;
+
+    /// Write the caller's changes to `item` (its position, payload, plan, phase,
+    /// dependencies, `after`, park, attempts and `max_attempts`).
+    ///
+    /// Fenced and atomic: it applies only when `item.revision` is the stored revision, then
+    /// stores the item with `revision + 1` and `updated_at = now`, keeping the stored
+    /// `claim`, `claim_generation` and `created_at`, and returns [`Fenced::Applied`] with
+    /// the stored item. A stale revision returns [`Fenced::Stale`] and changes nothing.
+    ///
+    /// Errors: [`QueueError::NotFound`] when no item has `item.id`, and
+    /// [`QueueError::InvalidItem`] for an empty phase plan or a `max_attempts` of 0;
+    /// neither changes anything.
+    fn update(&self, item: &StoredItem, now: DateTime<Utc>)
+        -> Result<Fenced<StoredItem>, QueueError>;
+
+    /// Remove the item with `id`, whatever its state and claim. Returns whether it was
+    /// stored; a second call returns `false`. Items holding on it with `after` see it as
+    /// gone ([`AfterEnd::OtherLeft`](crate::AfterEnd::OtherLeft)).
+    fn remove(&self, id: &ItemId) -> Result<bool, QueueError>;
+
+    /// Claim the item with `id` for `claimant`, with a lease of `lease` from `now`.
+    ///
+    /// Atomic, by the rules of [`claim_on`](crate::claim_on): a claim whose lease ran out
+    /// (`lease_until < now`) is first ended as an expired attempt, which may park the item
+    /// at its cap and is returned in [`Claimed::expired`]; then a live claim by the same
+    /// claimant is returned unchanged, another claimant is refused
+    /// ([`ClaimRefusal::Held`](crate::ClaimRefusal::Held)), as is a done, parked or
+    /// capped item; otherwise a claim is granted with a fresh token and the next
+    /// generation.
+    ///
+    /// This is the store's fenced write only: it doesn't ask the host's admission check
+    /// ([`claim_with_admission`](crate::claim_with_admission) does).
+    ///
+    /// Errors: [`QueueError::NotFound`] and [`QueueError::InvalidLease`] (a lease that is
+    /// not positive or runs past the year 9999), neither changing anything.
+    fn claim(
+        &self,
+        id: &ItemId,
+        claimant: &Claimant,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Claimed, QueueError>;
+
+    /// Extend `claim`'s lease to `now + lease`.
+    ///
+    /// Fenced and atomic: applies only while `claim`'s token and generation match the
+    /// item's current claim, returning [`Fenced::Applied`] with the updated claim; a claim
+    /// ended, reaped or replaced returns [`Fenced::Stale`] and changes nothing. A claim
+    /// whose lease ran out but that hasn't been ended can still be renewed. Doesn't bump
+    /// the item's revision.
+    ///
+    /// Errors: [`QueueError::InvalidLease`], changing nothing.
+    fn renew_claim(
+        &self,
+        claim: &Claim,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<Claim>, QueueError>;
+
+    /// Record `run_id` as the run started under `claim`, so an attempt that ends it names
+    /// the run.
+    ///
+    /// Fenced and atomic, as [`renew_claim`](Self::renew_claim); replaces an earlier run
+    /// id. Doesn't bump the item's revision.
+    fn attach_run(
+        &self,
+        claim: &Claim,
+        run_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<Claim>, QueueError>;
+
+    /// End `claim` with `end`.
+    ///
+    /// Fenced and atomic, by the rules of [`end_claim_on`](crate::end_claim_on): it applies
+    /// only while `claim` is current, removes it and returns [`Fenced::Applied`] with the
+    /// ended claim. [`ClaimEnd::Failed`] records an attempt and, at the item's cap, parks
+    /// it with the attempts listed, in the same step. A second call, or a stale claim,
+    /// returns [`Fenced::Stale`] and changes nothing.
+    fn end_claim(
+        &self,
+        claim: &Claim,
+        end: ClaimEnd,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<ClaimEnded>, QueueError>;
+
+    /// End every claim whose lease ran out before `now` (`lease_until < now`) as an expired
+    /// attempt, by the rules of [`expire_claim_on`](crate::expire_claim_on), and return
+    /// them ordered by item id. Atomic; a second call at the same `now` returns nothing.
+    /// The reaped claims' fenced calls are then [`Fenced::Stale`].
+    fn reap_expired_claims(&self, now: DateTime<Utc>) -> Result<Vec<ClaimEnded>, QueueError>;
+}

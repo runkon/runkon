@@ -1,0 +1,73 @@
+# runkon-queue
+
+A queue of work items that move through host-defined phases, one workflow run per phase, with parking, retry options, `after` holds, fenced claims and waits: the milestone queue as a library, with no host types.
+
+[![crates.io](https://img.shields.io/crates/v/runkon-queue.svg)](https://crates.io/crates/runkon-queue)
+[![docs.rs](https://docs.rs/runkon-queue/badge.svg)](https://docs.rs/runkon-queue)
+[![CI](https://github.com/runkon/runkon/actions/workflows/ci.yml/badge.svg)](https://github.com/runkon/runkon/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
+
+## What it is
+
+- **Items.** A `QueueItem<P>` carries the host's data `P` (stored as JSON), its position (its order, and its priority in pools), its own phase plan, its phase state, what it depends on, an optional `after` hold, a park when a person must act, and its claim and attempts.
+- **Phases.** The host defines `Phases`, each with a workflow and the pool its start needs (for example `check` in the `check` pool, `run` in `agent`, `finish` in `merge:<repo>/<base>`). An item may skip the optional ones. An item goes pending → each phase (waiting, running, gated, done) → done, or is parked. The transition methods take the caller's time, refuse illegal moves and return `queue.*` events.
+- **Parking.** A typed `ParkReason` and `RetryOption`s with the recommended one first: resume from a step, run the phase again, start over, close as done. A being-fixed mark says someone is fixing the cause until it runs out.
+- **`after` holds.** An item waits until another item is done. The hold ends with a reason when the other item fails, leaves or needs a person.
+- **Claims.** One claimant per item, with a lease and fencing. A failed or expired claim counts as an attempt; at the item's cap (1 by default) the item goes to a person with the attempts, their runs and why each ended. An agent's claim goes through the host's admission check.
+- **Waits.** `wait_for` says what an item waits for, in this order: a person, a blocker, its `after` hold, a pool place (with its place in line), a stopped runner, the usage hold.
+- **`QueueHost`**, what the queue asks of the host: what an item is, each phase's workflow and inputs, blocker lookups, admission for pools that run agents, notifications and setup before a run.
+
+The crate depends on `runkon-flow` (for gate waits) and `runkon-pool` (for pool keys and lines).
+
+## Storage
+
+`QueueStore`, with `SchemaStore`, is the whole interface to a backend. The backend contract (atomicity, fencing by revision and by claim token and generation, ordering, idempotent writes, time from the caller, ULID ids, JSON payloads) is in the `runkon_queue::store` module docs and each method's rustdoc. `InMemoryQueueStore` implements it. `runkon_test_support::queue_store_conformance!(make_store)` checks a backend against the contract; `runkon-test-support` is not published to crates.io, so add it as a git dev-dependency.
+
+## Install
+
+```toml
+[dependencies]
+runkon-queue = "0.17.0-alpha"
+```
+
+## Usage
+
+```rust
+use chrono::{Duration, Utc};
+use runkon_queue::{
+    ClaimEnd, Claimant, InMemoryQueueStore, NewItem, PhaseDef, Phases, QueueError, QueueStore,
+};
+
+fn run_one() -> Result<(), QueueError> {
+    let phases = Phases::new(vec![
+        PhaseDef::new("check", "check-ticket", "check").optional(),
+        PhaseDef::new("run", "ticket-to-pr", "agent").running_agents(),
+        PhaseDef::new("finish", "verify-and-merge", "merge:my-repo/main"),
+    ])?;
+    let store = InMemoryQueueStore::new();
+    let now = Utc::now();
+    let item = store.enqueue(
+        NewItem::new(serde_json::json!({ "ticket": 42 }), phases.plan(&["check".into()])?),
+        now,
+    )?;
+
+    if let Some(claim) = store
+        .claim(&item.id, &Claimant::agent("runner-1"), Duration::minutes(10), now)?
+        .into_granted()
+    {
+        // ... start the phase's run, attach it, renew the lease while it runs ...
+        let _ = store.attach_run(&claim, "run-1", Utc::now())?;
+        let _ = store.end_claim(&claim, ClaimEnd::Succeeded, Utc::now())?;
+    }
+    Ok(())
+}
+```
+
+## License
+
+Dual-licensed under either:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+
+at your option.
