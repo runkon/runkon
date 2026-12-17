@@ -14,7 +14,7 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::test_helpers::seed_step_with;
 use runkon_flow::traits::action_executor::ActionRegistry;
-use runkon_flow::traits::persistence::{NewRun, StepUpdate, WorkflowPersistence};
+use runkon_flow::traits::persistence::{NewRun, RunStatusWrite, StepUpdate, WorkflowPersistence};
 use runkon_flow::types::{WorkflowResult, WorkflowRun};
 use runkon_flow::{FlowEngine, FlowEngineBuilder, RunFailureCause};
 
@@ -363,13 +363,16 @@ fn resolve_cause_falls_back_to_failed_step_in_store() {
 fn resolve_cause_falls_back_to_run_error() {
     let p = make_persistence();
     let child = new_run(&p, "child", None);
-    p.update_run_status(
-        &child.id,
-        WorkflowRunStatus::Failed,
-        None,
-        Some("run level error"),
-    )
-    .unwrap();
+    assert_eq!(
+        p.update_run_status(
+            &child.id,
+            WorkflowRunStatus::Failed,
+            None,
+            Some("run level error"),
+        )
+        .unwrap(),
+        RunStatusWrite::Applied
+    );
     let err = stub_parent_error(p, &child.id, None);
     assert_eq!(err, "Sub-workflow 'child' failed: run level error");
 }

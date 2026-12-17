@@ -16,7 +16,10 @@ use runkon_flow::traits::action_executor::{
     ActionExecutor, ActionOutput, ActionParams, ActionRegistry, StepInfo,
 };
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
-use runkon_flow::traits::persistence::{GateStepInfo, NewRun, NewStep, WorkflowPersistence};
+use runkon_flow::status::WorkflowStepStatus;
+use runkon_flow::traits::persistence::{
+    GateAnswer, GateStepInfo, NewRun, NewStep, StepUpdate, WorkflowPersistence,
+};
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::traits::GateApprovalStore;
 use runkon_flow::types::WorkflowExecConfig;
@@ -137,6 +140,37 @@ fn new_run(p: &InMemoryWorkflowPersistence) -> String {
     .id
 }
 
+/// Move a seeded row to `waiting`, as a gate does, then approve it.
+fn approve_seeded_row(
+    p: &InMemoryWorkflowPersistence,
+    id: &str,
+    approved_by: &str,
+    feedback: Option<&str>,
+    selections: Option<&[String]>,
+) {
+    p.update_step(
+        id,
+        StepUpdate {
+            generation: 0,
+            status: WorkflowStepStatus::Waiting,
+            child_run_id: None,
+            result_text: None,
+            context_out: None,
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        p.approve_gate(id, approved_by, feedback, selections)
+            .unwrap(),
+        GateAnswer::Recorded
+    );
+}
+
 /// Seed a gate row already decided, as a run parked before this point would have it.
 fn seed_decided_gate(
     p: &InMemoryWorkflowPersistence,
@@ -164,7 +198,7 @@ fn seed_decided_gate(
             }),
         })
         .unwrap();
-    p.approve_gate(&id, "tester", feedback, selections).unwrap();
+    approve_seeded_row(p, &id, "tester", feedback, selections);
 }
 
 fn decisions(pairs: &[(&str, Option<&str>)]) -> HashMap<String, Result<Option<String>, String>> {
@@ -287,7 +321,7 @@ fn seed_dry_run_gate_row(p: &InMemoryWorkflowPersistence, run_id: &str, name: &s
             gate: None,
         })
         .unwrap();
-    p.approve_gate(&id, "dry-run", None, None).unwrap();
+    approve_seeded_row(p, &id, "dry-run", None, None);
 }
 
 fn timeout_def(on_timeout: runkon_flow::dsl::OnTimeout) -> WorkflowDef {

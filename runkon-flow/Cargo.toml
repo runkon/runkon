@@ -122,6 +122,10 @@ name = "gate_waiting_status"
 required-features = ["test-utils"]
 
 [[test]]
+name = "run_status"
+required-features = ["test-utils"]
+
+[[test]]
 name = "layered_lookup"
 required-features = ["test-utils"]
 

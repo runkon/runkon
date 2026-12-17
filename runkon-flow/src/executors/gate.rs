@@ -11,7 +11,9 @@ use crate::engine_error::{EngineError, Result};
 use crate::events::EngineEvent;
 use crate::status::WorkflowStepStatus;
 use crate::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
-use crate::traits::persistence::{GateApprovalState, GateOption, GateStepInfo, StepUpdate};
+use crate::traits::persistence::{
+    GateAnswer, GateApprovalState, GateOption, GateStepInfo, StepUpdate,
+};
 use crate::types::BlockedOn;
 
 /// Map a gate to the `blocked_on` value recorded while its run waits.
@@ -43,11 +45,43 @@ fn blocked_on_for(node: &GateNode, prompt: Option<String>, options: &[GateOption
     }
 }
 
-/// Return a waiting run to `Running` and clear `blocked_on`. Leaves a `cancelling` or
-/// terminal status alone.
+/// Return a waiting run to `Running` and clear `blocked_on`, fenced by this engine's
+/// lease. Leaves a `cancelling` or terminal status, and another engine's run, alone.
 fn clear_run_waiting(state: &ExecutionState, gate_name: &str, context: &str) {
-    if let Err(e) = state.persistence.clear_run_waiting(&state.workflow_run_id) {
+    let (token, generation) = match state.lease_fence() {
+        Ok(fence) => fence,
+        Err(e) => {
+            tracing::warn!("Gate '{gate_name}': not clearing run waiting status {context}: {e}");
+            return;
+        }
+    };
+    if let Err(e) =
+        state
+            .persistence
+            .clear_run_waiting(&state.workflow_run_id, token, generation)
+    {
         tracing::warn!("Gate '{gate_name}': failed to clear run waiting status {context}: {e}");
+    }
+}
+
+/// `Err(Cancelled)` when the run has been cancelled (`cancelling` or `cancelled`) in
+/// persistence; a read error is logged and treated as not cancelled.
+fn error_if_run_cancelled(state: &ExecutionState, node: &GateNode) -> Result<()> {
+    match state.persistence.is_run_cancelled(&state.workflow_run_id) {
+        Ok(true) => {
+            let reason = crate::cancellation_reason::CancellationReason::UserRequested(None);
+            state.cancellation.cancel(reason.clone());
+            Err(EngineError::Cancelled(reason))
+        }
+        Ok(false) => Ok(()),
+        Err(e) => {
+            tracing::warn!(
+                "Database error during cancellation check for gate '{}': {}",
+                node.name,
+                e
+            );
+            Ok(())
+        }
     }
 }
 
@@ -344,8 +378,7 @@ fn poll_resolver(
                 state
                     .persistence
                     .approve_gate(step_id, &actor, feedback.as_deref(), None);
-            if let Err(e) = recorded {
-                tracing::warn!("Gate '{}': failed to record approval: {e}", node.name);
+            if !resolver_decision_recorded(node, recorded, "approval") {
                 return None;
             }
             Some(GateApprovalState::Approved {
@@ -357,8 +390,7 @@ fn poll_resolver(
             let recorded = state
                 .persistence
                 .reject_gate(step_id, &actor, Some(&reason));
-            if let Err(e) = recorded {
-                tracing::warn!("Gate '{}': failed to record rejection: {e}", node.name);
+            if !resolver_decision_recorded(node, recorded, "rejection") {
                 return None;
             }
             Some(GateApprovalState::Rejected {
@@ -366,6 +398,29 @@ fn poll_resolver(
             })
         }
         GatePoll::Pending => None,
+    }
+}
+
+/// Whether a resolver's decision was recorded. When the step was no longer waiting, a
+/// manual decision (or a cancel) landed first: the next loop iteration reads it.
+fn resolver_decision_recorded(
+    node: &GateNode,
+    recorded: Result<GateAnswer>,
+    what: &str,
+) -> bool {
+    match recorded {
+        Ok(GateAnswer::Recorded) => true,
+        Ok(GateAnswer::NotWaiting { status }) => {
+            tracing::debug!(
+                "Gate '{}': resolver {what} not recorded; the step is already {status}",
+                node.name
+            );
+            false
+        }
+        Err(e) => {
+            tracing::warn!("Gate '{}': failed to record {what}: {e}", node.name);
+            false
+        }
     }
 }
 
@@ -381,6 +436,15 @@ fn poll_resolver(
 pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32) -> Result<()> {
     let pos = state.position;
     state.position += 1;
+
+    // A run resumed at this gate (its previous engine stopped or lost the lease while the
+    // gate waited) still has the gate's waiting row. Peek it before the skip check claims
+    // the occurrence, so the gate reuses that row instead of inserting a second one.
+    let reusable_row = state
+        .resume_ctx
+        .as_ref()
+        .and_then(|c| c.next_waiting(&node.name, iteration))
+        .map(|row| row.id.clone());
 
     // Skip completed gates on resume — restore feedback for downstream steps
     if super::skip_if_already_completed_with(state, &node.name, iteration, &node.name, |s, row| {
@@ -439,30 +503,41 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
         options,
     };
 
-    // Insert step (with gate metadata) and mark as waiting
-    let step_id = super::insert_step_with_status(
-        state,
-        super::StepSpec {
-            step_name: &node.name,
-            role: "gate",
-            pos,
-            iteration,
-            retry_count: None,
-            status: WorkflowStepStatus::Waiting,
-            result_text: None,
-            gate: Some(gate_info),
-        },
-    )?;
+    // Reuse the waiting row of a resumed gate, or insert the step (with gate metadata)
+    // and mark it waiting. The reused row is written nothing: it is already waiting with
+    // its gate metadata, and a decision recorded on it since must not be overwritten.
+    let step_id = match reusable_row {
+        Some(id) => {
+            tracing::info!("Gate '{}': resuming on its waiting row {id}", node.name);
+            id
+        }
+        None => super::insert_step_with_status(
+            state,
+            super::StepSpec {
+                step_name: &node.name,
+                role: "gate",
+                pos,
+                iteration,
+                retry_count: None,
+                status: WorkflowStepStatus::Waiting,
+                result_text: None,
+                gate: Some(gate_info),
+            },
+        )?,
+    };
 
     // Report the wait on the run before the event, so a host reacting to the event already
     // sees `Waiting`. Best effort: the gate works without it.
-    match state
-        .persistence
-        .set_run_waiting(&state.workflow_run_id, &blocked_on)
-    {
+    let set_waiting = state.lease_fence().and_then(|(token, generation)| {
+        state
+            .persistence
+            .set_run_waiting(&state.workflow_run_id, token, generation, &blocked_on)
+    });
+    match set_waiting {
         Ok(true) => {}
         Ok(false) => tracing::warn!(
-            "Gate '{}': run was not set to waiting (not pending, running or waiting)",
+            "Gate '{}': run was not set to waiting (not pending, running or waiting, \
+             or another engine owns it)",
             node.name
         ),
         Err(e) => tracing::warn!("Gate '{}': failed to set run waiting: {e}", node.name),
@@ -539,9 +614,12 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
 
         // Before acting on a decision, confirm this engine still owns the run. A host can
         // resume the run from another engine while this one polls; acting here would then
-        // run the next step a second time.
+        // run the next step a second time. A run cancelled meanwhile finishes cancelled,
+        // whatever the decision (a cancel settles the row as failed, which reads as a
+        // rejection).
         if !matches!(approval, GateApprovalState::Pending) {
             state.verify_lease()?;
+            error_if_run_cancelled(state, node)?;
         }
 
         match approval {
@@ -556,24 +634,7 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
         }
 
         // Check cancellation
-        match state.persistence.is_run_cancelled(&state.workflow_run_id) {
-            Ok(true) => {
-                state
-                    .cancellation
-                    .cancel(crate::cancellation_reason::CancellationReason::UserRequested(None));
-                return Err(EngineError::Cancelled(
-                    crate::cancellation_reason::CancellationReason::UserRequested(None),
-                ));
-            }
-            Ok(false) => {}
-            Err(e) => {
-                tracing::warn!(
-                    "Database error during cancellation check for gate '{}': {}",
-                    node.name,
-                    e
-                );
-            }
-        }
+        error_if_run_cancelled(state, node)?;
     }
 }
 
@@ -812,8 +873,15 @@ mod tests {
             })
             .unwrap()
             .id;
+        // Hold the run's lease, as run_inner does, so the fenced run-status writes apply.
+        let generation = cp
+            .acquire_lease(&run_id, "gate-test-owner", 3600)
+            .unwrap()
+            .unwrap();
         let p: Arc<dyn WorkflowPersistence> = Arc::clone(&cp) as _;
         let mut state = make_test_execution_state(p, run_id.clone());
+        state.owner_token = Some("gate-test-owner".to_string());
+        state.lease_generation = Some(generation);
         state.event_sinks = Arc::from(vec![Arc::new(ForwardSink(sink)) as Arc<dyn EventSink>]);
         (state, cp, run_id)
     }
@@ -917,8 +985,11 @@ mod tests {
     fn timeout_does_not_overwrite_a_cancelling_run() {
         use crate::status::WorkflowRunStatus;
         let (state, cp, run_id) = make_state(VecSink::new());
-        cp.update_run_status(&run_id, WorkflowRunStatus::Cancelling, None, None)
-            .unwrap();
+        assert_eq!(
+            cp.update_run_status(&run_id, WorkflowRunStatus::Cancelling, None, None)
+                .unwrap(),
+            crate::traits::persistence::RunStatusWrite::Applied
+        );
         clear_run_waiting(&state, "approve", "test");
         let run = cp.get_run(&run_id).unwrap().unwrap();
         assert_eq!(run.status, WorkflowRunStatus::Cancelling);
@@ -927,11 +998,18 @@ mod tests {
     #[test]
     fn dry_run_gate_leaves_run_status_alone() {
         use crate::status::WorkflowRunStatus;
+        // A dry-run gate never sets `waiting`: a running run (as run_inner leaves it)
+        // stays running.
         let (mut state, cp, run_id) = make_state(VecSink::new());
+        assert_eq!(
+            cp.update_run_status(&run_id, WorkflowRunStatus::Running, None, None)
+                .unwrap(),
+            crate::traits::persistence::RunStatusWrite::Applied
+        );
         state.exec_config.dry_run = true;
         execute_gate(&mut state, &gate_node(None, 0), 0).unwrap();
         let run = cp.get_run(&run_id).unwrap().unwrap();
-        assert_eq!(run.status, WorkflowRunStatus::Pending);
+        assert_eq!(run.status, WorkflowRunStatus::Running);
         assert!(run.blocked_on.is_none());
     }
 
@@ -1194,8 +1272,11 @@ mod tests {
         let cp2 = Arc::clone(&cp);
         // The resolver's poll lets "alice" approve, then reports Rejected.
         let (polls, _seen) = install_resolver(&mut state, move |_, params| {
-            cp2.approve_gate(&params.step_id, "alice", None, None)
-                .unwrap();
+            assert_eq!(
+                cp2.approve_gate(&params.step_id, "alice", None, None)
+                    .unwrap(),
+                GateAnswer::Recorded
+            );
             GatePoll::Rejected("checks failed".into())
         });
         execute_gate(&mut state, &pr_checks_node(), 0).expect("manual approval wins");
@@ -1203,6 +1284,74 @@ mod tests {
         let step = gate_step(&cp, &run_id);
         assert_eq!(step.gate_approved_by.as_deref(), Some("alice"));
         assert_eq!(step.status, WorkflowStepStatus::Completed);
+    }
+
+    #[test]
+    fn a_decision_on_a_cancelled_run_cancels_the_gate() {
+        let (mut state, cp, _run_id) = make_state(VecSink::new());
+        cp.set_cancelled(true);
+        let (_polls, _seen) = install_resolver(&mut state, |_, _| GatePoll::Approved(None));
+        let err = execute_gate(&mut state, &pr_checks_node(), 0).unwrap_err();
+        assert!(matches!(err, EngineError::Cancelled(_)), "{err}");
+    }
+
+    #[test]
+    fn resolver_decision_not_recorded_when_the_step_is_not_waiting() {
+        let node = pr_checks_node();
+        assert!(resolver_decision_recorded(
+            &node,
+            Ok(GateAnswer::Recorded),
+            "approval"
+        ));
+        assert!(!resolver_decision_recorded(
+            &node,
+            Ok(GateAnswer::NotWaiting {
+                status: WorkflowStepStatus::Completed
+            }),
+            "approval"
+        ));
+        assert!(!resolver_decision_recorded(
+            &node,
+            Err(EngineError::Persistence("x".into())),
+            "rejection"
+        ));
+    }
+
+    #[test]
+    fn a_resumed_gate_reuses_its_waiting_row() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let (_polls, _seen) = install_resolver(&mut state, |_, _| GatePoll::Pending);
+        let mut node = pr_checks_node();
+        node.timeout_secs = 0;
+        node.on_timeout = OnTimeout::Continue;
+        // The first engine's gate leaves a waiting row (written directly here).
+        let first = super::super::insert_step_with_status(
+            &state,
+            super::super::StepSpec {
+                step_name: "approve",
+                role: "gate",
+                pos: 0,
+                iteration: 0,
+                retry_count: None,
+                status: WorkflowStepStatus::Waiting,
+                result_text: None,
+                gate: Some(GateStepInfo {
+                    gate_type: "pr_checks".into(),
+                    prompt: None,
+                    timeout_secs: 0,
+                    options: vec![],
+                }),
+            },
+        )
+        .unwrap();
+        state.resume_ctx = Some(crate::engine::ResumeContext::from_steps(
+            cp.get_steps(&run_id).unwrap(),
+        ));
+        execute_gate(&mut state, &node, 0).unwrap();
+        let steps = cp.get_steps(&run_id).unwrap();
+        assert_eq!(steps.len(), 1, "the resumed gate must not insert a row");
+        assert_eq!(steps[0].id, first);
+        assert_eq!(steps[0].status, WorkflowStepStatus::TimedOut);
     }
 
     #[test]

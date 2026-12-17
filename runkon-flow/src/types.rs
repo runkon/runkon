@@ -14,7 +14,9 @@ pub(crate) type StepKey = (String, u32);
 /// Describes what a workflow run is currently blocked on when in `Waiting` status.
 ///
 /// `gate_name` is the gate step's `step_name`. Hosts find the step row by run id plus
-/// `step_name` with status `waiting`.
+/// `step_name` with status `waiting`: a run has at most one waiting row per gate, because
+/// a gate resumed after a takeover reuses its waiting row, and a cancelled run settles
+/// its waiting rows as `failed`.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]

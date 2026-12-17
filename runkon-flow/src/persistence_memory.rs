@@ -11,10 +11,11 @@ use crate::engine_error::EngineError;
 use crate::extensions::Extensions;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::gate_approval_store::{
-    gate_approval_state_from_fields, GateApprovalState, GateApprovalStore,
+    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
 };
 use crate::traits::persistence::{
-    FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, StepUpdate, WorkflowPersistence,
+    FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, RunStatusWrite, StepUpdate,
+    WorkflowPersistence,
 };
 use crate::types::BlockedOn;
 use crate::types::{FanOutItemRow, WorkflowRun, WorkflowRunStep};
@@ -190,6 +191,97 @@ impl InMemoryWorkflowPersistence {
     }
 }
 
+fn run_not_found(run_id: &str) -> EngineError {
+    EngineError::Persistence(format!("run {run_id} not found"))
+}
+
+fn refuse_waiting_status(status: &WorkflowRunStatus) -> Result<(), EngineError> {
+    if matches!(status, WorkflowRunStatus::Waiting) {
+        return Err(EngineError::Persistence(
+            "Use set_run_waiting to transition to Waiting status".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Whether `run` is held by `token` at `generation`.
+fn fence_holds(run: &WorkflowRun, token: &str, generation: i64) -> bool {
+    run.owner_token.as_deref() == Some(token) && run.generation == generation
+}
+
+impl InMemoryStore {
+    /// Apply a guarded run-status write to an existing run. The caller holds the store
+    /// lock and has checked the run exists (and, for a fenced write, the fence).
+    fn write_run_status(
+        &mut self,
+        run_id: &str,
+        status: WorkflowRunStatus,
+        result_summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<RunStatusWrite, EngineError> {
+        let run = self
+            .runs
+            .get_mut(run_id)
+            .ok_or_else(|| run_not_found(run_id))?;
+        if !run.status.can_transition_to(&status) {
+            return Ok(RunStatusWrite::Kept {
+                status: run.status.clone(),
+            });
+        }
+        let now = Utc::now().to_rfc3339();
+        let is_terminal = status.is_terminal();
+        let settle = status == WorkflowRunStatus::Cancelled;
+        run.status = status;
+        run.result_summary = result_summary.map(String::from);
+        run.error = error.map(String::from);
+        run.blocked_on = None;
+        if is_terminal {
+            run.ended_at = Some(now.clone());
+        }
+        if settle {
+            for step in self.steps.values_mut().filter(|s| {
+                s.workflow_run_id == run_id && s.status == WorkflowStepStatus::Waiting
+            }) {
+                step.status = WorkflowStepStatus::Failed;
+                step.step_error = Some("cancelled".to_string());
+                step.ended_at = Some(now.clone());
+            }
+        }
+        Ok(RunStatusWrite::Applied)
+    }
+
+    /// The run, when `token` and `generation` still hold its lease; `Ok(None)` on a
+    /// fence mismatch. A missing run is an error.
+    fn fenced_run(
+        &mut self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<Option<&mut WorkflowRun>, EngineError> {
+        let run = self
+            .runs
+            .get_mut(run_id)
+            .ok_or_else(|| run_not_found(run_id))?;
+        Ok(fence_holds(run, token, generation).then_some(run))
+    }
+
+    /// The gate step, when it is still waiting; otherwise its status. A missing step is
+    /// an error.
+    fn waiting_gate_step(
+        &mut self,
+        step_id: &str,
+    ) -> Result<std::result::Result<&mut WorkflowRunStep, WorkflowStepStatus>, EngineError> {
+        let step = self
+            .steps
+            .get_mut(step_id)
+            .ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?;
+        if step.status != WorkflowStepStatus::Waiting {
+            return Ok(Err(step.status.clone()));
+        }
+        Ok(Ok(step))
+    }
+}
+
 impl GateApprovalStore for InMemoryWorkflowPersistence {
     fn get_gate_approval(&self, step_id: &str) -> Result<GateApprovalState, EngineError> {
         let store = self.lock()?;
@@ -220,13 +312,13 @@ impl GateApprovalStore for InMemoryWorkflowPersistence {
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<GateAnswer, EngineError> {
         let mut store = self.lock()?;
         let now = Utc::now().to_rfc3339();
-        let step = store
-            .steps
-            .get_mut(step_id)
-            .ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?;
+        let step = match store.waiting_gate_step(step_id)? {
+            Ok(step) => step,
+            Err(status) => return Ok(GateAnswer::NotWaiting { status }),
+        };
         step.gate_approved_at = Some(now.clone());
         step.gate_approved_by = Some(approved_by.to_string());
         step.gate_feedback = feedback.map(String::from);
@@ -237,7 +329,7 @@ impl GateApprovalStore for InMemoryWorkflowPersistence {
         }
         step.status = WorkflowStepStatus::Completed;
         step.ended_at = Some(now);
-        Ok(())
+        Ok(GateAnswer::Recorded)
     }
 
     fn reject_gate(
@@ -245,18 +337,18 @@ impl GateApprovalStore for InMemoryWorkflowPersistence {
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
-    ) -> Result<(), EngineError> {
+    ) -> Result<GateAnswer, EngineError> {
         let mut store = self.lock()?;
         let now = Utc::now().to_rfc3339();
-        let step = store
-            .steps
-            .get_mut(step_id)
-            .ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?;
+        let step = match store.waiting_gate_step(step_id)? {
+            Ok(step) => step,
+            Err(status) => return Ok(GateAnswer::NotWaiting { status }),
+        };
         step.gate_approved_by = Some(rejected_by.to_string());
         step.gate_feedback = feedback.map(String::from);
         step.status = WorkflowStepStatus::Failed;
         step.ended_at = Some(now);
-        Ok(())
+        Ok(GateAnswer::Recorded)
     }
 }
 
@@ -324,39 +416,67 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         status: WorkflowRunStatus,
         result_summary: Option<&str>,
         error: Option<&str>,
-    ) -> Result<(), EngineError> {
-        if matches!(status, WorkflowRunStatus::Waiting) {
-            return Err(EngineError::Persistence(
-                "Use set_run_waiting to transition to Waiting status".into(),
-            ));
-        }
+    ) -> Result<RunStatusWrite, EngineError> {
+        refuse_waiting_status(&status)?;
         let mut store = self.lock()?;
-        let run = store
-            .runs
-            .get_mut(run_id)
-            .ok_or_else(|| EngineError::Persistence(format!("run {run_id} not found")))?;
-        let now = Utc::now().to_rfc3339();
-        let is_terminal = status.is_terminal();
-        run.status = status;
-        run.result_summary = result_summary.map(String::from);
-        run.error = error.map(String::from);
-        run.blocked_on = None;
-        if is_terminal {
-            run.ended_at = Some(now);
-        }
-        Ok(())
+        store.write_run_status(run_id, status, result_summary, error)
     }
 
-    fn set_run_waiting(&self, run_id: &str, blocked_on: &BlockedOn) -> Result<bool, EngineError> {
+    fn update_run_status_fenced(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        status: WorkflowRunStatus,
+        result_summary: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<RunStatusWrite, EngineError> {
+        refuse_waiting_status(&status)?;
+        let mut store = self.lock()?;
+        if store.fenced_run(run_id, token, generation)?.is_none() {
+            return Err(EngineError::Cancelled(CancellationReason::LeaseLost));
+        }
+        store.write_run_status(run_id, status, result_summary, error)
+    }
+
+    fn reopen_failed_run(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, EngineError> {
+        let mut store = self.lock()?;
+        let Some(run) = store.fenced_run(run_id, token, generation)? else {
+            return Err(EngineError::Cancelled(CancellationReason::LeaseLost));
+        };
+        if run.status != WorkflowRunStatus::Failed {
+            return Ok(false);
+        }
+        run.status = WorkflowRunStatus::Running;
+        run.ended_at = None;
+        run.error = None;
+        run.result_summary = None;
+        run.blocked_on = None;
+        Ok(true)
+    }
+
+    fn set_run_waiting(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        blocked_on: &BlockedOn,
+    ) -> Result<bool, EngineError> {
         let mut store = self.lock()?;
         match store.runs.get_mut(run_id) {
             Some(run)
-                if matches!(
-                    run.status,
-                    WorkflowRunStatus::Pending
-                        | WorkflowRunStatus::Running
-                        | WorkflowRunStatus::Waiting
-                ) =>
+                if fence_holds(run, token, generation)
+                    && matches!(
+                        run.status,
+                        WorkflowRunStatus::Pending
+                            | WorkflowRunStatus::Running
+                            | WorkflowRunStatus::Waiting
+                    ) =>
             {
                 run.status = WorkflowRunStatus::Waiting;
                 run.blocked_on = Some(blocked_on.clone());
@@ -366,10 +486,18 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
         }
     }
 
-    fn clear_run_waiting(&self, run_id: &str) -> Result<bool, EngineError> {
+    fn clear_run_waiting(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+    ) -> Result<bool, EngineError> {
         let mut store = self.lock()?;
         match store.runs.get_mut(run_id) {
-            Some(run) if run.status == WorkflowRunStatus::Waiting => {
+            Some(run)
+                if fence_holds(run, token, generation)
+                    && run.status == WorkflowRunStatus::Waiting =>
+            {
                 run.status = WorkflowRunStatus::Running;
                 run.blocked_on = None;
                 Ok(true)
@@ -688,7 +816,7 @@ impl WorkflowPersistence for InMemoryWorkflowPersistence {
 mod tests {
     use super::*;
     use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
-    use crate::traits::gate_approval_store::GateApprovalState;
+    use crate::traits::gate_approval_store::{GateAnswer, GateApprovalState};
     use crate::traits::persistence::{
         FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, StepUpdate, WorkflowPersistence,
     };
@@ -741,8 +869,11 @@ mod tests {
     fn test_list_active_runs_by_status() {
         let p = InMemoryWorkflowPersistence::new();
         let run = p.create_run(make_new_run("test")).unwrap();
-        p.update_run_status(&run.id, WorkflowRunStatus::Running, None, None)
-            .unwrap();
+        assert_eq!(
+            p.update_run_status(&run.id, WorkflowRunStatus::Running, None, None)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
 
         let running = p.list_active_runs(&[WorkflowRunStatus::Running]).unwrap();
         assert_eq!(running.len(), 1);
@@ -1106,14 +1237,39 @@ mod tests {
         assert!(matches!(state, GateApprovalState::Pending));
     }
 
+    /// Insert a step and move it to `waiting`, as a gate does.
+    fn insert_waiting_step(p: &InMemoryWorkflowPersistence, run_id: &str) -> String {
+        let step_id = p.insert_step(make_new_step(run_id, "gate")).unwrap();
+        p.update_step(
+            &step_id,
+            StepUpdate {
+                generation: 0,
+                status: WorkflowStepStatus::Waiting,
+                child_run_id: None,
+                result_text: None,
+                context_out: None,
+                markers_out: None,
+                retry_count: None,
+                structured_output: None,
+                step_error: None,
+                output_file: None,
+            },
+        )
+        .unwrap();
+        step_id
+    }
+
     #[test]
     fn test_approve_gate() {
         let p = InMemoryWorkflowPersistence::new();
         let run = p.create_run(make_new_run("test")).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "gate")).unwrap();
+        let step_id = insert_waiting_step(&p, &run.id);
 
-        p.approve_gate(&step_id, "alice", Some("looks good"), None)
-            .unwrap();
+        assert_eq!(
+            p.approve_gate(&step_id, "alice", Some("looks good"), None)
+                .unwrap(),
+            GateAnswer::Recorded
+        );
 
         let state = p.get_gate_approval(&step_id).unwrap();
         match state {
@@ -1128,11 +1284,14 @@ mod tests {
     fn test_approve_gate_with_selections() {
         let p = InMemoryWorkflowPersistence::new();
         let run = p.create_run(make_new_run("test")).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "gate")).unwrap();
+        let step_id = insert_waiting_step(&p, &run.id);
 
         let selections = vec!["option-a".to_string(), "option-b".to_string()];
-        p.approve_gate(&step_id, "bob", None, Some(&selections))
-            .unwrap();
+        assert_eq!(
+            p.approve_gate(&step_id, "bob", None, Some(&selections))
+                .unwrap(),
+            GateAnswer::Recorded
+        );
 
         let state = p.get_gate_approval(&step_id).unwrap();
         match state {
@@ -1150,9 +1309,13 @@ mod tests {
     fn test_reject_gate() {
         let p = InMemoryWorkflowPersistence::new();
         let run = p.create_run(make_new_run("test")).unwrap();
-        let step_id = p.insert_step(make_new_step(&run.id, "gate")).unwrap();
+        let step_id = insert_waiting_step(&p, &run.id);
 
-        p.reject_gate(&step_id, "carol", Some("not ready")).unwrap();
+        assert_eq!(
+            p.reject_gate(&step_id, "carol", Some("not ready"))
+                .unwrap(),
+            GateAnswer::Recorded
+        );
 
         let state = p.get_gate_approval(&step_id).unwrap();
         match state {
@@ -1176,13 +1339,19 @@ mod tests {
         assert!(!p.is_run_cancelled(&run.id).unwrap());
 
         // Cancelling → cancelled
-        p.update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None)
-            .unwrap();
+        assert_eq!(
+            p.update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
         assert!(p.is_run_cancelled(&run.id).unwrap());
 
         // Cancelled → cancelled
-        p.update_run_status(&run.id, WorkflowRunStatus::Cancelled, None, None)
-            .unwrap();
+        assert_eq!(
+            p.update_run_status(&run.id, WorkflowRunStatus::Cancelled, None, None)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
         assert!(p.is_run_cancelled(&run.id).unwrap());
     }
 
@@ -1360,68 +1529,8 @@ mod tests {
         assert_eq!(gen2, Some(2));
     }
 
-    fn gate_blocked_on() -> BlockedOn {
-        BlockedOn::HumanReview {
-            gate_name: "review".to_string(),
-            prompt: Some("ok?".to_string()),
-            options: vec![],
-        }
-    }
-
-    #[test]
-    fn set_run_waiting_round_trips_and_clear_resets() {
-        let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("wf")).unwrap();
-        assert!(p.set_run_waiting(&run.id, &gate_blocked_on()).unwrap());
-        let got = p.get_run(&run.id).unwrap().unwrap();
-        assert_eq!(got.status, WorkflowRunStatus::Waiting);
-        assert!(matches!(
-            got.blocked_on,
-            Some(BlockedOn::HumanReview { ref gate_name, .. }) if gate_name == "review"
-        ));
-        assert!(p.clear_run_waiting(&run.id).unwrap());
-        let got = p.get_run(&run.id).unwrap().unwrap();
-        assert_eq!(got.status, WorkflowRunStatus::Running);
-        assert!(got.blocked_on.is_none());
-    }
-
-    #[test]
-    fn set_run_waiting_refuses_cancelling_and_terminal_runs() {
-        for status in [WorkflowRunStatus::Cancelling, WorkflowRunStatus::Completed] {
-            let p = InMemoryWorkflowPersistence::new();
-            let run = p.create_run(make_new_run("wf")).unwrap();
-            p.update_run_status(&run.id, status.clone(), None, None)
-                .unwrap();
-            assert!(!p.set_run_waiting(&run.id, &gate_blocked_on()).unwrap());
-            let got = p.get_run(&run.id).unwrap().unwrap();
-            assert_eq!(got.status, status);
-            assert!(got.blocked_on.is_none());
-        }
-        let p = InMemoryWorkflowPersistence::new();
-        assert!(!p.set_run_waiting("missing", &gate_blocked_on()).unwrap());
-    }
-
-    #[test]
-    fn clear_run_waiting_only_changes_waiting_runs() {
-        for status in [WorkflowRunStatus::Running, WorkflowRunStatus::Cancelling] {
-            let p = InMemoryWorkflowPersistence::new();
-            let run = p.create_run(make_new_run("wf")).unwrap();
-            p.update_run_status(&run.id, status.clone(), None, None)
-                .unwrap();
-            assert!(!p.clear_run_waiting(&run.id).unwrap());
-            assert_eq!(p.get_run(&run.id).unwrap().unwrap().status, status);
-        }
-    }
-
-    #[test]
-    fn update_run_status_clears_blocked_on() {
-        let p = InMemoryWorkflowPersistence::new();
-        let run = p.create_run(make_new_run("wf")).unwrap();
-        p.set_run_waiting(&run.id, &gate_blocked_on()).unwrap();
-        p.update_run_status(&run.id, WorkflowRunStatus::Failed, None, Some("x"))
-            .unwrap();
-        let got = p.get_run(&run.id).unwrap().unwrap();
-        assert_eq!(got.status, WorkflowRunStatus::Failed);
-        assert!(got.blocked_on.is_none());
-    }
+    crate::test_helpers::run_status_contract_tests!(
+        InMemoryWorkflowPersistence::new(),
+        |p: &InMemoryWorkflowPersistence, id: &str| p.clear_lease_owner(id, 0)
+    );
 }

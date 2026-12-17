@@ -21,7 +21,7 @@ use crate::status::WorkflowRunStatus;
 use crate::traits::action_executor::{ActionExecutor, ActionRegistry};
 use crate::traits::gate_resolver::{GateResolver, GateResolverRegistry};
 use crate::traits::item_provider::{ItemProvider, ItemProviderRegistry};
-use crate::traits::persistence::WorkflowPersistence;
+use crate::traits::persistence::{RunStatusWrite, WorkflowPersistence};
 use crate::traits::run_context::RunContext;
 use crate::traits::script_env_provider::ScriptEnvProvider;
 use crate::traits::workflow_resolver::WorkflowResolver;
@@ -455,6 +455,30 @@ impl FlowEngine {
             Err(e) => return Err(e),
         }
 
+        // The run is running from here on, fenced by the lease just taken. A run already
+        // cancelling carries on and finishes Cancelled at its first step boundary; a run
+        // that has ended cannot run again.
+        let (token, generation) = state.lease_fence()?;
+        match state.persistence.update_run_status_fenced(
+            &state.workflow_run_id,
+            token,
+            generation,
+            WorkflowRunStatus::Running,
+            None,
+            None,
+        )? {
+            RunStatusWrite::Applied
+            | RunStatusWrite::Kept {
+                status: WorkflowRunStatus::Cancelling,
+            } => {}
+            RunStatusWrite::Kept { status } => {
+                return Err(EngineError::Workflow(format!(
+                    "run {} is {status} and cannot be run",
+                    state.workflow_run_id
+                )));
+            }
+        }
+
         // Ensure the exec_config.shutdown arc exists so cancel_run() can set it.
         let shutdown_arc = state
             .exec_config
@@ -650,7 +674,28 @@ impl FlowEngine {
             ));
         }
 
-        // Acquire before any DB reads so concurrent resume() calls race exactly once.
+        // Completed, cancelled and stopped runs are final. Terminal statuses never change,
+        // so reading before the lease is taken is race-free for these three.
+        let run = state
+            .persistence
+            .get_run(&state.workflow_run_id)?
+            .ok_or_else(|| {
+                EngineError::Workflow(format!(
+                    "resume: run '{}' not found",
+                    state.workflow_run_id
+                ))
+            })?;
+        if matches!(
+            run.status,
+            WorkflowRunStatus::Completed | WorkflowRunStatus::Cancelled | WorkflowRunStatus::Stopped
+        ) {
+            return Err(EngineError::Workflow(format!(
+                "run {} is {}; only a failed or unfinished run can be resumed",
+                state.workflow_run_id, run.status
+            )));
+        }
+
+        // Acquire before any step reads so concurrent resume() calls race exactly once.
         let token = ulid::Ulid::new().to_string();
         let lease_ttl_secs = state.exec_config.lease_ttl_secs;
         match state
@@ -665,13 +710,15 @@ impl FlowEngine {
             Err(e) => return Err(e),
         }
 
-        // A run that died at a gate may be `Waiting`. If the gate was decided meanwhile it is
-        // skipped below, so clear the stale status; a still-pending gate sets it again.
-        if let Err(e) = state.persistence.clear_run_waiting(&state.workflow_run_id) {
-            tracing::warn!(
-                "resume: failed to clear waiting status on run '{}': {e}",
-                state.workflow_run_id
-            );
+        // A failed run is reopened under the lease; any other run is left as it is. A run
+        // that died at a gate may be `Waiting`: run_inner's `Running` write clears that,
+        // and a gate still pending sets it again.
+        let (token, generation) = state.lease_fence()?;
+        if state
+            .persistence
+            .reopen_failed_run(&state.workflow_run_id, token, generation)?
+        {
+            tracing::info!("resume: reopened failed run '{}'", state.workflow_run_id);
         }
 
         let steps = state
@@ -685,8 +732,9 @@ impl FlowEngine {
             })?;
         let ctx = crate::engine::ResumeContext::from_steps(steps);
         // A run whose only recorded steps failed still resumes when one of them left an
-        // agent run to recover output from (#143).
-        if !ctx.is_empty() || ctx.has_prior_failed() {
+        // agent run to recover output from (#143), and a run that stopped at a gate
+        // resumes so the gate reuses its waiting row.
+        if !ctx.is_empty() || ctx.has_prior_failed() || ctx.has_waiting() {
             state.resume_ctx = Some(ctx);
         }
         self.run(def, state)
@@ -730,11 +778,16 @@ impl FlowEngine {
                 }
             };
 
-        // Mark DB as Cancelling so cross-process engines also observe the signal.
-        if let Err(e) =
-            persistence.update_run_status(run_id, WorkflowRunStatus::Cancelling, None, None)
-        {
-            tracing::warn!("cancel_run: failed to mark run {run_id} as Cancelling in DB: {e}");
+        // Mark DB as Cancelling so cross-process engines also observe the signal. A run
+        // that has already ended keeps its status.
+        match persistence.update_run_status(run_id, WorkflowRunStatus::Cancelling, None, None) {
+            Ok(RunStatusWrite::Applied) => {}
+            Ok(RunStatusWrite::Kept { status }) => tracing::debug!(
+                "cancel_run: run {run_id} is {status}; its status was not changed to cancelling"
+            ),
+            Err(e) => {
+                tracing::warn!("cancel_run: failed to mark run {run_id} as Cancelling in DB: {e}")
+            }
         }
 
         // Set the executor shutdown flag so the in-flight step stops promptly.
@@ -2297,9 +2350,12 @@ mod tests {
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
-        persistence
-            .update_run_status(&run.id, WorkflowRunStatus::Running, None, None)
-            .unwrap();
+        assert_eq!(
+            persistence
+                .update_run_status(&run.id, WorkflowRunStatus::Running, None, None)
+                .unwrap(),
+            crate::traits::persistence::RunStatusWrite::Applied
+        );
 
         let engine = FlowEngineBuilder::new().build().unwrap();
 
@@ -3967,14 +4023,22 @@ mod tests {
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
-        persistence
+        // An earlier engine set the run waiting, then went away and released the lease.
+        let generation = persistence
+            .acquire_lease(&run.id, "earlier-engine", 3600)
+            .unwrap()
+            .unwrap();
+        assert!(persistence
             .set_run_waiting(
                 &run.id,
+                "earlier-engine",
+                generation,
                 &BlockedOn::PrChecks {
                     gate_name: "g".to_string(),
                 },
             )
-            .unwrap();
+            .unwrap());
+        persistence.clear_lease_owner(&run.id, 0);
 
         // resume() dispatches through the state's registry, not the builder's.
         let (_alpha_count, _beta_count, mut state) =
@@ -4195,9 +4259,12 @@ mod tests {
         let run = make_test_run(&persistence);
 
         // Simulate cross-process cancel by directly writing Cancelling to DB.
-        persistence
-            .update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None)
-            .unwrap();
+        assert_eq!(
+            persistence
+                .update_run_status(&run.id, WorkflowRunStatus::Cancelling, None, None)
+                .unwrap(),
+            crate::traits::persistence::RunStatusWrite::Applied
+        );
 
         // is_run_cancelled must return true for Cancelling status.
         assert!(
