@@ -101,16 +101,16 @@ impl<P> QueueItem<P> {
     /// Refuse a phase move on a parked or done item.
     pub(crate) fn ensure_movable(&self, action: &'static str) -> Result<(), QueueError> {
         if self.is_parked() {
-            return Err(QueueError::transition("parked", action));
+            return Err(QueueError::transition(self.id, "parked", action));
         }
         if self.is_done() {
-            return Err(QueueError::transition("done", action));
+            return Err(QueueError::transition(self.id, "done", action));
         }
         Ok(())
     }
 
     fn refuse(&self, action: &'static str) -> QueueError {
-        QueueError::transition(self.phase.describe(), action)
+        QueueError::transition(self.id, self.phase.describe(), action)
     }
 
     /// Move to the next phase: from pending to the first planned phase, or from a done
@@ -348,7 +348,7 @@ mod tests {
         let before = it.clone();
         assert!(matches!(
             it.phase_started("r", t0()),
-            Err(QueueError::InvalidTransition { .. })
+            Err(QueueError::InvalidTransition { item, .. }) if item == before.id
         ));
         assert!(it.phase_gated(None, t0()).is_err());
         assert!(it.phase_resumed(t0()).is_err());

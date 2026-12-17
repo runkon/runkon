@@ -196,6 +196,7 @@ impl<P> QueueItem<P> {
         self.ensure_movable("be parked")?;
         if options.is_empty() {
             return Err(QueueError::transition(
+                self.id,
                 "offering no retry options",
                 "be parked",
             ));
@@ -242,10 +243,11 @@ impl<P> QueueItem<P> {
     /// Check that the item is parked and offers `option`.
     pub(crate) fn check_retry(&self, option: &RetryOption) -> Result<(), QueueError> {
         let Some(park) = &self.park else {
-            return Err(QueueError::transition(self.phase.describe(), "be retried"));
+            return Err(QueueError::transition(self.id, self.phase.describe(), "be retried"));
         };
         if !park.options.iter().any(|o| o.admits(option)) {
             return Err(QueueError::transition(
+                self.id,
                 "parked without that retry option",
                 "be retried",
             ));
@@ -254,6 +256,7 @@ impl<P> QueueItem<P> {
             && !matches!(self.phase, PhaseState::InPhase { .. })
         {
             return Err(QueueError::transition(
+                self.id,
                 self.phase.describe(),
                 "resume a run",
             ));
@@ -275,6 +278,7 @@ impl<P> QueueItem<P> {
             RetryOption::ResumeFrom { run_id, step } => {
                 let PhaseState::InPhase { name, .. } = &self.phase else {
                     return Err(QueueError::transition(
+                        self.id,
                         self.phase.describe(),
                         "resume a run",
                     ));
@@ -319,7 +323,7 @@ impl<P> QueueItem<P> {
     /// item is already done.
     pub fn close_as_done(&mut self, now: DateTime<Utc>) -> Result<Vec<QueueEvent>, QueueError> {
         if self.is_done() {
-            return Err(QueueError::transition("done", "be closed"));
+            return Err(QueueError::transition(self.id, "done", "be closed"));
         }
         self.park = None;
         self.after = None;
@@ -346,12 +350,14 @@ impl<P> QueueItem<P> {
     ) -> Result<(), QueueError> {
         if until <= now {
             return Err(QueueError::transition(
+                self.id,
                 "given a mark that has already run out",
                 "be marked as being fixed",
             ));
         }
         let Some(park) = &mut self.park else {
             return Err(QueueError::transition(
+                self.id,
                 self.phase.describe(),
                 "be marked as being fixed",
             ));

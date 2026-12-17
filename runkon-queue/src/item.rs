@@ -210,7 +210,9 @@ impl<P: Serialize> QueueItem<P> {
     ///
     /// Errors: [`QueueError::Payload`] when the payload doesn't serialize.
     pub fn encode(&self) -> Result<StoredItem, QueueError> {
-        Ok(self.with_payload(serde_json::to_value(&self.payload)?))
+        let payload =
+            serde_json::to_value(&self.payload).map_err(QueueError::payload(self.id))?;
+        Ok(self.with_payload(payload))
     }
 }
 
@@ -219,7 +221,9 @@ impl StoredItem {
     ///
     /// Errors: [`QueueError::Payload`] when the JSON isn't a `P`.
     pub fn decode<P: DeserializeOwned>(&self) -> Result<QueueItem<P>, QueueError> {
-        Ok(self.with_payload(serde_json::from_value(self.payload.clone())?))
+        let payload = serde_json::from_value(self.payload.clone())
+            .map_err(QueueError::payload(self.id))?;
+        Ok(self.with_payload(payload))
     }
 }
 
@@ -320,7 +324,8 @@ impl<P: Serialize> NewItem<P> {
         Ok(NewItem {
             id: self.id,
             position: self.position,
-            payload: serde_json::to_value(&self.payload)?,
+            payload: serde_json::to_value(&self.payload)
+                .map_err(QueueError::payload(self.id))?,
             phases: self.phases,
             depends_on: self.depends_on,
             max_attempts: self.max_attempts,
@@ -454,7 +459,24 @@ mod tests {
         let stored = NewItem::new(serde_json::json!("text"), vec!["a".into()]).into_item(0, t0());
         assert!(matches!(
             stored.decode::<TestPayload>(),
-            Err(QueueError::Payload { .. })
+            Err(QueueError::Payload { item, .. }) if item == stored.id
+        ));
+    }
+
+    #[test]
+    fn a_payload_that_does_not_serialize_names_the_item() {
+        // JSON object keys must be strings, so a tuple key can't be written.
+        let payload = std::collections::BTreeMap::from([((1u8, 2u8), 3u8)]);
+        let new = NewItem::new(payload, vec!["a".into()]);
+        let id = new.id;
+        let it = new.clone().into_item(0, t0());
+        assert!(matches!(
+            it.encode(),
+            Err(QueueError::Payload { item, .. }) if item == id
+        ));
+        assert!(matches!(
+            new.encode(),
+            Err(QueueError::Payload { item, .. }) if item == id
         ));
     }
 

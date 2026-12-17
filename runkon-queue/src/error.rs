@@ -21,8 +21,10 @@ pub enum QueueError {
 
     /// The item can't make this move from where it is (a phase move on a parked or done
     /// item, a retry option the park doesn't offer, …). Nothing changed.
-    #[error("queue item can't {action} while {from}")]
+    #[error("queue item {item} can't {action} while {from}")]
     InvalidTransition {
+        /// The item that was asked to move.
+        item: ItemId,
         /// Where the item is, in words.
         from: String,
         /// What was asked of it.
@@ -52,8 +54,10 @@ pub enum QueueError {
     InvalidLease(String),
 
     /// The host's payload could not be written to or read from JSON.
-    #[error("queue item payload: {source}")]
+    #[error("queue item {item} payload: {source}")]
     Payload {
+        /// The item whose payload it is.
+        item: ItemId,
         /// serde's error.
         #[source]
         source: serde_json::Error,
@@ -131,17 +135,17 @@ impl QueueError {
     }
 
     /// An [`InvalidTransition`](Self::InvalidTransition).
-    pub(crate) fn transition(from: impl Into<String>, action: &'static str) -> Self {
+    pub(crate) fn transition(item: ItemId, from: impl Into<String>, action: &'static str) -> Self {
         Self::InvalidTransition {
+            item,
             from: from.into(),
             action,
         }
     }
-}
 
-impl From<serde_json::Error> for QueueError {
-    fn from(source: serde_json::Error) -> Self {
-        Self::Payload { source }
+    /// A [`Payload`](Self::Payload) error for `item`, to pass to `map_err`.
+    pub(crate) fn payload(item: ItemId) -> impl FnOnce(serde_json::Error) -> Self {
+        move |source| Self::Payload { item, source }
     }
 }
 
@@ -168,10 +172,12 @@ mod tests {
     }
 
     #[test]
-    fn payload_error_comes_from_serde() {
+    fn payload_error_names_the_item_and_keeps_serdes_error() {
+        let id = ItemId::new();
         let serde_err = serde_json::from_str::<u32>("\"x\"").unwrap_err();
-        let err = QueueError::from(serde_err);
-        assert!(matches!(err, QueueError::Payload { .. }));
+        let err = QueueError::payload(id)(serde_err);
+        assert!(matches!(err, QueueError::Payload { item, .. } if item == id));
+        assert!(err.to_string().contains(&id.to_string()), "{err}");
         assert!(std::error::Error::source(&err).is_some());
     }
 
@@ -187,7 +193,11 @@ mod tests {
 
     #[test]
     fn invalid_transition_says_what_and_where() {
-        let msg = QueueError::transition("parked", "start a phase").to_string();
-        assert_eq!(msg, "queue item can't start a phase while parked");
+        let id = ItemId::new();
+        let msg = QueueError::transition(id, "parked", "start a phase").to_string();
+        assert_eq!(
+            msg,
+            format!("queue item {id} can't start a phase while parked")
+        );
     }
 }
