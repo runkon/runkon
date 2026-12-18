@@ -33,6 +33,9 @@ use common::{named_executors, ActionExecutor, MockItemProvider};
 /// How long an executor waits for the cancel before giving up.
 const CANCEL_WAIT: Duration = Duration::from_secs(10);
 
+/// `result_text` of an attempt that succeeded after its run was cancelled.
+const FINISHED_AFTER_CANCEL: &str = "cancelled after the attempt finished";
+
 // ---------------------------------------------------------------------------
 // Executors
 // ---------------------------------------------------------------------------
@@ -387,7 +390,8 @@ fn call_that_finishes_after_the_cancel_is_not_recorded_completed() {
         let def = parse("workflow top {\n  call late { retries = 2 }\n  call after\n}");
         run_and_cancel(&h, started_rx, &def, by);
         assert_eq!(h.counters.late.load(Ordering::SeqCst), 1);
-        assert_one_cancelled_row(&h, &h.root, "late");
+        let row = assert_one_cancelled_row(&h, &h.root, "late");
+        assert_eq!(row.result_text.as_deref(), Some(FINISHED_AFTER_CANCEL));
         assert_root_cancelled(&h);
     }
 }
@@ -397,8 +401,8 @@ fn call_that_finishes_after_the_cancel_is_not_recorded_completed() {
 // ---------------------------------------------------------------------------
 
 /// A script that appends to `count`, signals `started`, waits for `cancelled` to exist,
-/// then fails.
-fn blocking_script(name: &str, dir: &Path, retries: u32) -> WorkflowNode {
+/// then exits with `exit_code`.
+fn blocking_script(name: &str, dir: &Path, retries: u32, exit_code: i32) -> WorkflowNode {
     let count = dir.join("count");
     let started = dir.join("started");
     let cancelled = dir.join("cancelled");
@@ -407,7 +411,7 @@ fn blocking_script(name: &str, dir: &Path, retries: u32) -> WorkflowNode {
         run: format!(
             "echo ran >> '{count}'; touch '{started}'; i=0; \
              while [ ! -f '{cancelled}' ] && [ $i -lt 400 ]; do sleep 0.025; i=$((i+1)); done; \
-             exit 1",
+             exit {exit_code}",
             count = count.display(),
             started = started.display(),
             cancelled = cancelled.display(),
@@ -429,39 +433,54 @@ fn wait_for_file(path: &Path) {
     }
 }
 
+/// Run a `blocking_script` step, cancelling the run `by` while it runs, and check that it
+/// ran once and left one cancelled row, which is returned.
+fn run_cancelled_script(by: CancelBy, exit_code: i32) -> WorkflowRunStep {
+    let dir = tempfile::tempdir().unwrap();
+    let (h, _started_rx) = Harness::new(memory(), "top");
+    let def = common::make_def(
+        "top",
+        vec![
+            blocking_script("s", dir.path(), 2, exit_code),
+            common::call_node("after"),
+        ],
+    );
+    let engine = h.engine();
+    let canceller = {
+        let p = Arc::clone(&h.p);
+        let root = h.root.clone();
+        let engine = Arc::clone(&engine);
+        let dir = dir.path().to_path_buf();
+        std::thread::spawn(move || {
+            wait_for_file(&dir.join("started"));
+            cancel_root(p.as_ref(), &engine, &root, by);
+            std::fs::write(dir.join("cancelled"), "").unwrap();
+        })
+    };
+    let mut state = h.state(&h.root, "top");
+    let result = engine.run(&def, &mut state);
+    canceller.join().unwrap();
+    assert!(!result.expect("the run returns a result").all_succeeded);
+
+    let runs = std::fs::read_to_string(dir.path().join("count")).unwrap();
+    assert_eq!(runs.lines().count(), 1, "no retry");
+    let row = assert_one_cancelled_row(&h, &h.root, "s");
+    assert_root_cancelled(&h);
+    row
+}
+
 #[test]
 fn script_with_retries_is_not_retried() {
     for by in [CancelBy::Host, CancelBy::Engine] {
-        let dir = tempfile::tempdir().unwrap();
-        let (h, _started_rx) = Harness::new(memory(), "top");
-        let def = common::make_def(
-            "top",
-            vec![
-                blocking_script("s", dir.path(), 2),
-                common::call_node("after"),
-            ],
-        );
-        let engine = h.engine();
-        let canceller = {
-            let p = Arc::clone(&h.p);
-            let root = h.root.clone();
-            let engine = Arc::clone(&engine);
-            let dir = dir.path().to_path_buf();
-            std::thread::spawn(move || {
-                wait_for_file(&dir.join("started"));
-                cancel_root(p.as_ref(), &engine, &root, by);
-                std::fs::write(dir.join("cancelled"), "").unwrap();
-            })
-        };
-        let mut state = h.state(&h.root, "top");
-        let result = engine.run(&def, &mut state);
-        canceller.join().unwrap();
-        assert!(!result.expect("the run returns a result").all_succeeded);
+        run_cancelled_script(by, 1);
+    }
+}
 
-        let runs = std::fs::read_to_string(dir.path().join("count")).unwrap();
-        assert_eq!(runs.lines().count(), 1, "no retry");
-        assert_one_cancelled_row(&h, &h.root, "s");
-        assert_root_cancelled(&h);
+#[test]
+fn script_that_finishes_after_the_cancel_is_not_recorded_completed() {
+    for by in [CancelBy::Host, CancelBy::Engine] {
+        let row = run_cancelled_script(by, 0);
+        assert_eq!(row.result_text.as_deref(), Some(FINISHED_AFTER_CANCEL));
     }
 }
 
@@ -478,7 +497,24 @@ fn parallel_branch_with_retries_is_not_retried() {
         );
         run_and_cancel(&h, started_rx, &def, by);
         assert_eq!(h.counters.killed.load(Ordering::SeqCst), 1, "no retry");
-        assert_one_cancelled_row(&h, &h.root, "killed");
+        let row = assert_one_cancelled_row(&h, &h.root, "killed");
+        let text = row.result_text.unwrap_or_default();
+        assert!(text.contains("agent killed"), "attempt error lost: {text}");
+        assert_root_cancelled(&h);
+    }
+}
+
+#[test]
+fn parallel_branch_that_finishes_after_the_cancel_is_not_recorded_completed() {
+    for by in [CancelBy::Host, CancelBy::Engine] {
+        let (h, started_rx) = Harness::new(memory(), "top");
+        let def = parse(
+            "workflow top {\n  parallel {\n    call late { retries = 2 }\n  }\n  call after\n}",
+        );
+        run_and_cancel(&h, started_rx, &def, by);
+        assert_eq!(h.counters.late.load(Ordering::SeqCst), 1);
+        let row = assert_one_cancelled_row(&h, &h.root, "late");
+        assert_eq!(row.result_text.as_deref(), Some(FINISHED_AFTER_CANCEL));
         assert_root_cancelled(&h);
     }
 }

@@ -307,32 +307,26 @@ fn execute_call_inner(
         // throttle: a host's cancel reaches the engine through it, and the agent it killed
         // returns an ordinary error.
         if let Some(reason) = super::run_cancel_reason(state) {
-            let (result_text, child_run_id) = match &dispatch_result {
-                Ok(output) => (
-                    "cancelled after the attempt finished".to_string(),
-                    output.child_run_id.clone(),
-                ),
-                Err(EngineError::Cancelled(_)) => ("executor shutdown requested".to_string(), None),
-                Err(e) => (e.to_string(), None),
-            };
-            tracing::info!(
-                "Step '{}' (attempt {}/{}): run cancelled, not retrying",
-                agent_label,
-                attempt + 1,
-                max_attempts,
-            );
-            super::record_attempt_cancelled(
+            let child_run_id = dispatch_result
+                .as_ref()
+                .ok()
+                .and_then(|output| output.child_run_id.clone());
+            return super::stop_attempt_for_cancel(
                 state,
                 super::StepRef {
                     id: &step_id,
                     name: agent_label,
                 },
-                result_text,
-                attempt,
-                child_run_id,
-                None,
-            )?;
-            return Err(EngineError::Cancelled(reason));
+                &format!("Step '{agent_label}'"),
+                super::CancelledAttempt {
+                    result_text: super::cancelled_result_text(&dispatch_result),
+                    attempt,
+                    max_attempts,
+                    child_run_id,
+                    output_file: None,
+                },
+                reason,
+            );
         }
 
         // Classify the attempt once: a missing required output block fails it like an
@@ -406,7 +400,7 @@ fn execute_call_inner(
                         id: &step_id,
                         name: agent_label,
                     },
-                    "executor shutdown requested".to_string(),
+                    crate::constants::RESULT_EXECUTOR_SHUTDOWN.to_string(),
                     attempt,
                     None,
                     None,

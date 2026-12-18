@@ -886,7 +886,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         // already final and is recorded as one.
         let cancel_view = match &attempt_result {
             ScriptAttempt::Succeeded { output, .. } => Some((
-                "cancelled after the attempt finished".to_string(),
+                crate::constants::RESULT_CANCELLED_AFTER_ATTEMPT.to_string(),
                 Some(output),
             )),
             ScriptAttempt::Failed { error, output } => Some((error.clone(), output.as_ref())),
@@ -895,24 +895,22 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         if let Some((result_text, output)) = cancel_view {
             if let Some(reason) = super::run_cancel_reason(state) {
                 let log_file = write_attempt_log(log_path.as_deref(), output);
-                tracing::info!(
-                    "script '{}' (attempt {}/{}): run cancelled, not retrying",
-                    node.name,
-                    attempt + 1,
-                    max_attempts,
-                );
-                super::record_attempt_cancelled(
+                return super::stop_attempt_for_cancel(
                     state,
                     super::StepRef {
                         id: &step_id,
                         name: &node.name,
                     },
-                    result_text,
-                    attempt,
-                    None,
-                    log_file,
-                )?;
-                return Err(crate::engine_error::EngineError::Cancelled(reason));
+                    &format!("script '{}'", node.name),
+                    super::CancelledAttempt {
+                        result_text,
+                        attempt,
+                        max_attempts,
+                        child_run_id: None,
+                        output_file: log_file,
+                    },
+                    reason,
+                );
             }
         }
 

@@ -36,6 +36,12 @@ pub const STOP_MARKER: &str = "FLOW_STOP:";
 /// `failed` (there is no cancelled step status) and this value tells it from a real failure.
 pub(crate) const STEP_ERROR_CANCELLED: &str = "cancelled";
 
+/// `result_text` of a cancelled attempt that finished successfully after the cancel.
+pub(crate) const RESULT_CANCELLED_AFTER_ATTEMPT: &str = "cancelled after the attempt finished";
+
+/// `result_text` of an attempt whose executor cancelled itself.
+pub(crate) const RESULT_EXECUTOR_SHUTDOWN: &str = "executor shutdown requested";
+
 /// Column list for `workflow_run_steps` SELECT queries (used by row mappers in both
 /// conductor-core and runkon-flow). Single source of truth — importers use
 /// `runkon_flow::constants::STEP_COLUMNS` or `pub use` re-export.

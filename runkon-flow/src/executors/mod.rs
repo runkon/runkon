@@ -157,20 +157,84 @@ pub(super) fn run_cancel_reason(
                 .unwrap_or(CancellationReason::ParentCancelled),
         );
     }
-    if run_cancelled_in_store(
-        state.persistence.as_ref(),
-        &state.workflow_run_id,
-        MAX_ANCESTOR_HOPS,
-    ) {
-        tracing::info!(
-            "Workflow run {} cancelled, stopping before the next attempt",
-            state.workflow_run_id
-        );
-        let reason = CancellationReason::UserRequested(None);
-        state.cancellation.cancel(reason.clone());
-        return Some(reason);
+    let reason = run_cancel_reason_in_store(state.persistence.as_ref(), &state.workflow_run_id)?;
+    state.cancellation.cancel(reason.clone());
+    Some(reason)
+}
+
+/// The store half of [`run_cancel_reason`], for callers with no `ExecutionState` (parallel
+/// branch threads): `UserRequested(None)` when the run or an ancestor is cancelled.
+pub(super) fn run_cancel_reason_in_store(
+    persistence: &dyn crate::traits::persistence::WorkflowPersistence,
+    run_id: &str,
+) -> Option<crate::cancellation_reason::CancellationReason> {
+    if !run_cancelled_in_store(persistence, run_id, MAX_ANCESTOR_HOPS) {
+        return None;
     }
-    None
+    tracing::info!("Workflow run {run_id} cancelled, stopping before the next attempt");
+    Some(crate::cancellation_reason::CancellationReason::UserRequested(None))
+}
+
+/// The `result_text` of an attempt a run cancel ended: the attempt's own error, so a real
+/// failure isn't lost, or a note that it finished after the cancel.
+pub(super) fn cancelled_result_text<T>(result: &crate::engine_error::Result<T>) -> String {
+    match result {
+        Ok(_) => crate::constants::RESULT_CANCELLED_AFTER_ATTEMPT.to_string(),
+        Err(EngineError::Cancelled(_)) => crate::constants::RESULT_EXECUTOR_SHUTDOWN.to_string(),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Log that a cancelled run gets no further attempt. `attempt` is the 0-based attempt that
+/// just ended; `ended_with` is how it ended, when the caller has that at hand.
+pub(super) fn log_cancel_not_retrying(
+    label: &str,
+    attempt: u32,
+    max_attempts: u32,
+    ended_with: Option<&str>,
+) {
+    tracing::info!(
+        "{label} (attempt {}/{max_attempts}): run cancelled, not retrying{}",
+        attempt + 1,
+        ended_with
+            .map(|e| format!("; attempt ended with: {e}"))
+            .unwrap_or_default(),
+    );
+}
+
+/// An attempt that ended under a cancelled run, as [`stop_attempt_for_cancel`] records it.
+pub(super) struct CancelledAttempt {
+    pub result_text: String,
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub child_run_id: Option<String>,
+    pub output_file: Option<String>,
+}
+
+/// Log and record an attempt of a cancelled run, then return the cancellation error that
+/// ends the step. Only returns `Err`: `Cancelled(reason)`, or the failed row write.
+pub(super) fn stop_attempt_for_cancel(
+    state: &crate::engine::ExecutionState,
+    step: StepRef<'_>,
+    label: &str,
+    ended: CancelledAttempt,
+    reason: crate::cancellation_reason::CancellationReason,
+) -> crate::engine_error::Result<()> {
+    log_cancel_not_retrying(
+        label,
+        ended.attempt,
+        ended.max_attempts,
+        Some(&ended.result_text),
+    );
+    record_attempt_cancelled(
+        state,
+        step,
+        ended.result_text,
+        ended.attempt,
+        ended.child_run_id,
+        ended.output_file,
+    )?;
+    Err(EngineError::Cancelled(reason))
 }
 
 /// The update that marks a step row as ended by a run cancel: `Failed` with
@@ -883,6 +947,22 @@ mod tests {
             Some("no block")
         );
         assert_eq!(missing_required_output(&output, false), None);
+    }
+
+    #[test]
+    fn cancelled_result_text_keeps_the_error_or_says_how_the_attempt_ended() {
+        use crate::cancellation_reason::CancellationReason;
+        let text = |r: crate::engine_error::Result<()>| cancelled_result_text(&r);
+        assert_eq!(text(Ok(())), crate::constants::RESULT_CANCELLED_AFTER_ATTEMPT);
+        assert_eq!(
+            text(Err(EngineError::Cancelled(
+                CancellationReason::EngineShutdown
+            ))),
+            crate::constants::RESULT_EXECUTOR_SHUTDOWN
+        );
+        let err = EngineError::Workflow("agent killed".into());
+        let expected = err.to_string();
+        assert_eq!(text(Err(err)), expected);
     }
 
     #[test]

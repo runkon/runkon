@@ -562,9 +562,11 @@ pub fn execute_call_workflow(
         // A cancelled run starts no retry.
         if attempt > 0 {
             if let Some(reason) = super::run_cancel_reason(state) {
-                tracing::info!(
-                    "Step 'workflow:{}': run cancelled, not retrying",
-                    node.workflow
+                super::log_cancel_not_retrying(
+                    &format!("Step 'workflow:{}'", node.workflow),
+                    attempt - 1,
+                    max_attempts,
+                    None,
                 );
                 return Err(EngineError::Cancelled(reason));
             }
