@@ -102,7 +102,10 @@ pub(crate) fn place_block(
             }
         }
     };
-    let before = slot.checked_sub(1).and_then(|i| rest.get(i)).map(|(_, p)| *p);
+    let before = slot
+        .checked_sub(1)
+        .and_then(|i| rest.get(i))
+        .map(|(_, p)| *p);
     let after = rest.get(slot).map(|(_, p)| *p);
 
     let positions = kept(block, before, after)
@@ -360,7 +363,11 @@ mod tests {
     #[test]
     fn an_unknown_anchor_is_not_found() {
         let v = ids(2);
-        let err = place_block(&[(v[0], 0)], &new(&[v[1]]), &Placement::Before(ItemId::new()));
+        let err = place_block(
+            &[(v[0], 0)],
+            &new(&[v[1]]),
+            &Placement::Before(ItemId::new()),
+        );
         assert!(matches!(err, Err(QueueError::NotFound(_))));
     }
 

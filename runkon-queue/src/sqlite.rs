@@ -1763,10 +1763,20 @@ mod tests {
         // The block fits in the gap: one items row written, no child rows.
         assert_eq!(changes() - start, 1);
         let ids: Vec<ItemId> = order.iter().map(|i| i.id).collect();
-        assert_eq!(ids.len(), 4, "the item with children holds after one more item");
-        assert!(ids.ends_with(&[with_children.id, moving.id, last.id]), "{ids:?}");
+        assert_eq!(
+            ids.len(),
+            4,
+            "the item with children holds after one more item"
+        );
+        assert!(
+            ids.ends_with(&[with_children.id, moving.id, last.id]),
+            "{ids:?}"
+        );
         assert_eq!(store.get(&with_children.id).unwrap(), Some(with_children));
-        assert_eq!(store.get(&last.id).unwrap().unwrap().revision, last.revision);
+        assert_eq!(
+            store.get(&last.id).unwrap().unwrap().revision,
+            last.revision
+        );
         let moved = store.get(&moving.id).unwrap().unwrap();
         assert_eq!(moved.revision, moving.revision + 1);
         assert_eq!(moved.updated_at, now);

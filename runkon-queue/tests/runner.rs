@@ -20,9 +20,9 @@ use runkon_pool::{
 use runkon_queue::{
     Admission, AfterTarget, BlockerStatus, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed,
     InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, PhaseDef, PhaseLaunch,
-    PhaseState, PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost, QueueItem,
-    QueueStore, ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig, RunnerInfo,
-    RunnerStore, RunnerStores, StoredItem,
+    PhaseState, PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost,
+    QueueItem, QueueStore, ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig,
+    RunnerInfo, RunnerStore, RunnerStores, StoredItem,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -881,7 +881,10 @@ fn a_suspended_run_whose_item_moved_first_is_resumed_first() {
         waiter_priority(&w, "check", |h| is_run(h, &run_b)),
         w.item(b).position
     );
-    assert!(is_run(&w.waiters("check")[0], &run_a), "a's run waits ahead");
+    assert!(
+        is_run(&w.waiters("check")[0], &run_a),
+        "a's run waits ahead"
+    );
 
     w.queue
         .reposition(&[b], Placement::First, w.clock.now())
