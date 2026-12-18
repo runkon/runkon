@@ -26,8 +26,9 @@
 //!   [`ParkReason::AttemptsExhausted`](crate::ParkReason::AttemptsExhausted). A backend
 //!   applies them by calling those functions on the item it read, inside its atomic step.
 //!   A lease still holds at exactly `lease_until`.
-//! - **Ordering.** [`list`](QueueStore::list) orders items by `position`, then by id (ULID
-//!   order, which is the order the ids were made in, to the millisecond).
+//! - **Ordering.** [`list`](QueueStore::list) and [`list_open`](QueueStore::list_open) order
+//!   items by `position`, then by id (ULID order, which is the order the ids were made in,
+//!   to the millisecond).
 //! - **Placement.** [`reposition`](QueueStore::reposition) and
 //!   [`enqueue_at`](QueueStore::enqueue_at) are each one atomic step: the block of items
 //!   ends up together, in the order given, at the [`Placement`], and every other item keeps
@@ -136,6 +137,13 @@ pub trait QueueStore: Send + Sync {
 
     /// Every item, ordered by `position` and then id. Reads only.
     fn list(&self) -> Result<Vec<StoredItem>, QueueError>;
+
+    /// Every item that isn't done ([`is_done`](crate::QueueItem::is_done)), parked ones
+    /// included, in the order of [`list`](Self::list). Reads only.
+    ///
+    /// The runner calls it several times per poll, so a database backend filters in its
+    /// query: finished items kept in the queue must not be read and decoded here.
+    fn list_open(&self) -> Result<Vec<StoredItem>, QueueError>;
 
     /// Write the caller's changes to `item` (its position, payload, plan, phase,
     /// dependencies, `after`, park, attempts and `max_attempts`).

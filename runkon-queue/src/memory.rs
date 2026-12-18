@@ -200,9 +200,9 @@ fn update_claim(
     Fenced::Applied(current.clone())
 }
 
-/// Every item, ordered by `position` and then id.
-fn in_list_order(items: &BTreeMap<ItemId, StoredItem>) -> Vec<StoredItem> {
-    let mut list: Vec<StoredItem> = items.values().cloned().collect();
+/// Copies of `items`, ordered by `position` and then id.
+fn in_list_order<'a>(items: impl Iterator<Item = &'a StoredItem>) -> Vec<StoredItem> {
+    let mut list: Vec<StoredItem> = items.cloned().collect();
     list.sort_by(|a, b| a.position.cmp(&b.position).then(a.id.cmp(&b.id)));
     list
 }
@@ -279,7 +279,7 @@ impl QueueStore for InMemoryQueueStore {
         let mut stored = self.lock()?;
         let moves = reposition_moves(&positions(&stored), items, &place)?;
         move_items(&mut stored, &moves, now);
-        Ok(in_list_order(&stored))
+        Ok(in_list_order(stored.values()))
     }
 
     fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
@@ -287,7 +287,12 @@ impl QueueStore for InMemoryQueueStore {
     }
 
     fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
-        Ok(in_list_order(&*self.lock()?))
+        Ok(in_list_order(self.lock()?.values()))
+    }
+
+    fn list_open(&self) -> Result<Vec<StoredItem>, QueueError> {
+        let items = self.lock()?;
+        Ok(in_list_order(items.values().filter(|i| !i.is_done())))
     }
 
     fn update(

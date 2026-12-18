@@ -26,12 +26,8 @@ pub fn queue_busy(
     runs: &dyn WorkflowPersistence,
     now: DateTime<Utc>,
 ) -> Result<bool, QueueError> {
-    let items = queue.list()?;
-    let run_ids: Vec<&str> = items
-        .iter()
-        .filter(|item| !item.is_done())
-        .filter_map(phase_run)
-        .collect();
+    let items = queue.list_open()?;
+    let run_ids: Vec<&str> = items.iter().filter_map(phase_run).collect();
     if run_ids.is_empty() {
         return Ok(false);
     }

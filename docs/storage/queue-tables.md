@@ -55,7 +55,7 @@ One row per item.
 
 Primary key: `id`.
 
-Index: `(position, id)`, for `list`, which orders items by `position` and then by id.
+Index: `(position, id)`, for `list`, which orders items by `position` and then by id. `list_open`, which the runner polls with, uses the same order and reads only the items whose `phase_state` isn't `done`, and only their child rows: filter in the query, so finished items kept in the queue add no decoding to a poll.
 
 Checks (optional for a backend): `max_attempts` is at least 1; `phase_name` is present exactly when `phase_state` is `in_phase`.
 
