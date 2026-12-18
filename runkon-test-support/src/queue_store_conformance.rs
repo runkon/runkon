@@ -44,7 +44,12 @@
 /// store's claim fields, and stale after an attempt; `after` holds over store reads;
 /// removing twice; times from the caller, truncated to microseconds; JSON payloads; item
 /// and lease validation; idempotent migration and, with `newer_schema`, refusing a newer
-/// schema.
+/// schema; `reposition` before and after an anchor (in the middle and at either end), to
+/// the front and the end (on a one-item queue, and a no-op for items already there), as a
+/// block in the order given, keeping the rest's order and positions non-negative, with every
+/// error changing nothing, a moved item's old copy stale while an untouched one still
+/// applies, and a moved item's claim, park and `after` kept; `enqueue_at` with each
+/// placement, idempotent for stored ids, and validated.
 #[macro_export]
 macro_rules! queue_store_conformance {
     (@module $make_store:expr; $($extra:item)*) => {
@@ -56,7 +61,7 @@ macro_rules! queue_store_conformance {
             use ::runkon_queue::{
                 after_status, AfterEnd, AfterStatus, AfterTarget, AttemptEnd, Claim, ClaimEnd,
                 ClaimRefusal, Claimant, Claimed, ItemId, NewItem, ParkReason,
-                PhaseState, QueueError, QueueStore, SchemaStore, StoredItem,
+                PhaseState, Placement, QueueError, QueueStore, SchemaStore, StoredItem,
             };
             use $crate::FakeClock;
 
@@ -685,6 +690,359 @@ macro_rules! queue_store_conformance {
                     Err(QueueError::InvalidLease(_))
                 ));
                 assert_eq!(get(p, &item.id).claim, Some(held));
+            }
+
+            /// The ids of `items`, in order.
+            fn ids_of(items: &[StoredItem]) -> Vec<ItemId> {
+                items.iter().map(|i| i.id).collect()
+            }
+
+            /// The ids `list` returns, in order.
+            fn order(p: &dyn QueueStore) -> Vec<ItemId> {
+                ids_of(&p.list().expect("list"))
+            }
+
+            /// Items `id(1)` to `id(n)` at positions `step`, `2 * step`, ….
+            fn queue_of(p: &dyn QueueStore, n: u128, step: i64, now: Time) -> Vec<ItemId> {
+                (1..=n)
+                    .map(|i| {
+                        let position = step * i64::try_from(i).expect("a small n");
+                        enqueue(p, new_item().with_id(id(i)).at_position(position), now).id
+                    })
+                    .collect()
+            }
+
+            fn reposition(
+                p: &dyn QueueStore,
+                items: &[ItemId],
+                place: Placement,
+                now: Time,
+            ) -> Vec<ItemId> {
+                let moved = p.reposition(items, place, now).expect("reposition");
+                assert!(moved.iter().all(|i| i.position >= 0), "{moved:?}");
+                let ids = ids_of(&moved);
+                assert_eq!(ids, order(p), "reposition returns the list's order");
+                ids
+            }
+
+            /// `Before` and `After` put the item directly next to the anchor, whether the
+            /// anchor is in the middle, first or last; every other item keeps its order.
+            #[test]
+            fn reposition_before_and_after_an_anchor() {
+                for step in [1, 10] {
+                    let store = ($make_store)();
+                    let p: &dyn QueueStore = &store;
+                    let now = FakeClock::new().now();
+                    queue_of(p, 5, step, now);
+                    let ids = |ns: &[u128]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+
+                    let got = reposition(p, &[id(5)], Placement::Before(id(2)), now);
+                    assert_eq!(got, ids(&[1, 5, 2, 3, 4]));
+                    let got = reposition(p, &[id(1)], Placement::After(id(4)), now);
+                    assert_eq!(got, ids(&[5, 2, 3, 4, 1]));
+                    // The anchor first, then last.
+                    let got = reposition(p, &[id(3)], Placement::Before(id(5)), now);
+                    assert_eq!(got, ids(&[3, 5, 2, 4, 1]));
+                    let got = reposition(p, &[id(5)], Placement::After(id(1)), now);
+                    assert_eq!(got, ids(&[3, 2, 4, 1, 5]));
+                    let got = reposition(p, &[id(2)], Placement::After(id(3)), now);
+                    assert_eq!(got, ids(&[3, 2, 4, 1, 5]), "already there");
+                }
+            }
+
+            /// A block of several items ends up together in the order given, not in id order
+            /// or their old order.
+            #[test]
+            fn reposition_moves_a_block_in_the_order_given() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                queue_of(p, 6, 1, now);
+                let ids = |ns: &[u128]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+
+                let got = reposition(p, &ids(&[5, 2, 4]), Placement::After(id(1)), now);
+                assert_eq!(got, ids(&[1, 5, 2, 4, 3, 6]));
+                let got = reposition(p, &ids(&[6, 1]), Placement::Before(id(3)), now);
+                assert_eq!(got, ids(&[5, 2, 4, 6, 1, 3]));
+                let got = reposition(p, &ids(&[3, 2]), Placement::First, now);
+                assert_eq!(got, ids(&[3, 2, 5, 4, 6, 1]));
+                let got = reposition(p, &ids(&[5, 3]), Placement::Last, now);
+                assert_eq!(got, ids(&[2, 4, 6, 1, 5, 3]));
+            }
+
+            /// `First` and `Last` need no anchor. On items already at that end, in that
+            /// order, they change nothing: no revision moves.
+            #[test]
+            fn first_and_last_place_a_block_at_either_end() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let ids = |ns: &[u128]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+
+                // A one-item queue.
+                let only = enqueue(p, new_item().with_id(id(1)), clock.now());
+                for place in [Placement::First, Placement::Last] {
+                    assert_eq!(reposition(p, &[id(1)], place, clock.advance(1)), ids(&[1]));
+                    assert_eq!(get(p, &id(1)), only, "a no-op");
+                }
+
+                // The block is the whole queue: only its order changes.
+                enqueue(p, new_item().with_id(id(2)), clock.now());
+                let got = reposition(p, &ids(&[2, 1]), Placement::First, clock.advance(1));
+                assert_eq!(got, ids(&[2, 1]));
+                let got = reposition(p, &ids(&[1, 2]), Placement::Last, clock.advance(1));
+                assert_eq!(got, ids(&[1, 2]));
+
+                enqueue(p, new_item().with_id(id(3)), clock.now());
+                enqueue(p, new_item().with_id(id(4)), clock.now());
+                let before = p.list().expect("list");
+                assert_eq!(
+                    reposition(p, &ids(&[1, 2]), Placement::First, clock.advance(1)),
+                    ids(&[1, 2, 3, 4])
+                );
+                assert_eq!(
+                    reposition(p, &ids(&[3, 4]), Placement::Last, clock.advance(1)),
+                    ids(&[1, 2, 3, 4])
+                );
+                assert_eq!(p.list().expect("list"), before, "already at the ends: no-op");
+
+                let got = reposition(p, &ids(&[2, 1]), Placement::First, clock.advance(1));
+                assert_eq!(got, ids(&[2, 1, 3, 4]));
+                let got = reposition(p, &[id(4)], Placement::First, clock.advance(1));
+                assert_eq!(got, ids(&[4, 2, 1, 3]));
+                let got = reposition(p, &[id(4)], Placement::Last, clock.advance(1));
+                assert_eq!(got, ids(&[2, 1, 3, 4]));
+            }
+
+            /// With no room between the neighbours (tied, adjacent or negative positions),
+            /// the store renumbers: positions stay non-negative and the rest keep their
+            /// order.
+            #[test]
+            fn a_reposition_without_room_keeps_order_and_positions_non_negative() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let ids = |ns: &[u128]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+                // All at position 0: list order is id order.
+                queue_of(p, 5, 0, now);
+                let got = reposition(p, &[id(4)], Placement::Before(id(2)), now);
+                assert_eq!(got, ids(&[1, 4, 2, 3, 5]));
+                let got = reposition(p, &[id(1)], Placement::After(id(3)), now);
+                assert_eq!(got, ids(&[4, 2, 3, 1, 5]));
+
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                enqueue(p, new_item().with_id(id(1)).at_position(-5), now);
+                enqueue(p, new_item().with_id(id(2)).at_position(-4), now);
+                enqueue(p, new_item().with_id(id(3)).at_position(7), now);
+                let got = reposition(p, &[id(3)], Placement::First, now);
+                assert_eq!(got, ids(&[3, 1, 2]));
+            }
+
+            /// Every refused reposition changes nothing: an empty block, an id twice, the
+            /// anchor among the items, an unknown item or anchor.
+            #[test]
+            fn reposition_errors_change_nothing() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                queue_of(p, 3, 1, now);
+                let before = p.list().expect("list");
+                let later = now + ::chrono::Duration::seconds(1);
+
+                let invalid = [
+                    (vec![], Placement::First),
+                    (vec![id(1), id(1)], Placement::Last),
+                    (vec![id(1), id(2)], Placement::Before(id(2))),
+                    (vec![id(3)], Placement::After(id(3))),
+                ];
+                for (items, place) in invalid {
+                    assert!(
+                        matches!(
+                            p.reposition(&items, place, later),
+                            Err(QueueError::InvalidPlacement(_))
+                        ),
+                        "{items:?} {place:?}"
+                    );
+                    assert_eq!(p.list().expect("list"), before);
+                }
+                let not_found = [
+                    (vec![id(99)], Placement::First),
+                    (vec![id(1), id(99)], Placement::Before(id(3))),
+                    (vec![id(1)], Placement::After(id(99))),
+                ];
+                for (items, place) in not_found {
+                    assert!(
+                        matches!(
+                            p.reposition(&items, place, later),
+                            Err(QueueError::NotFound(missing)) if missing == id(99)
+                        ),
+                        "{items:?} {place:?}"
+                    );
+                    assert_eq!(p.list().expect("list"), before);
+                }
+            }
+
+            /// A moved item gets a new revision and `updated_at`, so an earlier copy of it
+            /// is stale; an item that didn't move keeps its revision, so its copy still
+            /// applies. The moved item's claim, park and `after` are kept.
+            #[test]
+            fn a_reposition_fences_only_the_moved_items() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                queue_of(p, 3, 10, clock.now());
+                let untouched = get(p, &id(2));
+
+                let held = granted(p, &id(3), "a", clock.now());
+                let mut moving = get(p, &id(3));
+                let lookup = |other: &ItemId| {
+                    p.get(other).map(|item| item.as_ref().map(AfterTarget::of))
+                };
+                moving.set_after(id(1), lookup, clock.now()).expect("set_after");
+                moving
+                    .park(ParkReason::Held { note: "wait".into() }, clock.now())
+                    .expect("park");
+                let moving = update(p, &moving, clock.now());
+
+                let now = clock.advance(5);
+                reposition(p, &[id(3)], Placement::First, now);
+                let moved = get(p, &id(3));
+                assert_ne!(moved.position, moving.position);
+                assert_eq!(moved.revision, moving.revision + 1);
+                assert_eq!(moved.updated_at, trunc(now));
+                assert_eq!(moved.claim, Some(held));
+                assert_eq!(moved.claim_generation, moving.claim_generation);
+                assert_eq!(moved.phase, moving.phase);
+                assert_eq!(moved.park, moving.park);
+                assert_eq!(moved.after, moving.after);
+                assert_eq!(moved.attempts, moving.attempts);
+                assert_eq!(moved.created_at, moving.created_at);
+                assert_eq!(get(p, &id(2)), untouched, "an item with room around it stays");
+
+                assert!(p.update(&moving, now).expect("update").is_stale());
+                assert!(p.update(&untouched, now).expect("update").is_applied());
+            }
+
+            /// `enqueue_at` puts a batch of new items as one block at each placement, in the
+            /// order given, ignoring each item's own position; `Last` gives what `enqueue`
+            /// with no position gives.
+            #[test]
+            fn enqueue_at_places_a_batch() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let now = clock.now();
+                let ids = |ns: &[u128]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+                let batch = |ns: &[u128]| {
+                    ns.iter()
+                        .map(|n| new_item().with_id(id(*n)).at_position(1_000))
+                        .collect::<Vec<_>>()
+                };
+                let enqueue_at = |ns: &[u128], place: Placement| {
+                    let stored = p.enqueue_at(batch(ns), place, now).expect("enqueue_at");
+                    assert_eq!(ids_of(&stored), ids(ns), "returned in the order given");
+                    assert!(stored.iter().all(|i| i.position >= 0), "{stored:?}");
+                    stored
+                };
+
+                // An empty queue, then each placement.
+                let first = enqueue_at(&[2, 1], Placement::First);
+                for item in &first {
+                    assert_eq!(item.revision, 1);
+                    assert_eq!(item.phase, PhaseState::Pending);
+                    assert_eq!((item.created_at, item.updated_at), (trunc(now), trunc(now)));
+                    assert_eq!(get(p, &item.id), *item);
+                }
+                assert_eq!(order(p), ids(&[2, 1]));
+                let highest = p.list().expect("list").iter().map(|i| i.position).max();
+                let last = enqueue_at(&[3], Placement::Last);
+                assert_eq!(Some(last[0].position), highest.map(|h| h + 1));
+                assert_eq!(order(p), ids(&[2, 1, 3]));
+                enqueue_at(&[5, 4], Placement::Before(id(1)));
+                assert_eq!(order(p), ids(&[2, 5, 4, 1, 3]));
+                enqueue_at(&[6], Placement::After(id(3)));
+                assert_eq!(order(p), ids(&[2, 5, 4, 1, 3, 6]));
+                enqueue_at(&[7], Placement::First);
+                assert_eq!(order(p), ids(&[7, 2, 5, 4, 1, 3, 6]));
+
+                // `Last` agrees with `enqueue` with no position.
+                let store = ($make_store)();
+                let q: &dyn QueueStore = &store;
+                enqueue(q, new_item().with_id(id(1)).at_position(4), now);
+                let by_enqueue = enqueue(q, new_item().with_id(id(2)), now).position;
+                let by_enqueue_at = q
+                    .enqueue_at(vec![new_item().with_id(id(3))], Placement::Last, now)
+                    .expect("enqueue_at")[0]
+                    .position;
+                assert_eq!((by_enqueue, by_enqueue_at), (5, 6));
+            }
+
+            /// `enqueue_at` returns an already-stored id unchanged and doesn't move it, an
+            /// empty batch writes nothing, and every refused batch changes nothing.
+            #[test]
+            fn enqueue_at_is_idempotent_and_validated() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let now = clock.now();
+                queue_of(p, 2, 10, now);
+                let stored = get(p, &id(2));
+
+                let later = clock.advance(1);
+                let got = p
+                    .enqueue_at(
+                        vec![new_item().with_id(id(2)), new_item().with_id(id(3))],
+                        Placement::Before(id(1)),
+                        later,
+                    )
+                    .expect("enqueue_at");
+                assert_eq!(got[0], stored, "the stored item, unchanged");
+                assert_eq!(got[1].id, id(3));
+                assert_eq!(order(p), vec![id(3), id(1), id(2)]);
+                assert_eq!(get(p, &id(2)), stored);
+
+                let before = p.list().expect("list");
+                assert!(p.enqueue_at(vec![], Placement::First, later).expect("empty").is_empty());
+                assert_eq!(p.list().expect("list"), before);
+
+                let refused = [
+                    (
+                        vec![new_item().with_id(id(5)), new_item().with_id(id(5))],
+                        Placement::Last,
+                    ),
+                    (vec![new_item().with_id(id(6))], Placement::After(id(6))),
+                    (
+                        vec![new_item().with_id(id(7)), new_item().with_id(id(1))],
+                        Placement::Before(id(1)),
+                    ),
+                ];
+                for (items, place) in refused {
+                    assert!(
+                        matches!(
+                            p.enqueue_at(items, place, later),
+                            Err(QueueError::InvalidPlacement(_))
+                        ),
+                        "{place:?}"
+                    );
+                    assert_eq!(p.list().expect("list"), before);
+                }
+                assert!(matches!(
+                    p.enqueue_at(vec![new_item().with_id(id(8))], Placement::After(id(99)), later),
+                    Err(QueueError::NotFound(missing)) if missing == id(99)
+                ));
+                assert!(matches!(
+                    p.enqueue_at(
+                        vec![
+                            new_item().with_id(id(9)),
+                            NewItem::new(::serde_json::json!(1), vec![]).with_id(id(10)),
+                        ],
+                        Placement::First,
+                        later,
+                    ),
+                    Err(QueueError::InvalidItem(_))
+                ));
+                assert_eq!(p.list().expect("list"), before);
             }
 
             /// `migrate` on a current schema changes nothing and can run again.

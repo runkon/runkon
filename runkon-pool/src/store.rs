@@ -22,7 +22,8 @@
 //! - **Grant order.** Waiters are granted in order of `priority` (lower first), then
 //!   `waiting_since` (earlier first), then holder id, then holder kind. `acquire` never
 //!   lets a holder overtake waiters ranked ahead of it, and `grantable` uses the same
-//!   ranking.
+//!   ranking. A waiter's `priority` may change later through
+//!   [`set_priority`](PoolStore::set_priority); its `waiting_since` never does.
 //! - **Idempotency.** `acquire` by a holder that holds a place returns that place
 //!   unchanged; `acquire` or `join` by a holder already waiting keeps its original waiter
 //!   row; a second `release` or `transfer` of the same place is `Stale`; a second
@@ -140,6 +141,24 @@ pub trait PoolStore: Send + Sync {
     /// Remove `holder` from `pool`'s waiters. Returns whether it was waiting; a second
     /// call is a no-op that returns `false`. It doesn't touch a place the holder holds.
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError>;
+
+    /// Change the `priority` of `holder`'s waiter row in `pool`, so it is granted in a new
+    /// order (as a queue moves an item whose run is already waiting).
+    ///
+    /// Atomic. It changes only the waiter row's `priority`: never its `waiting_since`, so
+    /// among waiters of equal priority it keeps its place by time, and never a place.
+    /// Returns `true` when the holder was waiting (the row is written, even with the same
+    /// priority), and `false`, changing nothing, when it isn't waiting, including when it
+    /// holds a place in `pool`. `now` is the caller's time for the step; nothing stores it.
+    ///
+    /// Errors: [`PoolError::UnknownPool`] when no spec matches `pool`, changing nothing.
+    fn set_priority(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError>;
 
     /// The waiters next in line for `pool`'s free places: the first `capacity − places`
     /// waiters in grant order, or none when the pool is full. Reads only; the host
