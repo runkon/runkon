@@ -60,6 +60,11 @@ pub enum QueueError {
     #[error("invalid lease: {0}")]
     InvalidLease(String),
 
+    /// A pause that may not be set: an empty reason, or an `until` not after now
+    /// ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)). Nothing changed.
+    #[error("invalid pause: {0}")]
+    InvalidPause(String),
+
     /// The host's payload could not be written to or read from JSON.
     #[error("queue item {item} payload: {source}")]
     Payload {

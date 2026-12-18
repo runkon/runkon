@@ -1,16 +1,17 @@
 //! What an item waits for, worked out from its state and plain facts.
 //!
 //! [`wait_for`] takes the item and [`WaitFacts`] the caller gathered (open blockers, the
-//! `after` status, the item's place in its pool's line, the runner, a usage hold), so it
-//! needs no host or store, and returns the first wait in this order:
+//! `after` status, the runner's pause, the item's place in its pool's line, the runner, a
+//! usage hold), so it needs no host or store, and returns the first wait in this order:
 //!
 //! 1. a person: the item is parked (or, while a being-fixed mark counts, being fixed), or
 //!    its run waits at a gate;
 //! 2. a blocker among its `depends_on`;
 //! 3. its `after` hold;
-//! 4. a pool place, with its place in line;
-//! 5. a stopped runner;
-//! 6. the usage hold.
+//! 4. the runner's pause, for an item about to start a phase the pause holds;
+//! 5. a pool place, with its place in line;
+//! 6. a stopped runner;
+//! 7. the usage hold.
 //!
 //! A done or running item, or one with a live claim, waits for nothing here; a run's own
 //! wait comes from runkon-flow's `WaitingOn`.
@@ -24,6 +25,7 @@ use crate::after::AfterStatus;
 use crate::item::{ItemId, ItemRef, QueueItem};
 use crate::park::{BeingFixed, ParkReason, RetryOption};
 use crate::phase::PhaseName;
+use crate::runner_store::Pause;
 use crate::state::{PhaseState, PhaseStep};
 
 /// What an item waits for.
@@ -43,6 +45,14 @@ pub enum Wait {
     After {
         /// The other item.
         item: ItemId,
+    },
+    /// The runner is paused ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)),
+    /// so it doesn't start the item's next phase.
+    Paused {
+        /// Why, in the host's words.
+        reason: String,
+        /// When the pause was set.
+        since: DateTime<Utc>,
     },
     /// A place in a pool.
     Slot {
@@ -147,6 +157,10 @@ pub struct WaitFacts {
     pub runner: RunnerState,
     /// A usage hold, set by the caller only when the item's next phase runs agents.
     pub usage_hold: Option<UsageHold>,
+    /// The runner's pause, set by the caller only when it holds the item's next phase
+    /// ([`Pause::holds`]). One that isn't active at `now` is ignored.
+    #[serde(default)]
+    pub pause: Option<Pause>,
 }
 
 /// What `item` waits for at `now`, the first in the module's order, or `None`.
@@ -197,6 +211,12 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
         if matches!(facts.after, None | Some(AfterStatus::Holding)) {
             return Some(Wait::After { item: after.item });
         }
+    }
+    if let (true, Some(pause)) = (starting, facts.pause.as_ref().filter(|p| p.is_active(now))) {
+        return Some(Wait::Paused {
+            reason: pause.reason.clone(),
+            since: pause.since,
+        });
     }
     if let (true, Some(line)) = (starting, &facts.pool_line) {
         return Some(Wait::Slot {
@@ -285,7 +305,19 @@ mod tests {
             pool_line: Some(line(Some(2))),
             runner: RunnerState::Stopped,
             usage_hold: Some(hold()),
+            pause: Some(pause()),
         }
+    }
+
+    fn pause() -> Pause {
+        Pause::new("release", t0()).until(t0() + Duration::hours(1))
+    }
+
+    fn paused() -> Option<Wait> {
+        Some(Wait::Paused {
+            reason: "release".into(),
+            since: t0(),
+        })
     }
 
     fn park(it: &mut QueueItem<()>) {
@@ -370,10 +402,7 @@ mod tests {
             after: Some(AfterStatus::Released),
             ..facts
         };
-        assert!(matches!(
-            wait_for(&it, &released, t0()),
-            Some(Wait::Slot { .. })
-        ));
+        assert_eq!(wait_for(&it, &released, t0()), paused());
     }
 
     #[test]
@@ -388,11 +417,57 @@ mod tests {
     }
 
     #[test]
+    fn the_pause_comes_before_pool_runner_and_usage() {
+        let facts = WaitFacts {
+            blockers: vec![],
+            after: None,
+            ..all_facts()
+        };
+        assert_eq!(wait_for(&waiting(), &facts, t0()), paused());
+        assert_eq!(
+            wait_for(&item(), &facts, t0()),
+            paused(),
+            "a pending item too"
+        );
+    }
+
+    #[test]
+    fn a_pause_that_ran_out_is_ignored() {
+        let facts = WaitFacts {
+            blockers: vec![],
+            after: None,
+            ..all_facts()
+        };
+        let until = t0() + Duration::hours(1);
+        assert!(matches!(
+            wait_for(&waiting(), &facts, until),
+            Some(Wait::Slot { .. })
+        ));
+    }
+
+    #[test]
+    fn a_running_or_gated_item_is_not_paused() {
+        let facts = WaitFacts {
+            pause: Some(pause()),
+            ..WaitFacts::default()
+        };
+        let mut running = waiting();
+        running.phase_started("r", t0()).unwrap();
+        assert_eq!(wait_for(&running, &facts, t0()), None);
+        running.phase_gated(None, t0()).unwrap();
+        assert!(matches!(
+            wait_for(&running, &facts, t0()),
+            Some(Wait::Person(PersonRequest::Gate { .. }))
+        ));
+    }
+
+    #[test]
     fn a_pool_slot_comes_before_runner_and_usage() {
         let it = waiting();
         let facts = WaitFacts {
             blockers: vec![],
             after: None,
+            pause: None,
             ..all_facts()
         };
         assert_eq!(

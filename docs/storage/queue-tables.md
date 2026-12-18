@@ -150,7 +150,7 @@ A backend stores these documents as the crate gives them. It needn't understand 
 
 ## Runner tables
 
-These two tables belong to `runkon_queue::RunnerStore`, which the runner (`runkon_queue::Runner`) uses and a host that only uses the queue core needn't implement. They came with schema version 2. A backend implements `RunnerStore` on them and checks it with `runkon_test_support::runner_store_conformance!`. Each `RunnerStore` method is one atomic step, like a `QueueStore` method.
+These three tables belong to `runkon_queue::RunnerStore`, which the runner (`runkon_queue::Runner`) uses and a host that only uses the queue core needn't implement. The first two came with schema version 2, and `runkon_queue_runner_pause` with version 3. A backend implements `RunnerStore` on them and checks it with `runkon_test_support::runner_store_conformance!`. Each `RunnerStore` method is one atomic step, like a `QueueStore` method.
 
 ### `runkon_queue_runner`
 
@@ -180,6 +180,18 @@ How many times the runner has resumed a run it found dead (its process gone, its
 | `resumes` | integer | Resumes so far. Never negative. |
 | `last_resumed_at` | timestamp | The latest. |
 
+### `runkon_queue_runner_pause`
+
+The runner's pause, set by `RunnerStore::set_paused` from any process: the runner starts nothing new (except what `allow` permits) but keeps polling. It is kept apart from `runkon_queue_runner` so it can be set with no runner row, and so acquiring or releasing the lease never touches it: it survives a runner restart. The table holds at most one row, keyed `id = 'pause'`; clearing the pause deletes the row. A pause whose `until` has passed counts as cleared, though its row stays until the next `set_paused`. Every `RunnerRecord` a backend returns carries the pause in `paused`.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | text | Always `pause`. Primary key. |
+| `reason` | text | Why, in the host's words. Never empty. |
+| `since` | timestamp | When it was set. |
+| `until` | timestamp, nullable | When it lifts by itself; null holds until cleared. Always after the `now` it was set at. |
+| `allow` | text | What may still start: `nothing`, or `finish_phases` (phases marked finishing). |
+
 ## `runkon_queue_schema_versions`
 
 One row per schema migration applied to the store.
@@ -190,6 +202,6 @@ One row per schema migration applied to the store.
 | `description` | text | |
 | `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
 
-The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, and `migrate` on an older database adds it without touching the other rows. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
 These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.

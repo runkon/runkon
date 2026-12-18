@@ -53,6 +53,64 @@ A runner stops at its next poll when:
 
 Stopping gives the lease up and emits `queue.runner_stopped`. It never cancels a run and
 never releases a place a run holds: runs keep going, and the next runner picks them up.
+A stopped runner keeps no books, though: ended runs aren't recorded and items don't move
+until a runner starts again. To start nothing new but keep the books, pause the runner
+instead (see [Pausing vs stopping](#pausing-vs-stopping)). A pause is kept apart from the
+lease, so it survives a restart.
+
+## Pausing vs stopping
+
+`RunnerStore::set_paused(Some(pause), now)` pauses the runner, from any process, whether
+or not a runner is live; `set_paused(None, now)` clears it, and `RunnerStore::pause()`
+reads it. A `Pause` has a `reason`, a `since`, an optional `until` and an `allow`:
+
+```rust
+let pause = Pause::new("cutting release 1.4", now)
+    .until(now + Duration::hours(1))
+    .allowing(PauseAllow::FinishPhases);
+store.set_paused(Some(pause), now)?;
+```
+
+While paused, the runner keeps polling and does everything but start new work:
+
+- it renews its lease, reaps expired places and claims, and resumes dead runs, in the
+  queue or outside it (a resume continues work already started);
+- it records runs that ended and moves their items on, renews the claims and places of
+  running phases, and restarts a run stuck in `pending`;
+- it takes **no new claim** and **grants no place to a suspended run**, except what
+  `allow` permits. `PauseAllow::Nothing` (the default) starts nothing.
+  `PauseAllow::FinishPhases` still starts phases marked `PhaseDef::finishing` (a host's
+  merge phase, built with `.finishing()`) and still grants places to their suspended
+  runs, so approved work drains.
+
+A run already going keeps going: when it reaches its next step, its engine may take a
+free place itself, as it does unpaused. Waiters the pause holds (items about to start a
+phase, suspended runs) leave their pool's line, so they block neither finishing work nor
+those engines, and line up again, in queue order, once the pause clears. An item that
+held its place when the pause began isn't started; its place is reaped when its lease
+runs out.
+
+The pause is stored apart from the runner's lease: `acquire_runner` and `release_runner`
+keep it and `request_stop` leaves it alone, so it survives a restart until someone clears
+it or its `until` passes. An expired pause counts as cleared everywhere. `RunnerRecord`
+carries the stored pause (`pause_at(now)` says whether it holds), each heartbeat's
+`RunnerBeat` carries the pause active then, and `Runner::pause()` returns the one the
+runner last saw.
+
+`set_paused` only writes the record. The runner announces what it sees: `queue.paused`
+at its start or at the next poll after a pause is set or changed, and `queue.resumed` at
+the poll that sees it cleared or its `until` passed. A pause set while no runner was live
+is announced when one starts.
+
+An item held by the pause waits on `Wait::Paused { reason, since }`: a host building
+`WaitFacts` sets `pause` when the pause holds the item's next phase (`Pause::holds`), and
+it ranks above a pool wait.
+
+To do something exclusive (install a new build of the host, say), pause, then wait until
+`Runner::busy(now)` (or `runkon_queue::queue_busy(queue, runs, now)` from a process with
+no runner) is false: no item's phase run is `pending`, `running` or `cancelling`, or dead
+and awaiting a resume. Runs at a gate or suspended for a pool place don't count; they
+wait, and stay put while paused.
 
 Items are claimed as `Claimant::agent(RUNNER_CLAIMANT)`, the same for every runner, so a
 restarted runner goes on with the claims the last one held.
@@ -156,6 +214,7 @@ reports:
 | Event | Name |
 |---|---|
 | `RunnerStarted`, `RunnerStopped` | `queue.runner_started`, `queue.runner_stopped` |
+| `Paused`, `Resumed` | `queue.paused`, `queue.resumed`, when the runner sees the pause set, changed or cleared |
 | `PoolWaiting`, `PoolGranted` | `pool.waiting`, `pool.granted` |
 | `RunSuspended`, `RunResumed` | `run.suspended`, `run.resumed` |
 | the item's own events | `queue.phase_started`, `queue.item_gated`, `queue.item_parked`, … |

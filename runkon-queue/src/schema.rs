@@ -10,7 +10,8 @@ use crate::error::QueueError;
 ///
 /// - 1: the queue tables (items, parks, `after` holds, claims, attempts).
 /// - 2: the runner tables (the runner's lease and the dead-run resume counts).
-pub const QUEUE_SCHEMA_VERSION: i64 = 2;
+/// - 3: the runner pause, kept in its own table so it exists with no runner.
+pub const QUEUE_SCHEMA_VERSION: i64 = 3;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

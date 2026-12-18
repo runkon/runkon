@@ -21,6 +21,21 @@
 //!    another attempt, or parked; suspensions are reported; claims and item-held places
 //!    are renewed; `queue.empty` fires when nothing is left.
 //!
+//! # Pausing vs stopping
+//!
+//! A stop ([`RunnerStore::request_stop`], [`RunnerStop::stop`]) ends the runner: nothing
+//! polls until one starts again. A pause ([`RunnerStore::set_paused`]) is stored apart from
+//! the runner's lease, survives a restart, and keeps the runner polling: it heartbeats,
+//! reaps, resumes dead runs (a resume isn't new work), records ended runs and moves items
+//! on, and renews claims and places. It takes no new claim and grants no place to a
+//! suspended run, except, under [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases),
+//! in phases marked [`finishing`](crate::PhaseDef::finishing()). Waiters it holds leave
+//! their pool's line, so they don't block finishing work or runs already going, and line
+//! up again once the pause clears. The runner emits `queue.paused` when it sees a pause
+//! (at its start, or at the next poll after it is set or changed) and `queue.resumed` when
+//! it sees the pause cleared or its `until` pass. [`queue_busy`] says when a paused queue is
+//! idle.
+//!
 //! A phase that [runs agents](crate::PhaseDef::runs_agents) hands its item's place to its
 //! run ([`RunStart::start_place`](crate::RunStart::start_place)): the engine takes it over
 //! when the run starts, so two runs never hold more places in the pool than it has. Any other phase (`merge:*`) keeps
@@ -30,8 +45,11 @@
 //! `docs/queue-runner.md` is the guide for a host adopting the runner.
 
 mod advance;
+mod busy;
 mod grant;
 mod reap;
+
+pub use busy::queue_busy;
 
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
@@ -51,7 +69,7 @@ use crate::event::QueueEvent;
 use crate::host::{Admission, QueueHost};
 use crate::item::{ItemId, QueueItem, StoredItem};
 use crate::phase::{PhaseDef, PhaseName};
-use crate::runner_store::{PoolHold, RunnerClaim, RunnerInfo, RunnerLease, RunnerStore};
+use crate::runner_store::{Pause, PoolHold, RunnerClaim, RunnerInfo, RunnerLease, RunnerStore};
 use crate::state::PhaseState;
 use crate::store::QueueStore;
 use crate::Fenced;
@@ -168,6 +186,9 @@ struct Memory {
     reopening: HashMap<String, DateTime<Utc>>,
     /// The root of each run that waits for a pool place, kept between polls.
     waiter_roots: HashMap<String, String>,
+    /// The pause active at the last heartbeat (or at the start), as announced with
+    /// `queue.paused`.
+    pause: Option<Pause>,
     empty_fired: bool,
     released: bool,
 }
@@ -253,6 +274,7 @@ where
                 waiter_roots: HashMap::new(),
                 started_at: HashMap::new(),
                 reopening: HashMap::new(),
+                pause: None,
                 empty_fired: false,
                 released: false,
             }),
@@ -269,6 +291,12 @@ where
         runner.notify(vec![QueueEvent::RunnerStarted {
             runner: runner.info.id.clone(),
         }]);
+        // A pause set while no runner was live is announced now; the first heartbeat
+        // reads it again.
+        match runner.stores.runner.pause() {
+            Ok(pause) => runner.see_pause(pause.filter(|p| p.is_active(now))),
+            Err(e) => tracing::warn!("runner: could not read the pause: {e}"),
+        }
         Ok(runner)
     }
 
@@ -285,6 +313,18 @@ where
     /// A handle that stops the runner at its next poll.
     pub fn stop_handle(&self) -> RunnerStop {
         self.stop.clone()
+    }
+
+    /// The pause the runner saw at its last poll (or its start), if one is active.
+    pub fn pause(&self) -> Option<Pause> {
+        self.memory().pause.clone()
+    }
+
+    /// Whether any item's phase run is working: `pending`, `running` or `cancelling`, or
+    /// dead and waiting for a resume. A run at a gate or suspended for a pool place
+    /// doesn't count. See [`queue_busy`].
+    pub fn busy(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        queue_busy(self.stores.queue.as_ref(), self.stores.runs.as_ref(), now)
     }
 
     /// The admission holds the runner keeps now, one per held pool.
@@ -327,6 +367,7 @@ where
                     report.stop = true;
                     return Ok(report);
                 }
+                self.see_pause(beat.paused);
             }
             Fenced::Stale => {
                 self.memory().released = true;
@@ -440,6 +481,64 @@ where
 
     fn is_agent_pool(&self, pool: &PoolKey) -> bool {
         self.agent_pools.contains(pool)
+    }
+
+    /// Remember `pause` (the one active now, if any), announcing a change: `queue.paused`
+    /// for a new or changed pause, `queue.resumed` when it is gone.
+    fn see_pause(&self, pause: Option<Pause>) {
+        let before = std::mem::replace(&mut self.memory().pause, pause.clone());
+        let event = match (before, pause) {
+            (before, Some(pause)) if before.as_ref() != Some(&pause) => {
+                tracing::info!(
+                    "runner {}: paused since {}: {}",
+                    self.info.id,
+                    pause.since,
+                    pause.reason
+                );
+                QueueEvent::Paused {
+                    runner: self.info.id.clone(),
+                    reason: pause.reason,
+                    since: pause.since,
+                    until: pause.until,
+                    allow: pause.allow,
+                }
+            }
+            (Some(_), None) => {
+                tracing::info!("runner {}: the pause is over", self.info.id);
+                QueueEvent::Resumed {
+                    runner: self.info.id.clone(),
+                }
+            }
+            _ => return,
+        };
+        self.notify(vec![event]);
+    }
+
+    /// The pause, when one is active at `now`.
+    fn active_pause(&self, now: DateTime<Utc>) -> Option<Pause> {
+        self.memory().pause.clone().filter(|p| p.is_active(now))
+    }
+
+    /// Whether the pause holds back a start of the phase `def` at `now`.
+    fn pause_holds(&self, def: &PhaseDef, now: DateTime<Utc>) -> bool {
+        self.active_pause(now).is_some_and(|p| p.holds(def))
+    }
+
+    /// Whether the pause holds back a grant to a suspended run of `item` (or of no queue
+    /// item) at `now`. A run outside the queue is never in a finishing phase.
+    fn pause_holds_run(
+        &self,
+        item: Option<&StoredItem>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, QueueError> {
+        let Some(pause) = self.active_pause(now) else {
+            return Ok(false);
+        };
+        let def = match item {
+            Some(item) => self.phase_def_of(item)?,
+            None => None,
+        };
+        Ok(def.is_none_or(|def| pause.holds(&def)))
     }
 
     /// Whether grants in `pool` are held by an admission refusal at `now`.
