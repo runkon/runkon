@@ -85,6 +85,17 @@ impl PhaseState {
         }
     }
 
+    /// Waiting in phase `name` with no run, to `resume` an earlier one or not, keeping `memo`.
+    pub(crate) fn waiting(name: PhaseName, resume: Option<ResumeFrom>, memo: PhaseMemo) -> Self {
+        Self::InPhase {
+            name,
+            step: PhaseStep::Waiting,
+            run_id: None,
+            resume,
+            memo,
+        }
+    }
+
     /// The start fingerprint a resume of the run `resumed` keeps: the phase's, when
     /// `resumed` is the phase's own run, or its run was cleared by
     /// [`retry_after`](QueueItem::retry_after) (which drops the fingerprint for any other).
@@ -275,16 +286,11 @@ impl<P> QueueItem<P> {
             ..
         } = &self.phase
         {
-            self.phase = PhaseState::InPhase {
-                name: name.clone(),
-                step: PhaseStep::Waiting,
-                run_id: None,
-                resume: None,
-                memo: PhaseMemo {
-                    forced: memo.forced,
-                    ..PhaseMemo::default()
-                },
+            let memo = PhaseMemo {
+                forced: memo.forced,
+                ..PhaseMemo::default()
             };
+            self.phase = PhaseState::waiting(name.clone(), None, memo);
             return Ok(Vec::new());
         }
         Err(self.refuse("retry a phase"))
@@ -369,13 +375,6 @@ impl<P> QueueItem<P> {
             outcome: result.outcome.clone(),
             run_id: result.run_id.clone(),
         }];
-        let phase = |step, run_id, memo| PhaseState::InPhase {
-            name: result.phase.clone(),
-            step,
-            run_id,
-            resume: None,
-            memo,
-        };
         let before = self.phase.clone();
         let moved = match &result.outcome {
             RememberedOutcome::Advance => {
@@ -383,8 +382,13 @@ impl<P> QueueItem<P> {
                     item: self.id,
                     phase: result.phase.clone(),
                 });
-                let run_id = result.run_id.clone();
-                self.phase = phase(PhaseStep::Done, run_id, PhaseMemo::default());
+                self.phase = PhaseState::InPhase {
+                    name: result.phase.clone(),
+                    step: PhaseStep::Done,
+                    run_id: result.run_id.clone(),
+                    resume: None,
+                    memo: PhaseMemo::default(),
+                };
                 self.advance(now)
             }
             RememberedOutcome::Park { kind, reason } => {
@@ -393,7 +397,7 @@ impl<P> QueueItem<P> {
                     forced: false,
                     parked: true,
                 };
-                self.phase = phase(PhaseStep::Waiting, None, memo);
+                self.phase = PhaseState::waiting(result.phase.clone(), None, memo);
                 let reason = ParkReason::NeedsPerson {
                     phase: Some(result.phase.clone()),
                     run_id: result.run_id.clone(),
@@ -517,16 +521,11 @@ mod tests {
     #[test]
     fn a_phase_keeps_its_run_and_clears_resume_when_it_starts() {
         let mut it = item();
-        it.phase = PhaseState::InPhase {
-            name: "run".into(),
-            step: PhaseStep::Waiting,
-            run_id: None,
-            resume: Some(ResumeFrom {
-                run_id: "old".into(),
-                step: None,
-            }),
-            memo: PhaseMemo::default(),
+        let resume = ResumeFrom {
+            run_id: "old".into(),
+            step: None,
         };
+        it.phase = PhaseState::waiting("run".into(), Some(resume), PhaseMemo::default());
         it.phase_started("new", t0()).unwrap();
         let PhaseState::InPhase { run_id, resume, .. } = &it.phase else {
             panic!("in phase");

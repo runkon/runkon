@@ -10,7 +10,7 @@ use crate::event::QueueEvent;
 use crate::item::{ItemId, QueueItem};
 use crate::phase::PhaseName;
 use crate::remember::PhaseMemo;
-use crate::state::{PhaseState, PhaseStep, ResumeFrom};
+use crate::state::{PhaseState, ResumeFrom};
 
 /// Why an item is parked and what a person may do about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,13 +194,7 @@ impl BeingFixed {
 /// Waiting in phase `name`, put there by a person's retry: it runs whatever result is
 /// remembered.
 fn forced_phase(name: PhaseName) -> PhaseState {
-    PhaseState::InPhase {
-        name,
-        step: PhaseStep::Waiting,
-        run_id: None,
-        resume: None,
-        memo: PhaseMemo::forced(None),
-    }
+    PhaseState::waiting(name, None, PhaseMemo::forced(None))
 }
 
 impl<P> QueueItem<P> {
@@ -313,13 +307,9 @@ impl<P> QueueItem<P> {
                 let PhaseState::InPhase { name, .. } = &self.phase else {
                     return Err(self.refuse("resume a run"));
                 };
-                self.phase = PhaseState::InPhase {
-                    name: name.clone(),
-                    step: PhaseStep::Waiting,
-                    run_id: None,
-                    memo: PhaseMemo::forced(self.phase.fingerprint_for_resume(&run_id)),
-                    resume: Some(ResumeFrom { run_id, step }),
-                };
+                let memo = PhaseMemo::forced(self.phase.fingerprint_for_resume(&run_id));
+                let resume = ResumeFrom { run_id, step };
+                self.phase = PhaseState::waiting(name.clone(), Some(resume), memo);
             }
             RetryOption::RunPhaseAgain => {
                 if let PhaseState::InPhase { name, .. } = &self.phase {
@@ -420,6 +410,7 @@ mod tests {
     use super::*;
     use crate::after::After;
     use crate::claim::{AttemptEnd, Claimant};
+    use crate::state::PhaseStep;
     use crate::test_util::{item, t0};
     use chrono::Duration;
 
@@ -607,16 +598,14 @@ mod tests {
         assert!(it.park.is_none() && it.after.is_none() && it.attempts.is_empty());
         assert_eq!(
             it.phase,
-            PhaseState::InPhase {
-                name: "check".into(),
-                step: PhaseStep::Waiting,
-                run_id: None,
-                resume: Some(ResumeFrom {
+            PhaseState::waiting(
+                "check".into(),
+                Some(ResumeFrom {
                     run_id: "run-1".into(),
                     step: Some("build".into())
                 }),
-                memo: PhaseMemo::forced(None),
-            }
+                PhaseMemo::forced(None),
+            )
         );
     }
 

@@ -16,7 +16,7 @@ use crate::event::QueueEvent;
 use crate::item::{ItemId, QueueItem};
 use crate::park::{ParkReason, RetryOption};
 use crate::remember::PhaseMemo;
-use crate::state::{PhaseState, PhaseStep};
+use crate::state::PhaseState;
 
 /// An item's hold on another item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,16 +189,11 @@ impl<P> QueueItem<P> {
                 RetryOption::ResumeFrom { run_id, .. } => self.phase.fingerprint_for_resume(run_id),
                 _ => None,
             };
-            self.phase = PhaseState::InPhase {
-                name: name.clone(),
-                step: PhaseStep::Waiting,
-                run_id: None,
-                resume: None,
-                memo: PhaseMemo {
-                    fingerprint,
-                    ..PhaseMemo::default()
-                },
+            let memo = PhaseMemo {
+                fingerprint,
+                ..PhaseMemo::default()
             };
+            self.phase = PhaseState::waiting(name.clone(), None, memo);
         }
         self.after = Some(After {
             item: other,
@@ -261,6 +256,7 @@ impl<P> QueueItem<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::PhaseStep;
     use crate::test_util::{item, t0};
     use chrono::Duration;
     use std::collections::HashMap;

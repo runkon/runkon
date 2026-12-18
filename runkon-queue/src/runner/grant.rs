@@ -8,7 +8,6 @@ use runkon_flow::types::WaitingOn;
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
-use super::remember::BeforeStart;
 use super::{
     is_waiting, item_of_root, item_place, phase_run, pool_err, with_causes, Next, PollReport,
     Runner, StartHold,
@@ -289,19 +288,13 @@ where
             return Ok(None);
         }
         let place = item_place(statuses, &def.pool, &item.id);
-        let starts = match self.before_start(&item, &def, now) {
-            BeforeStart::Start(_) => true,
-            BeforeStart::Held(hold) => {
-                holds.insert(item.id, hold);
-                self.give_back_start(&item, place.as_ref(), now)?;
-                false
-            }
-            BeforeStart::Reuse(result) => {
-                self.reuse(&item, place.as_ref(), &result, now)?;
-                false
-            }
+        let on_hold = |hold| {
+            holds.insert(item.id, hold);
         };
-        if !starts {
+        if self
+            .check_start(&item, &def, place.as_ref(), on_hold, now)?
+            .is_none()
+        {
             if waiting {
                 self.leave_line(&def.pool, &holder)?;
             }
@@ -607,19 +600,10 @@ where
         report: &mut PollReport,
     ) -> Result<Next, QueueError> {
         let holder = Holder::queue_item(item.id.to_string(), def.name.as_str());
-        let starts = match self.before_start(item, def, now) {
-            BeforeStart::Start(fingerprint) => Some(fingerprint),
-            BeforeStart::Held(hold) => {
-                self.memory().start_holds.insert(item.id, hold);
-                self.give_back_start(item, held.as_ref(), now)?;
-                None
-            }
-            BeforeStart::Reuse(result) => {
-                self.reuse(item, held.as_ref(), &result, now)?;
-                None
-            }
+        let on_hold = |hold| {
+            self.memory().start_holds.insert(item.id, hold);
         };
-        let Some(fingerprint) = starts else {
+        let Some(fingerprint) = self.check_start(item, def, held.as_ref(), on_hold, now)? else {
             if held.is_none() {
                 self.leave_line(&def.pool, &holder)?;
             }

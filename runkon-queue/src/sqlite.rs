@@ -1733,6 +1733,49 @@ mod tests {
         .unwrap()
     }
 
+    /// The tables each migration after the first added.
+    const ADDED_TABLES: [(i64, &[&str]); 3] = [
+        (2, &["runkon_queue_runner", "runkon_queue_run_resumes"]),
+        (3, &["runkon_queue_runner_pause"]),
+        (4, &["runkon_queue_results"]),
+    ];
+
+    /// The number of tables a current database has.
+    const CURRENT_TABLES: i64 = 10;
+
+    /// Turn a current database back into one a build of schema `version` left.
+    fn roll_back(conn: &Arc<Mutex<Connection>>, store: &SqliteQueueStore, version: i64) {
+        let mut expected = CURRENT_TABLES;
+        for (_, tables) in ADDED_TABLES.iter().filter(|(added, _)| *added > version) {
+            for table in *tables {
+                conn.lock()
+                    .unwrap()
+                    .execute_batch(&format!("DROP TABLE {table}"))
+                    .unwrap();
+                expected -= 1;
+            }
+        }
+        conn.lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM runkon_queue_schema_versions WHERE version > ?1",
+                [version],
+            )
+            .unwrap();
+        assert_eq!(table_count(conn), expected);
+        let versions = store.schema_version().unwrap();
+        assert_eq!(versions.stored, Some(version));
+        assert!(!versions.is_current());
+    }
+
+    /// Every table is there and every version is recorded, once each.
+    fn assert_current(conn: &Arc<Mutex<Connection>>, store: &SqliteQueueStore) {
+        assert_eq!(table_count(conn), CURRENT_TABLES);
+        let all: Vec<i64> = (1..=QUEUE_SCHEMA_VERSION).collect();
+        assert_eq!(version_rows(conn), all);
+        assert!(store.schema_version().unwrap().is_current());
+    }
+
     /// A migrated database with a version row from a newer build added.
     fn newer_database() -> Arc<Mutex<Connection>> {
         let conn = in_memory();
@@ -1799,9 +1842,7 @@ mod tests {
         let conn = in_memory();
         let store = migrated(&conn);
         store.migrate().unwrap();
-        assert_eq!(table_count(&conn), 10);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, QUEUE_SCHEMA_VERSION]);
-        assert!(store.schema_version().unwrap().is_current());
+        assert_current(&conn, &store);
     }
 
     #[test]
@@ -1809,25 +1850,10 @@ mod tests {
         let conn = in_memory();
         let store = migrated(&conn);
         let item = store.enqueue(new_item(), t0()).unwrap();
-        // Turn it back into a database a version-1 build left.
-        conn.lock()
-            .unwrap()
-            .execute_batch(
-                "DROP TABLE runkon_queue_runner; \
-                 DROP TABLE runkon_queue_run_resumes; \
-                 DROP TABLE runkon_queue_runner_pause; \
-                 DROP TABLE runkon_queue_results; \
-                 DELETE FROM runkon_queue_schema_versions WHERE version >= 2;",
-            )
-            .unwrap();
-        assert_eq!(table_count(&conn), 6);
-        assert_eq!(store.schema_version().unwrap().stored, Some(1));
-        assert!(!store.schema_version().unwrap().is_current());
+        roll_back(&conn, &store, 1);
 
         store.migrate().unwrap();
-        assert_eq!(table_count(&conn), 10);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
-        assert!(store.schema_version().unwrap().is_current());
+        assert_current(&conn, &store);
         assert_eq!(store.get(&item.id).unwrap(), Some(item));
         assert_eq!(store.run_resumes("r").unwrap(), 0);
         assert_eq!(store.record_resume("r", t0()).unwrap(), 1);
@@ -1842,22 +1868,10 @@ mod tests {
             store.acquire_runner(&info, Duration::seconds(60), t0()),
             Ok(RunnerClaim::Granted(_))
         ));
-        // Turn it back into a database a version-2 build left.
-        conn.lock()
-            .unwrap()
-            .execute_batch(
-                "DROP TABLE runkon_queue_runner_pause; \
-                 DROP TABLE runkon_queue_results; \
-                 DELETE FROM runkon_queue_schema_versions WHERE version >= 3;",
-            )
-            .unwrap();
-        assert_eq!(table_count(&conn), 8);
-        assert_eq!(store.schema_version().unwrap().stored, Some(2));
+        roll_back(&conn, &store, 2);
 
         store.migrate().unwrap();
-        assert_eq!(table_count(&conn), 10);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
-        assert!(store.schema_version().unwrap().is_current());
+        assert_current(&conn, &store);
         let record = store.runner().unwrap().expect("the runner row is kept");
         assert_eq!(record.runner_id, info.id);
         assert_eq!(record.paused, None);
@@ -1887,21 +1901,10 @@ mod tests {
         let item = item_with_children(&store);
         let pause = Pause::new("release", t0());
         store.set_paused(Some(pause.clone()), t0()).unwrap();
-        // Turn it back into a database a version-3 build left.
-        conn.lock()
-            .unwrap()
-            .execute_batch(
-                "DROP TABLE runkon_queue_results; \
-                 DELETE FROM runkon_queue_schema_versions WHERE version = 4;",
-            )
-            .unwrap();
-        assert_eq!(table_count(&conn), 9);
-        assert_eq!(store.schema_version().unwrap().stored, Some(3));
+        roll_back(&conn, &store, 3);
 
         store.migrate().unwrap();
-        assert_eq!(table_count(&conn), 10);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
-        assert!(store.schema_version().unwrap().is_current());
+        assert_current(&conn, &store);
         assert_eq!(store.get(&item.id).unwrap(), Some(item));
         assert_eq!(store.pause().unwrap(), Some(pause));
         let result = remembered_park();

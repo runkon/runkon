@@ -16,7 +16,7 @@ use crate::remember::{RememberedOutcome, RememberedResult};
 use crate::state::PhaseState;
 
 /// What to do with an item that is otherwise ready to start its phase.
-pub(super) enum BeforeStart {
+enum BeforeStart {
     /// Start it. The fingerprint is the one to record with a new run, when its ending is to
     /// be remembered.
     Start(Option<String>),
@@ -31,12 +31,35 @@ where
     P: DeserializeOwned,
     H: QueueHost<P>,
 {
+    /// Whether `item` starts the phase `def` now: `Some`, holding the fingerprint to record
+    /// with a new run, when it does. Otherwise the claim and `place` an interrupted start
+    /// left it are given back, and a hold is handed to `on_hold` or a remembered result ends
+    /// the phase. The caller takes the item out of line.
+    pub(super) fn check_start(
+        &self,
+        item: &StoredItem,
+        def: &PhaseDef,
+        place: Option<&Place>,
+        on_hold: impl FnOnce(StartHold),
+        now: DateTime<Utc>,
+    ) -> Result<Option<Option<String>>, QueueError> {
+        match self.before_start(item, def, now) {
+            BeforeStart::Start(fingerprint) => return Ok(Some(fingerprint)),
+            BeforeStart::Held(hold) => {
+                on_hold(hold);
+                self.give_back_start(item, place, now)?;
+            }
+            BeforeStart::Reuse(result) => self.reuse(item, place, &result, now)?,
+        }
+        Ok(None)
+    }
+
     /// Ask the host whether `item` may start the phase `def`, then, for a remembered phase,
     /// whether a stored result still holds. A phase whose run a person resumes isn't
     /// fingerprinted: the run keeps the fingerprint its start saw. One a person's retry
     /// forced is, but no result is reused. An error (the host's `fingerprint`, or the store's
     /// on reading the result) is logged and holds this item only.
-    pub(super) fn before_start(
+    fn before_start(
         &self,
         item: &StoredItem,
         def: &PhaseDef,
@@ -88,7 +111,7 @@ where
 
     /// End `item`'s waiting phase as `result` did, with no run, giving back first the claim
     /// and `place` an interrupted start left it.
-    pub(super) fn reuse(
+    fn reuse(
         &self,
         item: &StoredItem,
         place: Option<&Place>,
