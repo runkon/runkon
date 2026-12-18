@@ -63,9 +63,17 @@ where
         }
 
         // Lining up and the held starts changed the pools: read them again.
-        let Some(statuses) = self.pool_statuses() else {
+        let Some(mut statuses) = self.pool_statuses() else {
             return;
         };
+        // Waiters follow the queue's order: an item moved since its waiter joined is set
+        // to its new position, then the pools are read again so grants use it.
+        if self.reconcile_priorities(&items, &statuses, now) {
+            let Some(again) = self.pool_statuses() else {
+                return;
+            };
+            statuses = again;
+        }
         for status in statuses {
             let taken = u32::try_from(status.places.len()).unwrap_or(u32::MAX);
             if status.capacity <= taken || status.waiters.is_empty() {
@@ -81,6 +89,63 @@ where
                 );
             }
         }
+    }
+
+    /// Set the priority of every waiter that belongs to a queue item (the item's own
+    /// waiter, or a suspended run of its phase) to the item's position, where they differ,
+    /// so pool grants follow a [`reposition`](crate::QueueStore::reposition). Waiters of
+    /// no queue item are left alone. Returns whether any priority changed; each failure is
+    /// logged.
+    fn reconcile_priorities(
+        &self,
+        items: &[StoredItem],
+        statuses: &[PoolStatus],
+        now: DateTime<Utc>,
+    ) -> bool {
+        let by_id: HashMap<String, &StoredItem> =
+            items.iter().map(|i| (i.id.to_string(), i)).collect();
+        let mut roots: HashMap<String, Option<String>> = HashMap::new();
+        let mut changed = false;
+        for status in statuses {
+            for waiter in &status.waiters {
+                let item = match &waiter.holder {
+                    Holder::QueueItem { item_id, .. } => by_id.get(item_id.as_str()).copied(),
+                    Holder::Run { run_id, .. } => {
+                        let root = roots.entry(run_id.clone()).or_insert_with(|| {
+                            self.root_of(run_id)
+                                .map_err(|e| {
+                                    tracing::warn!(
+                                        "runner: could not find run {run_id}'s root: {e}"
+                                    )
+                                })
+                                .ok()
+                        });
+                        root.as_deref().and_then(|root| item_of_root(items, root))
+                    }
+                };
+                let Some(item) = item.filter(|item| item.position != waiter.priority) else {
+                    continue;
+                };
+                match self.stores.pools.set_priority(
+                    &status.pool,
+                    &waiter.holder,
+                    item.position,
+                    now,
+                ) {
+                    Ok(updated) => changed |= updated,
+                    Err(e) => tracing::warn!(
+                        "runner: could not set the priority of {} {} in pool {} to item {}'s \
+                         position {}: {e}",
+                        waiter.holder.kind(),
+                        waiter.holder.id(),
+                        status.pool,
+                        item.id,
+                        item.position
+                    ),
+                }
+            }
+        }
+        changed
     }
 
     /// Bring a pending item, or one whose phase is done, into its next phase; then put an

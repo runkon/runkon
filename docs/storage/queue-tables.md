@@ -18,6 +18,8 @@ The guarantees every backend gives (atomic methods, fencing by revision and by c
 
 A store doesn't reimplement the queue's rules in its query language. Each method is one atomic step (`BEGIN IMMEDIATE` on SQLite; a serializable transaction or a row lock on another database) that reads the whole item (its row in `runkon_queue_items` and its child rows), applies the crate's own functions to it (`claim_on`, `end_claim_on`, `expire_claim_on`, or the fenced update described on `QueueStore::update`), and writes the item back. The SQLite backend writes an item back by updating its row and replacing its child rows. `renew_claim` and `attach_run` change only the claim, so it reads and writes just the claim row (fenced on `token` and `generation`) and the item's `updated_at`; a lease renewal doesn't rewrite the item.
 
+`reposition` and `enqueue_at` are each one transaction too. They read every item's `id` and `position` (in `position`, then `id` order), compute the new positions with the crate's one placement function, then update `position`, `revision` and `updated_at` of only the rows whose position changed (and insert the new items, for `enqueue_at`). A reader on another connection sees the whole move or none of it. They never touch the child tables, so a claim, a park or an `after` hold is kept.
+
 ## Logical types
 
 | Type | Meaning |
@@ -38,7 +40,7 @@ One row per item.
 | Column | Type | Meaning |
 |---|---|---|
 | `id` | id | The item's id. |
-| `position` | integer | The item's place in the queue, lower first; also its priority in the pools it waits for. Set by the caller, or by `enqueue` to one more than the highest stored position (0 in an empty store). Not unique. |
+| `position` | integer | The item's place in the queue, lower first; also its priority in the pools it waits for. Set by the caller, or by `enqueue` to one more than the highest stored position (0 in an empty store). Not unique. `reposition` and `enqueue_at` set it to place a block of items; to make room they may renumber the whole queue `0, 1, 2, …` in its new order. They never write a negative position, and bump `revision` and `updated_at` only on the rows whose position changed. |
 | `payload` | JSON | The host's data. Any JSON value. |
 | `phases` | JSON | The item's phase plan: an array of phase names (strings), in order. Never empty. |
 | `phase_state` | enum | `pending`, `in_phase` or `done`: the `state` tag of `phase`. |

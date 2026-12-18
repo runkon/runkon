@@ -20,7 +20,7 @@ use runkon_pool::{
 use runkon_queue::{
     Admission, AfterTarget, BlockerStatus, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed,
     InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, PhaseDef, PhaseLaunch,
-    PhaseState, PhaseStep, Phases, PollReport, QueueError, QueueEvent, QueueHost, QueueItem,
+    PhaseState, PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost, QueueItem,
     QueueStore, ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig, RunnerInfo,
     RunnerStore, RunnerStores, StoredItem,
 };
@@ -815,6 +815,86 @@ fn a_suspended_run_is_resumed_when_a_place_frees_up() {
 
     w.poll(&runner);
     assert_eq!(w.resumes().len(), 1, "resumed once");
+}
+
+/// The priority `holder` waits with in `pool`.
+fn waiter_priority(w: &World, pool: &str, holder: impl Fn(&Holder) -> bool) -> i64 {
+    w.pools
+        .status()
+        .expect("status")
+        .into_iter()
+        .filter(|s| s.pool.as_str() == pool)
+        .flat_map(|s| s.waiters)
+        .find(|waiter| holder(&waiter.holder))
+        .expect("the holder waits")
+        .priority
+}
+
+#[test]
+fn an_item_moved_first_is_granted_its_place_first() {
+    let w = world(1);
+    let other = w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["run"]);
+    let b = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    assert!(is_item(&w.waiters("agent")[0], a), "a waits ahead of b");
+
+    w.queue
+        .reposition(&[b], Placement::First, w.clock.now())
+        .expect("reposition");
+    w.poll(&runner);
+    assert!(is_item(&w.waiters("agent")[0], b), "b now ranks first");
+    assert_eq!(
+        waiter_priority(&w, "agent", |h| is_item(h, b)),
+        w.item(b).position
+    );
+    assert_eq!(
+        waiter_priority(&w, "agent", |h| is_item(h, a)),
+        w.item(a).position
+    );
+
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    let report = w.poll(&runner);
+    assert_eq!(report.started, vec![w.run_of(b)]);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+}
+
+#[test]
+fn a_suspended_run_whose_item_moved_first_is_resumed_first() {
+    let w = world(1);
+    let other = w.occupy("check", "outside-run");
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let (run_a, run_b) = (w.run_of(a), w.run_of(b));
+    let engine_a = w.engine_takes(&run_a);
+    let engine_b = w.engine_takes(&run_b);
+    w.suspend(&run_a, &engine_a, "check", "review");
+    w.suspend(&run_b, &engine_b, "check", "review");
+
+    // The runner sets each run's waiter to its item's position.
+    w.poll(&runner);
+    assert!(w.resumes().is_empty(), "the pool is still full");
+    assert_eq!(
+        waiter_priority(&w, "check", |h| is_run(h, &run_b)),
+        w.item(b).position
+    );
+    assert!(is_run(&w.waiters("check")[0], &run_a), "a's run waits ahead");
+
+    w.queue
+        .reposition(&[b], Placement::First, w.clock.now())
+        .expect("reposition");
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    let report = w.poll(&runner);
+    assert_eq!(report.resumed, vec![run_b.clone()]);
+    let resumes = w.resumes();
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(resumes[0].0, run_b);
+    assert_eq!(resumes[0].1.pool_priority, w.item(b).position);
+    assert!(is_run(&w.holders("check")[0], &run_b));
+    assert!(is_run(&w.waiters("check")[0], &run_a));
 }
 
 #[test]
@@ -1732,6 +1812,22 @@ impl QueueStore for StaleQueue {
     ) -> Result<StoredItem, QueueError> {
         self.inner.enqueue(item, now)
     }
+    fn enqueue_at(
+        &self,
+        items: Vec<NewItem<Value>>,
+        place: Placement,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.enqueue_at(items, place, now)
+    }
+    fn reposition(
+        &self,
+        items: &[ItemId],
+        place: Placement,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.reposition(items, place, now)
+    }
     fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
         self.inner.get(id)
     }
@@ -1879,6 +1975,16 @@ impl PoolStore for CountingPools {
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
         self.line_writes.fetch_add(1, Ordering::SeqCst);
         self.inner.cancel_wait(pool, holder)
+    }
+    fn set_priority(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, PoolError> {
+        self.line_writes.fetch_add(1, Ordering::SeqCst);
+        self.inner.set_priority(pool, holder, priority, now)
     }
     fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
         self.inner.grantable(pool)

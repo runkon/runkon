@@ -639,6 +639,28 @@ impl PoolStore for SqlitePoolStore {
         Ok(changed > 0)
     }
 
+    fn set_priority(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
+        self.capacities.capacity_for(pool)?;
+        let op = format!("set_priority in pool {pool}");
+        let conn = self.lock()?;
+        let tx = immediate(&conn, &op)?;
+        let changed = tx
+            .execute(
+                "UPDATE runkon_pool_waiters SET priority = ?4 \
+                 WHERE pool = ?1 AND holder_kind = ?2 AND holder_id = ?3",
+                params![pool.as_str(), holder.kind(), holder.id(), priority],
+            )
+            .map_err(db_err(&op, "update the waiter"))?;
+        tx.commit().map_err(db_err(&op, "commit"))?;
+        Ok(changed > 0)
+    }
+
     fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
         let capacity = self.capacities.capacity_for(pool)?;
         let op = format!("grantable in pool {pool}");

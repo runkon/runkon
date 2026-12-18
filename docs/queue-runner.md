@@ -98,6 +98,26 @@ phase: the runner renews it each poll and releases it when the phase ends.
 Items line up in queue order. In each pool the runner grants in priority order and stops at
 the first holder it can't grant, so a later item never overtakes an earlier one.
 
+## Reordering the queue
+
+A host reorders the queue with `QueueStore::reposition(items, place, now)`: the items end up
+as a block, in the order given, `Placement::Before` or `After` an anchor item, or `First` or
+`Last` in the queue, in one atomic step. `QueueStore::enqueue_at(items, place, now)` adds a
+batch of new items the same way. Use `First` and `Last` rather than `Before` the item you
+last saw first: the runner may claim or finish that item between your read and your write.
+Moving ahead of a claimed or running item changes nothing for it; order only decides which
+unclaimed item is granted next. A move bumps the revision of each item whose position
+changed, so a runner write from an older copy is stale and is made again from a fresh read
+next poll, as after any `update`.
+
+A waiter keeps the priority it joined with, so each poll, before granting, the runner sets
+the priority of every pool waiter that belongs to a queue item (the item's own waiter, or a
+suspended run of its phase) to the item's current position with `PoolStore::set_priority`.
+The queue and pool stores share no transaction: a `reposition` made after the poll read the
+queue is followed by the next poll. A suspended run's `pool_priority` stays what it was when
+the run was started or last resumed, so a later suspension may join with an old priority;
+the next poll corrects it.
+
 ## Admission and holds
 
 Before a phase that runs agents starts, and before a run resumes in such a pool, the

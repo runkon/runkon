@@ -127,3 +127,75 @@ mod sqlite {
         assert_eq!(stored.claim_generation, 1);
     }
 }
+
+/// A `reposition` on one connection is seen whole or not at all from others: while one
+/// store moves a block to the front and back (renumbering the queue the first time),
+/// another connection's `list` only ever sees the old order or the new one, and a third's
+/// fenced `update`s of a moved item apply or are stale, never fail. Each `reposition` is
+/// one `BEGIN IMMEDIATE` transaction.
+#[cfg(feature = "sqlite")]
+#[test]
+fn a_reposition_is_seen_whole_or_not_at_all_from_another_connection() {
+    use runkon_queue::{ItemId, NewItem, Placement, QueueStore, SchemaStore, SqliteQueueStore};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("queue.db");
+    let mover = SqliteQueueStore::open(&path).expect("open");
+    mover.migrate().expect("migrate");
+    let reader = SqliteQueueStore::open(&path).expect("open");
+    let writer = SqliteQueueStore::open(&path).expect("open");
+    let now = runkon_test_support::FakeClock::new().now();
+
+    // Consecutive positions, so the first move has no room and renumbers every item.
+    let ids: Vec<ItemId> = (0..6)
+        .map(|_| {
+            mover
+                .enqueue(
+                    NewItem::new(serde_json::json!({ "n": 1 }), vec!["run".into()]),
+                    now,
+                )
+                .expect("enqueue")
+                .id
+        })
+        .collect();
+    let old = ids.clone();
+    let new: Vec<ItemId> = [ids[4], ids[5], ids[0], ids[1], ids[2], ids[3]].to_vec();
+    let block = [ids[4], ids[5]];
+    let order = |store: &SqliteQueueStore| -> Vec<ItemId> {
+        store
+            .list()
+            .expect("list")
+            .into_iter()
+            .map(|i| i.id)
+            .collect()
+    };
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..25 {
+                let moved = mover
+                    .reposition(&block, Placement::First, now)
+                    .expect("reposition first");
+                assert!(moved.iter().all(|i| i.position >= 0));
+                mover
+                    .reposition(&block, Placement::Last, now)
+                    .expect("reposition last");
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..100 {
+                let seen = order(&reader);
+                assert!(seen == old || seen == new, "a partial move: {seen:?}");
+            }
+        });
+        scope.spawn(|| {
+            for _ in 0..50 {
+                let item = writer.get(&ids[4]).expect("get").expect("stored");
+                // Applied or stale, never an error; an applied update writes the position
+                // it read, so the order stays whole.
+                let _ = writer.update(&item, now).expect("update");
+            }
+        });
+    });
+    assert_eq!(order(&reader), old, "the block ends where it started");
+}
