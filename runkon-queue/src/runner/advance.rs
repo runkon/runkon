@@ -15,8 +15,9 @@ use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{QueueHost, RunStart, RunVerdict};
 use crate::item::{ItemId, StoredItem};
-use crate::park::{recommended_options, ParkReason, RetryOption};
+use crate::park::{options_without_resume, recommended_options, ParkReason};
 use crate::phase::PhaseDef;
+use crate::remember::RememberedOutcome;
 use crate::state::{PhaseState, PhaseStep};
 
 impl<P, H> Runner<P, H>
@@ -93,16 +94,24 @@ where
                     return self.phase_failed(&item, place, why, now, report);
                 }
                 RunVerdict::Default | RunVerdict::Advance => {
+                    // Stored before the item moves: should either fail, the next poll asks
+                    // the host again and stores the same ending over it.
+                    self.remember_ending(&item, &def, &run, RememberedOutcome::Advance, now)?;
                     return self.phase_completed(&item, place, &run_id, now, report);
                 }
                 RunVerdict::Park { kind, reason } => {
+                    let outcome = RememberedOutcome::Park {
+                        kind: kind.clone(),
+                        reason: reason.clone(),
+                    };
+                    let remembered = self.remember_ending(&item, &def, &run, outcome, now)?;
                     let reason = ParkReason::NeedsPerson {
                         phase: Some(def.name.clone()),
                         run_id: Some(run_id),
                         kind,
                         message: reason,
                     };
-                    self.park_ended(&item, place, &run, reason, now)?;
+                    self.park_ended(&item, place, &run, reason, remembered, now)?;
                     report.advanced += 1;
                     return Ok(());
                 }
@@ -112,7 +121,7 @@ where
                         run_id: Some(run_id),
                         error,
                     };
-                    self.park_ended(&item, place, &run, reason, now)?;
+                    self.park_ended(&item, place, &run, reason, false, now)?;
                     report.advanced += 1;
                     return Ok(());
                 }
@@ -284,26 +293,32 @@ where
                 .clone()
                 .unwrap_or_else(|| "the run stopped".to_string()),
         };
-        self.park_ended(item, place, run, reason, now)
+        self.park_ended(item, place, run, reason, false, now)
     }
 
     /// Park the item for `reason` because its phase's `run` ended, giving back its place
     /// and claim without recording an attempt. The phase keeps its run, and resuming it is
-    /// offered only when the run can be resumed.
+    /// offered only when the run can be resumed. `remembered` says the ending was stored, so
+    /// the park is checked again when the phase's fingerprint changes.
     fn park_ended(
         &self,
         item: &StoredItem,
         place: Option<Place>,
         run: &WorkflowRun,
         reason: ParkReason,
+        remembered: bool,
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
         self.update_item(item, now, |it| {
-            let mut options = recommended_options(&reason, &it.phase);
-            if !run.status.is_resumable() {
-                options.retain(|option| !matches!(option, RetryOption::ResumeFrom { .. }));
+            let options = match run.status.is_resumable() {
+                true => recommended_options(&reason, &it.phase),
+                false => options_without_resume(&reason, &it.phase),
+            };
+            let events = it.park_with_options(reason.clone(), options, now)?;
+            if remembered {
+                it.mark_park_remembered()?;
             }
-            it.park_with_options(reason.clone(), options, now)
+            Ok(events)
         })?;
         self.release_place(place.as_ref())?;
         // Parked on purpose, not a failed claim: no attempt.

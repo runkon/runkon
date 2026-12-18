@@ -20,10 +20,11 @@ use runkon_pool::{
 use runkon_queue::{
     Admission, AfterEnd, AfterTarget, BlockerStatus, Claim, ClaimEnd, ClaimEnded, Claimant,
     Claimed, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, Pause,
-    PauseAllow, PhaseDef, PhaseLaunch, PhaseState, PhaseStep, Phases, Placement, PollReport,
-    QueueError, QueueEvent, QueueHost, QueueItem, QueueStore, ResumeReason, RetryOption, RunResume,
-    RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate,
-    StartHold, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
+    PauseAllow, PhaseDef, PhaseLaunch, PhaseName, PhaseState, PhaseStep, Phases, Placement,
+    PollReport, QueueError, QueueEvent, QueueHost, QueueItem, QueueStore, RememberedOutcome,
+    RememberedResult, ResumeReason, RetryOption, RunResume, RunStart, RunVerdict, Runner,
+    RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate, StartHold, StoredItem, Wait,
+    WaitFacts, RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -54,10 +55,23 @@ struct FakeHost {
     /// The answers to `may_start` per item, in order, the last one repeated; `Go` for an
     /// item not listed.
     gates: Mutex<HashMap<ItemId, VecDeque<StartGate>>>,
+    /// The subject per item; the item's id for an item not listed.
+    subjects: Mutex<HashMap<ItemId, String>>,
+    /// The answers to `fingerprint` per item, in order, the last one repeated; `None` for an
+    /// item not listed.
+    inputs: Mutex<HashMap<ItemId, VecDeque<String>>>,
     /// The host methods that fail transiently, by name and item.
     transient: Mutex<HashSet<(&'static str, ItemId)>>,
     /// When set, the failures above carry a source error, itself caused by this.
     cause: Mutex<Option<&'static str>>,
+}
+
+/// The next of `answers`, the last one repeated.
+fn next_answer<T: Clone>(answers: &mut VecDeque<T>) -> Option<T> {
+    match answers.len() {
+        0 | 1 => answers.front().cloned(),
+        _ => answers.pop_front(),
+    }
 }
 
 impl FakeHost {
@@ -184,11 +198,26 @@ impl QueueHost<Value> for FakeHost {
         let Some(answers) = gates.get_mut(&item.id) else {
             return Ok(StartGate::Go);
         };
-        let next = match answers.len() {
-            0 | 1 => answers.front().cloned(),
-            _ => answers.pop_front(),
-        };
-        Ok(next.unwrap_or(StartGate::Go))
+        Ok(next_answer(answers).unwrap_or(StartGate::Go))
+    }
+
+    fn subject(&self, item: &QueueItem<Value>) -> String {
+        let subjects = self.subjects.lock().unwrap();
+        match subjects.get(&item.id) {
+            Some(subject) => subject.clone(),
+            None => item.id.to_string(),
+        }
+    }
+
+    fn fingerprint(
+        &self,
+        item: &QueueItem<Value>,
+        phase: &PhaseDef,
+    ) -> Result<Option<String>, QueueError> {
+        assert!(phase.remembered, "asked only about remembered phases");
+        self.check_item("fingerprint", item.id)?;
+        let mut inputs = self.inputs.lock().unwrap();
+        Ok(inputs.get_mut(&item.id).and_then(next_answer))
     }
 
     fn admit(
@@ -248,13 +277,15 @@ impl QueueHost<Value> for FakeHost {
 // The world: stores, clock and host
 // ---------------------------------------------------------------------------
 
-/// `check` (optional, its own pool), `run` (the agent pool) and `finish` (a merge lane,
-/// finishing: it may start while paused with `FinishPhases`).
+/// `check` (optional, its own pool, remembered once the host gives a fingerprint), `run`
+/// (the agent pool) and `finish` (a merge lane, finishing: it may start while paused with
+/// `FinishPhases`).
 fn phases() -> Phases {
     Phases::new(vec![
         PhaseDef::new("check", "check-ticket", "check")
             .running_agents()
-            .optional(),
+            .optional()
+            .remembered(),
         PhaseDef::new("run", "ticket-to-pr", "agent").running_agents(),
         PhaseDef::new("finish", "verify-and-merge", "merge:main").finishing(),
     ])
@@ -276,6 +307,10 @@ struct Engine {
 }
 
 fn world(agent_capacity: u32) -> World {
+    world_with(agent_capacity, phases())
+}
+
+fn world_with(agent_capacity: u32, phases: Phases) -> World {
     let clock = Arc::new(FakeClock::new());
     let runs = Arc::new(InMemoryWorkflowPersistence::new());
     let pools = Arc::new(
@@ -287,7 +322,7 @@ fn world(agent_capacity: u32) -> World {
         .expect("valid specs"),
     );
     let host = Arc::new(FakeHost {
-        phases: phases(),
+        phases,
         runs: Arc::clone(&runs),
         clock: Arc::clone(&clock),
         starts: Mutex::default(),
@@ -299,6 +334,8 @@ fn world(agent_capacity: u32) -> World {
         verdicts_asked: AtomicUsize::new(0),
         failing: Mutex::default(),
         gates: Mutex::default(),
+        subjects: Mutex::default(),
+        inputs: Mutex::default(),
         transient: Mutex::default(),
         cause: Mutex::default(),
     });
@@ -1909,11 +1946,12 @@ fn giving_up_after_failed_resumes_says_why_and_frees_the_merge_lane() {
 // A park that doesn't apply, redundant writes and a lease taken over
 // ---------------------------------------------------------------------------
 
-/// The world's queue, whose `update` is stale while `stale` is set, counting the calls of
-/// `list`.
+/// The world's queue, whose `update` is stale while `stale` is set and whose remembered
+/// results can't be read while `unreadable` is, counting the calls of `list`.
 struct StaleQueue {
     inner: Arc<InMemoryQueueStore>,
     stale: AtomicBool,
+    unreadable: AtomicBool,
     lists: AtomicUsize,
 }
 
@@ -2003,6 +2041,22 @@ impl QueueStore for StaleQueue {
     ) -> Result<Vec<ClaimEnded>, QueueError> {
         self.inner.reap_expired_claims(now)
     }
+    fn remembered(
+        &self,
+        subject: &str,
+        phase: &PhaseName,
+    ) -> Result<Option<RememberedResult>, QueueError> {
+        match self.unreadable.load(Ordering::SeqCst) {
+            true => Err(QueueError::backend("unreadable result")),
+            false => self.inner.remembered(subject, phase),
+        }
+    }
+    fn remember(&self, result: &RememberedResult) -> Result<(), QueueError> {
+        self.inner.remember(result)
+    }
+    fn forget(&self, subject: &str) -> Result<usize, QueueError> {
+        self.inner.forget(subject)
+    }
 }
 
 #[test]
@@ -2012,6 +2066,7 @@ fn a_park_that_does_not_apply_is_tried_again_before_the_run_is_failed() {
     let queue = Arc::new(StaleQueue {
         inner: Arc::clone(&w.queue),
         stale: AtomicBool::new(false),
+        unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
     });
     let runner = Runner::start(
@@ -2050,6 +2105,7 @@ fn polls_and_queue_busy_read_only_the_open_items() {
     let queue = Arc::new(StaleQueue {
         inner: Arc::clone(&w.queue),
         stale: AtomicBool::new(false),
+        unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
     });
     let runner = Runner::start(
@@ -3257,4 +3313,515 @@ fn a_transient_error_from_create_run_is_still_a_failed_attempt() {
     assert!(w.poll(&runner).started.is_empty());
     assert!(w.places("agent").is_empty());
     assert_eq!(w.item(a).attempts.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Remembered phases
+// ---------------------------------------------------------------------------
+
+const TICKET: &str = "ticket-1";
+
+impl World {
+    /// The item works on `TICKET`, and the host answers `fingerprint` for it with
+    /// `answers`, the last one repeated.
+    fn input(&self, id: ItemId, answers: &[&str]) {
+        let mut subjects = self.host.subjects.lock().unwrap();
+        subjects.insert(id, TICKET.into());
+        let answers = answers.iter().map(|a| a.to_string()).collect();
+        self.host.inputs.lock().unwrap().insert(id, answers);
+    }
+
+    /// An item for `TICKET` whose fingerprint is `v1`.
+    fn ticket(&self, phases: &[&str]) -> ItemId {
+        let id = self.enqueue(phases);
+        self.input(id, &["v1"]);
+        id
+    }
+
+    /// Store `outcome` for `TICKET` in `phase`, under `fingerprint`.
+    fn remember(&self, phase: &str, fingerprint: &str, outcome: RememberedOutcome) {
+        self.queue
+            .remember(&RememberedResult {
+                subject: TICKET.into(),
+                phase: phase.into(),
+                fingerprint: fingerprint.into(),
+                outcome,
+                run_id: Some("old-run".into()),
+                recorded_at: self.clock.now(),
+            })
+            .expect("remember");
+    }
+
+    /// What is stored for `TICKET` in `check`: the fingerprint, the outcome and the run.
+    fn stored(&self) -> Option<(String, RememberedOutcome, Option<String>)> {
+        self.queue
+            .remembered(TICKET, &"check".into())
+            .expect("remembered")
+            .map(|r| (r.fingerprint, r.outcome, r.run_id))
+    }
+
+    fn retry(&self, id: ItemId, option: RetryOption) {
+        let mut item = self.item(id);
+        item.retry(option, self.clock.now()).expect("retry");
+        self.update(&item);
+    }
+
+    /// The run ids the `queue.phase_reused` events named.
+    fn reused(&self) -> Vec<Option<String>> {
+        let events = self.host.events.lock().unwrap();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueueEvent::PhaseReused { run_id, .. } => Some(run_id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// What `park_verdict` is remembered as.
+fn park_outcome() -> RememberedOutcome {
+    RememberedOutcome::Park {
+        kind: "already_fixed".into(),
+        reason: "fixed on main".into(),
+    }
+}
+
+#[test]
+fn a_matching_advance_completes_the_phase_with_no_run() {
+    let w = world(1);
+    let a = w.ticket(&["check", "run"]);
+    w.remember("check", "v1", RememberedOutcome::Advance);
+    let runner = w.runner();
+    w.clear_events();
+
+    assert!(w.poll(&runner).started.is_empty());
+    assert_eq!(w.item(a).current_phase().map(|p| p.as_str()), Some("run"));
+    w.assert_untouched(a, "check");
+    // No claim, line or place in between.
+    assert_eq!(w.events(), ["queue.phase_reused", "queue.phase_done"]);
+    assert_eq!(w.reused(), [Some("old-run".to_string())]);
+    assert_eq!(w.start_count(), 0);
+
+    // The next phase starts as usual.
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert_eq!(w.start_of(&w.run_of(a)).launch.workflow, "ticket-to-pr");
+}
+
+#[test]
+fn a_matching_park_parks_the_item_as_stored_with_no_run() {
+    let w = world(1);
+    let a = w.ticket(&["check", "run"]);
+    w.remember("check", "v1", park_outcome());
+    let runner = w.runner();
+    for _ in 0..3 {
+        assert!(w.poll(&runner).started.is_empty());
+    }
+    let item = w.item(a);
+    let park = item.park.expect("parked");
+    assert_eq!(
+        park.reason,
+        ParkReason::NeedsPerson {
+            phase: Some("check".into()),
+            run_id: Some("old-run".into()),
+            kind: "already_fixed".into(),
+            message: "fixed on main".into(),
+        }
+    );
+    assert_eq!(park.options, options_without_resume());
+    assert!(item.attempts.is_empty() && item.claim.is_none());
+    assert!(w.places("check").is_empty() && w.waiters("check").is_empty());
+    assert_eq!(w.start_count(), 0);
+    assert_eq!(w.reused().len(), 1);
+    assert_eq!(w.count("queue.item_parked"), 1);
+}
+
+#[test]
+fn a_different_fingerprint_runs_the_phase_and_replaces_the_result() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    w.input(a, &["v2"]);
+    w.remember("check", "v1", RememberedOutcome::Advance);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    assert_eq!(w.start_count(), 1);
+    w.answer(park_verdict());
+    w.complete(&run);
+    w.poll(&runner);
+    w.parked_with_run(a, &run);
+    assert_eq!(w.stored(), Some(("v2".into(), park_outcome(), Some(run))));
+    assert!(w.reused().is_empty());
+}
+
+#[test]
+fn no_fingerprint_runs_the_phase_and_stores_nothing() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    w.input(a, &[]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.answer(park_verdict());
+    w.complete(&run);
+    w.poll(&runner);
+    assert_eq!(w.stored(), None);
+
+    // Not a remembered park, so a fingerprint later doesn't undo it.
+    w.input(a, &["v1"]);
+    w.poll(&runner);
+    w.parked_with_run(a, &run);
+    assert_eq!(w.start_count(), 1);
+}
+
+#[test]
+fn a_subject_queued_again_reuses_its_result_with_a_new_runner() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    let first = w.runner();
+    let (run, _) = w.start_phase(&first, a);
+    w.complete(&run);
+    w.poll(&first);
+    assert!(w.item(a).is_done());
+    assert!(w.queue.remove(&a).expect("remove"));
+    first.shutdown(w.clock.now()).expect("shutdown");
+
+    let b = w.ticket(&["check"]);
+    let second = w.runner();
+    w.poll(&second);
+    assert!(w.item(b).is_done());
+    assert_eq!(w.start_count(), 1);
+    assert_eq!(w.reused(), [Some(run)]);
+}
+
+#[test]
+fn a_parked_item_is_checked_again_only_when_its_fingerprint_changes() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.answer(park_verdict());
+    w.complete(&run);
+    w.poll(&runner);
+    w.parked_with_run(a, &run);
+    w.clear_events();
+
+    // Unchanged, no fingerprint, and an error: still parked, with no event.
+    w.poll(&runner);
+    w.input(a, &[]);
+    w.poll(&runner);
+    w.input(a, &["v2"]);
+    w.fail_host("fingerprint");
+    w.poll(&runner);
+    w.parked_with_run(a, &run);
+    assert!(w.events().is_empty(), "{:?}", w.events());
+
+    w.heal_host();
+    let started = w.poll(&runner).started;
+    let again = w.run_of(a);
+    assert_eq!(started, vec![again.clone()]);
+    assert_ne!(again, run);
+    assert!(w.item(a).attempts.is_empty());
+    assert_eq!(w.events()[0], "queue.phase_rechecked");
+    assert_eq!(w.count("queue.phase_rechecked"), 1);
+
+    w.engine_takes(&again);
+    w.answer(RunVerdict::Default);
+    w.complete(&again);
+    w.poll(&runner);
+    assert!(w.item(a).is_done());
+    let advance = RememberedOutcome::Advance;
+    assert_eq!(w.stored(), Some(("v2".into(), advance, Some(again))));
+}
+
+#[test]
+fn a_reused_park_is_checked_again_too() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    w.remember("check", "v1", park_outcome());
+    let runner = w.runner();
+    w.poll(&runner);
+    assert!(w.item(a).is_parked());
+
+    w.input(a, &["v2"]);
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert_eq!(w.count("queue.phase_rechecked"), 1);
+}
+
+#[test]
+fn a_persons_retry_runs_the_phase_even_when_the_result_matches() {
+    for option in [RetryOption::RunPhaseAgain, RetryOption::StartOver] {
+        let w = world(1);
+        let a = w.ticket(&["check"]);
+        w.remember("check", "v1", park_outcome());
+        let runner = w.runner();
+        w.poll(&runner);
+        assert!(w.item(a).is_parked());
+
+        w.retry(a, option);
+        let (run, _) = w.start_phase(&runner, a);
+        assert_eq!(w.start_count(), 1);
+        w.complete(&run);
+        w.poll(&runner);
+        assert!(w.item(a).is_done());
+        let advance = RememberedOutcome::Advance;
+        assert_eq!(w.stored(), Some(("v1".into(), advance, Some(run))));
+    }
+}
+
+#[test]
+fn a_retry_forces_only_the_phase_it_lands_on() {
+    let phases = Phases::new(vec![
+        PhaseDef::new("check", "check-ticket", "check").remembered(),
+        PhaseDef::new("run", "ticket-to-pr", "agent").remembered(),
+    ])
+    .expect("valid phases");
+    let w = world_with(1, phases);
+    let a = w.ticket(&["check", "run"]);
+    w.remember("check", "v1", park_outcome());
+    w.remember("run", "v1", RememberedOutcome::Advance);
+    let runner = w.runner();
+    w.poll(&runner);
+    w.retry(a, RetryOption::StartOver);
+    let (check, _) = w.start_phase(&runner, a);
+    w.complete(&check);
+    w.poll(&runner);
+    w.poll(&runner);
+    assert!(w.item(a).is_done());
+    assert_eq!(w.start_count(), 1, "only the check ran");
+}
+
+#[test]
+fn a_forced_run_that_fails_below_the_cap_runs_again() {
+    let w = world(1);
+    let a = w.enqueue_item(NewItem::new(Value::Null, plan(&["check"])).with_max_attempts(2));
+    w.input(a, &["v1"]);
+    w.remember("check", "v1", park_outcome());
+    let runner = w.runner();
+    w.poll(&runner);
+    w.retry(a, RetryOption::RunPhaseAgain);
+    let (run, _) = w.start_phase(&runner, a);
+    w.fail(&run);
+    w.poll(&runner);
+    assert_eq!(w.item(a).attempts.len(), 1);
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert_ne!(w.run_of(a), run);
+    assert_eq!(w.reused().len(), 1, "only before the retry");
+}
+
+#[test]
+fn other_endings_store_nothing_and_their_parks_stay() {
+    for (verdict, status) in [
+        (fail_verdict(), WorkflowRunStatus::Completed),
+        (RunVerdict::Wait, WorkflowRunStatus::Completed),
+        (RunVerdict::Default, WorkflowRunStatus::Failed),
+        (RunVerdict::Default, WorkflowRunStatus::Cancelled),
+        (RunVerdict::Default, WorkflowRunStatus::Stopped),
+        (RunVerdict::Advance, WorkflowRunStatus::Failed),
+        (park_verdict(), WorkflowRunStatus::Failed),
+        (park_verdict(), WorkflowRunStatus::Cancelled),
+    ] {
+        let case = format!("{verdict:?} on {status}");
+        let w = world(1);
+        let a = w.ticket(&["check"]);
+        let runner = w.runner();
+        let (run, _) = w.start_phase(&runner, a);
+        w.answer(verdict);
+        w.end_run(&run, status, None);
+        w.poll(&runner);
+        assert_eq!(w.stored(), None, "{case}");
+        let parked = w.item(a).is_parked();
+
+        w.input(a, &["v2"]);
+        w.poll(&runner);
+        assert_eq!(w.item(a).is_parked(), parked, "{case}");
+        assert_eq!(w.count("queue.phase_rechecked"), 0, "{case}");
+        assert_eq!(w.start_count(), 1, "{case}");
+    }
+}
+
+#[test]
+fn an_input_that_changes_during_the_run_is_checked_again() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.input(a, &["v2"]);
+    w.answer(park_verdict());
+    w.complete(&run);
+    w.poll(&runner);
+    let stored = ("v1".to_string(), park_outcome(), Some(run.clone()));
+    assert_eq!(w.stored(), Some(stored), "what the run's start saw");
+    w.parked_with_run(a, &run);
+
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert_ne!(w.run_of(a), run);
+}
+
+#[test]
+fn a_run_a_person_resumes_keeps_its_start_fingerprint() {
+    for after_another in [false, true] {
+        let w = world(1);
+        let a = w.ticket(&["check"]);
+        let runner = w.runner();
+        let (run, engine) = w.start_phase(&runner, a);
+        w.fail(&run);
+        w.poll(&runner);
+        assert!(w.item(a).is_parked());
+        w.input(a, &["v2"]);
+
+        let resume = RetryOption::ResumeFrom {
+            run_id: run.clone(),
+            step: None,
+        };
+        if after_another {
+            let other = w.enqueue(&["finish"]);
+            let mut held = w.item(a);
+            held.retry_after(
+                resume,
+                other,
+                |id| Ok(w.queue.get(id)?.map(|i| AfterTarget::of(&i))),
+                w.clock.now(),
+            )
+            .expect("retry_after");
+            w.update(&held);
+            let mut done = w.item(other);
+            done.close_as_done(w.clock.now()).expect("close");
+            w.update(&done);
+            // Releases the hold; the next poll starts the phase.
+            w.poll(&runner);
+        } else {
+            w.retry(a, resume);
+        }
+        assert_eq!(w.poll(&runner).started, vec![run.clone()]);
+        assert_eq!(w.resumes().len(), 1);
+
+        w.reopen(&run, &engine);
+        w.complete(&run);
+        w.poll(&runner);
+        assert!(w.item(a).is_done());
+        let advance = RememberedOutcome::Advance;
+        assert_eq!(w.stored(), Some(("v1".into(), advance, Some(run))));
+    }
+}
+
+#[test]
+fn a_fingerprint_error_holds_the_item_and_lets_later_ones_start() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    let b = w.enqueue(&["check"]);
+    w.fail_transiently("fingerprint", a);
+    let runner = w.runner();
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    w.assert_untouched(a, "check");
+    let holds = runner.start_holds();
+    assert_eq!(holds.len(), 1);
+    assert_eq!((holds[0].item, holds[0].phase.as_str()), (a, "check"));
+    assert!(holds[0].reason.contains("fingerprint timed out"));
+
+    w.heal_host();
+    let run_b = w.run_of(b);
+    w.engine_takes(&run_b);
+    w.complete(&run_b);
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert!(runner.start_holds().is_empty());
+}
+
+#[test]
+fn a_result_that_cannot_be_read_holds_only_its_item() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    let b = w.enqueue(&["check"]);
+    let queue = Arc::new(StaleQueue {
+        inner: Arc::clone(&w.queue),
+        stale: AtomicBool::new(false),
+        unreadable: AtomicBool::new(true),
+        lists: AtomicUsize::new(0),
+    });
+    let runner = Runner::start(
+        RunnerStores {
+            queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        config(),
+        w.clock.now(),
+    )
+    .expect("start");
+    // `b` has no fingerprint, so nothing is read for it.
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    w.assert_untouched(a, "check");
+    assert!(runner.start_holds()[0].reason.contains("unreadable result"));
+}
+
+#[test]
+fn a_result_found_just_before_the_claim_is_reused() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    // The input changes back between lining up and the claim.
+    w.input(a, &["v1", "v2"]);
+    w.remember("check", "v2", RememberedOutcome::Advance);
+    let runner = w.runner();
+    assert!(w.poll(&runner).started.is_empty());
+    assert!(w.item(a).is_done());
+    assert_eq!(w.count("pool.waiting"), 1);
+    assert_eq!(w.count("queue.claim_started"), 0);
+    assert!(w.waiters("check").is_empty() && w.places("check").is_empty());
+}
+
+#[test]
+fn a_reuse_leaves_the_line_and_gives_an_interrupted_start_back() {
+    for interrupted in [false, true] {
+        let w = world(1);
+        let other = w.occupy("check", "outside-run");
+        let a = w.ticket(&["check"]);
+        let runner = w.runner();
+        w.poll(&runner);
+        assert!(is_item(&w.waiters("check")[0], a));
+        if interrupted {
+            assert!(w.pools.release(&other).expect("release").is_applied());
+            // What a runner that crashed before it recorded the run leaves.
+            let claimant = Claimant::agent(RUNNER_CLAIMANT);
+            let lease = Duration::seconds(600);
+            let claimed = w.queue.claim(&a, &claimant, lease, w.clock.now());
+            assert!(claimed.expect("claim").into_granted().is_some());
+            w.pools
+                .acquire(
+                    &PoolKey::new("check"),
+                    &Holder::queue_item(a.to_string(), "check"),
+                    0,
+                    lease,
+                    w.clock.now(),
+                )
+                .expect("acquire")
+                .expect("the pool has room");
+        }
+
+        w.remember("check", "v1", park_outcome());
+        assert!(w.poll(&runner).started.is_empty());
+        let item = w.item(a);
+        assert!(item.is_parked() && item.claim.is_none());
+        assert!(item.attempts.is_empty());
+        assert!(w.waiters("check").is_empty());
+        assert!(w.holders("check").iter().all(|h| !is_item(h, a)));
+    }
+}
+
+#[test]
+fn a_pause_holds_a_reuse_but_not_the_check_of_a_parked_item() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    w.remember("check", "v1", park_outcome());
+    w.pause(PauseAllow::Nothing);
+    let runner = w.runner();
+    w.poll(&runner);
+    assert!(!w.item(a).is_parked());
+    w.unpause();
+    w.poll(&runner);
+    assert!(w.item(a).is_parked());
+
+    w.pause(PauseAllow::Nothing);
+    w.input(a, &["v2"]);
+    assert!(w.poll(&runner).started.is_empty());
+    w.assert_untouched(a, "check");
+    assert_eq!(w.count("queue.phase_rechecked"), 1);
 }

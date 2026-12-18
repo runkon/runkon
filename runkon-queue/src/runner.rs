@@ -11,8 +11,9 @@
 //!    root resumed through [`QueueHost::resume_run`], at most
 //!    [`max_resumes`](RunnerConfig::max_resumes) times; after that it is failed and its
 //!    item parked with [`ParkReason::RunDied`](crate::ParkReason::RunDied).
-//! 2. **Grant:** put ready items in their phase pool's line
-//!    ([`PoolStore::join`]), then, for each pool with a free place, take its
+//! 2. **Grant:** put items parked on a remembered answer whose
+//!    [`fingerprint`](QueueHost::fingerprint) changed back in their phase, then put ready
+//!    items in their phase pool's line ([`PoolStore::join`]), then, for each pool with a free place, take its
 //!    [`grantable`](PoolStore::grantable) holders in order: a suspended run is granted the
 //!    place and its root resumed; an item is claimed through the host's admission check
 //!    and its phase's run created and started. A refused admission holds every grant in
@@ -20,11 +21,14 @@
 //!    item the host holds with [`may_start`](QueueHost::may_start) stays out of line,
 //!    unclaimed, and later items go ahead of it. A start whose
 //!    [`prepare`](QueueHost::prepare) fails with [`QueueError::Transient`] is given back
-//!    and tried again next poll.
+//!    and tried again next poll. A [remembered](crate::PhaseDef::remembered()) phase with a
+//!    stored result for the same fingerprint ends as that result says, with no run, place,
+//!    claim or attempt.
 //! 3. **Advance:** items whose phase run ended move to the next phase, done,
 //!    another attempt, or parked, or wait for the run to come back, as the host's
-//!    [`run_ended`](QueueHost::run_ended) verdict says; suspensions are reported; claims
-//!    and item-held places are renewed; `queue.empty` fires when nothing is left.
+//!    [`run_ended`](QueueHost::run_ended) verdict says (a remembered phase's ending is
+//!    stored first); suspensions are reported; claims and item-held places are renewed;
+//!    `queue.empty` fires when nothing is left.
 //!
 //! # Pausing vs stopping
 //!
@@ -36,7 +40,9 @@
 //! suspended run, except, under [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases),
 //! in phases marked [`finishing`](crate::PhaseDef::finishing()). Waiters it holds leave
 //! their pool's line, so they don't block finishing work or runs already going, and line
-//! up again once the pause clears. The runner emits `queue.paused` when it sees a pause
+//! up again once the pause clears. A remembered result is reused only once the pause lets
+//! the phase start, but a parked item whose input changed goes back to its phase while
+//! paused: that starts nothing. The runner emits `queue.paused` when it sees a pause
 //! (at its start, or at the next poll after it is set or changed) and `queue.resumed` when
 //! it sees the pause cleared or its `until` pass. [`queue_busy`] says when a paused queue is
 //! idle.
@@ -53,6 +59,7 @@ mod advance;
 mod busy;
 mod grant;
 mod reap;
+mod remember;
 
 pub use busy::queue_busy;
 
@@ -177,7 +184,8 @@ pub struct PollReport {
     pub stop: bool,
 }
 
-/// One item whose start the host holds ([`QueueHost::may_start`]), as of the runner's last
+/// One item whose start the host holds ([`QueueHost::may_start`], or a failed
+/// [`QueueHost::fingerprint`]), as of the runner's last
 /// poll. See [`Runner::start_holds`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartHold {
@@ -185,7 +193,8 @@ pub struct StartHold {
     pub item: ItemId,
     /// The phase it waits to start.
     pub phase: PhaseName,
-    /// Why, in the host's words, or the text of the error `may_start` returned.
+    /// Why, in the host's words, or the text of the error: from `may_start`, from
+    /// `fingerprint`, or from the store when it couldn't read a remembered result.
     pub reason: String,
 }
 
@@ -832,6 +841,18 @@ fn flow_err(e: runkon_flow::engine_error::EngineError) -> QueueError {
 /// A pool store error as a queue error.
 fn pool_err(e: runkon_pool::PoolError) -> QueueError {
     QueueError::backend_source("pool store", e)
+}
+
+/// `error`'s text followed by that of each error under it: a host's error keeps its cause
+/// in [`source`](std::error::Error::source), which `Display` leaves out.
+fn with_causes(error: &QueueError) -> String {
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(error);
+    while let Some(under) = cause {
+        text = format!("{text}: {under}");
+        cause = under.source();
+    }
+    text
 }
 
 /// Whether `run`'s lease ran out before `now`. A run with no lease counts as expired; one

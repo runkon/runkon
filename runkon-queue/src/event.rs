@@ -10,6 +10,7 @@ use crate::host::ResumeReason;
 use crate::item::ItemId;
 use crate::park::{ParkReason, RetryOption};
 use crate::phase::PhaseName;
+use crate::remember::RememberedOutcome;
 use crate::runner_store::PauseAllow;
 
 /// Something that happened in the queue, for the host to deliver
@@ -46,6 +47,34 @@ pub enum QueueEvent {
         item: ItemId,
         /// The phase.
         phase: PhaseName,
+    },
+    /// A remembered phase's stored ending was reused, so no run started. Comes before the
+    /// [`PhaseDone`](Self::PhaseDone) or [`ItemParked`](Self::ItemParked) it causes.
+    #[serde(rename = "queue.phase_reused")]
+    PhaseReused {
+        /// The item.
+        item: ItemId,
+        /// The phase.
+        phase: PhaseName,
+        /// What the item works on ([`QueueHost::subject`](crate::QueueHost::subject)).
+        subject: String,
+        /// The fingerprint that matched.
+        fingerprint: String,
+        /// The ending reused.
+        outcome: RememberedOutcome,
+        /// The run that first ended so, when known.
+        run_id: Option<String>,
+    },
+    /// The input of an item parked on a remembered answer changed, so the item went back to
+    /// the phase.
+    #[serde(rename = "queue.phase_rechecked")]
+    PhaseRechecked {
+        /// The item.
+        item: ItemId,
+        /// The phase.
+        phase: PhaseName,
+        /// The input's new fingerprint.
+        fingerprint: String,
     },
     /// An item's run waits at a gate.
     #[serde(rename = "queue.item_gated")]
@@ -203,6 +232,8 @@ impl QueueEvent {
             Self::ItemAdded { .. } => "queue.item_added",
             Self::PhaseStarted { .. } => "queue.phase_started",
             Self::PhaseDone { .. } => "queue.phase_done",
+            Self::PhaseReused { .. } => "queue.phase_reused",
+            Self::PhaseRechecked { .. } => "queue.phase_rechecked",
             Self::ItemGated { .. } => "queue.item_gated",
             Self::ItemParked { .. } => "queue.item_parked",
             Self::ItemRetried { .. } => "queue.item_retried",
@@ -229,6 +260,8 @@ impl QueueEvent {
             Self::ItemAdded { item }
             | Self::PhaseStarted { item, .. }
             | Self::PhaseDone { item, .. }
+            | Self::PhaseReused { item, .. }
+            | Self::PhaseRechecked { item, .. }
             | Self::ItemGated { item, .. }
             | Self::ItemParked { item, .. }
             | Self::ItemRetried { item, .. }
@@ -267,6 +300,22 @@ mod tests {
             QueueEvent::PhaseDone {
                 item,
                 phase: phase.clone(),
+            },
+            QueueEvent::PhaseReused {
+                item,
+                phase: phase.clone(),
+                subject: "ticket-1".into(),
+                fingerprint: "v1".into(),
+                outcome: RememberedOutcome::Park {
+                    kind: "questions".into(),
+                    reason: "which page?".into(),
+                },
+                run_id: Some("r".into()),
+            },
+            QueueEvent::PhaseRechecked {
+                item,
+                phase: phase.clone(),
+                fingerprint: "v2".into(),
             },
             QueueEvent::ItemGated {
                 item,

@@ -77,6 +77,31 @@ mod sqlite {
         }
     }
 
+    /// A remembered result is in the database, so it is there when the file is opened again.
+    #[test]
+    fn a_remembered_result_is_kept_when_the_file_is_reopened() {
+        use runkon_queue::{QueueStore, RememberedOutcome, RememberedResult, SchemaStore};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("queue.db");
+        let result = RememberedResult {
+            subject: "ticket-1".into(),
+            phase: "check".into(),
+            fingerprint: "v1".into(),
+            outcome: RememberedOutcome::Advance,
+            run_id: Some("run-1".into()),
+            recorded_at: runkon_test_support::FakeClock::new().now(),
+        };
+        {
+            let store = SqliteQueueStore::open(&path).expect("open");
+            store.migrate().expect("migrate");
+            store.remember(&result).expect("remember");
+        }
+        let store = SqliteQueueStore::open(&path).expect("reopen");
+        let stored = store.remembered("ticket-1", &"check".into());
+        assert_eq!(stored.expect("remembered"), Some(result));
+    }
+
     /// Two stores on one database file, each with its own connection: concurrent `claim`s
     /// on one item through both grant exactly one, because each runs in a
     /// `BEGIN IMMEDIATE` transaction.

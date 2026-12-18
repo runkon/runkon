@@ -15,6 +15,10 @@
 //! - **Parking.** A [`ParkReason`] and [`RetryOption`]s, the recommended first: resume
 //!   from a step, run the phase again, start over, close as done. A [`BeingFixed`] mark
 //!   says someone is on it, until it runs out.
+//! - **Remembered phases.** A phase marked [`PhaseDef::remembered`](PhaseDef::remembered())
+//!   has its completed run's ending stored by the host's [`subject`](QueueHost::subject)
+//!   and [`fingerprint`](QueueHost::fingerprint) ([`RememberedResult`]), and reused with no
+//!   run until the fingerprint changes.
 //! - **`after` holds.** An item waits until another is done; the hold ends with an
 //!   [`AfterEnd`] when the other item fails, leaves or needs a person.
 //! - **Claims.** One claimant per item, with a lease and fencing; a failed or expired claim
@@ -94,6 +98,7 @@ pub mod memory;
 pub mod park;
 pub mod phase;
 pub mod placement;
+pub mod remember;
 pub mod runner;
 pub mod runner_store;
 pub mod schema;
@@ -120,6 +125,7 @@ pub use memory::InMemoryQueueStore;
 pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
 pub use phase::{PhaseDef, PhaseName, Phases};
 pub use placement::Placement;
+pub use remember::{PhaseMemo, RememberedOutcome, RememberedResult};
 pub use runkon_pool::{Fenced, PoolKey};
 pub use runner::{
     queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, StartHold,

@@ -265,6 +265,48 @@ pub trait QueueHost<P>: Send + Sync {
         Ok(StartGate::Go)
     }
 
+    /// The host's lasting name for what `item` works on, such as a ticket or document id.
+    ///
+    /// The endings of [remembered](PhaseDef::remembered()) phases are stored by it, so they
+    /// outlive the item: removed and queued again under the same subject, the work reuses
+    /// them. It must give the same answer for the same work, and can't fail. The default is
+    /// the item's id, so an ending is reused by that item only.
+    fn subject(&self, item: &QueueItem<P>) -> String {
+        item.id.to_string()
+    }
+
+    /// A fingerprint of everything `item`'s `phase` reads that the host can name (a hash of
+    /// the ticket's text and fields, say), or `None` to remember and reuse nothing. Asked
+    /// only about [remembered](PhaseDef::remembered()) phases.
+    ///
+    /// The runner asks at every poll about each item ready to start the phase, after
+    /// [`may_start`](Self::may_start) lets it go, and again just before it claims the item.
+    /// A stored [`RememberedResult`](crate::RememberedResult) with the same fingerprint is
+    /// reused with no run, unless a person's retry put the item in the phase. Otherwise the
+    /// phase runs, and its ending is stored under the fingerprint taken at the start, so an
+    /// input that changes during the run is checked again. It also asks at every poll about
+    /// each item parked on a remembered answer, and puts the item back in the phase when
+    /// the fingerprint differs. So the method must be quick, since a slow answer delays
+    /// every item, and repeatable.
+    ///
+    /// Leave out what the phase itself writes (a label the check adds): otherwise each run
+    /// changes its own input, and a parked item runs the phase again and again. State that
+    /// changes on its own, such as a blocker or a branch existing, belongs in
+    /// [`blocker`](Self::blocker), [`may_start`](Self::may_start) or
+    /// [`admit`](Self::admit), not here.
+    ///
+    /// On `None`, the phase runs and its ending isn't stored, and a parked item stays
+    /// parked. An error is logged: before a start it holds the item for this poll, as an
+    /// error from `may_start` does, and a parked item stays parked. The default is `None`.
+    fn fingerprint(
+        &self,
+        item: &QueueItem<P>,
+        phase: &PhaseDef,
+    ) -> Result<Option<String>, QueueError> {
+        let _ = (item, phase);
+        Ok(None)
+    }
+
     /// Whether an agent may claim `item` now to start a phase in `pool`, which runs
     /// agents (a usage limit, a budget).
     ///
@@ -345,6 +387,12 @@ pub trait QueueHost<P>: Send + Sync {
     /// It asks at every poll while the answer is [`RunVerdict::Wait`], and again when
     /// storing the outcome failed, so the method must be repeatable. It runs on the
     /// runner's poll, so it must be quick.
+    ///
+    /// In a [remembered](PhaseDef::remembered()) phase, the runner stores the ending of a
+    /// `completed` run when the answer moves the item on or parks it
+    /// ([`RunVerdict::Default`], [`RunVerdict::Advance`] or [`RunVerdict::Park`]). On a
+    /// failed or cancelled run those answers still act on the item, but nothing is stored,
+    /// and the park isn't checked again when the fingerprint changes.
     ///
     /// An error is logged and counts as [`RunVerdict::Wait`]: the runner neither retries
     /// nor advances the item, and asks again at the next poll. The default returns
@@ -461,6 +509,8 @@ mod tests {
             host.may_start(&it, &def, crate::test_util::t0()).unwrap(),
             StartGate::Go
         );
+        assert_eq!(host.subject(&it), it.id.to_string());
+        assert_eq!(host.fingerprint(&it, &def).unwrap(), None);
         assert!(host.prepare(&it, &def).unwrap().is_empty());
         assert!(host.notify(&QueueEvent::Empty).is_ok());
         assert_eq!(

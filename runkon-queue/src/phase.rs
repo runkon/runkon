@@ -64,6 +64,12 @@ pub struct PhaseDef {
     /// [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases).
     #[serde(default)]
     pub finishing: bool,
+    /// Whether the phase's ending is remembered by the host's
+    /// [`subject`](crate::QueueHost::subject) and
+    /// [`fingerprint`](crate::QueueHost::fingerprint), and reused, with no run, until the
+    /// fingerprint changes. See [`remember`](crate::remember).
+    #[serde(default)]
+    pub remembered: bool,
 }
 
 impl PhaseDef {
@@ -85,6 +91,7 @@ impl PhaseDef {
             runs_agents: false,
             optional: false,
             finishing: false,
+            remembered: false,
         }
     }
 
@@ -104,6 +111,13 @@ impl PhaseDef {
     /// runner is paused with [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases).
     pub fn finishing(mut self) -> Self {
         self.finishing = true;
+        self
+    }
+
+    /// The phase, marked as [remembered](Self::remembered()): once its run completes and the
+    /// item advances or is parked for a person, the same input isn't run again.
+    pub fn remembered(mut self) -> Self {
+        self.remembered = true;
         self
     }
 }
@@ -245,11 +259,12 @@ mod tests {
         let def = PhaseDef::new("run", "wf", "agent")
             .running_agents()
             .optional()
-            .finishing();
-        assert!(def.runs_agents && def.optional && def.finishing);
+            .finishing()
+            .remembered();
+        assert!(def.runs_agents && def.optional && def.finishing && def.remembered);
         assert_eq!(def.pool, PoolKey::new("agent"));
         let def = PhaseDef::new("run", "wf", "agent");
-        assert!(!def.runs_agents && !def.optional && !def.finishing);
+        assert!(!def.runs_agents && !def.optional && !def.finishing && !def.remembered);
     }
 
     #[test]
@@ -263,6 +278,14 @@ mod tests {
         }))
         .unwrap();
         assert!(!def.finishing);
+    }
+
+    #[test]
+    fn a_stored_phase_def_without_remembered_reads_as_not_remembered() {
+        let mut json = serde_json::to_value(PhaseDef::new("run", "wf", "agent")).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("remembered").is_some());
+        let def: PhaseDef = serde_json::from_value(json).unwrap();
+        assert!(!def.remembered);
     }
 
     #[test]

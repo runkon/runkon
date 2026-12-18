@@ -40,6 +40,12 @@
 //! - **Idempotency.** Enqueuing an id already stored (with `enqueue` or `enqueue_at`)
 //!   returns the stored item unchanged and doesn't move it; a second `remove` returns `false`; a second `end_claim` is `Stale`; a second
 //!   `reap_expired_claims` at the same `now` returns nothing.
+//! - **Remembered results.** [`remember`](QueueStore::remember),
+//!   [`remembered`](QueueStore::remembered) and [`forget`](QueueStore::forget) keep at most
+//!   one [`RememberedResult`] per subject and phase, replaced whole by a later `remember`.
+//!   They are independent of the items: no item method reads or changes them, so a result
+//!   outlives [`remove`](QueueStore::remove) and a restart. Their `recorded_at` is the
+//!   caller's.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds. A backend never reads its own clock (no database time functions).
 //! - **Ids** are ULIDs the crate makes ([`ItemId::new`](crate::ItemId::new)); a backend never
@@ -56,7 +62,9 @@ use chrono::{DateTime, Duration, Utc};
 use crate::claim::{Claim, ClaimEnd, ClaimEnded, Claimant, Claimed};
 use crate::error::QueueError;
 use crate::item::{ItemId, NewItem, StoredItem};
+use crate::phase::PhaseName;
 use crate::placement::Placement;
+use crate::remember::RememberedResult;
 use crate::Fenced;
 
 /// A store of queue items. See the module's [backend contract](crate::store) for what every
@@ -237,4 +245,26 @@ pub trait QueueStore: Send + Sync {
     /// them ordered by item id. Atomic; a second call at the same `now` returns nothing.
     /// The reaped claims' fenced calls are then [`Fenced::Stale`].
     fn reap_expired_claims(&self, now: DateTime<Utc>) -> Result<Vec<ClaimEnded>, QueueError>;
+
+    /// The ending remembered for `subject` in `phase`, whatever its fingerprint, or `None`.
+    /// Reads only.
+    fn remembered(
+        &self,
+        subject: &str,
+        phase: &PhaseName,
+    ) -> Result<Option<RememberedResult>, QueueError>;
+
+    /// Store `result`, replacing any earlier one for its subject and phase in one atomic
+    /// step, with `recorded_at` truncated to whole microseconds.
+    ///
+    /// The runner calls it when a [remembered](crate::PhaseDef::remembered()) phase's run
+    /// ends. A host moving onto the queue calls it to bring the answers it already has.
+    fn remember(&self, result: &RememberedResult) -> Result<(), QueueError>;
+
+    /// Remove every phase's result for `subject`, in one atomic step, and return how many
+    /// there were; a second call returns 0. For a host whose subject is deleted.
+    ///
+    /// Items are untouched: one parked on a remembered answer stays parked, and a run of the
+    /// subject still going stores its ending when it finishes.
+    fn forget(&self, subject: &str) -> Result<usize, QueueError>;
 }
