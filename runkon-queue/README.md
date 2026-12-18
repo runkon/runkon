@@ -9,7 +9,7 @@ A queue of work items that move through host-defined phases, one workflow run pe
 
 ## What it is
 
-- **Items.** A `QueueItem<P>` carries the host's data `P` (stored as JSON), its position (its order, and its priority in pools), its own phase plan, its phase state, what it depends on, an optional `after` hold, a park when a person must act, and its claim and attempts.
+- **Items.** A `QueueItem<P>` carries the host's data `P` (stored as JSON), its position (its order, and its priority in pools), its own phase plan, its phase state, what it depends on, an optional `after` hold, a park when a person must act, and its claim and attempts. `reposition` moves a block of items before or after another, or to the front or the end, in one atomic step, and `enqueue_at` places a batch of new items the same way.
 - **Phases.** The host defines `Phases`, each with a workflow and the pool its start needs (for example `check` in the `check` pool, `run` in `agent`, `finish` in `merge:<repo>/<base>`). An item may skip the optional ones. An item goes pending → each phase (waiting, running, gated, done) → done, or is parked. The transition methods take the caller's time, refuse illegal moves and return `queue.*` events.
 - **Parking.** A typed `ParkReason` and `RetryOption`s with the recommended one first: resume from a step, run the phase again, start over, close as done. A being-fixed mark says someone is fixing the cause until it runs out.
 - **`after` holds.** An item waits until another item is done. The hold ends with a reason when the other item fails, leaves or needs a person.

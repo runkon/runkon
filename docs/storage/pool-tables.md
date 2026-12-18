@@ -63,7 +63,7 @@ One row per holder waiting for a place.
 | `holder_kind` | enum | `run` or `queue_item`. |
 | `holder_id` | text | The run id or queue item id. |
 | `holder_part` | text | The step or phase that asked. |
-| `priority` | integer | Lower values are granted first (the queue passes an item's position). |
+| `priority` | integer | Lower values are granted first (the queue passes an item's position). Changed only by `set_priority`, which the queue runner calls each poll to keep it equal to the item's current position after the queue is reordered; `waiting_since` never changes. |
 | `waiting_since` | timestamp | The `now` of the `acquire` that first added the row. A repeated `acquire` keeps the row as it is. |
 
 Primary key: `(pool, holder_kind, holder_id)`.

@@ -32,6 +32,7 @@ use crate::claim::{
 use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
 use crate::park::Park;
+use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::runner_store::{
     acquire_runner_on, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
     RunnerStore,
@@ -613,6 +614,53 @@ fn load_item(conn: &Connection, op: &str, id: &ItemId) -> Result<Option<StoredIt
     Ok(load_items(conn, op, Select::One(&id.to_string()))?.pop())
 }
 
+/// Every item's id and position.
+fn read_positions(conn: &Connection, op: &str) -> Result<Vec<(ItemId, i64)>, QueueError> {
+    query_all(
+        conn,
+        op,
+        "read the positions",
+        "SELECT id, position FROM runkon_queue_items ORDER BY position, id",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    )?
+    .into_iter()
+    .map(|(id, position)| {
+        let at = child_at(op, "items row", &id);
+        Ok((item_id_from(&id, &at)?, position))
+    })
+    .collect()
+}
+
+/// Give each item in `moves` its new position, bumping its revision and `updated_at`.
+/// Writes only the items row's `position`, `revision` and `updated_at`.
+fn move_items(
+    conn: &Connection,
+    op: &str,
+    moves: &[(ItemId, i64)],
+    now: DateTime<Utc>,
+) -> Result<(), QueueError> {
+    let now = sqlite_time(truncate(now));
+    for (id, position) in moves {
+        conn.execute(
+            "UPDATE runkon_queue_items \
+             SET position = ?2, revision = revision + 1, updated_at = ?3 WHERE id = ?1",
+            params![id.to_string(), position, now],
+        )
+        .map_err(db_err(op, "move an item"))?;
+    }
+    Ok(())
+}
+
+/// Every item, ordered by `position` and then id.
+fn list_items(conn: &Connection, op: &str) -> Result<Vec<StoredItem>, QueueError> {
+    let mut list = load_items(conn, op, Select::All)?;
+    // The SQL order and this comparator agree (ULID text sorts in ULID order); sort
+    // with the in-memory store's comparator anyway so the two backends can't drift.
+    list.sort_by(|a, b| a.position.cmp(&b.position).then(a.id.cmp(&b.id)));
+    Ok(list)
+}
+
 /// Delete the item's child rows (park, after, claim and attempts).
 fn delete_children(conn: &Connection, op: &str, key: &str) -> Result<(), QueueError> {
     for table in CHILD_TABLES {
@@ -988,6 +1036,47 @@ impl QueueStore for SqliteQueueStore {
         })
     }
 
+    fn enqueue_at(
+        &self,
+        items: Vec<NewItem<serde_json::Value>>,
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        let Some(batch) = EnqueueBatch::new(items)? else {
+            return Ok(Vec::new());
+        };
+        let ids = batch.ids.clone();
+        let op = format!("enqueue_at {} items", ids.len());
+        self.write(&op, |conn| {
+            let plan = batch.plan(&read_positions(conn, &op)?, &place, now)?;
+            move_items(conn, &op, &plan.moved, now)?;
+            for item in &plan.new {
+                save_item(conn, &op, item)?;
+            }
+            let mut by_id: HashMap<ItemId, StoredItem> = load_items(conn, &op, Select::All)?
+                .into_iter()
+                .map(|item| (item.id, item))
+                .collect();
+            ids.iter()
+                .map(|id| by_id.remove(id).ok_or(QueueError::NotFound(*id)))
+                .collect()
+        })
+    }
+
+    fn reposition(
+        &self,
+        items: &[ItemId],
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        let op = format!("reposition {} items", items.len());
+        self.write(&op, |conn| {
+            let moves = reposition_moves(&read_positions(conn, &op)?, items, &place)?;
+            move_items(conn, &op, &moves, now)?;
+            list_items(conn, &op)
+        })
+    }
+
     fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
         let op = format!("get item {id}");
         self.read(&op, |conn| load_item(conn, &op, id))
@@ -995,11 +1084,7 @@ impl QueueStore for SqliteQueueStore {
 
     fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
         let op = "list";
-        let mut list = self.read(op, |conn| load_items(conn, op, Select::All))?;
-        // The SQL order and this comparator agree (ULID text sorts in ULID order); sort
-        // with the in-memory store's comparator anyway so the two backends can't drift.
-        list.sort_by(|a, b| a.position.cmp(&b.position).then(a.id.cmp(&b.id)));
-        Ok(list)
+        self.read(op, |conn| list_items(conn, op))
     }
 
     fn update(
@@ -1650,6 +1735,46 @@ mod tests {
         };
         assert!(store.attach_run(&stale, "run-2", now).unwrap().is_stale());
         assert_eq!(changes() - start, 4);
+    }
+
+    #[test]
+    fn a_reposition_writes_only_the_moved_items_row() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let with_children = item_with_children(&store);
+        let mut gapped = new_item();
+        gapped.position = Some(with_children.position + 10);
+        let last = store.enqueue(gapped, t0()).unwrap();
+        let mut moving = new_item();
+        moving.position = Some(last.position + 1);
+        let moving = store.enqueue(moving, t0()).unwrap();
+        let changes = || conn.lock().unwrap().total_changes();
+        let now = t0() + Duration::seconds(5);
+
+        let start = changes();
+        let order = store
+            .reposition(&[moving.id], Placement::Before(last.id), now)
+            .unwrap();
+        // The block fits in the gap: one items row written, no child rows.
+        assert_eq!(changes() - start, 1);
+        let ids: Vec<ItemId> = order.iter().map(|i| i.id).collect();
+        assert_eq!(
+            ids.len(),
+            4,
+            "the item with children holds after one more item"
+        );
+        assert!(
+            ids.ends_with(&[with_children.id, moving.id, last.id]),
+            "{ids:?}"
+        );
+        assert_eq!(store.get(&with_children.id).unwrap(), Some(with_children));
+        assert_eq!(
+            store.get(&last.id).unwrap().unwrap().revision,
+            last.revision
+        );
+        let moved = store.get(&moving.id).unwrap().unwrap();
+        assert_eq!(moved.revision, moving.revision + 1);
+        assert_eq!(moved.updated_at, now);
     }
 
     #[test]

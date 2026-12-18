@@ -244,6 +244,25 @@ impl PoolStore for InMemoryPoolStore {
         Ok(removed)
     }
 
+    fn set_priority(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        _now: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
+        self.capacities.capacity_for(pool)?;
+        let mut pools = self.lock()?;
+        let Some(waiter) = pools
+            .get_mut(pool)
+            .and_then(|state| state.waiters.get_mut(&holder_key(holder)))
+        else {
+            return Ok(false);
+        };
+        waiter.priority = priority;
+        Ok(true)
+    }
+
     fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
         let capacity = self.capacities.capacity_for(pool)?;
         let pools = self.lock()?;

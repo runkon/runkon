@@ -43,7 +43,8 @@
 /// cancelling a wait twice as no-ops; `join` without a grant; fenced `transfer` to another
 /// holder; re-acquiring returning the held place; pattern
 /// capacity per concrete key; unknown pools and invalid leases; times from the caller and
-/// ULID tokens; idempotent migration and, with `newer_schema`, refusing a newer schema.
+/// ULID tokens; `set_priority` reordering a waiter while keeping its `waiting_since`, and
+/// returning `false` for a holder not waiting or holding a place; idempotent migration and, with `newer_schema`, refusing a newer schema.
 #[macro_export]
 macro_rules! pool_store_conformance {
     (@module $make_store:expr; $($extra:item)*) => {
@@ -508,6 +509,64 @@ macro_rules! pool_store_conformance {
 
                 assert!(matches!(
                     p.join(&key("nope"), &run("a"), 0, clock.now()),
+                    Err(PoolError::UnknownPool(_))
+                ));
+            }
+
+            /// `set_priority` changes a waiter's priority, so `status` and `grantable` rank
+            /// it anew; it keeps `waiting_since`, so a tie on the new priority still ranks
+            /// by time. A holder that isn't waiting, or holds a place, gets `false` and
+            /// nothing changes; an unknown pool is an error.
+            #[test]
+            fn set_priority_reorders_a_waiter_and_keeps_its_time() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let place = granted(p, "agent", &run("holder"), clock.now());
+                for (id, priority) in [("a", 1), ("b", 2), ("c", 3)] {
+                    assert_eq!(acquire(p, "agent", &run(id), priority, clock.advance(1)), None);
+                }
+                let before = pool_status(p, "agent").waiters;
+                let waiter_ids = || {
+                    ids(&pool_status(p, "agent")
+                        .waiters
+                        .iter()
+                        .map(|w| w.holder.clone())
+                        .collect::<Vec<_>>())
+                };
+                let set = |id: &str, priority: i64| {
+                    p.set_priority(&key("agent"), &run(id), priority, clock.advance(1))
+                        .expect("set_priority")
+                };
+
+                assert!(set("c", 0));
+                assert_eq!(waiter_ids(), ["c", "a", "b"]);
+                let status = pool_status(p, "agent");
+                let c = status
+                    .waiters
+                    .iter()
+                    .find(|w| w.holder.id() == "c")
+                    .expect("c waits");
+                assert_eq!(c.priority, 0);
+                assert_eq!(c.waiting_since, before[2].waiting_since, "the time is kept");
+
+                // A tie on the new priority ranks by the kept time: b joined before c.
+                assert!(set("b", 0));
+                assert_eq!(waiter_ids(), ["b", "c", "a"]);
+                assert!(set("b", 0), "a waiter is written even with the same priority");
+
+                assert!(p.release(&place).expect("release").is_applied());
+                assert_eq!(grantable_ids(p, "agent"), ["b"]);
+
+                assert!(!set("nobody", 0), "not waiting");
+                let held = granted(p, "agent", &run("b"), clock.now());
+                assert!(!set("b", 9), "holds a place");
+                let status = pool_status(p, "agent");
+                assert_eq!(status.places, vec![held]);
+                assert_eq!(waiter_ids(), ["c", "a"]);
+
+                assert!(matches!(
+                    p.set_priority(&key("nope"), &run("a"), 0, clock.now()),
                     Err(PoolError::UnknownPool(_))
                 ));
             }
