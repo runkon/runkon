@@ -28,6 +28,8 @@ struct ParallelCallResult {
     attempt: u32,
     /// Set when the branch failed because a required output block was missing.
     missing_output: Option<MissingOutput>,
+    /// Set when a run cancel replaced the attempt's outcome: the row's `result_text`.
+    cancelled_text: Option<String>,
 }
 
 /// Persist one finished branch and fold it into the block's tallies.
@@ -88,7 +90,19 @@ fn save_branch_result(
                 None => tracing::warn!("parallel: '{}' failed: {e}", pr.agent_name),
             }
             let generation = state.expect_lease_generation();
+            // A branch the run's cancel stopped: failed with `step_error = "cancelled"`, so
+            // it doesn't read as a real failure. A FailFast sibling of a run that isn't
+            // cancelled is a block failure and keeps its plain failed row.
+            let run_cancelled =
+                matches!(e, EngineError::Cancelled(_)) && state.cancellation.is_cancelled();
             let update = match pr.missing_output {
+                _ if run_cancelled => super::attempt_cancelled_update(
+                    generation,
+                    pr.cancelled_text.unwrap_or_else(|| e.to_string()),
+                    pr.attempt,
+                    None,
+                    None,
+                ),
                 // The warning is persisted verbatim, without the error's Display prefix.
                 Some(m) => {
                     StepUpdate::failed_with_child(generation, m.warning, pr.attempt, m.child_run_id)
@@ -331,18 +345,22 @@ pub fn execute_parallel(
         std::result::Result<ActionOutput, EngineError>,
         u32,
         Option<MissingOutput>,
+        Option<String>,
     )>();
 
     for dispatch_input in dispatch_queue {
         let tx = completion_tx.clone();
         let registry = Arc::clone(&state.action_registry);
         let scope = scope_token.clone();
+        let persistence = Arc::clone(&state.persistence);
+        let run_id = state.workflow_run_id.clone();
         std::thread::spawn(move || {
             let max_attempts = 1 + dispatch_input.retries;
             let mut last_error = String::new();
             let mut params = dispatch_input.params;
             let mut final_attempt = 0u32;
             let mut missing_output: Option<MissingOutput> = None;
+            let mut cancelled_text: Option<String> = None;
             let mut result: std::result::Result<ActionOutput, EngineError> =
                 Err(EngineError::Workflow("no attempts made".into()));
 
@@ -381,6 +399,31 @@ pub fn execute_parallel(
                     Err(EngineError::Workflow(msg))
                 });
 
+                // A cancelled run starts no retry, and an attempt that finished after the
+                // cancel isn't recorded `completed`. The store is read with no throttle: a
+                // host's cancel reaches the engine through it, and the agent it killed
+                // returns an ordinary error. A FailFast scope cancel is left to the
+                // pre-dispatch check above.
+                if !matches!(result, Err(EngineError::Cancelled(_))) {
+                    let run_cancel = match scope.reason() {
+                        Some(reason @ CancellationReason::UserRequested(_)) => Some(reason),
+                        Some(_) => None,
+                        None => super::run_cancel_reason_in_store(persistence.as_ref(), &run_id),
+                    };
+                    if let Some(reason) = run_cancel {
+                        let text = super::cancelled_result_text(&result);
+                        super::log_cancel_not_retrying(
+                            &format!("parallel: '{}'", params.name),
+                            attempt,
+                            max_attempts,
+                            Some(&text),
+                        );
+                        cancelled_text = Some(text);
+                        result = Err(EngineError::Cancelled(reason));
+                        break;
+                    }
+                }
+
                 if let Ok(output) = &result {
                     if let Some(warning) =
                         super::missing_required_output(output, dispatch_input.require_output)
@@ -416,6 +459,7 @@ pub fn execute_parallel(
                 result,
                 final_attempt,
                 missing_output,
+                cancelled_text,
             )) {
                 tracing::warn!("parallel: result channel broken (receiver dropped): {}", e);
             }
@@ -441,7 +485,15 @@ pub fn execute_parallel(
     let mut cancelled_branches = 0u32;
     loop {
         match completion_rx.recv_timeout(std::time::Duration::from_millis(500)) {
-            Ok((step_id, agent_name, agent_step_key, result, attempt, missing_output)) => {
+            Ok((
+                step_id,
+                agent_name,
+                agent_step_key,
+                result,
+                attempt,
+                missing_output,
+                cancelled_text,
+            )) => {
                 results_count += 1;
                 let pr = ParallelCallResult {
                     agent_name,
@@ -450,6 +502,7 @@ pub fn execute_parallel(
                     result,
                     attempt,
                     missing_output,
+                    cancelled_text,
                 };
                 match &pr.result {
                     Err(EngineError::Cancelled(reason)) => {

@@ -878,7 +878,43 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             iteration,
         );
 
-        match run_script_once(node, &script_cmd, &env_vars, &working_dir) {
+        let attempt_result = run_script_once(node, &script_cmd, &env_vars, &working_dir);
+
+        // A cancelled run starts no retry and no `on_fail`, and an attempt that finished
+        // after the cancel isn't recorded `completed`. A run cancel doesn't kill a running
+        // script, so this check is made once the attempt has ended. A deliberate stop is
+        // already final and is recorded as one.
+        let cancel_view = match &attempt_result {
+            ScriptAttempt::Succeeded { output, .. } => Some((
+                crate::constants::RESULT_CANCELLED_AFTER_ATTEMPT.to_string(),
+                Some(output),
+            )),
+            ScriptAttempt::Failed { error, output } => Some((error.clone(), output.as_ref())),
+            ScriptAttempt::Stopped { .. } => None,
+        };
+        if let Some((result_text, output)) = cancel_view {
+            if let Some(reason) = super::run_cancel_reason(state) {
+                let log_file = write_attempt_log(log_path.as_deref(), output);
+                return super::stop_attempt_for_cancel(
+                    state,
+                    super::StepRef {
+                        id: &step_id,
+                        name: &node.name,
+                    },
+                    &format!("script '{}'", node.name),
+                    super::CancelledAttempt {
+                        result_text,
+                        attempt,
+                        max_attempts,
+                        child_run_id: None,
+                        output_file: log_file,
+                    },
+                    reason,
+                );
+            }
+        }
+
+        match attempt_result {
             ScriptAttempt::Succeeded {
                 markers,
                 context,
