@@ -109,6 +109,19 @@ pub enum QueueError {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
+    /// A [`QueueHost::prepare`](crate::QueueHost::prepare) failure that should pass on its
+    /// own (a network error, a busy lock): the runner gives the start back, counts no
+    /// attempt, and tries again next poll. From any other host method it is treated like
+    /// [`Host`](Self::Host).
+    #[error("transient queue host error: {message}")]
+    Transient {
+        /// What failed.
+        message: String,
+        /// The host's own error, when there is one.
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+
     /// The backend failed, or returned data the crate can't read.
     #[error("queue store backend error: {message}")]
     Backend {
@@ -135,6 +148,25 @@ impl QueueError {
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
         Self::Host {
+            message: message.into(),
+            source: Some(Box::new(source)),
+        }
+    }
+
+    /// A [`Transient`](Self::Transient) host error with no underlying source.
+    pub fn transient(message: impl Into<String>) -> Self {
+        Self::Transient {
+            message: message.into(),
+            source: None,
+        }
+    }
+
+    /// A [`Transient`](Self::Transient) host error wrapping the host's own error.
+    pub fn transient_source(
+        message: impl Into<String>,
+        source: impl std::error::Error + Send + Sync + 'static,
+    ) -> Self {
+        Self::Transient {
             message: message.into(),
             source: Some(Box::new(source)),
         }
@@ -194,6 +226,16 @@ mod tests {
         let source = std::error::Error::source(&err).expect("source");
         assert_eq!(source.to_string(), "api down");
         assert!(std::error::Error::source(&QueueError::host("no source")).is_none());
+    }
+
+    #[test]
+    fn transient_error_keeps_its_source() {
+        let err = QueueError::transient_source("fetch", std::io::Error::other("timed out"));
+        assert!(matches!(err, QueueError::Transient { .. }));
+        assert!(err.to_string().contains("fetch"));
+        let source = std::error::Error::source(&err).expect("source");
+        assert_eq!(source.to_string(), "timed out");
+        assert!(std::error::Error::source(&QueueError::transient("no source")).is_none());
     }
 
     #[test]

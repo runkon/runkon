@@ -104,7 +104,7 @@ is announced when one starts.
 
 An item held by the pause waits on `Wait::Paused { reason, since }`: a host building
 `WaitFacts` sets `pause` when the pause holds the item's next phase (`Pause::holds`), and
-it ranks above a pool wait.
+it ranks above the host's own hold and a pool wait.
 
 To do something exclusive (install a new build of the host, say), pause, then wait until
 `Runner::busy(now)` (or `runkon_queue::queue_busy(queue, runs, now)` from a process with
@@ -228,7 +228,9 @@ runs. Any other phase (a `merge:*` pool, say) keeps the place on the item for th
 phase: the runner renews it each poll and releases it when the phase ends.
 
 Items line up in queue order. In each pool the runner grants in priority order and stops at
-the first holder it can't grant, so a later item never overtakes an earlier one.
+the first holder it can't grant, so a later item never overtakes an earlier one, except an
+item the host holds or whose `prepare` failed transiently (see
+[Holding one item's start](#holding-one-items-start)).
 
 ## Reordering the queue
 
@@ -257,6 +259,73 @@ runner asks admission (`admit`, or `admit_run`). `Admission::Held { until, reaso
 that pool's grants and resumes until `until`; every other pool goes on. The runner keeps
 its holds (`Runner::holds`) and writes them with each heartbeat, so a status command can
 read them from `RunnerStore::runner`. A new runner starts with none and asks again.
+
+## Holding one item's start
+
+`may_start(item, phase, now)` lets the host say "not this item yet" without a failure and
+without touching other items. `StartGate::Go`, the default, lets the item start.
+`StartGate::NotYet { reason }` skips it this poll: it isn't claimed, has no attempt
+recorded, and stays out of its pool's line, while later items start in the same poll. It
+keeps its place in the queue order, so it goes ahead of them at the first poll after the
+host answers `Go`. If an interrupted start left it a claim or a place, the runner gives both
+back.
+
+For example, an item shouldn't start while another item for the same repository is merging,
+because its worktree would be cut from a base that misses that PR:
+
+```rust
+fn may_start(
+    &self,
+    item: &QueueItem<MyPayload>,
+    phase: &PhaseDef,
+    _now: DateTime<Utc>,
+) -> Result<StartGate, QueueError> {
+    if phase.name.as_str() == "run" {
+        if let Some(pr) = self.merging_in(&item.payload.repo)? {
+            return Ok(StartGate::NotYet {
+                reason: format!("PR #{pr} is merging"),
+            });
+        }
+    }
+    Ok(StartGate::Go)
+}
+```
+
+Choose by what the refusal concerns:
+
+| The host returns | What waits | Attempt |
+|---|---|---|
+| `NotYet` from `may_start` | this item | none |
+| `Held` from `admit` | every start and resume in the pool, until the host's time | none |
+| `QueueError::Transient` from `prepare` | this item, until the next poll | none |
+| any other error from `prepare` | this item | a failed one |
+
+The runner asks `may_start` at every poll, for every item that is otherwise ready, whether
+or not its pool has room, and again just before it claims the item, so a rule such as "one
+start per repository" sees the starts made earlier in the same poll. Keep the method quick,
+since a slow answer delays every item, and repeatable. It isn't asked about items that are
+parked, blocked, held by `after`, claimed by someone else or paused, nor before a suspended
+or dead run resumes.
+
+An error from `may_start` is logged and holds the item, with the error as the reason.
+
+`Runner::start_holds()` lists the items held at the last poll with their reasons. In a
+process with no runner, ask the host's `may_start` itself. Either way, set the reason as
+`WaitFacts::host_hold`, and `wait_for` reports `Wait::Host { reason }`, after a pause and
+before a pool wait.
+
+### Transient `prepare` errors
+
+When `prepare` fails for a reason that should pass on its own (a fetch that timed out),
+return `QueueError::transient` or `QueueError::transient_source`. The runner gives the claim
+and place back, counts no attempt, goes on to the next item in line, and tries the item
+again next poll. The variant means this only from `prepare`; from `launch`, `create_run` or
+`resume_run` it is an error like any other.
+
+There is no backoff: during an outage, every waiting item in the pool may try `prepare` once
+per poll, and each try emits its claim and pool events again (`pool.waiting`,
+`pool.granted`, and the claim's start and end). A host that wants to wait longer answers
+`NotYet` from `may_start`.
 
 ## Dead runs and `NeedsResume`
 

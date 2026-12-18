@@ -24,6 +24,7 @@
 //! - **Waits.** [`wait_for`] works out what an item waits for, in a fixed order, from plain
 //!   [`WaitFacts`].
 //! - **The host.** [`QueueHost`] is what the queue asks of the application that embeds it.
+//!   It may hold one item's start ([`QueueHost::may_start`]) without holding the pool.
 //! - **The runner.** [`Runner`] is the one scheduler per database: each poll it reaps
 //!   expired places, claims and dead runs (resuming a dead run up to
 //!   [`RunnerConfig::max_resumes`] times), grants free pool places in queue order (starting
@@ -112,6 +113,7 @@ pub use error::QueueError;
 pub use event::QueueEvent;
 pub use host::{
     Admission, ItemLabel, PhaseLaunch, QueueHost, ResumeReason, RunResume, RunStart, RunVerdict,
+    StartGate,
 };
 pub use item::{ItemId, ItemRef, NewItem, QueueItem, StoredItem, DEFAULT_MAX_ATTEMPTS};
 pub use memory::InMemoryQueueStore;
@@ -120,7 +122,8 @@ pub use phase::{PhaseDef, PhaseName, Phases};
 pub use placement::Placement;
 pub use runkon_pool::{Fenced, PoolKey};
 pub use runner::{
-    queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT,
+    queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, StartHold,
+    RUNNER_CLAIMANT,
 };
 pub use runner_store::{
     Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
