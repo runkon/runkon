@@ -2782,7 +2782,7 @@ fn an_error_from_run_ended_is_logged_and_the_next_poll_asks_again() {
             let runner = w.runner();
             let (run, _) = w.start_phase(&runner, a);
             w.fail_host("run_ended");
-            w.end_run(&run, status, None);
+            w.end_run(&run, status.clone(), None);
             warnings.0.lock().unwrap().clear();
 
             // Past the claim's lease.
