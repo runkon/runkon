@@ -881,21 +881,24 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("reset_capacity of {key}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        let changed = tx
+        // A row with no default is deleted rather than updated: the table's CHECK
+        // refuses a row with neither value.
+        let forgotten = tx
+            .execute(
+                "DELETE FROM runkon_pool_specs \
+                 WHERE key = ?1 AND default_capacity IS NULL",
+                params![key.as_str()],
+            )
+            .map_err(db_err(&op, "forget a key with no default"))?;
+        let cleared = tx
             .execute(
                 "UPDATE runkon_pool_specs SET override_capacity = NULL \
                  WHERE key = ?1 AND override_capacity IS NOT NULL",
                 params![key.as_str()],
             )
             .map_err(db_err(&op, "clear the override"))?;
-        tx.execute(
-            "DELETE FROM runkon_pool_specs \
-             WHERE key = ?1 AND default_capacity IS NULL AND override_capacity IS NULL",
-            params![key.as_str()],
-        )
-        .map_err(db_err(&op, "forget a key with no default"))?;
         tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(changed > 0)
+        Ok(forgotten + cleared > 0)
     }
 }
 
