@@ -19,10 +19,10 @@ use runkon_pool::{
 };
 use runkon_queue::{
     Admission, AfterTarget, BlockerStatus, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed,
-    InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, PhaseDef, PhaseLaunch,
-    PhaseState, PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost,
-    QueueItem, QueueStore, ResumeReason, RetryOption, RunResume, RunStart, Runner, RunnerConfig,
-    RunnerInfo, RunnerStore, RunnerStores, StoredItem,
+    InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, Pause, PauseAllow,
+    PhaseDef, PhaseLaunch, PhaseState, PhaseStep, Phases, Placement, PollReport, QueueError,
+    QueueEvent, QueueHost, QueueItem, QueueStore, ResumeReason, RetryOption, RunResume, RunStart,
+    Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StoredItem,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -181,14 +181,15 @@ impl QueueHost<Value> for FakeHost {
 // The world: stores, clock and host
 // ---------------------------------------------------------------------------
 
-/// `check` (optional, its own pool), `run` (the agent pool) and `finish` (a merge lane).
+/// `check` (optional, its own pool), `run` (the agent pool) and `finish` (a merge lane,
+/// finishing: it may start while paused with `FinishPhases`).
 fn phases() -> Phases {
     Phases::new(vec![
         PhaseDef::new("check", "check-ticket", "check")
             .running_agents()
             .optional(),
         PhaseDef::new("run", "ticket-to-pr", "agent").running_agents(),
-        PhaseDef::new("finish", "verify-and-merge", "merge:main"),
+        PhaseDef::new("finish", "verify-and-merge", "merge:main").finishing(),
     ])
     .expect("valid phases")
 }
@@ -2046,4 +2047,316 @@ fn a_runner_whose_lease_was_taken_over_schedules_nothing() {
     let record = w.queue.runner().unwrap().expect("record");
     assert_eq!(record.runner_id, second.info().id);
     assert!(record.is_live(w.clock.now()));
+}
+
+// ---------------------------------------------------------------------------
+// Pausing
+// ---------------------------------------------------------------------------
+
+impl World {
+    /// Pause the runner from outside it, allowing `allow`.
+    fn pause(&self, allow: PauseAllow) -> Pause {
+        let pause = Pause::new("release", self.clock.now()).allowing(allow);
+        self.queue
+            .set_paused(Some(pause.clone()), self.clock.now())
+            .expect("set_paused");
+        pause
+    }
+
+    fn unpause(&self) {
+        self.queue
+            .set_paused(None, self.clock.now())
+            .expect("set_paused");
+    }
+
+    fn count(&self, event: &str) -> usize {
+        self.events().iter().filter(|e| **e == event).count()
+    }
+}
+
+#[test]
+fn a_paused_runner_moves_an_ended_run_on_but_claims_nothing_new() {
+    let w = world(1);
+    let a = w.enqueue(&["run", "finish"]);
+    let b = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run_a = w.run_of(a);
+    w.engine_takes(&run_a);
+    assert!(w.waiters("agent").iter().any(|h| is_item(h, b)));
+
+    w.pause(PauseAllow::Nothing);
+    w.poll(&runner);
+    assert_eq!(w.count("queue.paused"), 1);
+    assert!(runner.pause().is_some());
+    assert!(
+        w.waiters("agent").iter().all(|h| !is_item(h, b)),
+        "b left the line"
+    );
+
+    w.complete(&run_a);
+    for _ in 0..3 {
+        let report = w.poll(&runner);
+        assert!(report.started.is_empty(), "nothing starts while paused");
+    }
+    assert_eq!(
+        w.item(a).current_phase().map(|p| p.as_str()),
+        Some("finish"),
+        "a moved on"
+    );
+    assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+    assert_eq!(w.item(a).claim, None, "a's next phase isn't claimed");
+    assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+    assert_eq!(w.item(b).claim, None, "b isn't claimed");
+    assert_eq!(w.start_count(), 1);
+    assert!(w.waiters("agent").is_empty() && w.waiters("merge:main").is_empty());
+    assert_eq!(w.count("queue.paused"), 1, "announced once");
+}
+
+#[test]
+fn a_paused_runner_with_finish_phases_starts_an_approved_items_finish_phase() {
+    let w = world(1);
+    let a = w.enqueue(&["run", "finish"]);
+    let b = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run_a = w.run_of(a);
+    w.engine_takes(&run_a);
+
+    w.pause(PauseAllow::FinishPhases);
+    w.complete(&run_a);
+    let mut started = Vec::new();
+    for _ in 0..2 {
+        started.extend(w.poll(&runner).started);
+    }
+    assert_eq!(w.item(a).current_phase().map(|p| p.as_str()), Some("finish"));
+    assert_eq!(started, vec![w.run_of(a)], "the finish phase starts");
+    assert!(is_item(&w.holders("merge:main")[0], a));
+    assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+    assert_eq!(w.item(b).claim, None, "the run phase is still held");
+}
+
+#[test]
+fn a_paused_runner_grants_a_finishing_run_behind_a_held_run_in_the_same_pool() {
+    let w = world(2);
+    let a = w.enqueue(&["run"]);
+    let b = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let (run_a, run_b) = (w.run_of(a), w.run_of(b));
+    let engine_a = w.engine_takes(&run_a);
+    let engine_b = w.engine_takes(&run_b);
+    // Both suspend on the full check pool, a ahead of b.
+    let other = w.occupy("check", "outside-run");
+    w.suspend(&run_a, &engine_a, "check", "lint");
+    w.suspend(&run_b, &engine_b, "check", "lint");
+    w.poll(&runner);
+    let line = w.waiters("check");
+    assert!(is_run(&line[0], &run_a) && is_run(&line[1], &run_b), "{line:?}");
+
+    w.pause(PauseAllow::FinishPhases);
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    let report = w.poll(&runner);
+    assert_eq!(report.resumed, vec![run_b.clone()], "b is not held up by a");
+    assert!(is_run(&w.holders("check")[0], &run_b));
+    assert!(
+        w.waiters("check").iter().all(|h| !is_run(h, &run_a)),
+        "a left the line"
+    );
+    w.poll(&runner);
+    assert!(
+        w.waiters("check").iter().all(|h| !is_run(h, &run_a)),
+        "and stays out while paused"
+    );
+    assert_eq!(w.status(&run_a), WorkflowRunStatus::Waiting);
+
+    w.unpause();
+    w.poll(&runner);
+    assert!(
+        w.waiters("check").iter().any(|h| is_run(h, &run_a)),
+        "a lines up again once the pause clears"
+    );
+}
+
+#[test]
+fn a_suspended_run_stays_suspended_under_pause_nothing() {
+    let w = world(1);
+    let runner = w.runner();
+    let (run, other) = w.suspended_item(&runner);
+    w.poll(&runner);
+
+    w.pause(PauseAllow::Nothing);
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    for _ in 0..2 {
+        assert!(w.poll(&runner).resumed.is_empty());
+    }
+    assert!(w.resumes().is_empty(), "not granted, though finishing");
+    assert_eq!(w.status(&run), WorkflowRunStatus::Waiting);
+    assert!(w.places("agent").is_empty());
+
+    w.unpause();
+    let report = w.poll(&runner);
+    assert_eq!(report.resumed, vec![run], "resumed once the pause clears");
+}
+
+#[test]
+fn a_dead_run_is_still_resumed_while_paused() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run_a = w.run_of(a);
+    w.engine_takes(&run_a);
+    let outside = w.manual_run();
+    let token = ulid::Ulid::new().to_string();
+    let _ = w
+        .runs
+        .acquire_lease(&outside, &token, RUN_TTL, w.clock.now())
+        .expect("lease");
+
+    w.pause(PauseAllow::Nothing);
+    run_dies(&w);
+    let mut resumed = w.poll(&runner).resumed_dead;
+    resumed.sort();
+    let mut expected = vec![run_a, outside];
+    expected.sort();
+    assert_eq!(resumed, expected, "in the queue and outside it");
+}
+
+#[test]
+fn a_pause_survives_a_runner_restart() {
+    let w = world(1);
+    let first = w.runner();
+    let pause = w.pause(PauseAllow::Nothing);
+    w.poll(&first);
+    first.shutdown(w.clock.now()).expect("shutdown");
+    let a = w.enqueue(&["run"]);
+
+    w.clear_events();
+    let second = w.runner();
+    assert_eq!(
+        w.events(),
+        vec!["queue.runner_started", "queue.paused"],
+        "announced at start"
+    );
+    assert_eq!(second.pause(), Some(pause.clone()));
+    let record = w.queue.runner().unwrap().expect("record");
+    assert_eq!(record.paused, Some(pause));
+    assert!(w.poll(&second).started.is_empty());
+    assert_eq!(w.item(a).claim, None);
+    assert_eq!(w.count("queue.paused"), 1, "not again at the first poll");
+}
+
+#[test]
+fn until_passing_clears_the_pause_and_the_next_poll_claims_again() {
+    let w = world(1);
+    let runner = w.runner();
+    let pause = Pause::new("release", w.clock.now()).until(w.clock.now() + Duration::seconds(30));
+    w.queue
+        .set_paused(Some(pause), w.clock.now())
+        .expect("set_paused");
+    let a = w.enqueue(&["run"]);
+    assert!(w.poll(&runner).started.is_empty());
+
+    w.clock.advance(30);
+    let report = w.poll(&runner);
+    assert_eq!(report.started, vec![w.run_of(a)]);
+    assert_eq!(w.count("queue.resumed"), 1);
+    assert_eq!(runner.pause(), None);
+}
+
+#[test]
+fn clearing_the_pause_lets_the_next_poll_claim_again() {
+    let w = world(1);
+    let runner = w.runner();
+    w.pause(PauseAllow::Nothing);
+    let a = w.enqueue(&["run"]);
+    assert!(w.poll(&runner).started.is_empty());
+    assert_eq!(w.count("queue.resumed"), 0);
+
+    w.unpause();
+    let report = w.poll(&runner);
+    assert_eq!(report.started, vec![w.run_of(a)]);
+    assert_eq!(w.count("queue.resumed"), 1);
+}
+
+#[test]
+fn a_pause_set_with_no_runner_is_announced_when_one_starts() {
+    let w = world(1);
+    assert_eq!(w.queue.runner().unwrap(), None);
+    let pause = w.pause(PauseAllow::FinishPhases);
+    assert_eq!(w.queue.pause().unwrap(), Some(pause.clone()));
+    assert!(w.events().is_empty(), "set_paused only writes the record");
+
+    let runner = w.runner();
+    assert_eq!(w.events(), vec!["queue.runner_started", "queue.paused"]);
+    match &w.host.events.lock().unwrap()[1] {
+        QueueEvent::Paused { reason, allow, .. } => {
+            assert_eq!(reason, "release");
+            assert_eq!(*allow, PauseAllow::FinishPhases);
+        }
+        other => panic!("expected queue.paused, got {other:?}"),
+    }
+    assert_eq!(runner.pause(), Some(pause));
+}
+
+#[test]
+fn busy_counts_working_and_dead_runs_but_not_gated_or_suspended_ones() {
+    let w = world(1);
+    let runner = w.runner();
+    assert!(!runner.busy(w.clock.now()).unwrap(), "an empty queue");
+
+    let a = w.enqueue(&["finish"]);
+    w.poll(&runner);
+    let run = w.run_of(a);
+    assert!(runner.busy(w.clock.now()).unwrap(), "a pending run");
+    let engine = w.engine_takes(&run);
+    assert!(runner.busy(w.clock.now()).unwrap(), "a running run");
+
+    let gate = GateWait {
+        run_id: run.clone(),
+        gate_name: "approve".into(),
+        kind: GateKind::HumanApproval,
+        prompt: None,
+        options: vec![],
+        approvals_needed: None,
+        since: w.clock.now().to_rfc3339(),
+    };
+    assert!(w
+        .runs
+        .set_run_waiting(
+            &run,
+            &engine.token,
+            engine.generation,
+            &WaitingOn::Person(gate)
+        )
+        .expect("set_run_waiting"));
+    assert!(!runner.busy(w.clock.now()).unwrap(), "a run at a gate");
+    run_dies(&w);
+    assert!(
+        runner.busy(w.clock.now()).unwrap(),
+        "a gated run whose engine died awaits a resume"
+    );
+    w.complete(&run);
+    w.poll(&runner);
+    assert!(w.item(a).is_done());
+    assert!(!runner.busy(w.clock.now()).unwrap(), "done");
+
+    let w = world(1);
+    let runner = w.runner();
+    let (run, _other) = w.suspended_item(&runner);
+    w.poll(&runner);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Waiting);
+    assert!(
+        !runkon_queue::queue_busy(w.queue.as_ref(), w.runs.as_ref(), w.clock.now()).unwrap(),
+        "a run suspended for a pool place"
+    );
+    w.engine_takes(&run);
+    run_dies(&w);
+    w.poll(&runner);
+    assert_eq!(w.status(&run), WorkflowRunStatus::NeedsResume);
+    assert!(
+        runner.busy(w.clock.now()).unwrap(),
+        "a dead run waiting for its resume"
+    );
 }

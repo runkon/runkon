@@ -59,6 +59,11 @@ pub struct PhaseDef {
     pub runs_agents: bool,
     /// Whether an item may skip the phase. A required phase is in every item's plan.
     pub optional: bool,
+    /// Whether the phase drains approved work (a host's merge): it may still start, and
+    /// its suspended runs may still be granted a place, while the runner is paused with
+    /// [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases).
+    #[serde(default)]
+    pub finishing: bool,
 }
 
 impl PhaseDef {
@@ -79,6 +84,7 @@ impl PhaseDef {
             pool: pool.into(),
             runs_agents: false,
             optional: false,
+            finishing: false,
         }
     }
 
@@ -91,6 +97,13 @@ impl PhaseDef {
     /// The phase, marked as one an item may skip.
     pub fn optional(mut self) -> Self {
         self.optional = true;
+        self
+    }
+
+    /// The phase, marked as [finishing](Self::finishing()): it may still start while the
+    /// runner is paused with [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases).
+    pub fn finishing(mut self) -> Self {
+        self.finishing = true;
         self
     }
 }
@@ -231,11 +244,25 @@ mod tests {
     fn phase_def_builders() {
         let def = PhaseDef::new("run", "wf", "agent")
             .running_agents()
-            .optional();
-        assert!(def.runs_agents && def.optional);
+            .optional()
+            .finishing();
+        assert!(def.runs_agents && def.optional && def.finishing);
         assert_eq!(def.pool, PoolKey::new("agent"));
         let def = PhaseDef::new("run", "wf", "agent");
-        assert!(!def.runs_agents && !def.optional);
+        assert!(!def.runs_agents && !def.optional && !def.finishing);
+    }
+
+    #[test]
+    fn a_stored_phase_def_without_finishing_reads_as_not_finishing() {
+        let def: PhaseDef = serde_json::from_value(serde_json::json!({
+            "name": "run",
+            "workflow": "wf",
+            "pool": "agent",
+            "runs_agents": false,
+            "optional": false,
+        }))
+        .unwrap();
+        assert!(!def.finishing);
     }
 
     #[test]

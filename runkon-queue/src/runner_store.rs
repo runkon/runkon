@@ -20,12 +20,19 @@
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds. A backend never reads its own clock.
 //! - **Resume counts** are kept per run id until cleared, and survive a runner restart.
+//! - **The pause** ([`set_paused`](RunnerStore::set_paused)) is kept apart from the runner
+//!   record's lease: it can be set and cleared with no runner record, survives
+//!   [`acquire_runner`](RunnerStore::acquire_runner) and
+//!   [`release_runner`](RunnerStore::release_runner), and is left alone by
+//!   [`request_stop`](RunnerStore::request_stop). Every [`RunnerRecord`] a backend returns
+//!   carries it, and a [`RunnerBeat`] carries it while it is active.
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_pool::PoolKey;
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueueError;
+use crate::phase::PhaseDef;
 use crate::wait::{RunnerState, UsageHold};
 use crate::Fenced;
 
@@ -70,6 +77,94 @@ impl PoolHold {
     }
 }
 
+/// What may still start while the runner is paused.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PauseAllow {
+    /// Nothing new starts.
+    #[default]
+    Nothing,
+    /// Phases marked [`finishing`](PhaseDef::finishing()) (a host's merge) may still start,
+    /// and their suspended runs may still be granted a place, so approved work drains.
+    FinishPhases,
+}
+
+/// A pause of the runner: it keeps the queue's books (records ended runs, moves items on,
+/// renews and reaps, resumes dead runs) but starts nothing new, except what
+/// [`allow`](Self::allow) permits. Set with [`RunnerStore::set_paused`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pause {
+    /// Why, in the host's words.
+    pub reason: String,
+    /// When it was set.
+    pub since: DateTime<Utc>,
+    /// When it lifts by itself; `None` holds until cleared.
+    #[serde(default)]
+    pub until: Option<DateTime<Utc>>,
+    /// What may still start.
+    #[serde(default)]
+    pub allow: PauseAllow,
+}
+
+impl Pause {
+    /// A pause from `since` until cleared, allowing nothing.
+    pub fn new(reason: impl Into<String>, since: DateTime<Utc>) -> Self {
+        Self {
+            reason: reason.into(),
+            since,
+            until: None,
+            allow: PauseAllow::Nothing,
+        }
+    }
+
+    /// The pause, lifting by itself at `until`.
+    pub fn until(mut self, until: DateTime<Utc>) -> Self {
+        self.until = Some(until);
+        self
+    }
+
+    /// The pause, allowing `allow`.
+    pub fn allowing(mut self, allow: PauseAllow) -> Self {
+        self.allow = allow;
+        self
+    }
+
+    /// Whether the pause holds at `now`: it has no `until`, or `until` is later. A pause
+    /// whose `until` passed counts as cleared everywhere.
+    pub fn is_active(&self, now: DateTime<Utc>) -> bool {
+        self.until.is_none_or(|until| until > now)
+    }
+
+    /// Whether the pause holds back a start of the phase `def`: always, except a
+    /// [finishing](PhaseDef::finishing()) phase under [`PauseAllow::FinishPhases`].
+    pub fn holds(&self, def: &PhaseDef) -> bool {
+        !(self.allow == PauseAllow::FinishPhases && def.finishing)
+    }
+
+    /// The pause with its times truncated to whole microseconds, as a store keeps them.
+    pub(crate) fn truncated(mut self) -> Self {
+        self.since = crate::item::truncate(self.since);
+        self.until = self.until.map(crate::item::truncate);
+        self
+    }
+
+    /// Check a pause [`set_paused`](RunnerStore::set_paused) is asked to store at `now`.
+    ///
+    /// Errors: [`QueueError::InvalidPause`] for an empty reason or an `until` not after
+    /// `now`.
+    pub(crate) fn check(&self, now: DateTime<Utc>) -> Result<(), QueueError> {
+        if self.reason.trim().is_empty() {
+            return Err(QueueError::InvalidPause("the reason is empty".into()));
+        }
+        if let Some(until) = self.until.filter(|until| *until <= now) {
+            return Err(QueueError::InvalidPause(format!(
+                "until {until} is not after now ({now})"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// The runner's lease, as granted to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerLease {
@@ -104,9 +199,19 @@ pub struct RunnerRecord {
     pub stop_requested: bool,
     /// The admission holds it reported at its last heartbeat.
     pub holds: Vec<PoolHold>,
+    /// The pause stored ([`RunnerStore::set_paused`]), kept apart from the lease: it
+    /// survives a restart. It may have run out; [`pause_at`](Self::pause_at) says whether
+    /// it holds.
+    #[serde(default)]
+    pub paused: Option<Pause>,
 }
 
 impl RunnerRecord {
+    /// The pause, when it holds at `now`.
+    pub fn pause_at(&self, now: DateTime<Utc>) -> Option<&Pause> {
+        self.paused.as_ref().filter(|p| p.is_active(now))
+    }
+
     /// Whether the runner is live at `now`: not released, and its lease holds.
     pub fn is_live(&self, now: DateTime<Utc>) -> bool {
         self.stopped_at.is_none() && self.lease_until >= now
@@ -137,16 +242,19 @@ impl RunnerRecord {
         until: DateTime<Utc>,
         now: DateTime<Utc>,
         holds: &[PoolHold],
+        pause: Option<&Pause>,
     ) -> RunnerBeat {
         self.lease_until = until;
         self.heartbeat_at = now;
         self.holds = holds.to_vec();
+        self.paused = pause.cloned();
         RunnerBeat {
             lease: RunnerLease {
                 lease_until: until,
                 ..lease.clone()
             },
             stop_requested: self.stop_requested,
+            paused: pause.filter(|p| p.is_active(now)).cloned(),
         }
     }
 
@@ -182,9 +290,11 @@ pub struct RunnerBeat {
     pub lease: RunnerLease,
     /// Whether someone asked the runner to stop ([`request_stop`](RunnerStore::request_stop)).
     pub stop_requested: bool,
+    /// The pause, when one holds at the heartbeat's `now` ([`RunnerStore::set_paused`]).
+    pub paused: Option<Pause>,
 }
 
-/// The runner's lease, stop flag and dead-run resume counts. See the module's
+/// The runner's lease, stop flag, pause and dead-run resume counts. See the module's
 /// [backend contract](crate::runner_store).
 pub trait RunnerStore: Send + Sync {
     /// Become the runner, with a lease of `lease` from `now`.
@@ -193,7 +303,7 @@ pub trait RunnerStore: Send + Sync {
     /// [`RunnerClaim::Held`] with it and changes nothing, whoever asks. Otherwise it
     /// replaces the record: `info`'s id and label, a fresh ULID token, the next
     /// generation, `started_at = heartbeat_at = now`, `lease_until = now + lease`, no stop
-    /// asked for and no holds.
+    /// asked for and no holds. The pause is kept, and the record carries it.
     ///
     /// Errors: [`QueueError::InvalidLease`], changing nothing.
     fn acquire_runner(
@@ -207,8 +317,8 @@ pub trait RunnerStore: Send + Sync {
     ///
     /// Fenced and atomic: applies only while `lease`'s token and generation are the
     /// record's and it isn't released (a lease that ran out but wasn't taken over can still
-    /// beat), returning the renewed lease and the stop flag; otherwise [`Fenced::Stale`],
-    /// changing nothing.
+    /// beat), returning the renewed lease, the stop flag and the pause active at `now`;
+    /// otherwise [`Fenced::Stale`], changing nothing.
     ///
     /// Errors: [`QueueError::InvalidLease`], changing nothing.
     fn heartbeat(
@@ -224,7 +334,8 @@ pub trait RunnerStore: Send + Sync {
     fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError>;
 
     /// Give the lease up at `now`: the record is kept, marked stopped (`stopped_at`), with
-    /// its stop flag and holds cleared, so another runner may start at once.
+    /// its stop flag and holds cleared (the pause is kept), so another runner may start at
+    /// once.
     ///
     /// Fenced as [`heartbeat`](Self::heartbeat); a second call is [`Fenced::Stale`].
     fn release_runner(
@@ -233,9 +344,31 @@ pub trait RunnerStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<Fenced<()>, QueueError>;
 
-    /// The runner record, if a runner ever started. Reads only;
+    /// The runner record, if a runner ever started, carrying the stored pause. Reads only;
     /// [`RunnerRecord::is_live`] says whether it is live.
     fn runner(&self) -> Result<Option<RunnerRecord>, QueueError>;
+
+    /// Pause the runner with `paused`, or clear the pause with `None`, from any process,
+    /// whether or not a runner is live or ever started. Returns the pause stored before
+    /// (as stored, even if it ran out). The pause's times are truncated to whole
+    /// microseconds.
+    ///
+    /// The pause is kept apart from the lease: [`acquire_runner`](Self::acquire_runner),
+    /// [`release_runner`](Self::release_runner) and [`request_stop`](Self::request_stop)
+    /// leave it alone. It counts as cleared once its `until` passes. Writing it changes
+    /// nothing else: a live runner sees it at its next heartbeat.
+    ///
+    /// Errors: [`QueueError::InvalidPause`] for an empty reason or an `until` not after
+    /// `now`, changing nothing.
+    fn set_paused(
+        &self,
+        paused: Option<Pause>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Pause>, QueueError>;
+
+    /// The pause stored, if any, as stored (it may have run out:
+    /// [`Pause::is_active`]). Reads only; works with no runner record.
+    fn pause(&self) -> Result<Option<Pause>, QueueError>;
 
     /// How many times the runner resumed `run_id` after its engine died (0 when never).
     fn run_resumes(&self, run_id: &str) -> Result<u32, QueueError>;
@@ -249,17 +382,22 @@ pub trait RunnerStore: Send + Sync {
 
 /// The runner record [`acquire_runner`](RunnerStore::acquire_runner) writes over
 /// `previous`, with its token, or `Err` with `previous` while it is live: for the backends,
-/// which apply it inside their atomic step.
+/// which apply it inside their atomic step. Either record carries `pause`, the pause the
+/// store keeps.
 pub(crate) fn acquire_runner_on(
     previous: Option<&RunnerRecord>,
     info: &RunnerInfo,
     lease: Duration,
     now: DateTime<Utc>,
+    pause: Option<&Pause>,
 ) -> Result<Result<(RunnerRecord, String), RunnerRecord>, QueueError> {
     let now = crate::item::truncate(now);
     let until = crate::claim::lease_until(now, lease)?;
     if let Some(previous) = previous.filter(|p| p.is_live(now)) {
-        return Ok(Err(previous.clone()));
+        return Ok(Err(RunnerRecord {
+            paused: pause.cloned(),
+            ..previous.clone()
+        }));
     }
     let record = RunnerRecord {
         runner_id: info.id.clone(),
@@ -271,6 +409,7 @@ pub(crate) fn acquire_runner_on(
         stopped_at: None,
         stop_requested: false,
         holds: Vec::new(),
+        paused: pause.cloned(),
     };
     Ok(Ok((record, ulid::Ulid::new().to_string())))
 }
@@ -302,18 +441,18 @@ mod tests {
     #[test]
     fn a_live_record_is_held_and_an_expired_one_taken_over() {
         let lease = Duration::seconds(60);
-        let (first, token) = acquire_runner_on(None, &info("a"), lease, t0())
+        let (first, token) = acquire_runner_on(None, &info("a"), lease, t0(), None)
             .unwrap()
             .unwrap();
         assert_eq!(first.generation, 1);
         assert!(!token.is_empty());
         assert_eq!(first.lease_until, t0() + lease);
 
-        let held = acquire_runner_on(Some(&first), &info("b"), lease, t0() + lease).unwrap();
+        let held = acquire_runner_on(Some(&first), &info("b"), lease, t0() + lease, None).unwrap();
         assert_eq!(held, Err(first.clone()), "live at exactly lease_until");
 
         let later = t0() + lease + Duration::microseconds(1);
-        let (second, _) = acquire_runner_on(Some(&first), &info("b"), lease, later)
+        let (second, _) = acquire_runner_on(Some(&first), &info("b"), lease, later, None)
             .unwrap()
             .unwrap();
         assert_eq!(second.generation, 2);
@@ -322,7 +461,7 @@ mod tests {
 
     #[test]
     fn a_released_record_is_not_live() {
-        let (mut record, _) = acquire_runner_on(None, &info("a"), Duration::seconds(60), t0())
+        let (mut record, _) = acquire_runner_on(None, &info("a"), Duration::seconds(60), t0(), None)
             .unwrap()
             .unwrap();
         assert_eq!(record.state_at(t0()), RunnerState::Running);
@@ -330,7 +469,7 @@ mod tests {
         assert!(!record.is_live(t0()));
         assert_eq!(record.state_at(t0()), RunnerState::Stopped);
         assert!(
-            acquire_runner_on(Some(&record), &info("b"), Duration::seconds(1), t0())
+            acquire_runner_on(Some(&record), &info("b"), Duration::seconds(1), t0(), None)
                 .unwrap()
                 .is_ok()
         );
@@ -339,8 +478,71 @@ mod tests {
     #[test]
     fn an_invalid_lease_is_refused() {
         assert!(matches!(
-            acquire_runner_on(None, &info("a"), Duration::zero(), t0()),
+            acquire_runner_on(None, &info("a"), Duration::zero(), t0(), None),
             Err(QueueError::InvalidLease(_))
         ));
+    }
+
+    #[test]
+    fn acquire_keeps_the_pause_on_both_records() {
+        let lease = Duration::seconds(60);
+        let pause = Pause::new("release", t0());
+        let (first, _) = acquire_runner_on(None, &info("a"), lease, t0(), Some(&pause))
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.paused, Some(pause.clone()));
+        let held = acquire_runner_on(Some(&first), &info("b"), lease, t0(), None).unwrap();
+        assert_eq!(held.map_err(|r| r.paused), Err(None), "the store's pause wins");
+    }
+
+    #[test]
+    fn a_pause_runs_out_at_until() {
+        let until = t0() + Duration::minutes(5);
+        let pause = Pause::new("release", t0()).until(until);
+        assert!(pause.is_active(t0()));
+        assert!(pause.is_active(until - Duration::microseconds(1)));
+        assert!(!pause.is_active(until));
+        assert!(Pause::new("open-ended", t0()).is_active(t0() + Duration::days(400)));
+    }
+
+    #[test]
+    fn a_pause_holds_every_phase_but_finishing_ones_under_finish_phases() {
+        let run = PhaseDef::new("run", "w", "agent");
+        let merge = PhaseDef::new("merge", "w", "merge").finishing();
+        let nothing = Pause::new("r", t0());
+        assert!(nothing.holds(&run) && nothing.holds(&merge));
+        let finish = nothing.allowing(PauseAllow::FinishPhases);
+        assert!(finish.holds(&run));
+        assert!(!finish.holds(&merge));
+    }
+
+    #[test]
+    fn a_pause_is_checked() {
+        assert!(Pause::new("r", t0()).check(t0()).is_ok());
+        assert!(matches!(
+            Pause::new(" ", t0()).check(t0()),
+            Err(QueueError::InvalidPause(_))
+        ));
+        assert!(matches!(
+            Pause::new("r", t0()).until(t0()).check(t0()),
+            Err(QueueError::InvalidPause(_))
+        ));
+    }
+
+    #[test]
+    fn a_beat_reports_only_an_active_pause() {
+        let lease = Duration::seconds(60);
+        let (mut record, token) = acquire_runner_on(None, &info("a"), lease, t0(), None)
+            .unwrap()
+            .unwrap();
+        let granted = RunnerLease::of(&record, token);
+        let pause = Pause::new("r", t0()).until(t0() + Duration::seconds(10));
+        let beat = record.beat(&granted, t0() + lease, t0(), &[], Some(&pause));
+        assert_eq!(beat.paused, Some(pause.clone()));
+        let later = t0() + Duration::seconds(10);
+        let beat = record.beat(&granted, later + lease, later, &[], Some(&pause));
+        assert_eq!(beat.paused, None);
+        assert_eq!(record.paused, Some(pause), "the record keeps what is stored");
+        assert_eq!(record.pause_at(later), None);
     }
 }

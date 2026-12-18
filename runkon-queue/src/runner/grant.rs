@@ -83,6 +83,14 @@ where
             }
         }
 
+        // While paused, the suspended runs the pause holds leave their pools' lines, so they
+        // block neither finishing work nor runs already going that take a free place.
+        if self.active_pause(now).is_some() {
+            if let Err(e) = self.drop_held_runs(&items, &statuses, now) {
+                tracing::warn!("runner: could not take paused runs out of line: {e}");
+            }
+        }
+
         // Lining up and the held starts changed the pools: read them again.
         let Some(mut statuses) = self.pool_statuses() else {
             return;
@@ -110,6 +118,31 @@ where
                 );
             }
         }
+    }
+
+    /// Take every suspended run the pause holds out of its pool's line. They line up again
+    /// (`rejoin_orphans`) once the pause no longer holds them.
+    fn drop_held_runs(
+        &self,
+        items: &[StoredItem],
+        statuses: &[PoolStatus],
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        for status in statuses {
+            for waiter in &status.waiters {
+                let Holder::Run { run_id, .. } = &waiter.holder else {
+                    continue;
+                };
+                let item = item_of_root(items, &self.root_of(run_id)?);
+                if self.pause_holds_run(item, now)? {
+                    self.stores
+                        .pools
+                        .cancel_wait(&status.pool, &waiter.holder)
+                        .map_err(pool_err)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Set the priority of every waiter that belongs to a queue item (the item's own
@@ -182,8 +215,8 @@ where
 
     /// Bring a pending item, or one whose phase is done, into its next phase; then put an
     /// item waiting to start a phase in its pool's line when nothing holds it back, or take
-    /// it out of line when something does. Returns the item, its phase and its place when
-    /// it already holds the place.
+    /// it out of line when something does (the pause among them). Returns the item, its
+    /// phase and its place when it already holds the place.
     fn line_up(
         &self,
         item: StoredItem,
@@ -222,7 +255,7 @@ where
             .is_some_and(|c| c.claimant != self.claimant() && c.lease_until >= now);
         // Join and leave the line only on a change: each is a write on a database backend.
         let waiting = is_waiting(statuses, &def.pool, &holder);
-        if claimed_by_other || !self.ready(&item, by_id, now)? {
+        if claimed_by_other || !self.ready(&item, by_id, now)? || self.pause_holds(&def, now) {
             if waiting {
                 self.stores
                     .pools
@@ -348,6 +381,14 @@ where
         }
         let root = self.root_of(run_id)?;
         let item = item_of_root(items, &root);
+        if self.pause_holds_run(item, now)? {
+            // Out of line until the pause clears, so it doesn't block the holders behind it.
+            self.stores
+                .pools
+                .cancel_wait(pool, holder)
+                .map_err(pool_err)?;
+            return Ok(Next::Continue);
+        }
         if self.is_agent_pool(pool) && !self.admit_resume(item, run_id, pool, now)? {
             return Ok(Next::StopPool);
         }
@@ -423,6 +464,13 @@ where
             return Ok(Next::Continue);
         };
         let def = self.phase_def(&phase.into())?;
+        if self.pause_holds(&def, now) {
+            self.stores
+                .pools
+                .cancel_wait(pool, holder)
+                .map_err(pool_err)?;
+            return Ok(Next::Continue);
+        }
         self.start_phase(item, &def, None, now, report)
     }
 

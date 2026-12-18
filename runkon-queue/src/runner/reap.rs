@@ -70,8 +70,9 @@ where
     }
 
     /// Put back in line every suspended run that no engine holds and that has neither a
-    /// place nor a waiter row: its granted place ran out before it took it, or putting it
-    /// back failed. Without this nothing would ever resume it.
+    /// place nor a waiter row: its granted place ran out before it took it, putting it
+    /// back failed, or a pause took it out of line. Without this nothing would ever resume
+    /// it. A run the pause still holds stays out of line.
     fn rejoin_orphans(&self, now: DateTime<Utc>) -> Result<(), QueueError> {
         let waiting = self
             .stores
@@ -115,6 +116,9 @@ where
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
         let item = item_of_root(items, &self.root_of(run_id)?);
+        if self.pause_holds_run(item, now)? {
+            return Ok(());
+        }
         let priority = item.map_or(0, |i| i.position);
         if self
             .stores

@@ -22,8 +22,10 @@
 /// too), naming it; taking over a lease that ran out or was released, with the next
 /// generation; concurrent acquires granting exactly one; heartbeats fenced by token and
 /// generation, storing holds and reporting the stop flag; `request_stop` with and without
-/// a live runner; a second release being stale; and resume counts kept per run until
-/// cleared.
+/// a live runner; a second release being stale; resume counts kept per run until
+/// cleared; and the pause: set and cleared with no runner, kept across acquire, release,
+/// takeover and `request_stop`, carried by the record and (while active) the heartbeat,
+/// checked, and truncated to whole microseconds.
 #[macro_export]
 macro_rules! runner_store_conformance {
     ($make_store:expr $(,)?) => {
@@ -32,7 +34,8 @@ macro_rules! runner_store_conformance {
             use super::*;
 
             use ::runkon_queue::{
-                Fenced, PoolHold, RunnerClaim, RunnerInfo, RunnerLease, RunnerStore,
+                Fenced, Pause, PauseAllow, PoolHold, RunnerClaim, RunnerInfo, RunnerLease,
+                RunnerStore,
             };
             use $crate::FakeClock;
 
@@ -257,6 +260,184 @@ macro_rules! runner_store_conformance {
                 assert!(!s.clear_resumes("r1").expect("clear"));
                 assert_eq!(s.run_resumes("r1").expect("run_resumes"), 0);
                 assert_eq!(s.run_resumes("r2").expect("run_resumes"), 1);
+            }
+
+            fn a_pause(clock: &FakeClock) -> Pause {
+                Pause::new("release", clock.now())
+                    .until(clock.now() + ::chrono::Duration::hours(1))
+                    .allowing(PauseAllow::FinishPhases)
+            }
+
+            /// The pause is set, read back and cleared with no runner record.
+            #[test]
+            fn the_pause_is_set_and_cleared_with_no_runner() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                assert_eq!(s.pause().expect("pause"), None);
+                let pause = a_pause(&clock);
+                assert_eq!(
+                    s.set_paused(Some(pause.clone()), clock.now())
+                        .expect("set_paused"),
+                    None
+                );
+                assert_eq!(s.pause().expect("pause"), Some(pause.clone()));
+                assert_eq!(s.runner().expect("runner"), None, "no runner record");
+
+                let other = Pause::new("investigating", clock.now());
+                assert_eq!(
+                    s.set_paused(Some(other.clone()), clock.now())
+                        .expect("set_paused"),
+                    Some(pause),
+                    "returns the pause before"
+                );
+                assert_eq!(
+                    s.set_paused(None, clock.now()).expect("set_paused"),
+                    Some(other)
+                );
+                assert_eq!(s.pause().expect("pause"), None);
+                assert_eq!(
+                    s.set_paused(None, clock.now()).expect("set_paused"),
+                    None,
+                    "clearing nothing is fine"
+                );
+            }
+
+            /// The pause survives acquire, release and a takeover, and request_stop leaves
+            /// it alone; every record carries it.
+            #[test]
+            fn the_pause_survives_acquire_release_and_takeover() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let pause = Pause::new("release", clock.now());
+                s.set_paused(Some(pause.clone()), clock.now())
+                    .expect("set_paused");
+
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
+                let record = s.runner().expect("runner").expect("record");
+                assert_eq!(record.paused, Some(pause.clone()));
+                assert_eq!(record.pause_at(clock.now()), Some(&pause));
+                match s
+                    .acquire_runner(&info("b"), lease(), clock.now())
+                    .expect("acquire")
+                {
+                    RunnerClaim::Held(record) => assert_eq!(record.paused, Some(pause.clone())),
+                    RunnerClaim::Granted(l) => panic!("granted a second runner: {l:?}"),
+                }
+                assert!(s.request_stop(clock.now()).expect("request_stop"));
+                assert_eq!(s.pause().expect("pause"), Some(pause.clone()));
+
+                assert!(s
+                    .release_runner(&first, clock.now())
+                    .expect("release")
+                    .is_applied());
+                assert_eq!(s.pause().expect("pause"), Some(pause.clone()));
+                let record = s.runner().expect("runner").expect("record");
+                assert_eq!(record.paused, Some(pause.clone()));
+
+                let second = granted(
+                    s.acquire_runner(&info("b"), lease(), clock.now())
+                        .expect("acquire"),
+                );
+                assert_eq!(
+                    s.runner().expect("runner").expect("record").paused,
+                    Some(pause.clone())
+                );
+                let later = second.lease_until + ::chrono::Duration::microseconds(1);
+                granted(
+                    s.acquire_runner(&info("c"), lease(), later)
+                        .expect("acquire"),
+                );
+                let record = s.runner().expect("runner").expect("record");
+                assert_eq!(record.runner_id, "c");
+                assert_eq!(record.paused, Some(pause), "kept across a takeover");
+            }
+
+            /// A heartbeat reports the pause while it is active, and drops it once its
+            /// `until` passed; the record keeps what is stored.
+            #[test]
+            fn heartbeats_report_an_active_pause() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let lease0 = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
+                let beat = s
+                    .heartbeat(&lease0, lease(), &[], clock.now())
+                    .expect("heartbeat")
+                    .applied()
+                    .expect("applied");
+                assert_eq!(beat.paused, None);
+
+                let until = clock.now() + ::chrono::Duration::seconds(30);
+                let pause = Pause::new("release", clock.now()).until(until);
+                s.set_paused(Some(pause.clone()), clock.now())
+                    .expect("set_paused");
+                let beat = s
+                    .heartbeat(&beat.lease, lease(), &[], clock.now())
+                    .expect("heartbeat")
+                    .applied()
+                    .expect("applied");
+                assert_eq!(beat.paused, Some(pause.clone()));
+
+                clock.advance(30);
+                let beat = s
+                    .heartbeat(&beat.lease, lease(), &[], clock.now())
+                    .expect("heartbeat")
+                    .applied()
+                    .expect("applied");
+                assert_eq!(beat.paused, None, "until passed");
+                let record = s.runner().expect("runner").expect("record");
+                assert_eq!(record.paused, Some(pause));
+                assert_eq!(record.pause_at(clock.now()), None);
+            }
+
+            /// An empty reason or an `until` not after now is refused, changing nothing.
+            #[test]
+            fn an_invalid_pause_is_refused() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let pause = a_pause(&clock);
+                s.set_paused(Some(pause.clone()), clock.now())
+                    .expect("set_paused");
+                for bad in [
+                    Pause::new("", clock.now()),
+                    Pause::new("r", clock.now()).until(clock.now()),
+                    Pause::new("r", clock.now())
+                        .until(clock.now() - ::chrono::Duration::seconds(1)),
+                ] {
+                    assert!(matches!(
+                        s.set_paused(Some(bad), clock.now()),
+                        Err(::runkon_queue::QueueError::InvalidPause(_))
+                    ));
+                }
+                assert_eq!(s.pause().expect("pause"), Some(pause));
+            }
+
+            /// The pause's times are kept to whole microseconds.
+            #[test]
+            fn pause_times_are_truncated() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let since = clock.now() + ::chrono::Duration::nanoseconds(1_500);
+                let until = clock.now() + ::chrono::Duration::nanoseconds(3_600_000_000_999);
+                s.set_paused(Some(Pause::new("r", since).until(until)), clock.now())
+                    .expect("set_paused");
+                let stored = s.pause().expect("pause").expect("a pause");
+                assert_eq!(stored.since, clock.now() + ::chrono::Duration::microseconds(1));
+                assert_eq!(
+                    stored.until,
+                    Some(clock.now() + ::chrono::Duration::microseconds(3_600_000_000))
+                );
+                assert_eq!(stored.allow, PauseAllow::Nothing);
             }
 
             /// An invalid lease is refused and changes nothing.

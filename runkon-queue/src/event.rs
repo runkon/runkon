@@ -1,5 +1,6 @@
 //! Queue events, named `queue.*`.
 
+use chrono::{DateTime, Utc};
 use runkon_flow::types::GateWait;
 use runkon_pool::{Holder, PoolKey};
 use serde::{Deserialize, Serialize};
@@ -9,6 +10,7 @@ use crate::host::ResumeReason;
 use crate::item::ItemId;
 use crate::park::{ParkReason, RetryOption};
 use crate::phase::PhaseName;
+use crate::runner_store::PauseAllow;
 
 /// Something that happened in the queue, for the host to deliver
 /// ([`QueueHost::notify`](crate::QueueHost::notify)).
@@ -170,6 +172,28 @@ pub enum QueueEvent {
         /// The runner's id.
         runner: String,
     },
+    /// The runner saw a pause ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)):
+    /// at its start, or at the poll after the pause was set or changed. It starts nothing
+    /// new but keeps the queue's books.
+    #[serde(rename = "queue.paused")]
+    Paused {
+        /// The runner's id.
+        runner: String,
+        /// Why, in the host's words.
+        reason: String,
+        /// When the pause was set.
+        since: DateTime<Utc>,
+        /// When it lifts by itself, if it does.
+        until: Option<DateTime<Utc>>,
+        /// What may still start.
+        allow: PauseAllow,
+    },
+    /// The runner saw the pause cleared, or its `until` pass, and starts work again.
+    #[serde(rename = "queue.resumed")]
+    Resumed {
+        /// The runner's id.
+        runner: String,
+    },
 }
 
 impl QueueEvent {
@@ -194,6 +218,8 @@ impl QueueEvent {
             Self::RunResumed { .. } => "run.resumed",
             Self::RunnerStarted { .. } => "queue.runner_started",
             Self::RunnerStopped { .. } => "queue.runner_stopped",
+            Self::Paused { .. } => "queue.paused",
+            Self::Resumed { .. } => "queue.resumed",
         }
     }
 
@@ -217,7 +243,9 @@ impl QueueEvent {
             Self::ItemsNotReady { .. }
             | Self::Empty
             | Self::RunnerStarted { .. }
-            | Self::RunnerStopped { .. } => None,
+            | Self::RunnerStopped { .. }
+            | Self::Paused { .. }
+            | Self::Resumed { .. } => None,
         }
     }
 }
@@ -299,6 +327,16 @@ mod tests {
             QueueEvent::RunnerStopped {
                 runner: "runner-1".into(),
             },
+            QueueEvent::Paused {
+                runner: "runner-1".into(),
+                reason: "release".into(),
+                since: crate::test_util::t0(),
+                until: None,
+                allow: PauseAllow::FinishPhases,
+            },
+            QueueEvent::Resumed {
+                runner: "runner-1".into(),
+            },
         ]
     }
 
@@ -358,6 +396,24 @@ mod tests {
         assert_eq!(
             QueueEvent::RunnerStopped { runner: "r".into() }.item(),
             None
+        );
+        assert_eq!(QueueEvent::Resumed { runner: "r".into() }.item(), None);
+    }
+
+    #[test]
+    fn pause_events_are_named_queue_paused_and_resumed() {
+        let paused = QueueEvent::Paused {
+            runner: "r".into(),
+            reason: "release".into(),
+            since: crate::test_util::t0(),
+            until: None,
+            allow: PauseAllow::Nothing,
+        };
+        assert_eq!(paused.name(), "queue.paused");
+        assert_eq!(paused.item(), None);
+        assert_eq!(
+            QueueEvent::Resumed { runner: "r".into() }.name(),
+            "queue.resumed"
         );
     }
 

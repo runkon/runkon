@@ -29,8 +29,9 @@
 //!   [`RunnerConfig::max_resumes`] times), grants free pool places in queue order (starting
 //!   an item's phase, or resuming a suspended run, through the host and its admission
 //!   check), and moves items whose run ended to their next phase, done or parked. Its
-//!   lease, stop flag and resume counts live in a [`RunnerStore`]. `docs/queue-runner.md`
-//!   is the guide for a host adopting it.
+//!   lease, stop flag, [`Pause`] and resume counts live in a [`RunnerStore`]. A paused
+//!   runner keeps the queue's books but starts nothing new; [`queue_busy`] says when a
+//!   paused queue is idle. `docs/queue-runner.md` is the guide for a host adopting it.
 //!
 //! # Storage boundary
 //!
@@ -116,9 +117,12 @@ pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
 pub use phase::{PhaseDef, PhaseName, Phases};
 pub use placement::Placement;
 pub use runkon_pool::{Fenced, PoolKey};
-pub use runner::{PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT};
+pub use runner::{
+    queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT,
+};
 pub use runner_store::{
-    PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore,
+    Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
+    RunnerStore,
 };
 pub use schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 #[cfg(feature = "sqlite")]
