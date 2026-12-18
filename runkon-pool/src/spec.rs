@@ -9,69 +9,189 @@ use chrono::{DateTime, Datelike, Duration, DurationRound, Utc};
 use crate::error::PoolError;
 use crate::types::{Place, PoolKey, PoolSpec, PoolStatus, Waiter};
 
-/// The validated specs a store was opened with.
-#[derive(Debug, Clone)]
+/// One key's or pattern's stored capacity: a default (from the specs of the latest open
+/// that listed it) and an optional override (from `set_capacity`). A stored entry always
+/// has at least one of the two.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Entry {
+    pub(crate) default: Option<u32>,
+    pub(crate) override_: Option<u32>,
+}
+
+impl Entry {
+    /// The capacity in force: the override if there is one, else the default.
+    pub(crate) fn in_force(&self) -> Option<u32> {
+        self.override_.or(self.default)
+    }
+}
+
+/// Check that `key` may name a key or a pattern: it is not empty, and a `*` appears only
+/// at its end. Otherwise [`PoolError::InvalidSpec`].
+pub(crate) fn validate_key(key: &PoolKey) -> Result<(), PoolError> {
+    let text = key.as_str();
+    if text.is_empty() {
+        return Err(PoolError::InvalidSpec("empty pool key".into()));
+    }
+    match text.find('*') {
+        Some(i) if i + 1 != text.len() => Err(PoolError::InvalidSpec(format!(
+            "{text}: `*` may appear only at the end of a pattern"
+        ))),
+        _ => Ok(()),
+    }
+}
+
+/// The capacities a store resolves pools with: an [`Entry`] per exact key and per
+/// pattern.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Capacities {
-    exact: BTreeMap<String, u32>,
+    exact: BTreeMap<String, Entry>,
     /// Pattern prefixes (the key without its trailing `*`), longest first.
-    patterns: Vec<(String, u32)>,
+    patterns: Vec<(String, Entry)>,
 }
 
 impl Capacities {
-    /// Validate `specs`: a duplicate key, an empty key, or a `*` anywhere but at the end
-    /// is [`PoolError::InvalidSpec`].
+    /// Validate `specs` and hold them as defaults: a duplicate key, an empty key, or a
+    /// `*` anywhere but at the end is [`PoolError::InvalidSpec`].
     pub(crate) fn new(specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
-        let mut exact = BTreeMap::new();
-        let mut patterns: Vec<(String, u32)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for spec in &specs {
+            validate_key(&spec.key)?;
+            if !seen.insert(spec.key.as_str()) {
+                return Err(PoolError::InvalidSpec(format!(
+                    "{}: duplicate key",
+                    spec.key
+                )));
+            }
+        }
+        let mut capacities = Self::default();
+        capacities.record_defaults(&specs);
+        Ok(capacities)
+    }
+
+    /// Capacities from stored rows of `(key, default, override)`. The key is unique in
+    /// the store, so no duplicate check is needed; a row with neither value is skipped.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn from_rows(
+        rows: impl IntoIterator<Item = (String, Option<u32>, Option<u32>)>,
+    ) -> Self {
+        let mut capacities = Self::default();
+        for (key, default, override_) in rows {
+            if default.is_none() && override_.is_none() {
+                continue;
+            }
+            *capacities.entry_mut(&key) = Entry { default, override_ };
+        }
+        capacities
+    }
+
+    /// The entry for `key` (a concrete key or a pattern), created empty if missing.
+    fn entry_mut(&mut self, key: &str) -> &mut Entry {
+        match key.strip_suffix('*') {
+            Some(prefix) => {
+                let at = match self.patterns.iter().position(|(p, _)| p == prefix) {
+                    Some(at) => at,
+                    None => {
+                        // Keep the patterns longest first, then in key order.
+                        let at = self
+                            .patterns
+                            .iter()
+                            .position(|(p, _)| {
+                                p.len() < prefix.len()
+                                    || (p.len() == prefix.len() && p.as_str() > prefix)
+                            })
+                            .unwrap_or(self.patterns.len());
+                        self.patterns
+                            .insert(at, (prefix.to_string(), Entry::default()));
+                        at
+                    }
+                };
+                &mut self.patterns[at].1
+            }
+            None => self.exact.entry(key.to_string()).or_default(),
+        }
+    }
+
+    /// Record `specs` as defaults: an upsert of each spec's default that keeps any
+    /// override, and leaves entries the specs don't list as they are.
+    pub(crate) fn record_defaults(&mut self, specs: &[PoolSpec]) {
         for spec in specs {
-            let key = spec.key.as_str();
-            if key.is_empty() {
-                return Err(PoolError::InvalidSpec("empty pool key".into()));
-            }
-            let star = key.find('*');
-            match star {
-                Some(i) if i + 1 != key.len() => {
-                    return Err(PoolError::InvalidSpec(format!(
-                        "{key}: `*` may appear only at the end of a pattern"
-                    )));
-                }
-                Some(_) => {
-                    let prefix = key[..key.len() - 1].to_string();
-                    if patterns.iter().any(|(p, _)| *p == prefix) {
-                        return Err(PoolError::InvalidSpec(format!("{key}: duplicate key")));
-                    }
-                    patterns.push((prefix, spec.capacity));
-                }
-                None => {
-                    if exact.insert(key.to_string(), spec.capacity).is_some() {
-                        return Err(PoolError::InvalidSpec(format!("{key}: duplicate key")));
-                    }
-                }
-            }
+            self.entry_mut(spec.key.as_str()).default = Some(spec.capacity);
         }
-        patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        Ok(Self { exact, patterns })
     }
 
-    /// The capacity of a concrete key: an exact spec, else the longest matching pattern,
-    /// else [`PoolError::UnknownPool`]. A pattern key itself is unknown: places are taken
-    /// in concrete pools only.
-    pub(crate) fn capacity_for(&self, pool: &PoolKey) -> Result<u32, PoolError> {
+    /// Set `key`'s override to `capacity`, creating its entry if it has none.
+    ///
+    /// Errors: [`PoolError::InvalidSpec`] for a bad key.
+    pub(crate) fn set_override(&mut self, key: &PoolKey, capacity: u32) -> Result<(), PoolError> {
+        validate_key(key)?;
+        self.entry_mut(key.as_str()).override_ = Some(capacity);
+        Ok(())
+    }
+
+    /// Clear `key`'s override, returning whether it had one. An entry left with no
+    /// default is removed.
+    ///
+    /// Errors: [`PoolError::InvalidSpec`] for a bad key.
+    pub(crate) fn clear_override(&mut self, key: &PoolKey) -> Result<bool, PoolError> {
+        validate_key(key)?;
+        let text = key.as_str();
+        match text.strip_suffix('*') {
+            Some(prefix) => {
+                let Some(at) = self.patterns.iter().position(|(p, _)| p == prefix) else {
+                    return Ok(false);
+                };
+                let had = self.patterns[at].1.override_.take().is_some();
+                if self.patterns[at].1.default.is_none() {
+                    self.patterns.remove(at);
+                }
+                Ok(had)
+            }
+            None => {
+                let Some(entry) = self.exact.get_mut(text) else {
+                    return Ok(false);
+                };
+                let had = entry.override_.take().is_some();
+                if entry.default.is_none() {
+                    self.exact.remove(text);
+                }
+                Ok(had)
+            }
+        }
+    }
+
+    /// The entry that sizes a concrete key: its exact entry, else the longest matching
+    /// pattern's. A pattern key itself has none: places are taken in concrete pools only.
+    fn winner(&self, pool: &PoolKey) -> Option<&Entry> {
         let key = pool.as_str();
-        if !pool.is_pattern() {
-            if let Some(c) = self.exact.get(key) {
-                return Ok(*c);
-            }
-            if let Some((_, c)) = self.patterns.iter().find(|(p, _)| key.starts_with(p)) {
-                return Ok(*c);
-            }
+        if pool.is_pattern() {
+            return None;
         }
-        Err(PoolError::UnknownPool(pool.clone()))
+        self.exact
+            .get(key)
+            .filter(|e| e.in_force().is_some())
+            .or_else(|| {
+                self.patterns
+                    .iter()
+                    .filter(|(_, e)| e.in_force().is_some())
+                    .find(|(p, _)| key.starts_with(p.as_str()))
+                    .map(|(_, e)| e)
+            })
     }
 
-    /// What `status` reports: every exact-key spec and every pool in `stored` (those with
-    /// places or waiters), in key order. A stored pool that no spec matches has capacity
-    /// 0. `load` returns a pool's places (ordered by holder) and waiters (in grant order).
+    /// The capacity in force for a concrete key: the winning entry's override, else its
+    /// default (exact beats pattern, the longest pattern wins), else
+    /// [`PoolError::UnknownPool`].
+    pub(crate) fn capacity_for(&self, pool: &PoolKey) -> Result<u32, PoolError> {
+        self.winner(pool)
+            .and_then(Entry::in_force)
+            .ok_or_else(|| PoolError::UnknownPool(pool.clone()))
+    }
+
+    /// What `status` reports: every exact-key entry and every pool in `stored` (those with
+    /// places or waiters), in key order, each with the capacity in force and the default
+    /// and override of the entry that sizes it. A stored pool that no entry matches has
+    /// capacity 0 and neither value. `load` returns a pool's places (ordered by holder)
+    /// and waiters (in grant order).
     pub(crate) fn statuses(
         &self,
         stored: impl IntoIterator<Item = PoolKey>,
@@ -83,8 +203,11 @@ impl Capacities {
         keys.into_iter()
             .map(|pool| {
                 let (places, waiters) = load(&pool)?;
+                let entry = self.winner(&pool).copied().unwrap_or_default();
                 Ok(PoolStatus {
-                    capacity: self.capacity_for(&pool).unwrap_or(0),
+                    capacity: entry.in_force().unwrap_or(0),
+                    default_capacity: entry.default,
+                    override_capacity: entry.override_,
                     places,
                     waiters,
                     pool,
@@ -215,6 +338,101 @@ mod tests {
             .collect();
         let expected = [("agent", 2), ("check", 1), ("gone", 0), ("merge:a", 3)];
         assert_eq!(listed, expected.map(|(k, n)| (k.to_string(), n)));
+    }
+
+    #[test]
+    fn override_beats_default_then_exact_beats_pattern() {
+        let mut c = caps(&[("merge:*", 1), ("merge:main", 3)]).unwrap();
+        c.set_override(&PoolKey::new("merge:*"), 0).unwrap();
+        assert_eq!(cap(&c, "merge:other"), Some(0), "the pattern's override applies");
+        assert_eq!(cap(&c, "merge:main"), Some(3), "the exact default still wins");
+        c.set_override(&PoolKey::new("merge:main"), 5).unwrap();
+        assert_eq!(cap(&c, "merge:main"), Some(5));
+    }
+
+    #[test]
+    fn record_defaults_keeps_overrides() {
+        let mut c = caps(&[("agent", 1)]).unwrap();
+        c.set_override(&PoolKey::new("agent"), 4).unwrap();
+        c.record_defaults(&[PoolSpec::new("agent", 2), PoolSpec::new("check", 1)]);
+        assert_eq!(cap(&c, "agent"), Some(4));
+        assert!(c.clear_override(&PoolKey::new("agent")).unwrap());
+        assert_eq!(cap(&c, "agent"), Some(2), "the last recorded default applies");
+        assert_eq!(cap(&c, "check"), Some(1));
+    }
+
+    #[test]
+    fn clear_override_drops_an_entry_with_no_default() {
+        let mut c = caps(&[("agent", 1)]).unwrap();
+        c.set_override(&PoolKey::new("lane:*"), 2).unwrap();
+        c.set_override(&PoolKey::new("simulator"), 2).unwrap();
+        assert_eq!(cap(&c, "lane:a"), Some(2));
+        assert_eq!(cap(&c, "simulator"), Some(2));
+        assert!(c.clear_override(&PoolKey::new("lane:*")).unwrap());
+        assert!(c.clear_override(&PoolKey::new("simulator")).unwrap());
+        assert!(!c.clear_override(&PoolKey::new("simulator")).unwrap());
+        assert_eq!(cap(&c, "lane:a"), None);
+        assert_eq!(cap(&c, "simulator"), None);
+        assert!(!c.clear_override(&PoolKey::new("agent")).unwrap());
+        assert_eq!(cap(&c, "agent"), Some(1), "an entry with a default stays");
+    }
+
+    #[test]
+    fn bad_keys_for_overrides_are_invalid_specs() {
+        let mut c = caps(&[]).unwrap();
+        for bad in ["", "me*rge"] {
+            assert!(matches!(
+                c.set_override(&PoolKey::new(bad), 1),
+                Err(PoolError::InvalidSpec(_))
+            ));
+            assert!(matches!(
+                c.clear_override(&PoolKey::new(bad)),
+                Err(PoolError::InvalidSpec(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn from_rows_resolves_like_new() {
+        let c = Capacities::from_rows([
+            ("merge:*".to_string(), Some(1), None),
+            ("merge:repo/*".to_string(), None, Some(2)),
+            ("agent".to_string(), Some(3), Some(0)),
+            ("empty".to_string(), None, None),
+        ]);
+        assert_eq!(cap(&c, "merge:repo/main"), Some(2));
+        assert_eq!(cap(&c, "merge:elsewhere"), Some(1));
+        assert_eq!(cap(&c, "agent"), Some(0));
+        assert_eq!(cap(&c, "empty"), None);
+    }
+
+    #[test]
+    fn statuses_report_capacity_default_and_override() {
+        let mut c = caps(&[("agent", 2), ("merge:*", 1)]).unwrap();
+        c.set_override(&PoolKey::new("agent"), 5).unwrap();
+        let listed: Vec<(String, u32, Option<u32>, Option<u32>)> = c
+            .statuses(["merge:a", "gone"].map(PoolKey::new), |_| {
+                Ok((Vec::new(), Vec::new()))
+            })
+            .unwrap()
+            .into_iter()
+            .map(|s| {
+                (
+                    s.pool.to_string(),
+                    s.capacity,
+                    s.default_capacity,
+                    s.override_capacity,
+                )
+            })
+            .collect();
+        assert_eq!(
+            listed,
+            vec![
+                ("agent".to_string(), 5, Some(2), Some(5)),
+                ("gone".to_string(), 0, None, None),
+                ("merge:a".to_string(), 1, Some(1), None),
+            ]
+        );
     }
 
     #[test]

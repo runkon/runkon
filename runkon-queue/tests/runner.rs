@@ -1998,6 +1998,12 @@ impl PoolStore for CountingPools {
     fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
         self.inner.status()
     }
+    fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<(), PoolError> {
+        self.inner.set_capacity(key, capacity)
+    }
+    fn reset_capacity(&self, key: &PoolKey) -> Result<bool, PoolError> {
+        self.inner.reset_capacity(key)
+    }
 }
 
 #[test]

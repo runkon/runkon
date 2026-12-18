@@ -464,6 +464,8 @@ mod tests {
         PoolStatus {
             pool: PoolKey::new("agent"),
             capacity: 1,
+            default_capacity: Some(1),
+            override_capacity: None,
             places: places
                 .iter()
                 .map(|id| Place {

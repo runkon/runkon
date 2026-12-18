@@ -60,6 +60,53 @@ let engine = FlowEngineBuilder::new()
   config. runkon-queue sets it from the item's position.
 - A place's lease is the run's `lease_ttl_secs`.
 
+## Pool capacity: stored defaults and live changes
+
+A pool store keeps each key's or pattern's capacity as a stored **default** and an
+optional **override**, so a host can change capacity while it runs and every process on
+the store enforces the same number.
+
+- **Defaults come from config.** The `PoolSpec`s given to `InMemoryPoolStore::new`,
+  `SqlitePoolStore::open` or `open_checked` are recorded as defaults every time a store
+  is opened: the last open wins. A changed config applies when the next process starts.
+  A process started with an old config puts its old defaults back, so **restart every
+  process that opens the store after a config change**, as you already must after a
+  schema change.
+- **A default stays until you change it.** When a later open no longer lists a key or
+  pattern, its default is kept and stays in force (`status()` shows it), because another
+  process may still use it. Override it, or set it to 0, if it should no longer apply.
+- **Live changes.** `set_capacity(key_or_pattern, capacity)` writes the override, which
+  wins over the default; `reset_capacity(key_or_pattern)` clears it, so the stored
+  default applies again everywhere. An open never touches an override, so it survives
+  restarts. Every call (`acquire`, `join`, `set_priority`, `grantable`, `status`) reads
+  the capacity in force inside its own atomic step.
+
+```rust
+// Allow a second agent place for an hour, then drop back to the default.
+store.set_capacity(&PoolKey::new("agent"), 2)?;
+// ... later ...
+store.reset_capacity(&PoolKey::new("agent"))?;
+
+// Hold all new merge work while a release runs.
+store.set_capacity(&PoolKey::new("merge:*"), 0)?;
+```
+
+- **Raising** capacity makes waiters grantable at once, in grant order: the host's next
+  `grantable` (or the queue runner's next pass) names them, and `acquire` grants them.
+- **Lowering** capacity takes no place back. Current holders keep their places and can
+  renew them; new holders wait until the count is below the new capacity.
+- **0** is allowed: every new `acquire` waits.
+- An override on a pattern (`merge:*`) sizes each concrete key it matches; an exact key's
+  capacity still wins over it. `set_capacity` on a key with no default makes it known,
+  and `reset_capacity` forgets such a key again.
+- `status()` reports, per pool, `capacity` (in force), `default_capacity` and
+  `override_capacity`, so it says which applies.
+- **SQLite needs `migrate`.** Capacity lives in the `runkon_pool_specs` table, added by
+  pool schema version 2. `migrate` creates it and records the store's specs as defaults.
+  Opening a database never creates it; until a host migrates, a store sizes pools by the
+  specs it was opened with, and `set_capacity` fails. A migrated database is refused by
+  builds older than this schema, so upgrade every process that opens it.
+
 ## Starting a run with a place
 
 Two `WorkflowExecConfig` fields let a scheduler hand a run what it needs at start.

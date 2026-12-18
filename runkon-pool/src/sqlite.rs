@@ -1,8 +1,10 @@
 //! A SQLite pool store (`sqlite` feature). All of the crate's SQL lives in this module.
 //!
-//! Each method runs in one `BEGIN IMMEDIATE` transaction, so the capacity count and the
-//! insert in `acquire` are atomic across connections and processes, not only across the
-//! threads sharing this store's connection. Times are stored as fixed-width UTC text
+//! Each method runs in one `BEGIN IMMEDIATE` transaction, so the capacity read, the count
+//! and the insert in `acquire` are atomic across connections and processes, not only
+//! across the threads sharing this store's connection. Capacity is stored in
+//! `runkon_pool_specs` (a default and an optional override per key or pattern), so every
+//! process on one database enforces the same number. Times are stored as fixed-width UTC text
 //! (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), which sorts in time order; nothing reads the
 //! database's clock. The tables are described in neutral terms in
 //! `docs/storage/pool-tables.md`.
@@ -22,8 +24,9 @@ use crate::types::{Fenced, Holder, Place, PoolKey, PoolSpec, PoolStatus, Waiter}
 
 /// The pool tables and their indexes, as [`SchemaStore::migrate`] creates them.
 ///
-/// The capacity rule (at most `capacity` places per pool) is enforced inside `acquire`,
-/// not here: capacity comes from the specs given at open and isn't stored.
+/// Capacity is stored in `runkon_pool_specs`, but the capacity rule (at most `capacity`
+/// places per pool) is enforced inside `acquire`, which reads it in the same transaction
+/// as the count, not by a constraint here.
 pub const POOL_SCHEMA_DDL: &str = "
 CREATE TABLE IF NOT EXISTS runkon_pool_places (
     pool        TEXT    NOT NULL,
@@ -56,7 +59,19 @@ CREATE TABLE IF NOT EXISTS runkon_pool_schema_versions (
     description TEXT    NOT NULL,
     applied_at  TEXT    NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS runkon_pool_specs (
+    key               TEXT    NOT NULL PRIMARY KEY,
+    default_capacity  INTEGER CHECK (default_capacity BETWEEN 0 AND 4294967295),
+    override_capacity INTEGER CHECK (override_capacity BETWEEN 0 AND 4294967295),
+    CHECK (default_capacity IS NOT NULL OR override_capacity IS NOT NULL)
+);
 ";
+
+/// The pool schema versions [`SchemaStore::migrate`] records, each with its description.
+/// [`POOL_SCHEMA_DDL`] creates every table with `IF NOT EXISTS`, so migrating a version 1
+/// database adds only `runkon_pool_specs`.
+const MIGRATIONS: [(i64, &str); 2] = [(1, "pool tables"), (2, "pool capacities")];
 
 const PLACE_COLUMNS: &str =
     "pool, holder_kind, holder_id, holder_part, token, generation, lease_until";
@@ -260,6 +275,85 @@ fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), PoolError> {
     Ok(())
 }
 
+/// Whether the database has the capacity table (it was migrated to version 2 or later).
+fn has_specs_table(conn: &Connection, op: &str) -> Result<bool, PoolError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'runkon_pool_specs')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(db_err(op, "look for the capacity table"))
+}
+
+/// Record `specs` as the stored defaults: an upsert of each default that never touches
+/// an override and never deletes a default `specs` doesn't list.
+fn record_defaults(conn: &Connection, op: &str, specs: &[PoolSpec]) -> Result<(), PoolError> {
+    for spec in specs {
+        conn.execute(
+            "INSERT INTO runkon_pool_specs (key, default_capacity, override_capacity) \
+             VALUES (?1, ?2, NULL) \
+             ON CONFLICT(key) DO UPDATE SET default_capacity = excluded.default_capacity",
+            params![spec.key.as_str(), i64::from(spec.capacity)],
+        )
+        .map_err(db_err(op, "record the default capacities"))?;
+    }
+    Ok(())
+}
+
+/// Record `specs` as defaults when the database has the capacity table, in one
+/// transaction. On a database not yet migrated it changes nothing, so opening never
+/// creates a table.
+fn record_open_defaults(conn: &Connection, op: &str, specs: &[PoolSpec]) -> Result<(), PoolError> {
+    // The table is never dropped, so once it exists it stays.
+    if !has_specs_table(conn, op)? {
+        return Ok(());
+    }
+    let tx = immediate(conn, op)?;
+    record_defaults(&tx, op, specs)?;
+    tx.commit().map_err(db_err(op, "commit"))
+}
+
+/// A stored capacity as a `u32`; `key` names the row, for the error.
+fn capacity_from(value: Option<i64>, key: &str) -> Result<Option<u32>, PoolError> {
+    value
+        .map(|n| {
+            u32::try_from(n).map_err(|_| {
+                PoolError::backend(format!(
+                    "capacity row of {key}: capacity {n} is out of range"
+                ))
+            })
+        })
+        .transpose()
+}
+
+/// Every stored capacity row.
+fn stored_capacities(conn: &Connection, op: &str) -> Result<Capacities, PoolError> {
+    let rows = query_all(
+        conn,
+        op,
+        "read the capacities",
+        "SELECT key, default_capacity, override_capacity FROM runkon_pool_specs",
+        [],
+        |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+            ))
+        },
+    )?;
+    let rows = rows
+        .into_iter()
+        .map(|(key, default, override_)| {
+            let default = capacity_from(default, &key)?;
+            let override_ = capacity_from(override_, &key)?;
+            Ok((key, default, override_))
+        })
+        .collect::<Result<Vec<_>, PoolError>>()?;
+    Ok(Capacities::from_rows(rows))
+}
+
 /// Start a `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock up front so a
 /// read-then-write in one method can't interleave with another connection's.
 fn immediate<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, PoolError> {
@@ -272,7 +366,15 @@ fn immediate<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, Pool
 /// Open it with [`open`](Self::open) or [`open_checked`](Self::open_checked), which refuse
 /// a database whose pool schema is newer than this build's and never migrate, then call
 /// [`SchemaStore::migrate`] at startup to create the tables (`runkon_pool_places`,
-/// `runkon_pool_waiters`, `runkon_pool_schema_versions`).
+/// `runkon_pool_waiters`, `runkon_pool_specs`, `runkon_pool_schema_versions`).
+///
+/// The specs given at open are the defaults: an open records them in `runkon_pool_specs`
+/// (the last open wins), and every call reads the capacity in force from that table in
+/// its transaction, so every process on the database agrees.
+/// [`set_capacity`](PoolStore::set_capacity) stores an override that wins until
+/// [`reset_capacity`](PoolStore::reset_capacity). On a database not yet migrated to
+/// version 2 (no `runkon_pool_specs`), the store sizes pools by the specs it was opened
+/// with.
 ///
 /// ```rust,no_run
 /// use runkon_pool::{PoolSpec, SchemaStore, SqlitePoolStore};
@@ -287,26 +389,31 @@ fn immediate<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, Pool
 /// ```
 pub struct SqlitePoolStore {
     conn: Arc<Mutex<Connection>>,
-    capacities: Capacities,
+    /// The specs given at open, validated: the defaults an open and `migrate` record.
+    specs: Vec<PoolSpec>,
+    /// The same specs as capacities, used when the database has no capacity table yet.
+    defaults: Capacities,
 }
 
 impl std::fmt::Debug for SqlitePoolStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SqlitePoolStore")
-            .field("capacities", &self.capacities)
+            .field("specs", &self.specs)
             .finish_non_exhaustive()
     }
 }
 
 impl SqlitePoolStore {
     /// Open a SQLite database at `path` (creating the file if needed) with WAL journal
-    /// mode, foreign keys on and a 5-second busy timeout, with pools sized by `specs`.
+    /// mode, foreign keys on and a 5-second busy timeout, recording `specs` as the
+    /// default capacities when the database is migrated.
     ///
     /// Errors: [`PoolError::InvalidSpec`] for bad specs, and [`PoolError::NewerSchema`]
-    /// when the database's pool schema is newer than this build's. It never migrates: call
-    /// [`SchemaStore::migrate`] to create or upgrade the tables.
+    /// when the database's pool schema is newer than this build's. It never migrates and
+    /// never creates a table: call [`SchemaStore::migrate`] to create or upgrade the
+    /// tables, which records the defaults too.
     pub fn open(path: &std::path::Path, specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
-        let capacities = Capacities::new(specs)?;
+        let defaults = Capacities::new(specs.clone())?;
         let op = format!("open {}", path.display());
         let conn = Connection::open(path).map_err(db_err(&op, "open the database"))?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -316,31 +423,61 @@ impl SqlitePoolStore {
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(db_err(&op, "set busy_timeout"))?;
         refuse_newer_schema(&conn, &op)?;
+        record_open_defaults(&conn, &op, &specs)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            capacities,
+            specs,
+            defaults,
         })
     }
 
-    /// Wrap an existing shared connection after checking its pool schema version.
+    /// Wrap an existing shared connection after checking its pool schema version, and
+    /// record `specs` as the default capacities when the database is migrated.
     ///
     /// Errors: [`PoolError::InvalidSpec`] for bad specs, and [`PoolError::NewerSchema`]
     /// when the stored pool schema is newer than this build's [`POOL_SCHEMA_VERSION`]. It
-    /// never migrates: an unmigrated database opens as it is, and the host calls
-    /// [`SchemaStore::migrate`] at startup.
+    /// never migrates and never creates a table: an unmigrated database opens as it is,
+    /// and the host calls [`SchemaStore::migrate`] at startup.
     pub fn open_checked(
         conn: Arc<Mutex<Connection>>,
         specs: Vec<PoolSpec>,
     ) -> Result<Self, PoolError> {
-        let store = Self {
-            conn,
-            capacities: Capacities::new(specs)?,
-        };
+        let store = Self::unchecked(conn, specs)?;
         {
             let conn = store.lock()?;
             refuse_newer_schema(&conn, "open_checked")?;
+            record_open_defaults(&conn, "open_checked", &store.specs)?;
         }
         Ok(store)
+    }
+
+    /// Another store on this store's connection, as a second process opening the same
+    /// database: [`open_checked`](Self::open_checked) with `specs`, which records them as
+    /// defaults (the last open wins) and never touches an override.
+    ///
+    /// Errors: as [`open_checked`](Self::open_checked).
+    pub fn reopen(&self, specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
+        Self::open_checked(Arc::clone(&self.conn), specs)
+    }
+
+    /// A store on `conn` with validated `specs`, touching nothing.
+    fn unchecked(conn: Arc<Mutex<Connection>>, specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
+        let defaults = Capacities::new(specs.clone())?;
+        Ok(Self {
+            conn,
+            specs,
+            defaults,
+        })
+    }
+
+    /// The capacities in force, read inside the caller's transaction: the stored rows, or
+    /// the specs given at open when the database has no capacity table yet.
+    fn capacities(&self, conn: &Connection, op: &str) -> Result<Capacities, PoolError> {
+        if has_specs_table(conn, op)? {
+            stored_capacities(conn, op)
+        } else {
+            Ok(self.defaults.clone())
+        }
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, PoolError> {
@@ -359,13 +496,14 @@ impl PoolStore for SqlitePoolStore {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Option<Place>, PoolError> {
-        let capacity = self.capacities.capacity_for(pool)?;
         let lease_until = spec::lease_until(now, lease)?;
         let now = spec::truncate(now);
 
         let op = format!("acquire in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        // An unknown pool returns here, and dropping the transaction rolls it back.
+        let capacity = self.capacities(&tx, &op)?.capacity_for(pool)?;
 
         if let Some(place) = place_of(&tx, &op, pool, holder)? {
             tx.commit().map_err(db_err(&op, "commit"))?;
@@ -517,11 +655,11 @@ impl PoolStore for SqlitePoolStore {
         priority: i64,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
-        self.capacities.capacity_for(pool)?;
         let now = spec::truncate(now);
         let op = format!("join in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        self.capacities(&tx, &op)?.capacity_for(pool)?;
         if place_of(&tx, &op, pool, holder)?.is_some() {
             tx.commit().map_err(db_err(&op, "commit"))?;
             return Ok(false);
@@ -646,10 +784,10 @@ impl PoolStore for SqlitePoolStore {
         priority: i64,
         _now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
-        self.capacities.capacity_for(pool)?;
         let op = format!("set_priority in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        self.capacities(&tx, &op)?.capacity_for(pool)?;
         let changed = tx
             .execute(
                 "UPDATE runkon_pool_waiters SET priority = ?4 \
@@ -662,10 +800,10 @@ impl PoolStore for SqlitePoolStore {
     }
 
     fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
-        let capacity = self.capacities.capacity_for(pool)?;
         let op = format!("grantable in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        let capacity = self.capacities(&tx, &op)?.capacity_for(pool)?;
         let free = capacity.saturating_sub(place_count(&tx, &op, pool)?) as usize;
         let waiters = waiters_in(&tx, &op, pool)?;
         tx.commit().map_err(db_err(&op, "commit"))?;
@@ -713,14 +851,52 @@ impl PoolStore for SqlitePoolStore {
             [],
             |r| r.get::<_, String>(0),
         )?;
-        let out = self
-            .capacities
-            .statuses(stored.into_iter().map(PoolKey::new), |key| {
+        let out = self.capacities(&tx, op)?.statuses(
+            stored.into_iter().map(PoolKey::new),
+            |key| {
                 let op = format!("status of pool {key}");
                 Ok((places_in(&tx, &op, key)?, waiters_in(&tx, &op, key)?))
-            })?;
+            },
+        )?;
         tx.commit().map_err(db_err(op, "commit"))?;
         Ok(out)
+    }
+
+    fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<(), PoolError> {
+        spec::validate_key(key)?;
+        let op = format!("set_capacity of {key}");
+        let conn = self.lock()?;
+        let tx = immediate(&conn, &op)?;
+        tx.execute(
+            "INSERT INTO runkon_pool_specs (key, default_capacity, override_capacity) \
+             VALUES (?1, NULL, ?2) \
+             ON CONFLICT(key) DO UPDATE SET override_capacity = excluded.override_capacity",
+            params![key.as_str(), i64::from(capacity)],
+        )
+        .map_err(db_err(&op, "write the override"))?;
+        tx.commit().map_err(db_err(&op, "commit"))
+    }
+
+    fn reset_capacity(&self, key: &PoolKey) -> Result<bool, PoolError> {
+        spec::validate_key(key)?;
+        let op = format!("reset_capacity of {key}");
+        let conn = self.lock()?;
+        let tx = immediate(&conn, &op)?;
+        let changed = tx
+            .execute(
+                "UPDATE runkon_pool_specs SET override_capacity = NULL \
+                 WHERE key = ?1 AND override_capacity IS NOT NULL",
+                params![key.as_str()],
+            )
+            .map_err(db_err(&op, "clear the override"))?;
+        tx.execute(
+            "DELETE FROM runkon_pool_specs \
+             WHERE key = ?1 AND default_capacity IS NULL AND override_capacity IS NULL",
+            params![key.as_str()],
+        )
+        .map_err(db_err(&op, "forget a key with no default"))?;
+        tx.commit().map_err(db_err(&op, "commit"))?;
+        Ok(changed > 0)
     }
 }
 
@@ -730,8 +906,9 @@ impl SchemaStore for SqlitePoolStore {
         schema_versions(&conn, "schema_version")
     }
 
-    /// Refuse a newer schema, then create the tables and record version 1, in one
-    /// transaction. Idempotent.
+    /// Refuse a newer schema, then create the tables, record versions 1 and 2 and record
+    /// the store's specs as the default capacities, in one transaction. A version 1
+    /// database gains `runkon_pool_specs` and keeps its places and waiters. Idempotent.
     fn migrate(&self) -> Result<(), PoolError> {
         let op = "migrate";
         let conn = self.lock()?;
@@ -739,12 +916,15 @@ impl SchemaStore for SqlitePoolStore {
         refuse_newer_schema(&tx, op)?;
         tx.execute_batch(POOL_SCHEMA_DDL)
             .map_err(db_err(op, "create the tables"))?;
-        tx.execute(
-            "INSERT OR IGNORE INTO runkon_pool_schema_versions (version, description, applied_at) \
-             VALUES (?1, ?2, ?3)",
-            params![1_i64, "pool tables", sqlite_time(Utc::now())],
-        )
-        .map_err(db_err(op, "record the schema version"))?;
+        for (version, description) in MIGRATIONS {
+            tx.execute(
+                "INSERT OR IGNORE INTO runkon_pool_schema_versions \
+                 (version, description, applied_at) VALUES (?1, ?2, ?3)",
+                params![version, description, sqlite_time(Utc::now())],
+            )
+            .map_err(db_err(op, "record the schema version"))?;
+        }
+        record_defaults(&tx, op, &self.specs)?;
         tx.commit().map_err(db_err(op, "commit"))
     }
 }
@@ -818,9 +998,158 @@ mod tests {
         let store = SqlitePoolStore::open_checked(Arc::clone(&conn), specs()).unwrap();
         store.migrate().unwrap();
         store.migrate().unwrap();
-        assert_eq!(table_count(&conn), 3);
-        assert_eq!(version_rows(&conn), vec![POOL_SCHEMA_VERSION]);
+        assert_eq!(table_count(&conn), 4);
+        assert_eq!(version_rows(&conn), vec![1, 2]);
+        assert_eq!(POOL_SCHEMA_VERSION, 2);
         assert!(store.schema_version().unwrap().is_current());
+    }
+
+    /// The rows of `runkon_pool_specs`, by key: `(key, default, override)`.
+    fn spec_rows(conn: &Arc<Mutex<Connection>>) -> Vec<(String, Option<i64>, Option<i64>)> {
+        query_all(
+            &conn.lock().unwrap(),
+            "test",
+            "read capacity rows",
+            "SELECT key, default_capacity, override_capacity FROM runkon_pool_specs ORDER BY key",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn migrate_seeds_the_defaults() {
+        let conn = shared();
+        let store = SqlitePoolStore::open_checked(
+            Arc::clone(&conn),
+            vec![PoolSpec::new("agent", 2), PoolSpec::new("merge:*", 1)],
+        )
+        .unwrap();
+        store.migrate().unwrap();
+        assert_eq!(
+            spec_rows(&conn),
+            vec![
+                ("agent".to_string(), Some(2), None),
+                ("merge:*".to_string(), Some(1), None),
+            ]
+        );
+    }
+
+    /// The version 1 pool tables, frozen as that build created them.
+    const V1_DDL: &str = "
+        CREATE TABLE runkon_pool_places (
+            pool        TEXT    NOT NULL,
+            holder_kind TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item')),
+            holder_id   TEXT    NOT NULL,
+            holder_part TEXT    NOT NULL,
+            token       TEXT    NOT NULL,
+            generation  INTEGER NOT NULL,
+            lease_until TEXT    NOT NULL,
+            granted_at  TEXT    NOT NULL,
+            PRIMARY KEY (pool, holder_kind, holder_id)
+        );
+        CREATE INDEX idx_runkon_pool_places_lease_until ON runkon_pool_places (lease_until);
+        CREATE TABLE runkon_pool_waiters (
+            pool          TEXT    NOT NULL,
+            holder_kind   TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item')),
+            holder_id     TEXT    NOT NULL,
+            holder_part   TEXT    NOT NULL,
+            priority      INTEGER NOT NULL,
+            waiting_since TEXT    NOT NULL,
+            PRIMARY KEY (pool, holder_kind, holder_id)
+        );
+        CREATE INDEX idx_runkon_pool_waiters_grant_order
+            ON runkon_pool_waiters (pool, priority, waiting_since);
+        CREATE TABLE runkon_pool_schema_versions (
+            version     INTEGER PRIMARY KEY,
+            description TEXT    NOT NULL,
+            applied_at  TEXT    NOT NULL
+        );
+        INSERT INTO runkon_pool_schema_versions (version, description, applied_at)
+            VALUES (1, 'pool tables', '2031-01-01T00:00:00.000000Z');
+    ";
+
+    #[test]
+    fn migrate_upgrades_a_version_1_database_and_keeps_its_places() {
+        let conn = shared();
+        conn.lock().unwrap().execute_batch(V1_DDL).unwrap();
+
+        // Opening a version 1 database creates nothing, and the open specs size its pools.
+        let store =
+            SqlitePoolStore::open_checked(Arc::clone(&conn), vec![PoolSpec::new("agent", 1)])
+                .unwrap();
+        assert_eq!(table_count(&conn), 3);
+        assert_eq!(store.schema_version().unwrap().stored, Some(1));
+        assert!(acquire(&store, "a").unwrap().is_some());
+        assert!(acquire(&store, "b").unwrap().is_none());
+        let before = store.status().unwrap();
+        assert_eq!(before[0].capacity, 1);
+        assert_eq!(before[0].default_capacity, Some(1));
+
+        store.migrate().unwrap();
+        assert_eq!(table_count(&conn), 4);
+        assert_eq!(version_rows(&conn), vec![1, 2]);
+        assert!(store.schema_version().unwrap().is_current());
+        assert_eq!(spec_rows(&conn), vec![("agent".to_string(), Some(1), None)]);
+        let after = store.status().unwrap();
+        assert_eq!(after[0].places, before[0].places, "places are kept");
+        assert_eq!(after[0].waiters, before[0].waiters, "waiters are kept");
+        assert_eq!(after[0].capacity, 1);
+    }
+
+    #[test]
+    fn opening_a_migrated_database_records_its_defaults() {
+        let conn = shared();
+        held_and_waited(&conn);
+        SqlitePoolStore::open_checked(Arc::clone(&conn), vec![PoolSpec::new("agent", 3)])
+            .unwrap();
+        assert_eq!(spec_rows(&conn), vec![("agent".to_string(), Some(3), None)]);
+    }
+
+    #[test]
+    fn reset_capacity_forgets_a_row_with_no_default() {
+        let conn = shared();
+        let store = held_and_waited(&conn);
+        store.set_capacity(&PoolKey::new("lane:*"), 2).unwrap();
+        store.set_capacity(&PoolKey::new("agent"), 4).unwrap();
+        assert_eq!(
+            spec_rows(&conn),
+            vec![
+                ("agent".to_string(), Some(1), Some(4)),
+                ("lane:*".to_string(), None, Some(2)),
+            ]
+        );
+        assert!(store.reset_capacity(&PoolKey::new("lane:*")).unwrap());
+        assert!(store.reset_capacity(&PoolKey::new("agent")).unwrap());
+        assert!(!store.reset_capacity(&PoolKey::new("agent")).unwrap());
+        assert_eq!(spec_rows(&conn), vec![("agent".to_string(), Some(1), None)]);
+    }
+
+    #[test]
+    fn a_stored_capacity_out_of_range_is_a_backend_error() {
+        let conn = shared();
+        let store = held_and_waited(&conn);
+        // The CHECK keeps a capacity in range; drop it to simulate a foreign writer.
+        conn.lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE runkon_pool_specs; \
+                 CREATE TABLE runkon_pool_specs (key TEXT PRIMARY KEY, \
+                 default_capacity INTEGER, override_capacity INTEGER); \
+                 INSERT INTO runkon_pool_specs VALUES ('agent', -1, NULL);",
+            )
+            .unwrap();
+        let msg = message(store.grantable(&PoolKey::new("agent")));
+        assert!(msg.contains("capacity row of agent"), "{msg}");
+    }
+
+    #[test]
+    fn set_and_reset_capacity_need_a_migrated_store() {
+        let store = SqlitePoolStore::open_checked(shared(), specs()).unwrap();
+        let msg = message(store.set_capacity(&PoolKey::new("agent"), 3));
+        assert!(msg.contains("set_capacity of agent: "), "{msg}");
+        let msg = message(store.reset_capacity(&PoolKey::new("agent")));
+        assert!(msg.contains("reset_capacity of agent: "), "{msg}");
     }
 
     #[test]
@@ -858,18 +1187,12 @@ mod tests {
     fn migrate_refuses_a_newer_schema_and_changes_nothing() {
         let conn = newer_database();
         // A store opened before a newer build wrote its version row.
-        let store = SqlitePoolStore {
-            conn: Arc::clone(&conn),
-            capacities: Capacities::new(specs()).unwrap(),
-        };
+        let store = SqlitePoolStore::unchecked(Arc::clone(&conn), specs()).unwrap();
         assert!(matches!(
             store.migrate(),
             Err(PoolError::NewerSchema { .. })
         ));
-        assert_eq!(
-            version_rows(&conn),
-            vec![POOL_SCHEMA_VERSION, POOL_SCHEMA_VERSION + 1]
-        );
+        assert_eq!(version_rows(&conn), vec![1, 2, POOL_SCHEMA_VERSION + 1]);
     }
 
     #[test]
@@ -930,16 +1253,19 @@ mod tests {
     }
 
     #[test]
-    fn a_stored_pool_that_no_spec_matches_is_listed_with_capacity_0() {
+    fn a_default_a_later_open_no_longer_lists_stays_in_force() {
         let conn = shared();
         let before = held_and_waited(&conn).status().unwrap();
         let store =
             SqlitePoolStore::open_checked(conn, vec![PoolSpec::new("simulator", 1)]).unwrap();
         let status = store.status().unwrap();
         let agent = status.iter().find(|s| s.pool.as_str() == "agent").unwrap();
-        assert_eq!(agent.capacity, 0);
+        assert_eq!(agent.capacity, 1);
+        assert_eq!(agent.default_capacity, Some(1));
+        assert_eq!(agent.override_capacity, None);
         assert_eq!(agent.places, before[0].places);
         assert_eq!(agent.waiters, before[0].waiters);
+        assert!(acquire(&store, "c").unwrap().is_none(), "agent is still sized");
     }
 
     #[test]
