@@ -135,28 +135,28 @@ impl Capacities {
     pub(crate) fn clear_override(&mut self, key: &PoolKey) -> Result<bool, PoolError> {
         validate_key(key)?;
         let text = key.as_str();
-        match text.strip_suffix('*') {
-            Some(prefix) => {
-                let Some(at) = self.patterns.iter().position(|(p, _)| p == prefix) else {
-                    return Ok(false);
-                };
-                let had = self.patterns[at].1.override_.take().is_some();
-                if self.patterns[at].1.default.is_none() {
-                    self.patterns.remove(at);
-                }
-                Ok(had)
-            }
-            None => {
-                let Some(entry) = self.exact.get_mut(text) else {
-                    return Ok(false);
-                };
-                let had = entry.override_.take().is_some();
-                if entry.default.is_none() {
+        let prefix = text.strip_suffix('*');
+        let entry = match prefix {
+            Some(prefix) => self
+                .patterns
+                .iter_mut()
+                .find(|(p, _)| p == prefix)
+                .map(|(_, e)| e),
+            None => self.exact.get_mut(text),
+        };
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        let had = entry.override_.take().is_some();
+        if entry.default.is_none() {
+            match prefix {
+                Some(prefix) => self.patterns.retain(|(p, _)| p != prefix),
+                None => {
                     self.exact.remove(text);
                 }
-                Ok(had)
             }
         }
+        Ok(had)
     }
 
     /// The entry that sizes a concrete key: its exact entry, else the longest matching
@@ -307,6 +307,23 @@ mod tests {
             Err(PoolError::UnknownPool(_))
         ));
         assert_eq!(cap(&c, "merge:*"), None, "a pattern is not a concrete pool");
+    }
+
+    #[test]
+    fn clear_override_keeps_defaults_and_forgets_override_only_entries() {
+        let mut c = caps(&[("agent", 2), ("merge:*", 1)]).unwrap();
+        for key in ["agent", "merge:*", "simulator", "check:*"] {
+            let key = PoolKey::new(key);
+            c.set_override(&key, 5).unwrap();
+            assert!(c.clear_override(&key).unwrap(), "{key}");
+            assert!(!c.clear_override(&key).unwrap(), "{key} is already clear");
+        }
+        assert_eq!(cap(&c, "agent"), Some(2));
+        assert_eq!(cap(&c, "merge:main"), Some(1));
+        assert_eq!(cap(&c, "simulator"), None);
+        assert_eq!(cap(&c, "check:a"), None);
+        assert_eq!(c.exact.len(), 1);
+        assert_eq!(c.patterns.len(), 1);
     }
 
     #[test]

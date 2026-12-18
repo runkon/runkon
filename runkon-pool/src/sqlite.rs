@@ -413,22 +413,18 @@ impl SqlitePoolStore {
     /// never creates a table: call [`SchemaStore::migrate`] to create or upgrade the
     /// tables, which records the defaults too.
     pub fn open(path: &std::path::Path, specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
-        let defaults = Capacities::new(specs.clone())?;
         let op = format!("open {}", path.display());
-        let conn = Connection::open(path).map_err(db_err(&op, "open the database"))?;
-        conn.pragma_update(None, "journal_mode", "WAL")
-            .map_err(db_err(&op, "set journal_mode"))?;
-        conn.pragma_update(None, "foreign_keys", true)
-            .map_err(db_err(&op, "set foreign_keys"))?;
-        conn.pragma_update(None, "busy_timeout", 5000)
-            .map_err(db_err(&op, "set busy_timeout"))?;
-        refuse_newer_schema(&conn, &op)?;
-        record_open_defaults(&conn, &op, &specs)?;
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-            specs,
-            defaults,
-        })
+        Self::unchecked(specs, || {
+            let conn = Connection::open(path).map_err(db_err(&op, "open the database"))?;
+            conn.pragma_update(None, "journal_mode", "WAL")
+                .map_err(db_err(&op, "set journal_mode"))?;
+            conn.pragma_update(None, "foreign_keys", true)
+                .map_err(db_err(&op, "set foreign_keys"))?;
+            conn.pragma_update(None, "busy_timeout", 5000)
+                .map_err(db_err(&op, "set busy_timeout"))?;
+            Ok(Arc::new(Mutex::new(conn)))
+        })?
+        .checked(&op)
     }
 
     /// Wrap an existing shared connection after checking its pool schema version, and
@@ -442,13 +438,7 @@ impl SqlitePoolStore {
         conn: Arc<Mutex<Connection>>,
         specs: Vec<PoolSpec>,
     ) -> Result<Self, PoolError> {
-        let store = Self::unchecked(conn, specs)?;
-        {
-            let conn = store.lock()?;
-            refuse_newer_schema(&conn, "open_checked")?;
-            record_open_defaults(&conn, "open_checked", &store.specs)?;
-        }
-        Ok(store)
+        Self::unchecked(specs, || Ok(conn))?.checked("open_checked")
     }
 
     /// Another store on this store's connection, as a second process opening the same
@@ -460,14 +450,28 @@ impl SqlitePoolStore {
         Self::open_checked(Arc::clone(&self.conn), specs)
     }
 
-    /// A store on `conn` with validated `specs`, touching nothing.
-    fn unchecked(conn: Arc<Mutex<Connection>>, specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
+    /// A store with validated `specs` on the connection `connect` returns, checking and
+    /// writing nothing itself. Bad specs fail before `connect` runs.
+    fn unchecked(
+        specs: Vec<PoolSpec>,
+        connect: impl FnOnce() -> Result<Arc<Mutex<Connection>>, PoolError>,
+    ) -> Result<Self, PoolError> {
         let defaults = Capacities::new(specs.clone())?;
         Ok(Self {
-            conn,
+            conn: connect()?,
             specs,
             defaults,
         })
+    }
+
+    /// What every open does: refuse a newer schema, then record the specs as defaults.
+    fn checked(self, op: &str) -> Result<Self, PoolError> {
+        {
+            let conn = self.lock()?;
+            refuse_newer_schema(&conn, op)?;
+            record_open_defaults(&conn, op, &self.specs)?;
+        }
+        Ok(self)
     }
 
     /// The capacities in force, read inside the caller's transaction: the stored rows, or
@@ -478,6 +482,11 @@ impl SqlitePoolStore {
         } else {
             Ok(self.defaults.clone())
         }
+    }
+
+    /// The capacity in force for `pool`, read inside the caller's transaction.
+    fn capacity_of(&self, conn: &Connection, op: &str, pool: &PoolKey) -> Result<u32, PoolError> {
+        self.capacities(conn, op)?.capacity_for(pool)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, PoolError> {
@@ -503,7 +512,7 @@ impl PoolStore for SqlitePoolStore {
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
         // An unknown pool returns here, and dropping the transaction rolls it back.
-        let capacity = self.capacities(&tx, &op)?.capacity_for(pool)?;
+        let capacity = self.capacity_of(&tx, &op, pool)?;
 
         if let Some(place) = place_of(&tx, &op, pool, holder)? {
             tx.commit().map_err(db_err(&op, "commit"))?;
@@ -659,7 +668,7 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("join in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        self.capacities(&tx, &op)?.capacity_for(pool)?;
+        self.capacity_of(&tx, &op, pool)?;
         if place_of(&tx, &op, pool, holder)?.is_some() {
             tx.commit().map_err(db_err(&op, "commit"))?;
             return Ok(false);
@@ -787,7 +796,7 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("set_priority in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        self.capacities(&tx, &op)?.capacity_for(pool)?;
+        self.capacity_of(&tx, &op, pool)?;
         let changed = tx
             .execute(
                 "UPDATE runkon_pool_waiters SET priority = ?4 \
@@ -803,7 +812,7 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("grantable in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        let capacity = self.capacities(&tx, &op)?.capacity_for(pool)?;
+        let capacity = self.capacity_of(&tx, &op, pool)?;
         let free = capacity.saturating_sub(place_count(&tx, &op, pool)?) as usize;
         let waiters = waiters_in(&tx, &op, pool)?;
         tx.commit().map_err(db_err(&op, "commit"))?;
@@ -1163,6 +1172,17 @@ mod tests {
     }
 
     #[test]
+    fn open_with_bad_specs_creates_no_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pools.db");
+        assert!(matches!(
+            SqlitePoolStore::open(&path, vec![PoolSpec::new("", 1)]),
+            Err(PoolError::InvalidSpec(_))
+        ));
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn open_refuses_a_newer_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pools.db");
@@ -1188,7 +1208,7 @@ mod tests {
     fn migrate_refuses_a_newer_schema_and_changes_nothing() {
         let conn = newer_database();
         // A store opened before a newer build wrote its version row.
-        let store = SqlitePoolStore::unchecked(Arc::clone(&conn), specs()).unwrap();
+        let store = SqlitePoolStore::unchecked(specs(), || Ok(Arc::clone(&conn))).unwrap();
         assert!(matches!(
             store.migrate(),
             Err(PoolError::NewerSchema { .. })
