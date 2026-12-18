@@ -3,7 +3,7 @@
 //! it takes a run's lease (and its start place), completes, fails or suspends it, or lets
 //! its lease run out.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +22,8 @@ use runkon_queue::{
     Claimed, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, Pause,
     PauseAllow, PhaseDef, PhaseLaunch, PhaseState, PhaseStep, Phases, Placement, PollReport,
     QueueError, QueueEvent, QueueHost, QueueItem, QueueStore, ResumeReason, RetryOption, RunResume,
-    RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StoredItem,
+    RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate,
+    StartHold, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -50,6 +51,11 @@ struct FakeHost {
     verdicts_asked: AtomicUsize,
     /// The host methods that fail, by name.
     failing: Mutex<HashSet<&'static str>>,
+    /// The answers to `may_start` per item, in order, the last one repeated; `Go` for an
+    /// item not listed.
+    gates: Mutex<HashMap<ItemId, VecDeque<StartGate>>>,
+    /// The host methods that fail transiently, by name and item.
+    transient: Mutex<HashSet<(&'static str, ItemId)>>,
 }
 
 impl FakeHost {
@@ -58,6 +64,13 @@ impl FakeHost {
             true => Err(QueueError::host(format!("{method} refused"))),
             false => Ok(()),
         }
+    }
+
+    fn check_item(&self, method: &'static str, item: ItemId) -> Result<(), QueueError> {
+        if self.transient.lock().unwrap().contains(&(method, item)) {
+            return Err(QueueError::transient(format!("{method} timed out")));
+        }
+        self.check(method)
     }
 }
 
@@ -75,11 +88,11 @@ impl QueueHost<Value> for FakeHost {
 
     fn create_run(
         &self,
-        _item: &QueueItem<Value>,
+        item: &QueueItem<Value>,
         _phase: &PhaseDef,
         launch: &PhaseLaunch,
     ) -> Result<String, QueueError> {
-        self.check("create_run")?;
+        self.check_item("create_run", item.id)?;
         self.runs
             .create_run(
                 NewRun {
@@ -138,11 +151,29 @@ impl QueueHost<Value> for FakeHost {
 
     fn prepare(
         &self,
-        _item: &QueueItem<Value>,
+        item: &QueueItem<Value>,
         _phase: &PhaseDef,
     ) -> Result<HashMap<String, String>, QueueError> {
-        self.check("prepare")?;
+        self.check_item("prepare", item.id)?;
         Ok(HashMap::new())
+    }
+
+    fn may_start(
+        &self,
+        item: &QueueItem<Value>,
+        _phase: &PhaseDef,
+        _now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<StartGate, QueueError> {
+        self.check("may_start")?;
+        let mut gates = self.gates.lock().unwrap();
+        let Some(answers) = gates.get_mut(&item.id) else {
+            return Ok(StartGate::Go);
+        };
+        let next = match answers.len() {
+            0 | 1 => answers.front().cloned(),
+            _ => answers.pop_front(),
+        };
+        Ok(next.unwrap_or(StartGate::Go))
     }
 
     fn admit(
@@ -252,6 +283,8 @@ fn world(agent_capacity: u32) -> World {
         verdict: Mutex::default(),
         verdicts_asked: AtomicUsize::new(0),
         failing: Mutex::default(),
+        gates: Mutex::default(),
+        transient: Mutex::default(),
     });
     World {
         clock,
@@ -290,6 +323,7 @@ impl World {
 
     fn heal_host(&self) {
         self.host.failing.lock().unwrap().clear();
+        self.host.transient.lock().unwrap().clear();
     }
 
     fn start_count(&self) -> usize {
@@ -2836,4 +2870,258 @@ fn a_stopped_run_is_not_asked_about() {
     let (reason, options) = w.parked_with_run(a, &run);
     assert!(matches!(reason, ParkReason::NeedsPerson { kind, .. } if kind == "stopped"));
     assert!(matches!(options[0], RetryOption::ResumeFrom { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// The host's hold on one item's start, and transient `prepare` errors
+// ---------------------------------------------------------------------------
+
+const MERGING: &str = "PR #7 is merging";
+
+fn not_yet() -> StartGate {
+    StartGate::NotYet {
+        reason: MERGING.into(),
+    }
+}
+
+impl World {
+    /// What the host answers to `may_start` for the item, the last answer repeated.
+    fn gate(&self, id: ItemId, answers: &[StartGate]) {
+        self.host
+            .gates
+            .lock()
+            .unwrap()
+            .insert(id, answers.iter().cloned().collect());
+    }
+
+    fn fail_transiently(&self, method: &'static str, id: ItemId) {
+        self.host.transient.lock().unwrap().insert((method, id));
+    }
+
+    /// The item waits to start its phase with no claim, no attempt, no park, and neither a
+    /// place nor a waiter row in `pool`.
+    fn assert_untouched(&self, id: ItemId, pool: &str) {
+        let item = self.item(id);
+        assert_eq!(self.step_of(id), Some(PhaseStep::Waiting));
+        assert_eq!(item.claim, None);
+        assert!(item.attempts.is_empty(), "{:?}", item.attempts);
+        assert!(!item.is_parked());
+        assert!(self.holders(pool).iter().all(|h| !is_item(h, id)));
+        assert!(self.waiters(pool).iter().all(|h| !is_item(h, id)));
+    }
+}
+
+fn held(id: ItemId) -> Vec<StartHold> {
+    vec![StartHold {
+        item: id,
+        phase: "run".into(),
+        reason: MERGING.into(),
+    }]
+}
+
+#[test]
+fn an_item_the_host_holds_lets_later_items_start_and_goes_first_once_let_go() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let b = w.enqueue(&["run"]);
+    let c = w.enqueue(&["run"]);
+    w.gate(a, &[not_yet()]);
+    let runner = w.runner();
+
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    w.assert_untouched(a, "agent");
+    assert!(is_item(&w.waiters("agent")[0], c));
+    let holds = runner.start_holds();
+    assert_eq!(holds, held(a));
+    let facts = WaitFacts {
+        host_hold: Some(holds[0].reason.clone()),
+        ..WaitFacts::default()
+    };
+    assert_eq!(
+        runkon_queue::wait_for(&w.item(a), &facts, w.clock.now()),
+        Some(Wait::Host {
+            reason: MERGING.into()
+        })
+    );
+
+    let run_b = w.run_of(b);
+    w.engine_takes(&run_b);
+    w.complete(&run_b);
+    w.gate(a, &[StartGate::Go]);
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert_eq!(w.step_of(c), Some(PhaseStep::Waiting));
+    assert!(runner.start_holds().is_empty());
+}
+
+#[test]
+fn an_item_the_host_holds_holds_no_pool() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let b = w.enqueue(&["check", "run"]);
+    w.gate(a, &[not_yet()]);
+    let runner = w.runner();
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    w.assert_untouched(a, "agent");
+    assert!(runner.holds().is_empty());
+}
+
+#[test]
+fn polls_do_not_write_the_line_for_an_item_the_host_holds() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    w.gate(a, &[not_yet()]);
+    let pools = Arc::new(CountingPools {
+        inner: Arc::clone(&w.pools),
+        line_writes: AtomicUsize::new(0),
+    });
+    let runner = Runner::start(
+        RunnerStores {
+            pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        config(),
+        w.clock.now(),
+    )
+    .expect("start");
+    for _ in 0..3 {
+        w.poll(&runner);
+    }
+    assert_eq!(pools.line_writes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn an_item_in_line_leaves_it_when_the_host_holds_it() {
+    let w = world(1);
+    w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    assert!(is_item(&w.waiters("agent")[0], a));
+
+    w.gate(a, &[not_yet()]);
+    w.poll(&runner);
+    w.assert_untouched(a, "agent");
+}
+
+#[test]
+fn an_interrupted_start_the_host_holds_gives_its_claim_and_place_back() {
+    // The host holds it as it lines up, or only just before the claim.
+    for answers in [vec![not_yet()], vec![StartGate::Go, not_yet()]] {
+        let w = world(1);
+        let other = w.occupy("agent", "outside-run");
+        let a = w.enqueue(&["run"]);
+        let runner = w.runner();
+        w.poll(&runner);
+        assert!(w.pools.release(&other).expect("release").is_applied());
+        // What a runner that crashed before it recorded the run leaves.
+        assert!(w
+            .queue
+            .claim(
+                &a,
+                &Claimant::agent(RUNNER_CLAIMANT),
+                Duration::seconds(600),
+                w.clock.now(),
+            )
+            .expect("claim")
+            .into_granted()
+            .is_some());
+        w.pools
+            .acquire(
+                &PoolKey::new("agent"),
+                &Holder::queue_item(a.to_string(), "run"),
+                0,
+                Duration::seconds(600),
+                w.clock.now(),
+            )
+            .expect("acquire")
+            .expect("the pool has room");
+
+        w.gate(a, &answers);
+        assert!(w.poll(&runner).started.is_empty());
+        w.assert_untouched(a, "agent");
+        assert_eq!(runner.start_holds(), held(a));
+
+        // Past the claim's lease: still no attempt.
+        w.clock.advance(601);
+        assert_eq!(w.poll(&runner).reaped_claims, 0);
+        w.assert_untouched(a, "agent");
+    }
+}
+
+#[test]
+fn the_host_is_asked_again_just_before_the_claim() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let b = w.enqueue(&["run"]);
+    w.gate(a, &[StartGate::Go, not_yet()]);
+    let runner = w.runner();
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    w.assert_untouched(a, "agent");
+    assert_eq!(runner.start_holds(), held(a));
+}
+
+#[test]
+fn an_error_from_may_start_is_logged_and_holds_the_item() {
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let runner = w.runner();
+        w.fail_host("may_start");
+        for _ in 0..2 {
+            assert!(w.poll(&runner).started.is_empty());
+            w.assert_untouched(a, "agent");
+        }
+        let logged = warnings.0.lock().unwrap().clone();
+        assert_eq!(logged.len(), 2, "{logged:?}");
+        assert!(
+            logged
+                .iter()
+                .all(|m| m.contains(&a.to_string()) && m.contains("may_start refused")),
+            "{logged:?}"
+        );
+        let holds = runner.start_holds();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].item, a);
+        assert!(holds[0].reason.contains("may_start refused"), "{holds:?}");
+
+        w.heal_host();
+        assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    });
+}
+
+#[test]
+fn a_transient_prepare_error_is_no_attempt_and_the_item_starts_later() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.fail_transiently("prepare", a);
+    assert!(w.poll(&runner).started.is_empty());
+    w.assert_untouched(a, "agent");
+    assert!(w.places("agent").is_empty());
+
+    // A later item takes the place in the same poll.
+    let b = w.enqueue(&["run"]);
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    w.assert_untouched(a, "agent");
+
+    w.heal_host();
+    let run_b = w.run_of(b);
+    w.engine_takes(&run_b);
+    w.complete(&run_b);
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert!(w.item(a).attempts.is_empty());
+}
+
+#[test]
+fn a_transient_error_from_create_run_is_still_a_failed_attempt() {
+    let w = world(1);
+    let a = w.enqueue_item(NewItem::new(Value::Null, plan(&["run"])).with_max_attempts(2));
+    let runner = w.runner();
+    w.fail_transiently("create_run", a);
+    assert!(w.poll(&runner).started.is_empty());
+    assert!(w.places("agent").is_empty());
+    assert_eq!(w.item(a).attempts.len(), 1);
 }

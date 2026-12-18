@@ -16,7 +16,11 @@
 //!    [`grantable`](PoolStore::grantable) holders in order: a suspended run is granted the
 //!    place and its root resumed; an item is claimed through the host's admission check
 //!    and its phase's run created and started. A refused admission holds every grant in
-//!    that pool (an agent-running pool) until the host's time, while other pools go on.
+//!    that pool (an agent-running pool) until the host's time, while other pools go on. An
+//!    item the host holds with [`may_start`](QueueHost::may_start) stays out of line,
+//!    unclaimed, and later items go ahead of it. A start whose
+//!    [`prepare`](QueueHost::prepare) fails with [`QueueError::Transient`] is given back
+//!    and tried again next poll.
 //! 3. **Advance:** items whose phase run ended move to the next phase, done,
 //!    another attempt, or parked, or wait for the run to come back, as the host's
 //!    [`run_ended`](QueueHost::run_ended) verdict says; suspensions are reported; claims
@@ -63,6 +67,7 @@ use runkon_flow::traits::persistence::WorkflowPersistence;
 use runkon_flow::types::{WaitingOn, WorkflowRun};
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::claim::{Claim, ClaimEnd, Claimant};
 use crate::error::QueueError;
@@ -172,12 +177,26 @@ pub struct PollReport {
     pub stop: bool,
 }
 
+/// One item whose start the host holds ([`QueueHost::may_start`]), as of the runner's last
+/// poll. See [`Runner::start_holds`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartHold {
+    /// The item.
+    pub item: ItemId,
+    /// The phase it waits to start.
+    pub phase: PhaseName,
+    /// Why, in the host's words, or the text of the error `may_start` returned.
+    pub reason: String,
+}
+
 /// What the runner remembers between polls. Nothing here is needed for correctness after
 /// a restart: it avoids repeating events and starts.
 #[derive(Debug)]
 struct Memory {
     lease: RunnerLease,
     holds: HashMap<PoolKey, PoolHold>,
+    /// The items whose start the host held at the last poll.
+    start_holds: HashMap<ItemId, StartHold>,
     /// Suspensions already reported, as `(run, pool, step)`.
     suspended_seen: HashSet<(String, String, String)>,
     /// When the runner last started or resumed each run, for `start_grace`.
@@ -223,6 +242,9 @@ impl<P, H> std::fmt::Debug for Runner<P, H> {
 enum Next {
     /// Go on to the next holder.
     Continue,
+    /// Go on, and read the line again afterwards: this item didn't start, and the place it
+    /// was next for goes to a later holder.
+    PassedOver,
     /// Grant nothing more in this pool this poll (an admission hold, or no place).
     StopPool,
 }
@@ -271,6 +293,7 @@ where
             memory: Mutex::new(Memory {
                 lease,
                 holds: HashMap::new(),
+                start_holds: HashMap::new(),
                 suspended_seen: HashSet::new(),
                 waiter_roots: HashMap::new(),
                 started_at: HashMap::new(),
@@ -332,6 +355,14 @@ where
     pub fn holds(&self) -> Vec<PoolHold> {
         let mut holds: Vec<PoolHold> = self.memory().holds.values().cloned().collect();
         holds.sort_by(|a, b| a.pool.cmp(&b.pool));
+        holds
+    }
+
+    /// The items whose start the host held ([`QueueHost::may_start`]) at the last poll, by
+    /// item id, with the reason it gave: the per-item counterpart of [`holds`](Self::holds).
+    pub fn start_holds(&self) -> Vec<StartHold> {
+        let mut holds: Vec<StartHold> = self.memory().start_holds.values().cloned().collect();
+        holds.sort_by_key(|hold| hold.item);
         holds
     }
 
