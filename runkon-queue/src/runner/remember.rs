@@ -59,12 +59,7 @@ where
     /// fingerprinted: the run keeps the fingerprint its start saw. One a person's retry
     /// forced is, but no result is reused. An error (the host's `fingerprint`, or the store's
     /// on reading the result) is logged and holds this item only.
-    fn before_start(
-        &self,
-        item: &StoredItem,
-        def: &PhaseDef,
-        now: DateTime<Utc>,
-    ) -> BeforeStart {
+    fn before_start(&self, item: &StoredItem, def: &PhaseDef, now: DateTime<Utc>) -> BeforeStart {
         if let Some(hold) = self.host_hold(item, def, now) {
             return BeforeStart::Held(hold);
         }
