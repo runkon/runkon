@@ -432,7 +432,10 @@ macro_rules! runner_store_conformance {
                 s.set_paused(Some(Pause::new("r", since).until(until)), clock.now())
                     .expect("set_paused");
                 let stored = s.pause().expect("pause").expect("a pause");
-                assert_eq!(stored.since, clock.now() + ::chrono::Duration::microseconds(1));
+                assert_eq!(
+                    stored.since,
+                    clock.now() + ::chrono::Duration::microseconds(1)
+                );
                 assert_eq!(
                     stored.until,
                     Some(clock.now() + ::chrono::Duration::microseconds(3_600_000_000))

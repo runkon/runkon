@@ -1473,7 +1473,10 @@ impl RunnerStore for SqliteQueueStore {
                     )
                     .map_err(db_err(op, "write the pause"))?,
                 None => conn
-                    .execute("DELETE FROM runkon_queue_runner_pause WHERE id = 'pause'", [])
+                    .execute(
+                        "DELETE FROM runkon_queue_runner_pause WHERE id = 'pause'",
+                        [],
+                    )
                     .map_err(db_err(op, "clear the pause"))?,
             };
             Ok(previous)

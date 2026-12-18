@@ -71,14 +71,16 @@ impl RunnerStore for InMemoryQueueStore {
     ) -> Result<RunnerClaim, QueueError> {
         let mut tables = self.lock_runner()?;
         let previous = tables.record.as_ref().map(|(r, _)| r);
-        Ok(match acquire_runner_on(previous, info, lease, now, tables.pause.as_ref())? {
-            Ok((record, token)) => {
-                let granted = RunnerLease::of(&record, token.clone());
-                tables.record = Some((record, token));
-                RunnerClaim::Granted(granted)
-            }
-            Err(live) => RunnerClaim::Held(live),
-        })
+        Ok(
+            match acquire_runner_on(previous, info, lease, now, tables.pause.as_ref())? {
+                Ok((record, token)) => {
+                    let granted = RunnerLease::of(&record, token.clone());
+                    tables.record = Some((record, token));
+                    RunnerClaim::Granted(granted)
+                }
+                Err(live) => RunnerClaim::Held(live),
+            },
+        )
     }
 
     fn heartbeat(

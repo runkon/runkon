@@ -212,10 +212,7 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
             return Some(Wait::After { item: after.item });
         }
     }
-    if let (true, Some(pause)) = (
-        starting,
-        facts.pause.as_ref().filter(|p| p.is_active(now)),
-    ) {
+    if let (true, Some(pause)) = (starting, facts.pause.as_ref().filter(|p| p.is_active(now))) {
         return Some(Wait::Paused {
             reason: pause.reason.clone(),
             since: pause.since,
@@ -427,7 +424,11 @@ mod tests {
             ..all_facts()
         };
         assert_eq!(wait_for(&waiting(), &facts, t0()), paused());
-        assert_eq!(wait_for(&item(), &facts, t0()), paused(), "a pending item too");
+        assert_eq!(
+            wait_for(&item(), &facts, t0()),
+            paused(),
+            "a pending item too"
+        );
     }
 
     #[test]

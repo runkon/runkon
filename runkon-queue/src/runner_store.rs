@@ -461,9 +461,10 @@ mod tests {
 
     #[test]
     fn a_released_record_is_not_live() {
-        let (mut record, _) = acquire_runner_on(None, &info("a"), Duration::seconds(60), t0(), None)
-            .unwrap()
-            .unwrap();
+        let (mut record, _) =
+            acquire_runner_on(None, &info("a"), Duration::seconds(60), t0(), None)
+                .unwrap()
+                .unwrap();
         assert_eq!(record.state_at(t0()), RunnerState::Running);
         record.stopped_at = Some(t0());
         assert!(!record.is_live(t0()));
@@ -492,7 +493,11 @@ mod tests {
             .unwrap();
         assert_eq!(first.paused, Some(pause.clone()));
         let held = acquire_runner_on(Some(&first), &info("b"), lease, t0(), None).unwrap();
-        assert_eq!(held.map_err(|r| r.paused), Err(None), "the store's pause wins");
+        assert_eq!(
+            held.map_err(|r| r.paused),
+            Err(None),
+            "the store's pause wins"
+        );
     }
 
     #[test]
@@ -542,7 +547,11 @@ mod tests {
         let later = t0() + Duration::seconds(10);
         let beat = record.beat(&granted, later + lease, later, &[], Some(&pause));
         assert_eq!(beat.paused, None);
-        assert_eq!(record.paused, Some(pause), "the record keeps what is stored");
+        assert_eq!(
+            record.paused,
+            Some(pause),
+            "the record keeps what is stored"
+        );
         assert_eq!(record.pause_at(later), None);
     }
 }

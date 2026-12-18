@@ -2129,7 +2129,10 @@ fn a_paused_runner_with_finish_phases_starts_an_approved_items_finish_phase() {
     for _ in 0..2 {
         started.extend(w.poll(&runner).started);
     }
-    assert_eq!(w.item(a).current_phase().map(|p| p.as_str()), Some("finish"));
+    assert_eq!(
+        w.item(a).current_phase().map(|p| p.as_str()),
+        Some("finish")
+    );
     assert_eq!(started, vec![w.run_of(a)], "the finish phase starts");
     assert!(is_item(&w.holders("merge:main")[0], a));
     assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
@@ -2152,7 +2155,10 @@ fn a_paused_runner_grants_a_finishing_run_behind_a_held_run_in_the_same_pool() {
     w.suspend(&run_b, &engine_b, "check", "lint");
     w.poll(&runner);
     let line = w.waiters("check");
-    assert!(is_run(&line[0], &run_a) && is_run(&line[1], &run_b), "{line:?}");
+    assert!(
+        is_run(&line[0], &run_a) && is_run(&line[1], &run_b),
+        "{line:?}"
+    );
 
     w.pause(PauseAllow::FinishPhases);
     assert!(w.pools.release(&other).expect("release").is_applied());
