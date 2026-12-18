@@ -4,7 +4,9 @@
 //! - **Items.** A [`QueueItem<P>`] carries the host's data `P` (stored as JSON), its
 //!   position, its own phase plan, where it is ([`PhaseState`]), what it depends on, an
 //!   optional [`After`] hold on another item, a [`Park`] when a person must act, and its
-//!   [`Claim`] and [`Attempt`]s.
+//!   [`Claim`] and [`Attempt`]s. [`QueueStore::reposition`] moves a block of items
+//!   before or after another, or to the front or the end, in one atomic step, and
+//!   [`QueueStore::enqueue_at`] places a batch of new items the same way ([`Placement`]).
 //! - **Phases.** The host defines its [`Phases`], each with a workflow and the pool its
 //!   start needs; an item may skip the optional ones. An item goes pending → each phase
 //!   (waiting, running, gated, done) → done, or is parked. The transition methods on
@@ -89,6 +91,7 @@ pub mod item;
 pub mod memory;
 pub mod park;
 pub mod phase;
+pub mod placement;
 pub mod runner;
 pub mod runner_store;
 pub mod schema;
@@ -111,6 +114,7 @@ pub use item::{ItemId, ItemRef, NewItem, QueueItem, StoredItem, DEFAULT_MAX_ATTE
 pub use memory::InMemoryQueueStore;
 pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
 pub use phase::{PhaseDef, PhaseName, Phases};
+pub use placement::Placement;
 pub use runkon_pool::{Fenced, PoolKey};
 pub use runner::{PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT};
 pub use runner_store::{

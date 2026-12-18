@@ -35,6 +35,13 @@ pub enum QueueError {
     #[error("invalid queue item: {0}")]
     InvalidItem(String),
 
+    /// A placement that can't be made, for
+    /// [`QueueStore::reposition`](crate::QueueStore::reposition) and
+    /// [`QueueStore::enqueue_at`](crate::QueueStore::enqueue_at): no items, an id given
+    /// twice, or the anchor among the items placed. Nothing changed.
+    #[error("invalid placement: {0}")]
+    InvalidPlacement(String),
+
     /// The host's phases, or an item's phase plan, are invalid (empty, a duplicate or
     /// unknown phase, out of the host's order, or a required phase skipped).
     #[error("invalid phases: {0}")]

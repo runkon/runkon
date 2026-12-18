@@ -166,6 +166,8 @@ struct Memory {
     /// Failed or stopped runs a person's retry resumed, by when: their ending is old news
     /// until their new engine reopens them.
     reopening: HashMap<String, DateTime<Utc>>,
+    /// The root of each run that waits for a pool place, kept between polls.
+    waiter_roots: HashMap<String, String>,
     empty_fired: bool,
     released: bool,
 }
@@ -248,6 +250,7 @@ where
                 lease,
                 holds: HashMap::new(),
                 suspended_seen: HashSet::new(),
+                waiter_roots: HashMap::new(),
                 started_at: HashMap::new(),
                 reopening: HashMap::new(),
                 empty_fired: false,

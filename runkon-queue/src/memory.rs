@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::claim::{self, holds_claim, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed};
 use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
+use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::runner_store::{
     acquire_runner_on, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
     RunnerStore,
@@ -170,6 +171,33 @@ fn update_claim(
     Fenced::Applied(current.clone())
 }
 
+/// Every item, ordered by `position` and then id.
+fn in_list_order(items: &BTreeMap<ItemId, StoredItem>) -> Vec<StoredItem> {
+    let mut list: Vec<StoredItem> = items.values().cloned().collect();
+    list.sort_by(|a, b| a.position.cmp(&b.position).then(a.id.cmp(&b.id)));
+    list
+}
+
+/// Every item's id and position.
+fn positions(items: &BTreeMap<ItemId, StoredItem>) -> Vec<(ItemId, i64)> {
+    items.values().map(|i| (i.id, i.position)).collect()
+}
+
+/// Give each item in `moves` its new position, bumping its revision and `updated_at`.
+fn move_items(
+    items: &mut BTreeMap<ItemId, StoredItem>,
+    moves: &[(ItemId, i64)],
+    now: DateTime<Utc>,
+) {
+    for (id, position) in moves {
+        if let Some(item) = items.get_mut(id) {
+            item.position = *position;
+            item.revision += 1;
+            item.updated_at = truncate(now);
+        }
+    }
+}
+
 impl QueueStore for InMemoryQueueStore {
     fn enqueue(
         &self,
@@ -194,14 +222,43 @@ impl QueueStore for InMemoryQueueStore {
         Ok(stored)
     }
 
+    fn enqueue_at(
+        &self,
+        items: Vec<NewItem<serde_json::Value>>,
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        let Some(batch) = EnqueueBatch::new(items)? else {
+            return Ok(Vec::new());
+        };
+        let ids = batch.ids.clone();
+        let mut stored = self.lock()?;
+        let plan = batch.plan(&positions(&stored), &place, now)?;
+        move_items(&mut stored, &plan.moved, now);
+        stored.extend(plan.new.into_iter().map(|item| (item.id, item)));
+        ids.iter()
+            .map(|id| stored.get(id).cloned().ok_or(QueueError::NotFound(*id)))
+            .collect()
+    }
+
+    fn reposition(
+        &self,
+        items: &[ItemId],
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        let mut stored = self.lock()?;
+        let moves = reposition_moves(&positions(&stored), items, &place)?;
+        move_items(&mut stored, &moves, now);
+        Ok(in_list_order(&stored))
+    }
+
     fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
         Ok(self.lock()?.get(id).cloned())
     }
 
     fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
-        let mut list: Vec<StoredItem> = self.lock()?.values().cloned().collect();
-        list.sort_by(|a, b| a.position.cmp(&b.position).then(a.id.cmp(&b.id)));
-        Ok(list)
+        Ok(in_list_order(&*self.lock()?))
     }
 
     fn update(

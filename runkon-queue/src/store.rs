@@ -28,8 +28,16 @@
 //!   A lease still holds at exactly `lease_until`.
 //! - **Ordering.** [`list`](QueueStore::list) orders items by `position`, then by id (ULID
 //!   order, which is the order the ids were made in, to the millisecond).
-//! - **Idempotency.** Enqueuing an id already stored returns the stored item unchanged; a
-//!   second `remove` returns `false`; a second `end_claim` is `Stale`; a second
+//! - **Placement.** [`reposition`](QueueStore::reposition) and
+//!   [`enqueue_at`](QueueStore::enqueue_at) are each one atomic step: the block of items
+//!   ends up together, in the order given, at the [`Placement`], and every other item keeps
+//!   its relative order. They change only `position`, and `revision` and `updated_at` of the
+//!   items whose position changed; never a claim, a phase, a park, `after` or attempts. The
+//!   store may renumber the whole queue to make room (`0, 1, 2, …` in the new order), and
+//!   positions it writes are never negative. A block already in its place is a no-op.
+//!   Both backends compute positions with the crate's one placement function, so they agree.
+//! - **Idempotency.** Enqueuing an id already stored (with `enqueue` or `enqueue_at`)
+//!   returns the stored item unchanged and doesn't move it; a second `remove` returns `false`; a second `end_claim` is `Stale`; a second
 //!   `reap_expired_claims` at the same `now` returns nothing.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds. A backend never reads its own clock (no database time functions).
@@ -47,6 +55,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::claim::{Claim, ClaimEnd, ClaimEnded, Claimant, Claimed};
 use crate::error::QueueError;
 use crate::item::{ItemId, NewItem, StoredItem};
+use crate::placement::Placement;
 use crate::Fenced;
 
 /// A store of queue items. See the module's [backend contract](crate::store) for what every
@@ -70,6 +79,57 @@ pub trait QueueStore: Send + Sync {
         item: NewItem<serde_json::Value>,
         now: DateTime<Utc>,
     ) -> Result<StoredItem, QueueError>;
+
+    /// Add a batch of new items as one block, in the order given, at `place`, in one atomic
+    /// step, so a crash can't leave some of them elsewhere.
+    ///
+    /// Each new item is stored as [`enqueue`](Self::enqueue) stores it (pending, revision
+    /// 1, `created_at = updated_at = now`), except that its `position` comes from `place`:
+    /// each [`NewItem::position`] is ignored. [`Placement::Last`] gives what `enqueue` with
+    /// a `position` of `None` gives. Making room may renumber stored items, which bumps
+    /// their `revision` and `updated_at`, as [`reposition`](Self::reposition) does.
+    ///
+    /// Idempotent by id: an item whose id is already stored is not written or moved; the
+    /// others still form the block. Returns the items in the order given, each as stored
+    /// after the step. An empty batch returns an empty list and writes nothing.
+    ///
+    /// Errors, changing nothing: [`QueueError::InvalidItem`] for an empty phase plan or a
+    /// `max_attempts` of 0; [`QueueError::InvalidPlacement`] for an id given twice or an
+    /// anchor among the items; [`QueueError::NotFound`] for an anchor not stored.
+    fn enqueue_at(
+        &self,
+        items: Vec<NewItem<serde_json::Value>>,
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError>;
+
+    /// Move `items` as one block, in the order given, to `place`: directly before or after
+    /// the anchor, or ahead of or behind every other item. Every other item keeps its
+    /// relative order.
+    ///
+    /// One atomic step, so no other write comes between the moves. It changes only
+    /// `position`, and `revision` (plus one) and `updated_at` (`now`) of the items whose
+    /// position changed. It never touches a claim, a phase, a park, `after` or attempts.
+    /// The store may renumber other items to make room; positions stay non-negative.
+    /// Items already in place (`First` or `Last` on the items already at that end, in
+    /// that order) are a no-op, not an error.
+    ///
+    /// Moving ahead of a claimed or running item changes nothing for that item: order
+    /// only decides which unclaimed item is granted next. A caller holding a copy of a
+    /// moved item (the runner included) gets [`Fenced::Stale`] from
+    /// [`update`](Self::update) and rereads, as after any `update`.
+    ///
+    /// Returns every item in its new order, as [`list`](Self::list) would.
+    ///
+    /// Errors, changing nothing: [`QueueError::InvalidPlacement`] when `items` is empty,
+    /// an id repeats, or the anchor is among `items`; [`QueueError::NotFound`] for an item
+    /// or an anchor not stored.
+    fn reposition(
+        &self,
+        items: &[ItemId],
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError>;
 
     /// The item with `id`, or `None`. Reads only.
     fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError>;
