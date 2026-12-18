@@ -18,8 +18,9 @@
 //!    and its phase's run created and started. A refused admission holds every grant in
 //!    that pool (an agent-running pool) until the host's time, while other pools go on.
 //! 3. **Advance:** items whose phase run ended move to the next phase, done,
-//!    another attempt, or parked; suspensions are reported; claims and item-held places
-//!    are renewed; `queue.empty` fires when nothing is left.
+//!    another attempt, or parked, or wait for the run to come back, as the host's
+//!    [`run_ended`](QueueHost::run_ended) verdict says; suspensions are reported; claims
+//!    and item-held places are renewed; `queue.empty` fires when nothing is left.
 //!
 //! # Pausing vs stopping
 //!
