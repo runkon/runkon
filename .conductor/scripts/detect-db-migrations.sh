@@ -1,13 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Emits has_db_migrations when the diff changes the SQLite schema or the SQL
-# that runs against it (#182). runkon has no migrations directory: the schema
-# lives in Rust source (CANONICAL_SCHEMA_DDL, create_canonical_schema, the
-# migrate_v* functions in runkon-flow/src/persistence_sqlite.rs, and the shared
-# column lists in constants.rs). Matching that file by path would run the
-# reviewer on nearly every persistence PR, so detection reads the changed
-# content instead.
+# Emits has_db_migrations when the diff changes a SQLite schema or the SQL
+# that runs against it (#182, #298). runkon has no migrations directory: each
+# crate's schema lives in Rust source.
+#
+# - runkon-flow: CANONICAL_SCHEMA_DDL, create_canonical_schema and the
+#   migrate_v* functions in runkon-flow/src/persistence_sqlite.rs, and the
+#   shared column lists in constants.rs.
+# - runkon-pool: POOL_SCHEMA_DDL and SqlitePoolStore::migrate in
+#   runkon-pool/src/sqlite.rs, POOL_SCHEMA_VERSION in schema.rs.
+# - runkon-queue: QUEUE_SCHEMA_DDL, MIGRATIONS and SqliteQueueStore::migrate in
+#   runkon-queue/src/sqlite.rs, QUEUE_SCHEMA_VERSION in schema.rs.
+#
+# Matching those files by path would run the reviewer on nearly every
+# persistence PR, so detection reads the changed content of each crate's src
+# instead. `fn migrate` is matched only in the two sqlite.rs files: the
+# in-memory stores (memory.rs) have a migrate too, with no schema behind it.
 #
 # This is a keyword heuristic. A false positive (SQL in a test fixture) costs
 # one reviewer run. A miss is possible when a changed line inside a multi-line
@@ -23,10 +32,18 @@ source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/
 source "$(lib_path lib-diff-range.sh)"
 resolve_diff_range
 
-# Schema identifiers, then upper-case SQL (word-bounded, so DEFAULT_TIMEOUT and
-# similar constants don't match).
+# runkon-flow's schema identifiers, then upper-case SQL (word-bounded, so
+# DEFAULT_TIMEOUT and similar constants don't match).
 readonly SCHEMA_PATTERN='(CANONICAL_SCHEMA_DDL|SCHEMA_HISTORY_DDL|create_canonical_schema|migrate_v[0-9]+|record_version|runkon_flow_schema_versions|step_roles!|role_check!|ROLE_CHECK|RUN_COLUMNS|STEP_COLUMNS|sqlite_master)'
 readonly SQL_PATTERN='\b((CREATE|ALTER|DROP) +(TABLE|INDEX|UNIQUE|TRIGGER|VIEW)|PRAGMA|INSERT( OR [A-Z]+)? +INTO|UPDATE +[a-z_]+ +SET|DELETE +FROM|SELECT|FROM|WHERE|JOIN|SET|REFERENCES|CHECK *\(|ON +CONFLICT|NOT +NULL|PRIMARY +KEY|TEXT|INTEGER|REAL|BLOB)\b'
+# runkon-pool's and runkon-queue's tables (by prefix, so a new table needs no
+# edit here), DDL, version constants and column lists. Word-bounded, so a name
+# that only contains one (MIGRATIONS_FOO) doesn't match.
+readonly POOL_QUEUE_PATTERN='\b(runkon_(pool|queue)_[a-z_]+|POOL_SCHEMA_DDL|QUEUE_SCHEMA_DDL|POOL_SCHEMA_VERSION|QUEUE_SCHEMA_VERSION|MIGRATIONS|refuse_newer_schema|stored_schema_version|PLACE_COLUMNS|WAITER_COLUMNS|RUNNER_COLUMNS|ITEM_COLUMNS|CHILD_TABLES)\b'
+# The SQLite stores' migrate, in their sqlite.rs only. migrate is an indented
+# method, so for a change inside its body git's hunk header shows the enclosing
+# `impl SchemaStore for Sqlite...Store {` line, not `fn migrate`.
+readonly SQLITE_MIGRATE_PATTERN='\bfn migrate\b|impl SchemaStore for Sqlite(Pool|Queue)Store\b'
 
 # -z gives NUL-separated, unquoted names. Command substitution would drop the
 # NULs, so go through a temp file.
@@ -40,7 +57,14 @@ while IFS= read -r -d '' file; do
   [[ -z "$file" ]] && continue
   case "$file" in
     runkon-flow/src/*.rs|runkon-flow/src/**/*.rs) ;;
+    runkon-pool/src/*.rs|runkon-queue/src/*.rs) ;;
     *) continue ;;
+  esac
+  # Never an empty alternative: `a|` would match every line.
+  pattern="${SCHEMA_PATTERN}|${POOL_QUEUE_PATTERN}|${SQL_PATTERN}"
+  case "$file" in
+    runkon-pool/src/sqlite.rs|runkon-queue/src/sqlite.rs)
+      pattern="${pattern}|${SQLITE_MIGRATE_PATTERN}" ;;
   esac
   # A failed diff must fail the step, so the reviewer is never skipped
   # silently; hence a temp file rather than a pipe.
@@ -56,7 +80,7 @@ while IFS= read -r -d '' file; do
   # Every stage failing to match is a plain "no match", which is what the
   # `if` wants.
   if grep -E '^([+-]|@@ )' "$hunk_tmp" | grep -vE '^(\+\+\+|---) ' \
-      | grep -E "${SCHEMA_PATTERN}|${SQL_PATTERN}" > /dev/null; then
+      | grep -E "${pattern}" > /dev/null; then
     matched+=("$file")
   fi
 done < "$diff_tmp"
