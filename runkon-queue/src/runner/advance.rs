@@ -13,9 +13,9 @@ use super::{flow_err, item_of_root, item_place, pool_err, PollReport, Runner};
 use crate::claim::{Claim, ClaimEnd};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
-use crate::host::{QueueHost, RunStart};
+use crate::host::{QueueHost, RunStart, RunVerdict};
 use crate::item::{ItemId, StoredItem};
-use crate::park::ParkReason;
+use crate::park::{recommended_options, ParkReason, RetryOption};
 use crate::phase::PhaseDef;
 use crate::state::{PhaseState, PhaseStep};
 
@@ -78,20 +78,51 @@ where
             return self.phase_failed(&item, place, why, now, report);
         };
         match run.status {
-            WorkflowRunStatus::Completed => {
-                return self.phase_completed(&item, place, &run_id, now, report);
-            }
             // A run a person's retry resumes is failed or stopped until its new engine
             // reopens it.
             WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
                 if self.reopening(&run_id, now) => {}
-            WorkflowRunStatus::Failed | WorkflowRunStatus::Cancelled => {
-                let why = run
-                    .error
-                    .clone()
-                    .unwrap_or_else(|| format!("the run {}", run.status));
-                return self.phase_failed(&item, place, why, now, report);
-            }
+            WorkflowRunStatus::Completed
+            | WorkflowRunStatus::Failed
+            | WorkflowRunStatus::Cancelled => match self.run_verdict(&item, &def, &run) {
+                RunVerdict::Default if run.status != WorkflowRunStatus::Completed => {
+                    let why = run
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| format!("the run {}", run.status));
+                    return self.phase_failed(&item, place, why, now, report);
+                }
+                RunVerdict::Default | RunVerdict::Advance => {
+                    return self.phase_completed(&item, place, &run_id, now, report);
+                }
+                RunVerdict::Park { kind, reason } => {
+                    let reason = ParkReason::NeedsPerson {
+                        phase: Some(def.name.clone()),
+                        run_id: Some(run_id),
+                        kind,
+                        message: reason,
+                    };
+                    self.park_ended(&item, place, &run, reason, now)?;
+                    report.advanced += 1;
+                    return Ok(());
+                }
+                RunVerdict::Fail { error } => {
+                    let reason = ParkReason::Failed {
+                        phase: Some(def.name.clone()),
+                        run_id: Some(run_id),
+                        error,
+                    };
+                    self.park_ended(&item, place, &run, reason, now)?;
+                    report.advanced += 1;
+                    return Ok(());
+                }
+                // The run will come back. Its gate, if it was at one, ended with it.
+                RunVerdict::Wait => {
+                    if gated {
+                        self.update_item(&item, now, |it| it.phase_resumed(now))?;
+                    }
+                }
+            },
             WorkflowRunStatus::Stopped => {
                 return self.phase_stopped(&item, &def, place, &run, now);
             }
@@ -152,8 +183,26 @@ where
         Ok(())
     }
 
-    /// The phase's run completed: the phase is done and the item moves to its next phase
-    /// (or is done); its place and claim are given back.
+    /// Ask the host what to do about the phase's ended `run`. An error (the host's, or a
+    /// payload the host can't be shown) is logged and counts as [`RunVerdict::Wait`]; it
+    /// isn't returned, so the caller still renews the item's claim and place.
+    fn run_verdict(&self, item: &StoredItem, def: &PhaseDef, run: &WorkflowRun) -> RunVerdict {
+        self.decode(item)
+            .and_then(|decoded| self.host.run_ended(&decoded, def, run))
+            .unwrap_or_else(|e| {
+                tracing::warn!(
+                    "runner: could not ask the host about item {}'s ended run {} (phase {}); \
+                     asking again next poll: {e}",
+                    item.id,
+                    run.id,
+                    def.name
+                );
+                RunVerdict::Wait
+            })
+    }
+
+    /// The phase is done (its run completed, or the host said so) and the item moves to
+    /// its next phase (or is done); its place and claim are given back.
     fn phase_completed(
         &self,
         item: &StoredItem,
@@ -235,9 +284,29 @@ where
                 .clone()
                 .unwrap_or_else(|| "the run stopped".to_string()),
         };
-        self.update_item(item, now, |it| it.park(reason.clone(), now))?;
+        self.park_ended(item, place, run, reason, now)
+    }
+
+    /// Park the item for `reason` because its phase's `run` ended, giving back its place
+    /// and claim without recording an attempt. The phase keeps its run, and resuming it is
+    /// offered only when the run can be resumed.
+    fn park_ended(
+        &self,
+        item: &StoredItem,
+        place: Option<Place>,
+        run: &WorkflowRun,
+        reason: ParkReason,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        self.update_item(item, now, |it| {
+            let mut options = recommended_options(&reason, &it.phase);
+            if !run.status.is_resumable() {
+                options.retain(|option| !matches!(option, RetryOption::ResumeFrom { .. }));
+            }
+            it.park_with_options(reason.clone(), options, now)
+        })?;
         self.release_place(place.as_ref())?;
-        // A stop is not a failure: no attempt.
+        // Parked on purpose, not a failed claim: no attempt.
         self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)
     }
 

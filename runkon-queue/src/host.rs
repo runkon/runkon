@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use runkon_flow::types::WorkflowExecConfig;
+use runkon_flow::types::{WorkflowExecConfig, WorkflowRun};
 use runkon_pool::{Place, PoolKey};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +44,40 @@ pub enum Admission {
         /// Why, in the host's words (a usage limit, a budget).
         reason: String,
     },
+}
+
+/// The host's answer to [`QueueHost::run_ended`]: what the runner does with an item whose
+/// phase's run ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunVerdict {
+    /// What the runner does on its own: move the item on when the run completed, fail the
+    /// phase (and run it again up to the item's `max_attempts`) when it failed or was
+    /// cancelled.
+    Default,
+    /// Move the item to its next phase, or finish it, whatever the run's status.
+    Advance,
+    /// Park the item for a person, as
+    /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason` as its
+    /// `message`. The phase keeps its run and no attempt is recorded.
+    Park {
+        /// The host's label for the request, such as `already_fixed` or `hold_merge`, so
+        /// it can offer the right action without parsing `reason`.
+        kind: String,
+        /// What the person is told.
+        reason: String,
+    },
+    /// Park the item as failed, as [`ParkReason::Failed`](crate::ParkReason::Failed), with
+    /// no retry. The phase keeps its run and no attempt is recorded.
+    Fail {
+        /// What went wrong.
+        error: String,
+    },
+    /// The run will come back (a resume the host will do): keep the item in this phase
+    /// with its claim and place, start no other run, count no attempt, and ask again at
+    /// every poll while the run stays ended.
+    Wait,
 }
 
 /// How the runner starts a phase's run: what a host passes to the engine.
@@ -251,6 +285,32 @@ pub trait QueueHost<P>: Send + Sync {
     /// person's retry that resumes a run ([`ResumeReason::Retried`]).
     fn resume_run(&self, run_id: &str, resume: &RunResume) -> Result<(), QueueError>;
 
+    /// What to do with `item` now that `run`, its run in `phase`, has ended. The runner
+    /// asks before it acts on a run that is `completed`, `failed` or `cancelled`.
+    ///
+    /// It doesn't ask about a `stopped` run (its item is parked for a person), a missing
+    /// run (a failed attempt), or a run it gave up resuming
+    /// ([`ParkReason::RunDied`](crate::ParkReason::RunDied)). Nor does it ask during its
+    /// `start_grace` after a person's retry resumed a failed run, while the run still
+    /// shows its old ending.
+    ///
+    /// It asks at every poll while the answer is [`RunVerdict::Wait`], and again when
+    /// storing the outcome failed, so the method must be repeatable. It runs on the
+    /// runner's poll, so it must be quick.
+    ///
+    /// An error is logged and counts as [`RunVerdict::Wait`]: the runner neither retries
+    /// nor advances the item, and asks again at the next poll. The default returns
+    /// [`RunVerdict::Default`].
+    fn run_ended(
+        &self,
+        item: &QueueItem<P>,
+        phase: &PhaseDef,
+        run: &WorkflowRun,
+    ) -> Result<RunVerdict, QueueError> {
+        let _ = (item, phase, run);
+        Ok(RunVerdict::Default)
+    }
+
     /// Whether the run `run_id`, which belongs to no queue item, may resume in `pool`,
     /// which runs agents (a usage limit, a budget). A run that belongs to an item is asked
     /// about through [`admit`](Self::admit). The default admits everything.
@@ -283,6 +343,9 @@ pub trait QueueHost<P>: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+    use runkon_flow::traits::persistence::{NewRun, RunStore};
+
     use super::*;
     use crate::test_util::item;
 
@@ -351,6 +414,23 @@ mod tests {
             host.admit_run("r", &def.pool, crate::test_util::t0())
                 .unwrap(),
             Admission::Admitted
+        );
+        let run = InMemoryWorkflowPersistence::new()
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "queue".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                crate::test_util::t0(),
+            )
+            .unwrap();
+        assert_eq!(
+            host.run_ended(&it, &def, &run).unwrap(),
+            RunVerdict::Default
         );
     }
 

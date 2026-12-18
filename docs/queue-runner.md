@@ -146,6 +146,80 @@ resumes the **root** of the run tree: `resume_run` gets the root's id, and
 `FlowEngine::resume` on the root finds the child's grant. A host resumes only the run id it
 is given.
 
+## When a phase's run ends
+
+Before the runner acts on a phase's run that is `completed`, `failed` or `cancelled`, it
+asks the host with `run_ended(item, phase, run)`. The `RunVerdict` it returns decides what
+happens to the item:
+
+| Verdict | What the runner does |
+|---|---|
+| `Default` | Moves the item on when the run completed. When it failed or was cancelled, records a failed attempt and runs the phase again, up to the item's `max_attempts`. |
+| `Advance` | Moves the item to its next phase, or finishes it, whatever the run's status. |
+| `Park { kind, reason }` | Parks the item as `ParkReason::NeedsPerson { kind, message: reason }`. Items waiting for it with `after` end as `OtherNeedsPerson`. |
+| `Fail { error }` | Parks the item as `ParkReason::Failed { error }`, with no retry. Items waiting for it with `after` end as `OtherFailed`. |
+| `Wait` | Keeps the item in its phase with its claim and place, starts no other run, and asks again at the next poll. |
+
+The default method returns `Default`. `kind` is the host's own label (`already_fixed`,
+`no_approved_review`, `hold_merge`), so the host can offer the right action without parsing
+the reason.
+
+```rust
+fn run_ended(
+    &self,
+    _item: &QueueItem<MyPayload>,
+    phase: &PhaseDef,
+    run: &WorkflowRun,
+) -> Result<RunVerdict, QueueError> {
+    Ok(match run.status {
+        WorkflowRunStatus::Completed if phase.name.as_str() == "run" && !self.approved(run)? => {
+            RunVerdict::Park {
+                kind: "no_approved_review".into(),
+                reason: "the PR has no approved review".into(),
+            }
+        }
+        WorkflowRunStatus::Failed if self.resumes_later(run)? => RunVerdict::Wait,
+        WorkflowRunStatus::Failed => RunVerdict::Fail {
+            error: run.error.clone().unwrap_or_else(|| "the run failed".into()),
+        },
+        _ => RunVerdict::Default,
+    })
+}
+```
+
+`Park` and `Fail` keep the phase's run on the item and record no attempt. The park offers
+to resume the run only when it can be resumed, so after a failed run; after a completed or
+cancelled one it offers to run the phase again, start over or close as done.
+`max_attempts` still covers failures to start a run, whatever the host answers here.
+
+The runner doesn't ask about a `stopped` run (its item is parked for a person), a missing
+run (a failed attempt), or a run it gave up resuming (`ParkReason::RunDied`). After a
+person's retry resumes a failed run, it doesn't ask for `start_grace`, while the run still
+shows its old ending. It does ask, and acts on the answer, while it is paused.
+
+The method runs on the runner's poll, so keep it quick: a slow answer delays every item.
+It must also be repeatable, since the runner asks at every poll while the answer is `Wait`,
+and again when it couldn't store the outcome.
+
+An error is logged and counts as `Wait`, so a host bug never retries a run or moves an item
+the host didn't approve. An item payload that can't be decoded counts as an error too.
+
+### Waiting for a run to come back
+
+`Wait` is for a failed run the host will resume itself with `FlowEngine::resume` (one that
+hit a usage limit, say). Once the run is running again the runner follows it as before, and
+asks again when it next ends. Only a failed run can come back: `Wait` on a completed or
+cancelled run just holds the item until the host answers otherwise.
+
+While an item waits:
+
+- it holds its claim, and its place in a pool such as `merge:*`, for as long as the host
+  answers `Wait` or fails to answer. Nothing times it out.
+- in a phase that runs agents, the run gave its place up when it ended, and takes one again
+  when it resumes.
+- `queue_busy` doesn't count its ended run, and `queue.empty` doesn't fire, since the item
+  is neither done nor parked.
+
 ## Phases and places
 
 For a phase whose `PhaseDef::runs_agents` is true, the runner grants the item a place in
