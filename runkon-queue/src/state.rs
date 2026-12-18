@@ -12,7 +12,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::item::QueueItem;
+use crate::park::{options_without_resume, ParkReason};
 use crate::phase::PhaseName;
+use crate::remember::{PhaseMemo, RememberedOutcome, RememberedResult};
 
 /// How far an item got in its current phase.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +60,9 @@ pub enum PhaseState {
         run_id: Option<String>,
         /// When a person chose to resume, the run and step the next start resumes.
         resume: Option<ResumeFrom>,
+        /// What the queue keeps for a [remembered](crate::PhaseDef::remembered()) phase.
+        #[serde(default, skip_serializing_if = "PhaseMemo::is_empty")]
+        memo: PhaseMemo,
     },
     /// Finished its last phase, or closed by a person.
     Done {
@@ -69,13 +74,29 @@ pub enum PhaseState {
 }
 
 impl PhaseState {
-    /// In phase `name` at `step`, with no run and nothing to resume.
+    /// In phase `name` at `step`, with no run, nothing to resume and an empty memo.
     pub fn in_phase(name: impl Into<PhaseName>, step: PhaseStep) -> Self {
         Self::InPhase {
             name: name.into(),
             step,
             run_id: None,
             resume: None,
+            memo: PhaseMemo::default(),
+        }
+    }
+
+    /// The start fingerprint a resume of the run `resumed` keeps: the phase's, when
+    /// `resumed` is the phase's own run, or its run was cleared by
+    /// [`retry_after`](QueueItem::retry_after) (which drops the fingerprint for any other).
+    /// Another run started from an input nobody fingerprinted.
+    pub(crate) fn fingerprint_for_resume(&self, resumed: &str) -> Option<String> {
+        match self {
+            Self::InPhase { run_id, memo, .. }
+                if run_id.as_deref().is_none_or(|own| own == resumed) =>
+            {
+                memo.fingerprint.clone()
+            }
+            _ => None,
         }
     }
 
@@ -175,6 +196,7 @@ impl<P> QueueItem<P> {
             step: step @ PhaseStep::Waiting,
             run_id: run,
             resume,
+            ..
         } = &mut self.phase
         {
             let run_id = run_id.into();
@@ -236,7 +258,8 @@ impl<P> QueueItem<P> {
 
     /// The phase's run failed and the item has attempts left: running or gated → waiting,
     /// with no run and nothing to resume, so the runner starts the phase again in a new
-    /// run. No event (the claim's end reports the attempt).
+    /// run. A phase a person's retry forced stays forced, so the answer they overrode isn't
+    /// reused. No event (the claim's end reports the attempt).
     ///
     /// Errors: [`QueueError::InvalidTransition`] unless the item is running or gated and
     /// not parked.
@@ -248,10 +271,20 @@ impl<P> QueueItem<P> {
         if let PhaseState::InPhase {
             name,
             step: PhaseStep::Running | PhaseStep::Gated { .. },
+            memo,
             ..
         } = &self.phase
         {
-            self.phase = PhaseState::in_phase(name.clone(), PhaseStep::Waiting);
+            self.phase = PhaseState::InPhase {
+                name: name.clone(),
+                step: PhaseStep::Waiting,
+                run_id: None,
+                resume: None,
+                memo: PhaseMemo {
+                    forced: memo.forced,
+                    ..PhaseMemo::default()
+                },
+            };
             return Ok(Vec::new());
         }
         Err(self.refuse("retry a phase"))
@@ -278,12 +311,166 @@ impl<P> QueueItem<P> {
         }
         Err(self.refuse("finish a phase"))
     }
+
+    /// Keep `fingerprint`, taken as the phase's new run started, with the running phase;
+    /// `None` when the run's ending isn't to be remembered. No event.
+    ///
+    /// Errors: [`QueueError::InvalidTransition`] unless the item is running and not parked.
+    pub(crate) fn record_fingerprint(
+        &mut self,
+        fingerprint: Option<String>,
+    ) -> Result<(), QueueError> {
+        self.ensure_movable("record a fingerprint")?;
+        if let PhaseState::InPhase {
+            step: PhaseStep::Running,
+            memo,
+            ..
+        } = &mut self.phase
+        {
+            memo.fingerprint = fingerprint;
+            return Ok(());
+        }
+        Err(self.refuse("record a fingerprint"))
+    }
+
+    /// End the waiting phase as the stored `result` did, with no run: the item moves on, or
+    /// is parked as [`ParkReason::NeedsPerson`] and checked again when its fingerprint
+    /// changes.
+    ///
+    /// Returns [`QueueEvent::PhaseReused`], then the events of the move or the park. Errors:
+    /// [`QueueError::InvalidTransition`] unless the item waits in `result`'s phase, not
+    /// parked, with no run to resume and not put there by a person's retry; and those of
+    /// [`advance`](Self::advance). Nothing changes on error.
+    pub(crate) fn reuse_result(
+        &mut self,
+        result: &RememberedResult,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
+        const ACTION: &str = "reuse a remembered result";
+        self.ensure_movable(ACTION)?;
+        let reusable = matches!(
+            &self.phase,
+            PhaseState::InPhase {
+                name,
+                step: PhaseStep::Waiting,
+                resume: None,
+                memo,
+                ..
+            } if *name == result.phase && !memo.forced
+        );
+        if !reusable {
+            return Err(self.refuse(ACTION));
+        }
+        let mut events = vec![QueueEvent::PhaseReused {
+            item: self.id,
+            phase: result.phase.clone(),
+            subject: result.subject.clone(),
+            fingerprint: result.fingerprint.clone(),
+            outcome: result.outcome.clone(),
+            run_id: result.run_id.clone(),
+        }];
+        let phase = |step, run_id, memo| PhaseState::InPhase {
+            name: result.phase.clone(),
+            step,
+            run_id,
+            resume: None,
+            memo,
+        };
+        let before = self.phase.clone();
+        let moved = match &result.outcome {
+            RememberedOutcome::Advance => {
+                events.push(QueueEvent::PhaseDone {
+                    item: self.id,
+                    phase: result.phase.clone(),
+                });
+                let run_id = result.run_id.clone();
+                self.phase = phase(PhaseStep::Done, run_id, PhaseMemo::default());
+                self.advance(now)
+            }
+            RememberedOutcome::Park { kind, reason } => {
+                let memo = PhaseMemo {
+                    fingerprint: Some(result.fingerprint.clone()),
+                    forced: false,
+                    parked: true,
+                };
+                self.phase = phase(PhaseStep::Waiting, None, memo);
+                let reason = ParkReason::NeedsPerson {
+                    phase: Some(result.phase.clone()),
+                    run_id: result.run_id.clone(),
+                    kind: kind.clone(),
+                    message: reason.clone(),
+                };
+                let options = options_without_resume(&reason, &self.phase);
+                self.park_with_options(reason, options, now)
+            }
+        };
+        match moved {
+            Ok(more) => events.extend(more),
+            Err(e) => {
+                self.phase = before;
+                return Err(e);
+            }
+        }
+        Ok(events)
+    }
+
+    /// Mark the item's park as a remembered answer, so it is checked again when the phase's
+    /// fingerprint changes. No event.
+    ///
+    /// Errors: [`QueueError::InvalidTransition`] unless the item is parked in a phase.
+    pub(crate) fn mark_park_remembered(&mut self) -> Result<(), QueueError> {
+        if self.is_parked() {
+            if let PhaseState::InPhase { memo, .. } = &mut self.phase {
+                memo.parked = true;
+                return Ok(());
+            }
+        }
+        Err(self.refuse("be parked on a remembered answer"))
+    }
+
+    /// The input of an item parked on a remembered answer changed to `fingerprint`: clear
+    /// the park (and any being-fixed mark) and wait in the phase again, with no run. The
+    /// item's attempts stay as they are.
+    ///
+    /// Returns [`QueueEvent::PhaseRechecked`]. Errors: [`QueueError::InvalidTransition`]
+    /// unless the item is parked as [`ParkReason::NeedsPerson`] on a remembered answer.
+    pub(crate) fn recheck_phase(
+        &mut self,
+        fingerprint: &str,
+        _now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
+        let Some(name) = self.remembered_park().map(|(name, _)| name.clone()) else {
+            return Err(self.refuse("be checked again"));
+        };
+        self.park = None;
+        self.phase = PhaseState::in_phase(name.clone(), PhaseStep::Waiting);
+        Ok(vec![QueueEvent::PhaseRechecked {
+            item: self.id,
+            phase: name,
+            fingerprint: fingerprint.to_string(),
+        }])
+    }
+
+    /// The phase and memo of an item parked as [`ParkReason::NeedsPerson`] on a remembered
+    /// answer, else `None`.
+    pub(crate) fn remembered_park(&self) -> Option<(&PhaseName, &PhaseMemo)> {
+        let needs_person = self
+            .park
+            .as_ref()
+            .is_some_and(|park| matches!(park.reason, ParkReason::NeedsPerson { .. }));
+        match &self.phase {
+            PhaseState::InPhase { name, memo, .. } if needs_person && memo.parked => {
+                Some((name, memo))
+            }
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::park::ParkReason;
+    use crate::park::RetryOption;
     use crate::test_util::{gate, item, t0};
 
     fn step(it: &QueueItem<()>) -> Option<&PhaseStep> {
@@ -338,6 +525,7 @@ mod tests {
                 run_id: "old".into(),
                 step: None,
             }),
+            memo: PhaseMemo::default(),
         };
         it.phase_started("new", t0()).unwrap();
         let PhaseState::InPhase { run_id, resume, .. } = &it.phase else {
@@ -444,6 +632,205 @@ mod tests {
         let mut it = item();
         it.phase = PhaseState::in_phase("deploy", PhaseStep::Done);
         assert!(matches!(it.advance(t0()), Err(QueueError::InvalidItem(_))));
+    }
+
+    fn memo(it: &QueueItem<()>) -> PhaseMemo {
+        match &it.phase {
+            PhaseState::InPhase { memo, .. } => memo.clone(),
+            other => panic!("not in a phase: {other:?}"),
+        }
+    }
+
+    fn remembered(outcome: RememberedOutcome) -> RememberedResult {
+        RememberedResult {
+            subject: "ticket-1".into(),
+            phase: "check".into(),
+            fingerprint: "v1".into(),
+            outcome,
+            run_id: Some("old-run".into()),
+            recorded_at: t0(),
+        }
+    }
+
+    fn questions() -> RememberedOutcome {
+        RememberedOutcome::Park {
+            kind: "questions".into(),
+            reason: "which page?".into(),
+        }
+    }
+
+    fn held() -> ParkReason {
+        ParkReason::Held { note: "n".into() }
+    }
+
+    /// An item waiting in `check`.
+    fn waiting_item() -> QueueItem<()> {
+        let mut it = item();
+        it.advance(t0()).unwrap();
+        it
+    }
+
+    #[test]
+    fn a_fingerprint_is_recorded_on_a_running_phase_only() {
+        let mut it = waiting_item();
+        assert!(it.record_fingerprint(Some("v1".into())).is_err());
+        it.phase_started("r", t0()).unwrap();
+        it.record_fingerprint(Some("v1".into())).unwrap();
+        assert_eq!(memo(&it).fingerprint.as_deref(), Some("v1"));
+        it.phase_done(t0()).unwrap();
+        it.advance(t0()).unwrap();
+        assert!(memo(&it).is_empty(), "leaving the phase clears it");
+    }
+
+    #[test]
+    fn a_retried_phase_keeps_only_the_forced_mark() {
+        for forced in [false, true] {
+            let mut it = waiting_item();
+            if forced {
+                it.park(held(), t0()).unwrap();
+                it.retry(RetryOption::RunPhaseAgain, t0()).unwrap();
+            }
+            it.phase_started("r", t0()).unwrap();
+            it.record_fingerprint(Some("v1".into())).unwrap();
+            it.phase_retry(t0()).unwrap();
+            assert_eq!(memo(&it).forced, forced);
+            assert_eq!(memo(&it).fingerprint, None);
+        }
+    }
+
+    #[test]
+    fn reusing_an_advance_moves_the_item_on_with_no_run() {
+        let mut it = waiting_item();
+        let events = it
+            .reuse_result(&remembered(RememberedOutcome::Advance), t0())
+            .unwrap();
+        let names: Vec<_> = events.iter().map(QueueEvent::name).collect();
+        assert_eq!(names, ["queue.phase_reused", "queue.phase_done"]);
+        assert!(matches!(
+            &events[0],
+            QueueEvent::PhaseReused { run_id: Some(run), .. } if run == "old-run"
+        ));
+        assert_eq!(it.phase, PhaseState::in_phase("run", PhaseStep::Waiting));
+
+        // The last phase: the item is done.
+        let mut it = waiting_item();
+        it.phases = vec!["check".into()];
+        let events = it
+            .reuse_result(&remembered(RememberedOutcome::Advance), t0())
+            .unwrap();
+        assert_eq!(events[2].name(), "queue.item_done");
+        assert!(it.is_done());
+    }
+
+    #[test]
+    fn reusing_a_park_asks_the_person_again_and_offers_no_resume() {
+        let mut it = waiting_item();
+        let events = it.reuse_result(&remembered(questions()), t0()).unwrap();
+        let names: Vec<_> = events.iter().map(QueueEvent::name).collect();
+        assert_eq!(names, ["queue.phase_reused", "queue.item_parked"]);
+        let park = it.park.as_ref().unwrap();
+        assert_eq!(
+            park.reason,
+            ParkReason::NeedsPerson {
+                phase: Some("check".into()),
+                run_id: Some("old-run".into()),
+                kind: "questions".into(),
+                message: "which page?".into(),
+            }
+        );
+        assert_eq!(
+            park.options,
+            [
+                RetryOption::RunPhaseAgain,
+                RetryOption::StartOver,
+                RetryOption::CloseAsDone
+            ]
+        );
+        assert!(memo(&it).parked);
+        assert_eq!(memo(&it).fingerprint.as_deref(), Some("v1"));
+    }
+
+    #[test]
+    fn a_result_is_not_reused_where_it_does_not_apply() {
+        let advance = remembered(RememberedOutcome::Advance);
+        let parked = {
+            let mut it = waiting_item();
+            it.park(held(), t0()).unwrap();
+            it
+        };
+        let mut forced = parked.clone();
+        forced.retry(RetryOption::RunPhaseAgain, t0()).unwrap();
+        let mut running = waiting_item();
+        running.phase_started("r", t0()).unwrap();
+        let mut resuming = running.clone();
+        resuming.park(held(), t0()).unwrap();
+        resuming
+            .retry(
+                RetryOption::ResumeFrom {
+                    run_id: "r".into(),
+                    step: None,
+                },
+                t0(),
+            )
+            .unwrap();
+        let mut elsewhere = waiting_item();
+        elsewhere.phase = PhaseState::in_phase("run", PhaseStep::Waiting);
+        // A phase outside the plan: the move itself fails.
+        let mut unplanned = waiting_item();
+        unplanned.phases = vec!["run".into()];
+        for mut it in [parked, forced, running, resuming, elsewhere, unplanned] {
+            let before = it.clone();
+            assert!(it.reuse_result(&advance, t0()).is_err(), "{before:?}");
+            assert_eq!(it, before);
+        }
+    }
+
+    #[test]
+    fn only_a_park_on_a_remembered_answer_is_checked_again() {
+        let mut it = waiting_item();
+        assert!(it.mark_park_remembered().is_err(), "not parked");
+        let asked = ParkReason::NeedsPerson {
+            phase: Some("check".into()),
+            run_id: None,
+            kind: "questions".into(),
+            message: "which page?".into(),
+        };
+        it.park(asked, t0()).unwrap();
+        let before = it.clone();
+        assert!(it.recheck_phase("v2", t0()).is_err(), "not marked");
+        assert_eq!(it, before);
+
+        it.mark_park_remembered().unwrap();
+        let until = t0() + chrono::Duration::hours(1);
+        it.mark_being_fixed("fixing", None, until, t0()).unwrap();
+        let events = it.recheck_phase("v2", t0()).unwrap();
+        assert_eq!(
+            events,
+            [QueueEvent::PhaseRechecked {
+                item: it.id,
+                phase: "check".into(),
+                fingerprint: "v2".into(),
+            }]
+        );
+        assert!(!it.is_parked() && it.attempts.is_empty());
+        assert_eq!(it.phase, PhaseState::in_phase("check", PhaseStep::Waiting));
+    }
+
+    #[test]
+    fn a_memo_is_stored_only_when_it_holds_something() {
+        let plain = PhaseState::in_phase("run", PhaseStep::Waiting);
+        let json = serde_json::to_value(&plain).unwrap();
+        // What an older build stored: no `memo`.
+        assert!(json.get("memo").is_none(), "{json}");
+        assert_eq!(serde_json::from_value::<PhaseState>(json).unwrap(), plain);
+
+        let mut it = waiting_item();
+        it.phase_started("r", t0()).unwrap();
+        it.record_fingerprint(Some("v1".into())).unwrap();
+        let json = serde_json::to_value(&it.phase).unwrap();
+        assert_eq!(json["memo"]["fingerprint"], "v1");
+        let back: PhaseState = serde_json::from_value(json).unwrap();
+        assert_eq!(back, it.phase);
     }
 
     #[test]

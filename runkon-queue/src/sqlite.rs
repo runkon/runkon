@@ -32,7 +32,9 @@ use crate::claim::{
 use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
 use crate::park::Park;
+use crate::phase::PhaseName;
 use crate::placement::{reposition_moves, EnqueueBatch, Placement};
+use crate::remember::RememberedResult;
 use crate::runner_store::{
     acquire_runner_on, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
     RunnerLease, RunnerRecord, RunnerStore,
@@ -49,6 +51,7 @@ use crate::Fenced;
 /// itself, so it is correct on a shared connection with `foreign_keys` off.
 /// `runkon_queue_after.after_item_id` is deliberately not a foreign key: the other item may
 /// be removed, which ends the hold ([`AfterEnd::OtherLeft`](crate::AfterEnd::OtherLeft)).
+/// `runkon_queue_results` refers to no item: a remembered result outlives the item.
 pub const QUEUE_SCHEMA_DDL: &str = "
 CREATE TABLE IF NOT EXISTS runkon_queue_items (
     id               TEXT    NOT NULL PRIMARY KEY,
@@ -151,15 +154,27 @@ CREATE TABLE IF NOT EXISTS runkon_queue_runner_pause (
     until  TEXT,
     allow  TEXT NOT NULL CHECK (allow IN ('nothing', 'finish_phases'))
 );
+
+CREATE TABLE IF NOT EXISTS runkon_queue_results (
+    subject      TEXT NOT NULL,
+    phase        TEXT NOT NULL,
+    fingerprint  TEXT NOT NULL,
+    outcome_kind TEXT NOT NULL,
+    outcome      TEXT NOT NULL,
+    run_id       TEXT,
+    recorded_at  TEXT NOT NULL,
+    PRIMARY KEY (subject, phase)
+);
 ";
 
 /// The migrations [`SchemaStore::migrate`] records, by version. Every table in
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
 /// adds only the tables of the later versions.
-const MIGRATIONS: [(i64, &str); 3] = [
+const MIGRATIONS: [(i64, &str); 4] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
+    (4, "remembered results"),
 ];
 
 const RUNNER_COLUMNS: &str = "runner_id, label, token, generation, started_at, heartbeat_at, \
@@ -257,17 +272,34 @@ fn phase_columns(phase: &PhaseState) -> (&'static str, Option<&str>) {
     }
 }
 
-/// The serde tag of a park reason (`failed`, `needs_person`, …), for `reason_kind`.
-fn reason_kind(reason: &serde_json::Value, op: &str) -> Result<String, QueueError> {
-    reason
-        .get("reason")
+/// The serde tag `tag` of `value` (`what`, for errors), for a column that names its kind: a
+/// park reason's `failed`, `needs_person`, …, or a remembered outcome's `advance`, `park`.
+fn serde_tag(
+    value: &serde_json::Value,
+    tag: &str,
+    op: &str,
+    what: &str,
+) -> Result<String, QueueError> {
+    value
+        .get(tag)
         .and_then(serde_json::Value::as_str)
         .map(str::to_string)
         .ok_or_else(|| {
             QueueError::backend(format!(
-                "SQLite queue store: {op}: a park reason has no `reason` tag"
+                "SQLite queue store: {op}: {what} has no `{tag}` tag"
             ))
         })
+}
+
+/// A value as JSON, to read its tag from before it is stored.
+fn to_value<T: Serialize>(
+    value: &T,
+    op: &str,
+    what: &str,
+) -> Result<serde_json::Value, QueueError> {
+    serde_json::to_value(value).map_err(|e| {
+        QueueError::backend_source(format!("SQLite queue store: {op}: encode {what}"), e)
+    })
 }
 
 /// Every row `sql` returns, read with `map`.
@@ -733,19 +765,14 @@ fn save_item(conn: &Connection, op: &str, item: &StoredItem) -> Result<(), Queue
     delete_children(conn, op, &key)?;
 
     if let Some(park) = &item.park {
-        let reason = serde_json::to_value(&park.reason).map_err(|e| {
-            QueueError::backend_source(
-                format!("SQLite queue store: {op}: encode the park reason"),
-                e,
-            )
-        })?;
+        let reason = to_value(&park.reason, op, "the park reason")?;
         conn.execute(
             "INSERT INTO runkon_queue_parks \
              (item_id, reason_kind, reason, options, since, being_fixed) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 key,
-                reason_kind(&reason, op)?,
+                serde_tag(&reason, "reason", op, "a park reason")?,
                 to_json(&reason, op, "the park reason")?,
                 to_json(&park.options, op, "the retry options")?,
                 sqlite_time(park.since),
@@ -870,10 +897,10 @@ fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), QueueError> {
 /// a database whose queue schema is newer than this build's and never migrate, then call
 /// [`SchemaStore::migrate`] at startup to create the tables (`runkon_queue_items`,
 /// `runkon_queue_parks`, `runkon_queue_after`, `runkon_queue_claims`,
-/// `runkon_queue_attempts`, `runkon_queue_schema_versions`, and the runner's
-/// `runkon_queue_runner`, `runkon_queue_run_resumes` and `runkon_queue_runner_pause`). It
-/// is also the [`RunnerStore`] the [`Runner`](crate::Runner) keeps its lease, pause and
-/// resume counts in.
+/// `runkon_queue_attempts`, `runkon_queue_results`, `runkon_queue_schema_versions`, and the
+/// runner's `runkon_queue_runner`, `runkon_queue_run_resumes` and
+/// `runkon_queue_runner_pause`). It is also the [`RunnerStore`] the
+/// [`Runner`](crate::Runner) keeps its lease, pause and resume counts in.
 ///
 /// A host that keeps the queue, pool and workflow stores in one SQLite file can open each
 /// on one shared `Arc<Mutex<Connection>>`; no method joins a transaction of another store.
@@ -1230,6 +1257,87 @@ impl QueueStore for SqliteQueueStore {
             Ok(reaped)
         })
     }
+
+    fn remembered(
+        &self,
+        subject: &str,
+        phase: &PhaseName,
+    ) -> Result<Option<RememberedResult>, QueueError> {
+        let op = format!("remembered result of subject {subject:?} in phase {phase}");
+        let rows = self.read(&op, |conn| {
+            query_all(
+                conn,
+                &op,
+                "read the result",
+                "SELECT fingerprint, outcome, run_id, recorded_at FROM runkon_queue_results \
+                 WHERE subject = ?1 AND phase = ?2",
+                params![subject, phase.as_str()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+        })?;
+        let Some((fingerprint, outcome, run_id, recorded_at)) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let at = format!("SQLite queue store: {op}");
+        Ok(Some(RememberedResult {
+            subject: subject.to_string(),
+            phase: phase.clone(),
+            fingerprint,
+            outcome: from_json(&outcome, &format!("{at}: outcome"))?,
+            run_id,
+            recorded_at: parse_time(&recorded_at, &format!("{at}: recorded_at"))?,
+        }))
+    }
+
+    fn remember(&self, result: &RememberedResult) -> Result<(), QueueError> {
+        let op = format!(
+            "remember subject {:?} in phase {}",
+            result.subject, result.phase
+        );
+        let outcome = to_value(&result.outcome, &op, "the outcome")?;
+        let outcome_kind = serde_tag(&outcome, "outcome", &op, "an outcome")?;
+        let outcome = to_json(&outcome, &op, "the outcome")?;
+        self.write(&op, |conn| {
+            conn.execute(
+                "INSERT INTO runkon_queue_results \
+                 (subject, phase, fingerprint, outcome_kind, outcome, run_id, recorded_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+                 ON CONFLICT (subject, phase) DO UPDATE SET \
+                   fingerprint = excluded.fingerprint, outcome_kind = excluded.outcome_kind, \
+                   outcome = excluded.outcome, run_id = excluded.run_id, \
+                   recorded_at = excluded.recorded_at",
+                params![
+                    result.subject,
+                    result.phase.as_str(),
+                    result.fingerprint,
+                    outcome_kind,
+                    outcome,
+                    result.run_id,
+                    sqlite_time(truncate(result.recorded_at)),
+                ],
+            )
+            .map_err(db_err(&op, "write the result"))?;
+            Ok(())
+        })
+    }
+
+    fn forget(&self, subject: &str) -> Result<usize, QueueError> {
+        let op = format!("forget subject {subject:?}");
+        self.write(&op, |conn| {
+            conn.execute(
+                "DELETE FROM runkon_queue_results WHERE subject = ?1",
+                params![subject],
+            )
+            .map_err(db_err(&op, "delete the results"))
+        })
+    }
 }
 
 /// The record and token of a runner row, read by column name.
@@ -1560,8 +1668,8 @@ impl SchemaStore for SqliteQueueStore {
     }
 
     /// Refuse a newer schema, then create the tables and record versions 1 (the queue
-    /// tables), 2 (the runner tables) and 3 (the runner pause), in one transaction.
-    /// Upgrades a version-1 or version-2 database. Idempotent.
+    /// tables), 2 (the runner tables), 3 (the runner pause) and 4 (the remembered results),
+    /// in one transaction. Upgrades a database of any earlier version. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
         self.write(op, |conn| {
@@ -1591,6 +1699,7 @@ mod tests {
     use super::test_support::{in_memory, migrated, record_newer_version};
     use super::*;
     use crate::park::ParkReason;
+    use crate::remember::RememberedOutcome;
     use crate::test_util::t0;
 
     fn table_count(conn: &Arc<Mutex<Connection>>) -> i64 {
@@ -1690,8 +1799,8 @@ mod tests {
         let conn = in_memory();
         let store = migrated(&conn);
         store.migrate().unwrap();
-        assert_eq!(table_count(&conn), 9);
-        assert_eq!(version_rows(&conn), vec![1, 2, QUEUE_SCHEMA_VERSION]);
+        assert_eq!(table_count(&conn), 10);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, QUEUE_SCHEMA_VERSION]);
         assert!(store.schema_version().unwrap().is_current());
     }
 
@@ -1707,6 +1816,7 @@ mod tests {
                 "DROP TABLE runkon_queue_runner; \
                  DROP TABLE runkon_queue_run_resumes; \
                  DROP TABLE runkon_queue_runner_pause; \
+                 DROP TABLE runkon_queue_results; \
                  DELETE FROM runkon_queue_schema_versions WHERE version >= 2;",
             )
             .unwrap();
@@ -1715,8 +1825,8 @@ mod tests {
         assert!(!store.schema_version().unwrap().is_current());
 
         store.migrate().unwrap();
-        assert_eq!(table_count(&conn), 9);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3]);
+        assert_eq!(table_count(&conn), 10);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
         assert!(store.schema_version().unwrap().is_current());
         assert_eq!(store.get(&item.id).unwrap(), Some(item));
         assert_eq!(store.run_resumes("r").unwrap(), 0);
@@ -1737,15 +1847,16 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "DROP TABLE runkon_queue_runner_pause; \
-                 DELETE FROM runkon_queue_schema_versions WHERE version = 3;",
+                 DROP TABLE runkon_queue_results; \
+                 DELETE FROM runkon_queue_schema_versions WHERE version >= 3;",
             )
             .unwrap();
         assert_eq!(table_count(&conn), 8);
         assert_eq!(store.schema_version().unwrap().stored, Some(2));
 
         store.migrate().unwrap();
-        assert_eq!(table_count(&conn), 9);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3]);
+        assert_eq!(table_count(&conn), 10);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
         assert!(store.schema_version().unwrap().is_current());
         let record = store.runner().unwrap().expect("the runner row is kept");
         assert_eq!(record.runner_id, info.id);
@@ -1753,6 +1864,76 @@ mod tests {
         let pause = Pause::new("release", t0());
         assert_eq!(store.set_paused(Some(pause.clone()), t0()).unwrap(), None);
         assert_eq!(store.pause().unwrap(), Some(pause));
+    }
+
+    fn remembered_park() -> RememberedResult {
+        RememberedResult {
+            subject: "ticket-1".into(),
+            phase: "check".into(),
+            fingerprint: "v1".into(),
+            outcome: RememberedOutcome::Park {
+                kind: "questions".into(),
+                reason: "which page?".into(),
+            },
+            run_id: Some("r".into()),
+            recorded_at: t0(),
+        }
+    }
+
+    #[test]
+    fn migrate_upgrades_a_version_3_database_and_keeps_its_rows() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let item = item_with_children(&store);
+        let pause = Pause::new("release", t0());
+        store.set_paused(Some(pause.clone()), t0()).unwrap();
+        // Turn it back into a database a version-3 build left.
+        conn.lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE runkon_queue_results; \
+                 DELETE FROM runkon_queue_schema_versions WHERE version = 4;",
+            )
+            .unwrap();
+        assert_eq!(table_count(&conn), 9);
+        assert_eq!(store.schema_version().unwrap().stored, Some(3));
+
+        store.migrate().unwrap();
+        assert_eq!(table_count(&conn), 10);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
+        assert!(store.schema_version().unwrap().is_current());
+        assert_eq!(store.get(&item.id).unwrap(), Some(item));
+        assert_eq!(store.pause().unwrap(), Some(pause));
+        let result = remembered_park();
+        store.remember(&result).unwrap();
+        assert_eq!(
+            store.remembered("ticket-1", &"check".into()).unwrap(),
+            Some(result)
+        );
+    }
+
+    #[test]
+    fn a_remembered_outcome_is_stored_with_its_kind_and_a_bad_one_is_a_backend_error() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        store.remember(&remembered_park()).unwrap();
+        let kind: String = conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT outcome_kind FROM runkon_queue_results", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(kind, "park");
+
+        conn.lock()
+            .unwrap()
+            .execute("UPDATE runkon_queue_results SET outcome = '{'", [])
+            .unwrap();
+        let err = store.remembered("ticket-1", &"check".into()).unwrap_err();
+        assert!(matches!(err, QueueError::Backend { .. }), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("ticket-1") && msg.contains("outcome"), "{msg}");
     }
 
     #[test]

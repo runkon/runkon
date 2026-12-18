@@ -9,6 +9,7 @@ use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::item::{ItemId, QueueItem};
 use crate::phase::PhaseName;
+use crate::remember::PhaseMemo;
 use crate::state::{PhaseState, PhaseStep, ResumeFrom};
 
 /// Why an item is parked and what a person may do about it.
@@ -157,6 +158,14 @@ pub fn recommended_options(reason: &ParkReason, phase: &PhaseState) -> Vec<Retry
     }
 }
 
+/// The [recommended options](recommended_options) without resuming a run, for a run that
+/// can't be resumed.
+pub(crate) fn options_without_resume(reason: &ParkReason, phase: &PhaseState) -> Vec<RetryOption> {
+    let mut options = recommended_options(reason, phase);
+    options.retain(|option| !matches!(option, RetryOption::ResumeFrom { .. }));
+    options
+}
+
 /// A mark that someone is fixing what parked an item, until a time.
 ///
 /// While it counts, the item's [`Wait`](crate::Wait) is
@@ -179,6 +188,18 @@ impl BeingFixed {
     /// Whether the mark still counts at `now`: `until` is after `now`.
     pub fn counts_at(&self, now: DateTime<Utc>) -> bool {
         self.until > now
+    }
+}
+
+/// Waiting in phase `name`, put there by a person's retry: it runs whatever result is
+/// remembered.
+fn forced_phase(name: PhaseName) -> PhaseState {
+    PhaseState::InPhase {
+        name,
+        step: PhaseStep::Waiting,
+        run_id: None,
+        resume: None,
+        memo: PhaseMemo::forced(None),
     }
 }
 
@@ -239,6 +260,9 @@ impl<P> QueueItem<P> {
     /// - start over: the first planned phase waits;
     /// - close: the item is done, closed by a person.
     ///
+    /// The phase the retry lands on runs even when a [remembered](crate::PhaseDef::remembered())
+    /// result matches; later phases reuse theirs as usual.
+    ///
     /// Returns [`QueueEvent::ItemRetried`], and [`QueueEvent::ItemDone`] for a close.
     /// Errors: [`QueueError::InvalidTransition`] when the item isn't parked, the option
     /// isn't offered, or a resume is asked of an item in no phase. Nothing changes on error.
@@ -293,12 +317,13 @@ impl<P> QueueItem<P> {
                     name: name.clone(),
                     step: PhaseStep::Waiting,
                     run_id: None,
+                    memo: PhaseMemo::forced(self.phase.fingerprint_for_resume(&run_id)),
                     resume: Some(ResumeFrom { run_id, step }),
                 };
             }
             RetryOption::RunPhaseAgain => {
                 if let PhaseState::InPhase { name, .. } = &self.phase {
-                    self.phase = PhaseState::in_phase(name.clone(), PhaseStep::Waiting);
+                    self.phase = forced_phase(name.clone());
                 }
             }
             RetryOption::StartOver => {
@@ -307,7 +332,7 @@ impl<P> QueueItem<P> {
                     .first()
                     .cloned()
                     .ok_or_else(|| QueueError::InvalidItem("the phase plan is empty".into()))?;
-                self.phase = PhaseState::in_phase(first, PhaseStep::Waiting);
+                self.phase = forced_phase(first);
             }
             RetryOption::CloseAsDone => {
                 self.phase = PhaseState::Done {
@@ -440,6 +465,7 @@ mod tests {
             step: PhaseStep::Running,
             run_id: Some("phase-run".into()),
             resume: None,
+            memo: PhaseMemo::default(),
         };
         let opts = recommended_options(&ParkReason::Held { note: "n".into() }, &phase);
         assert_eq!(
@@ -589,8 +615,37 @@ mod tests {
                     run_id: "run-1".into(),
                     step: Some("build".into())
                 }),
+                memo: PhaseMemo::forced(None),
             }
         );
+    }
+
+    #[test]
+    fn a_resume_keeps_the_start_fingerprint_of_the_phases_own_run_only() {
+        for (failed_run, kept) in [("run-1", Some("v1")), ("child-run", None)] {
+            let mut it = running_item();
+            it.record_fingerprint(Some("v1".into())).unwrap();
+            it.park(failed(Some(failed_run)), t0()).unwrap();
+            let resume = RetryOption::ResumeFrom {
+                run_id: failed_run.into(),
+                step: None,
+            };
+            it.retry(resume, t0()).unwrap();
+            it.phase_started(failed_run, t0()).unwrap();
+            let PhaseState::InPhase { memo, .. } = &it.phase else {
+                panic!("in phase");
+            };
+            assert_eq!(memo, &PhaseMemo::forced(kept.map(str::to_string)));
+        }
+    }
+
+    #[test]
+    fn a_pending_item_told_to_run_again_is_in_no_phase_to_force() {
+        let mut it = item();
+        it.park_with_options(failed(None), vec![RetryOption::RunPhaseAgain], t0())
+            .unwrap();
+        it.retry(RetryOption::RunPhaseAgain, t0()).unwrap();
+        assert_eq!(it.phase, PhaseState::Pending);
     }
 
     #[test]
@@ -598,13 +653,13 @@ mod tests {
         let mut it = running_item();
         it.park(failed(Some("run-1")), t0()).unwrap();
         it.retry(RetryOption::RunPhaseAgain, t0()).unwrap();
-        assert_eq!(it.phase, PhaseState::in_phase("check", PhaseStep::Waiting));
+        assert_eq!(it.phase, forced_phase("check".into()));
 
         let mut it = running_item();
         it.phase = PhaseState::in_phase("finish", PhaseStep::Running);
         it.park(failed(None), t0()).unwrap();
         it.retry(RetryOption::StartOver, t0()).unwrap();
-        assert_eq!(it.phase, PhaseState::in_phase("check", PhaseStep::Waiting));
+        assert_eq!(it.phase, forced_phase("check".into()));
 
         let mut it = running_item();
         it.park(failed(None), t0()).unwrap();

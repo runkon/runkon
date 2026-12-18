@@ -11,7 +11,8 @@ use crate::error::QueueError;
 /// - 1: the queue tables (items, parks, `after` holds, claims, attempts).
 /// - 2: the runner tables (the runner's lease and the dead-run resume counts).
 /// - 3: the runner pause, kept in its own table so it exists with no runner.
-pub const QUEUE_SCHEMA_VERSION: i64 = 3;
+/// - 4: the remembered results of phases, by subject and phase.
+pub const QUEUE_SCHEMA_VERSION: i64 = 4;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

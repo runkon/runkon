@@ -50,7 +50,9 @@
 /// block in the order given, keeping the rest's order and positions non-negative, with every
 /// error changing nothing, a moved item's old copy stale while an untouched one still
 /// applies, and a moved item's claim, park and `after` kept; `enqueue_at` with each
-/// placement, idempotent for stored ids, and validated.
+/// placement, idempotent for stored ids, and validated; remembered results replaced by
+/// `remember`, read by subject and phase, whole and with times truncated, removed for every
+/// phase of a subject by `forget`, and outliving the removal of their item.
 #[macro_export]
 macro_rules! queue_store_conformance {
     (@module $make_store:expr; $($extra:item)*) => {
@@ -62,7 +64,8 @@ macro_rules! queue_store_conformance {
             use ::runkon_queue::{
                 after_status, AfterEnd, AfterStatus, AfterTarget, AttemptEnd, Claim, ClaimEnd,
                 ClaimRefusal, Claimant, Claimed, ItemId, NewItem, ParkReason,
-                PhaseState, Placement, QueueError, QueueStore, SchemaStore, StoredItem,
+                PhaseState, Placement, QueueError, QueueStore, RememberedOutcome,
+                RememberedResult, SchemaStore, StoredItem,
             };
             use $crate::FakeClock;
 
@@ -1131,6 +1134,103 @@ macro_rules! queue_store_conformance {
                     Err(QueueError::InvalidItem(_))
                 ));
                 assert_eq!(p.list().expect("list"), before);
+            }
+
+            /// An advance of `subject` in `phase` for `fingerprint`, with no run.
+            fn result(
+                subject: &str,
+                phase: &str,
+                fingerprint: &str,
+                now: Time,
+            ) -> RememberedResult {
+                RememberedResult {
+                    subject: subject.into(),
+                    phase: phase.into(),
+                    fingerprint: fingerprint.into(),
+                    outcome: RememberedOutcome::Advance,
+                    run_id: None,
+                    recorded_at: trunc(now),
+                }
+            }
+
+            fn remembered(
+                p: &dyn QueueStore,
+                subject: &str,
+                phase: &str,
+            ) -> Option<RememberedResult> {
+                p.remembered(subject, &phase.into()).expect("remembered")
+            }
+
+            /// `remember` replaces the whole result of its subject and phase, and each
+            /// outcome reads back whole, its time truncated to microseconds.
+            #[test]
+            fn remember_replaces_and_reads_back_whole() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                assert_eq!(remembered(p, "t", "check"), None);
+
+                let given = RememberedResult {
+                    outcome: RememberedOutcome::Park {
+                        kind: "questions".into(),
+                        reason: "which page? \u{1F4C4}".into(),
+                    },
+                    run_id: Some("run-1".into()),
+                    recorded_at: clock.now() + ::chrono::Duration::nanoseconds(1_999),
+                    ..result("t", "check", "v1", clock.now())
+                };
+                p.remember(&given).expect("remember");
+                let stored = RememberedResult {
+                    recorded_at: trunc(given.recorded_at),
+                    ..given
+                };
+                assert_eq!(remembered(p, "t", "check"), Some(stored));
+
+                let second = result("t", "check", "v2", clock.advance(5));
+                p.remember(&second).expect("remember again");
+                assert_eq!(remembered(p, "t", "check"), Some(second));
+            }
+
+            /// `remembered` reads by subject and phase together, and `forget` removes every
+            /// phase's result of its subject only, once.
+            #[test]
+            fn results_are_kept_by_subject_and_phase_until_forgotten() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let results = [
+                    result("t1", "check", "a", now),
+                    result("t1", "run", "b", now),
+                    result("t2", "check", "c", now),
+                ];
+                for result in &results {
+                    p.remember(result).expect("remember");
+                }
+                for result in &results {
+                    let stored = remembered(p, &result.subject, result.phase.as_str());
+                    assert_eq!(stored.as_ref(), Some(result));
+                }
+                assert_eq!(remembered(p, "t2", "run"), None);
+
+                assert_eq!(p.forget("t1").expect("forget"), 2);
+                assert_eq!(remembered(p, "t1", "check"), None);
+                assert_eq!(remembered(p, "t1", "run"), None);
+                assert_eq!(remembered(p, "t2", "check").as_ref(), Some(&results[2]));
+                assert_eq!(p.forget("t1").expect("forget again"), 0);
+            }
+
+            /// Removing an item keeps the results remembered under its id.
+            #[test]
+            fn a_result_outlives_removing_its_item() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let item = enqueue(p, new_item(), now);
+                let subject = item.id.to_string();
+                let kept = result(&subject, "run", "v1", now);
+                p.remember(&kept).expect("remember");
+                assert!(p.remove(&item.id).expect("remove"));
+                assert_eq!(remembered(p, &subject, "run"), Some(kept));
             }
 
             /// `migrate` on a current schema changes nothing and can run again.

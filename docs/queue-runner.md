@@ -220,6 +220,107 @@ While an item waits:
 - `queue_busy` doesn't count its ended run, and `queue.empty` doesn't fire, since the item
   is neither done nor parked.
 
+## Remembering a phase's ending
+
+A host often runs a cheap first phase that decides whether an item's input is complete
+enough to work on: is the ticket specific, is every field there? Running it again on an
+input that hasn't changed wastes a run, and asking a person again wastes their time. Mark
+such a phase `remembered()`, and the queue keeps its ending by subject and fingerprint:
+
+```rust
+PhaseDef::new("check", "check-ticket", "check").running_agents().remembered()
+```
+
+Any phase can be remembered, and a host may have several. Nothing is remembered until the
+host also answers `fingerprint`:
+
+```rust
+/// The lasting name of what the item works on. Defaults to the item's id.
+fn subject(&self, item: &QueueItem<MyPayload>) -> String {
+    item.payload.ticket_id.clone()
+}
+
+/// What the phase reads, hashed. Defaults to `None`: remember and reuse nothing.
+fn fingerprint(
+    &self,
+    item: &QueueItem<MyPayload>,
+    _phase: &PhaseDef,
+) -> Result<Option<String>, QueueError> {
+    let ticket = self.ticket(&item.payload.ticket_id)?;
+    Ok(Some(hash(&[&ticket.title, &ticket.body])))
+}
+```
+
+Results are kept by subject, not item, so they survive a runner restart, the item being
+removed and the subject being queued again. With the default subject, only the item itself
+reuses its result.
+
+Put in the fingerprint everything the phase reads that you can name, and **leave out what
+the phase itself writes**. If the check adds a label and the label is in the fingerprint,
+every run changes its own input, and a parked item is checked again and again. State that
+changes on its own, such as a blocker or a branch existing, belongs in `blocker`,
+`may_start` or `admit`.
+
+### What is stored
+
+The fingerprint is taken when the phase's run starts and kept with the item, so a resumed
+run keeps the one its start saw. When the run ends:
+
+| The run and the verdict | Stored |
+|---|---|
+| completed, `Default` or `Advance` | advance |
+| completed, `Park { kind, reason }` | park, with the `kind` and `reason` |
+| `Fail`, `Wait` | nothing |
+| failed, cancelled or stopped, whatever the verdict | nothing |
+
+A new result replaces the earlier one for the same subject and phase. An input that changed
+during the run no longer matches the stored fingerprint, so it is checked again.
+
+### Reuse
+
+When an item is ready to start a remembered phase, after `may_start` lets it go, the runner
+asks for the fingerprint. If the stored result has the same one, no run starts, and the item
+takes no claim, pool place or attempt:
+
+- an advance completes the phase, and the next one lines up at the next poll;
+- a park parks the item as `ParkReason::NeedsPerson` with the stored `kind` and `reason`. It
+  offers to run the phase again, start over or close as done.
+
+Either way the runner emits `queue.phase_reused` with the subject, the fingerprint, the
+outcome and the run that first gave it. A reuse waits for a pause, as a start does.
+
+An error from `fingerprint` at this point, or a stored result that can't be read, is logged
+and holds the item for this poll, as an error from `may_start` does. It shows in
+`Runner::start_holds()`.
+
+### When the input changes
+
+For each item parked on a remembered answer, whether its own run gave it or it was reused,
+the runner asks for the fingerprint at every poll, also while paused. When it differs, the
+item goes back to the phase with no attempt counted, and the runner emits
+`queue.phase_rechecked`. On `None` or an error the item stays parked. Every other park is
+left alone: a stopped run, a `Fail`, a `Park` on a failed or cancelled run.
+
+So `fingerprint` is asked often. Keep it quick and repeatable, like `may_start`.
+
+### A person's retry
+
+A person's retry runs the phase it lands on whatever is stored: `RunPhaseAgain` and
+`ResumeFrom` the current phase, `StartOver` the first one. If that run fails below the
+item's `max_attempts`, the phase runs again rather than reuse the answer the person
+overrode. Later remembered phases use their stored results as usual.
+
+Two items for one subject can be parked on the same answer. A retry of one replaces the
+stored result but doesn't unpark the other, which waits for its input to change or for its
+own retry.
+
+### Importing and forgetting results
+
+`QueueStore::remember(&result)` is public, so a host that kept its own answers can bring
+them along, with `run_id: None` when there is no run to name. `QueueStore::forget(subject)`
+removes every phase's result for a subject that was deleted, and `remembered(subject,
+phase)` reads one.
+
 ## Phases and places
 
 For a phase whose `PhaseDef::runs_agents` is true, the runner grants the item a place in
@@ -309,7 +410,8 @@ or dead run resumes.
 
 An error from `may_start` is logged and holds the item, with the error as the reason.
 
-`Runner::start_holds()` lists the items held at the last poll with their reasons. In a
+`Runner::start_holds()` lists the items held at the last poll with their reasons, among them
+the items whose [`fingerprint`](#remembering-a-phases-ending) failed. In a
 process with no runner, ask the host's `may_start` itself. Either way, set the reason as
 `WaitFacts::host_hold`, and `wait_for` reports `Wait::Host { reason }`, after a pause and
 before a pool wait.
@@ -360,6 +462,8 @@ reports:
 | `Paused`, `Resumed` | `queue.paused`, `queue.resumed`, when the runner sees the pause set, changed or cleared |
 | `PoolWaiting`, `PoolGranted` | `pool.waiting`, `pool.granted` |
 | `RunSuspended`, `RunResumed` | `run.suspended`, `run.resumed` |
+| `PhaseReused` | `queue.phase_reused`, when a remembered result ends a phase with no run, before the `queue.phase_done` or `queue.item_parked` it causes |
+| `PhaseRechecked` | `queue.phase_rechecked`, when an item parked on a remembered answer goes back to its phase because its fingerprint changed |
 | the item's own events | `queue.phase_started`, `queue.item_gated`, `queue.item_parked`, … |
 | `Empty` | `queue.empty`, once each time every item is done or parked |
 
