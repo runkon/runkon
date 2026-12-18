@@ -94,9 +94,13 @@ fn save_branch_result(
             let run_cancelled =
                 matches!(e, EngineError::Cancelled(_)) && state.cancellation.is_cancelled();
             let update = match pr.missing_output {
-                _ if run_cancelled => {
-                    super::attempt_cancelled_update(generation, e.to_string(), pr.attempt, None, None)
-                }
+                _ if run_cancelled => super::attempt_cancelled_update(
+                    generation,
+                    e.to_string(),
+                    pr.attempt,
+                    None,
+                    None,
+                ),
                 // The warning is persisted verbatim, without the error's Display prefix.
                 Some(m) => {
                     StepUpdate::failed_with_child(generation, m.warning, pr.attempt, m.child_run_id)

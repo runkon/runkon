@@ -370,9 +370,8 @@ fn call_with_retries_cancel_run_starts_no_retry_sqlite() {
 fn call_with_on_fail_runs_no_on_fail_agent() {
     for by in [CancelBy::Host, CancelBy::Engine] {
         let (h, started_rx) = Harness::new(memory(), "top");
-        let def = parse(
-            "workflow top {\n  call killed { retries = 1 on_fail = fixer }\n  call after\n}",
-        );
+        let def =
+            parse("workflow top {\n  call killed { retries = 1 on_fail = fixer }\n  call after\n}");
         run_and_cancel(&h, started_rx, &def, by);
         assert_eq!(h.counters.killed.load(Ordering::SeqCst), 1, "no retry");
         assert_one_cancelled_row(&h, &h.root, "killed");
@@ -597,8 +596,7 @@ fn call_workflow_child_with_retries_is_not_retried() {
     for by in [CancelBy::Host, CancelBy::Engine] {
         let (h, started_rx) = Harness::new(memory(), "top");
         let child = parse("workflow child {\n  call killed { retries = 2 }\n}");
-        let top =
-            parse("workflow top {\n  call workflow child { retries = 2 }\n  call after\n}");
+        let top = parse("workflow top {\n  call workflow child { retries = 2 }\n  call after\n}");
         let child_runs = run_with_child(&h, started_rx, &top, child, by);
         assert_child_cancelled(&h, &child_runs);
         assert_eq!(
