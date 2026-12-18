@@ -8,12 +8,14 @@ use runkon_flow::types::WaitingOn;
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
-use super::{is_waiting, item_of_root, item_place, phase_run, pool_err, Next, PollReport, Runner};
+use super::{
+    is_waiting, item_of_root, item_place, phase_run, pool_err, Next, PollReport, Runner, StartHold,
+};
 use crate::after::{after_status, AfterStatus};
 use crate::claim::{claim_with_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
-use crate::host::{QueueHost, ResumeReason, RunResume, RunStart};
+use crate::host::{QueueHost, ResumeReason, RunResume, RunStart, StartGate};
 use crate::item::{ItemId, ItemRef, StoredItem};
 use crate::phase::PhaseDef;
 use crate::state::{PhaseState, PhaseStep};
@@ -46,6 +48,14 @@ enum Launch {
     Resume(RunResume),
 }
 
+/// How [`Runner::launch_phase`] ended, short of a failure.
+enum Launched {
+    /// The phase's run, by id, is recorded and started.
+    Started(String),
+    /// The host's `prepare` failed with this transient error: nothing was created.
+    NotYet(QueueError),
+}
+
 impl<P, H> Runner<P, H>
 where
     P: DeserializeOwned,
@@ -62,8 +72,9 @@ where
         // Items that already hold their phase's place (a start interrupted before the run
         // was recorded) start without waiting for a free place.
         let mut held_starts: Vec<(StoredItem, PhaseDef, Place)> = Vec::new();
+        let mut holds = HashMap::new();
         for item in &items {
-            match self.line_up(item.clone(), &by_id, &statuses, now) {
+            match self.line_up(item.clone(), &by_id, &statuses, &mut holds, now) {
                 Ok(Some(start)) => held_starts.push(start),
                 Ok(None) => {}
                 Err(e) => tracing::warn!(
@@ -73,6 +84,8 @@ where
                 ),
             }
         }
+        // Replaced whole, so a reader never sees a half-built list.
+        self.memory().start_holds = holds;
         for (item, def, place) in held_starts {
             if let Err(e) = self.start_phase(&item, &def, Some(place), now, report) {
                 tracing::warn!(
@@ -221,13 +234,15 @@ where
 
     /// Bring a pending item, or one whose phase is done, into its next phase; then put an
     /// item waiting to start a phase in its pool's line when nothing holds it back, or take
-    /// it out of line when something does (the pause among them). Returns the item, its
-    /// phase and its place when it already holds the place.
+    /// it out of line when something does (the pause among them). An item the host holds is
+    /// added to `holds`. Returns the item, its phase and its place when it already holds the
+    /// place.
     fn line_up(
         &self,
         item: StoredItem,
         by_id: &HashMap<ItemId, &StoredItem>,
         statuses: &[PoolStatus],
+        holds: &mut HashMap<ItemId, StartHold>,
         now: DateTime<Utc>,
     ) -> Result<Option<(StoredItem, PhaseDef, Place)>, QueueError> {
         if item.is_done() || item.is_parked() {
@@ -267,7 +282,16 @@ where
             }
             return Ok(None);
         }
-        if let Some(place) = item_place(statuses, &def.pool, &item.id) {
+        let place = item_place(statuses, &def.pool, &item.id);
+        if let Some(hold) = self.host_hold(&item, &def, now) {
+            holds.insert(item.id, hold);
+            self.give_back_start(&item, place.as_ref(), now)?;
+            if waiting {
+                self.leave_line(&def.pool, &holder)?;
+            }
+            return Ok(None);
+        }
+        if let Some(place) = place {
             return Ok(Some((item, def, place)));
         }
         if !waiting
@@ -284,6 +308,73 @@ where
             }]);
         }
         Ok(None)
+    }
+
+    /// Ask the host whether `item` may start the phase `def`: the hold when it may not, or
+    /// when it couldn't answer (logged).
+    fn host_hold(
+        &self,
+        item: &StoredItem,
+        def: &PhaseDef,
+        now: DateTime<Utc>,
+    ) -> Option<StartHold> {
+        // A payload that can't be read isn't the host's hold: the start reports it.
+        let decoded = self.decode(item).ok()?;
+        let reason = match self.host.may_start(&decoded, def, now) {
+            Ok(StartGate::Go) => return None,
+            Ok(StartGate::NotYet { reason }) => {
+                let known = self
+                    .memory()
+                    .start_holds
+                    .get(&item.id)
+                    .is_some_and(|hold| hold.phase == def.name && hold.reason == reason);
+                // Said once per hold, not at every poll.
+                if known {
+                    tracing::debug!(
+                        "runner: the host still holds item {}'s phase {}: {reason}",
+                        item.id,
+                        def.name
+                    );
+                } else {
+                    tracing::info!(
+                        "runner: the host holds item {}'s phase {}: {reason}",
+                        item.id,
+                        def.name
+                    );
+                }
+                reason
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "runner: could not ask the host whether item {}'s phase {} may start: {}",
+                    item.id,
+                    def.name,
+                    with_causes(&e)
+                );
+                with_causes(&e)
+            }
+        };
+        Some(StartHold {
+            item: item.id,
+            phase: def.name.clone(),
+            reason,
+        })
+    }
+
+    /// Give back what an interrupted start left on `item`, which the host now holds: the
+    /// runner's own claim, not as an attempt (left alone, its lease would run out and count
+    /// as one), then `place`. In that order, so that should the release fail, the next poll
+    /// finds the place and tries again.
+    fn give_back_start(
+        &self,
+        item: &StoredItem,
+        place: Option<&Place>,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let claimant = self.claimant();
+        let own = item.claim.as_ref().filter(|c| c.claimant == claimant);
+        self.end_claim(own, ClaimEnd::Succeeded, now)?;
+        self.release_place(place)
     }
 
     /// Whether nothing holds `item` back: every blocker done, and no `after` hold. An
@@ -324,7 +415,9 @@ where
     }
 
     /// Grant `status`'s free places to the holders next in line, in order, stopping at the
-    /// first one that can't be granted so no later holder overtakes it.
+    /// first one that can't be granted so no later holder overtakes it. An item passed over
+    /// (the host holds it, or its `prepare` failed for now) leaves its place to the next in
+    /// line, so the line is read again; each holder is tried once per poll.
     fn grant_pool(
         &self,
         status: &PoolStatus,
@@ -332,31 +425,44 @@ where
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<(), QueueError> {
-        let holders = self
-            .stores
-            .pools
-            .grantable(&status.pool)
-            .map_err(pool_err)?;
-        for holder in holders {
-            let priority = status
-                .waiters
-                .iter()
-                .find(|w| w.holder.same_as(&holder))
-                .map_or(0, |w| w.priority);
-            let next = match &holder {
-                Holder::Run { run_id, .. } => {
-                    let waiter = (&status.pool, &holder, priority);
-                    self.grant_run(waiter, run_id, items, now, report)?
+        let mut tried: Vec<Holder> = Vec::new();
+        loop {
+            let holders = self
+                .stores
+                .pools
+                .grantable(&status.pool)
+                .map_err(pool_err)?;
+            let mut passed_over = false;
+            for holder in holders {
+                if tried.iter().any(|t| t.same_as(&holder)) {
+                    continue;
                 }
-                Holder::QueueItem { item_id, phase } => {
-                    self.grant_item(&status.pool, &holder, item_id, phase, now, report)?
+                let priority = status
+                    .waiters
+                    .iter()
+                    .find(|w| w.holder.same_as(&holder))
+                    .map_or(0, |w| w.priority);
+                let next = match &holder {
+                    Holder::Run { run_id, .. } => {
+                        let waiter = (&status.pool, &holder, priority);
+                        self.grant_run(waiter, run_id, items, now, report)?
+                    }
+                    Holder::QueueItem { item_id, phase } => {
+                        self.grant_item(&status.pool, &holder, item_id, phase, now, report)?
+                    }
+                };
+                match next {
+                    Next::Continue => {}
+                    Next::PassedOver => passed_over = true,
+                    Next::StopPool => return Ok(()),
                 }
-            };
-            if next == Next::StopPool {
-                break;
+                tried.push(holder);
+            }
+            // Another round needs a holder passed over in this one, so the loop ends.
+            if !passed_over {
+                return Ok(());
             }
         }
-        Ok(())
     }
 
     /// Grant a suspended run its place and resume its root through the host.
@@ -466,7 +572,8 @@ where
     }
 
     /// Claim `item` (through the host's admission check), take its place (or use `held`),
-    /// and start its phase's run.
+    /// and start its phase's run. The host is asked first whether it may start: it was asked
+    /// when the item lined up, but items started since may have changed the answer.
     fn start_phase(
         &self,
         item: &StoredItem,
@@ -476,6 +583,14 @@ where
         report: &mut PollReport,
     ) -> Result<Next, QueueError> {
         let holder = Holder::queue_item(item.id.to_string(), def.name.as_str());
+        if let Some(hold) = self.host_hold(item, def, now) {
+            self.memory().start_holds.insert(item.id, hold);
+            self.give_back_start(item, held.as_ref(), now)?;
+            if held.is_none() {
+                self.leave_line(&def.pool, &holder)?;
+            }
+            return Ok(Next::PassedOver);
+        }
         let claimed = claim_with_admission::<P, H, _>(
             self.stores.queue.as_ref(),
             self.host.as_ref(),
@@ -538,7 +653,20 @@ where
         }
 
         match self.launch_phase(&claim, def, &place, now) {
-            Ok(run_id) => report.started.push(run_id),
+            Ok(Launched::Started(run_id)) => report.started.push(run_id),
+            Ok(Launched::NotYet(e)) => {
+                tracing::warn!(
+                    "runner: could not prepare item {}'s phase {} for now; trying again next \
+                     poll: {}",
+                    item.id,
+                    def.name,
+                    with_causes(&e)
+                );
+                // The claim first, as in `give_back_start`. Not an attempt.
+                self.end_claim(Some(&claim), ClaimEnd::Succeeded, now)?;
+                self.release_place(Some(&place))?;
+                return Ok(Next::PassedOver);
+            }
             Err(e) => {
                 tracing::warn!(
                     "runner: could not start item {}'s phase {}: {e}",
@@ -555,14 +683,15 @@ where
     /// then start it through the host. An error before the item records the run undoes
     /// the start, as does a failed resume (the caller releases the place and fails the
     /// claim); a failed start of a recorded run is logged and the run is started again
-    /// after `start_grace`.
+    /// after `start_grace`. A transient error from the host's `prepare` isn't a failure:
+    /// see [`Launched::NotYet`].
     fn launch_phase(
         &self,
         claim: &Claim,
         def: &PhaseDef,
         place: &Place,
         now: DateTime<Utc>,
-    ) -> Result<String, QueueError> {
+    ) -> Result<Launched, QueueError> {
         let stored = self
             .stores
             .queue
@@ -576,7 +705,10 @@ where
         let start_place = def.runs_agents.then(|| place.clone());
         let agent_pool = def.agent_pool();
 
-        let extra = self.host.prepare(&item, def)?;
+        let extra = match self.host.prepare(&item, def) {
+            Err(e @ QueueError::Transient { .. }) => return Ok(Launched::NotYet(e)),
+            prepared => prepared?,
+        };
         let (run_id, start) = match resume_from {
             Some(from) => (
                 from.run_id,
@@ -649,8 +781,20 @@ where
                 }]);
             }
         }
-        Ok(run_id)
+        Ok(Launched::Started(run_id))
     }
+}
+
+/// `error`'s text followed by that of each error under it: a host's error keeps its cause
+/// in [`source`](std::error::Error::source), which `Display` leaves out.
+fn with_causes(error: &QueueError) -> String {
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(error);
+    while let Some(under) = cause {
+        text = format!("{text}: {under}");
+        cause = under.source();
+    }
+    text
 }
 
 #[cfg(test)]

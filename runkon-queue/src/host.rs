@@ -46,6 +46,24 @@ pub enum Admission {
     },
 }
 
+/// The host's answer to [`QueueHost::may_start`]: whether the runner may start an item's
+/// phase now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "gate", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StartGate {
+    /// The item may start once its pool has a place for it.
+    Go,
+    /// Skip this item this poll, with no claim, no attempt and no effect on other items or
+    /// the pool. It keeps its place in the queue's order, and is asked about again next
+    /// poll.
+    NotYet {
+        /// Why, in the host's words. [`Runner::start_holds`](crate::Runner::start_holds)
+        /// reports it, for [`WaitFacts::host_hold`](crate::WaitFacts::host_hold).
+        reason: String,
+    },
+}
+
 /// The host's answer to [`QueueHost::run_ended`]: what the runner does with an item whose
 /// phase's run ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +235,36 @@ pub trait QueueHost<P>: Send + Sync {
         Ok(BlockerStatus::Unknown)
     }
 
+    /// Whether the runner may start `item`'s `phase` at `now`, for a reason that concerns
+    /// this item only (another item for the same repository is merging, say). To hold a
+    /// whole pool, use [`admit`](Self::admit).
+    ///
+    /// On [`StartGate::NotYet`] the runner leaves the item out of its pool's line, gives
+    /// back any claim and place an interrupted start left it, counts no attempt, and goes
+    /// on to later items in the same poll.
+    ///
+    /// The runner asks at every poll about every item that is otherwise ready to start,
+    /// whether or not its pool has room, and again just before it claims the item (before
+    /// [`admit`](Self::admit) and [`prepare`](Self::prepare)), so a rule that depends on
+    /// what else has started sees the starts made earlier in the same poll. The method must
+    /// therefore be quick, since a slow answer delays every item, and repeatable.
+    ///
+    /// It isn't asked about an item that is parked, blocked, held by `after`, claimed by
+    /// someone else or held by a pause, nor before a suspended or dead run resumes, nor by
+    /// [`claim_with_admission`](crate::claim_with_admission).
+    ///
+    /// An error is logged and counts as [`StartGate::NotYet`], with the error as the
+    /// reason. The default answers [`StartGate::Go`].
+    fn may_start(
+        &self,
+        item: &QueueItem<P>,
+        phase: &PhaseDef,
+        now: DateTime<Utc>,
+    ) -> Result<StartGate, QueueError> {
+        let _ = (item, phase, now);
+        Ok(StartGate::Go)
+    }
+
     /// Whether an agent may claim `item` now to start a phase in `pool`, which runs
     /// agents (a usage limit, a budget).
     ///
@@ -329,8 +377,14 @@ pub trait QueueHost<P>: Send + Sync {
     /// [`launch`](Self::launch)'s.
     ///
     /// Called once per run start, while the item's claim is held. It may be called again
-    /// for the same phase when the phase runs again, so it should be idempotent. An error
-    /// stops the start. The default does nothing.
+    /// for the same phase when the phase runs again, so it should be idempotent. The
+    /// default does nothing.
+    ///
+    /// An error stops the start and counts as a failed attempt, unless it is
+    /// [`QueueError::Transient`] (see [`QueueError::transient`]): then the runner gives the
+    /// claim and place back, counts no attempt, goes on to the next item in line, and tries
+    /// this one again next poll. There is no backoff; a host that wants one answers
+    /// [`StartGate::NotYet`] from [`may_start`](Self::may_start).
     fn prepare(
         &self,
         item: &QueueItem<P>,
@@ -402,6 +456,10 @@ mod tests {
         assert_eq!(
             host.admit(&it, &def.pool, crate::test_util::t0()).unwrap(),
             Admission::Admitted
+        );
+        assert_eq!(
+            host.may_start(&it, &def, crate::test_util::t0()).unwrap(),
+            StartGate::Go
         );
         assert!(host.prepare(&it, &def).unwrap().is_empty());
         assert!(host.notify(&QueueEvent::Empty).is_ok());

@@ -1,17 +1,19 @@
 //! What an item waits for, worked out from its state and plain facts.
 //!
 //! [`wait_for`] takes the item and [`WaitFacts`] the caller gathered (open blockers, the
-//! `after` status, the runner's pause, the item's place in its pool's line, the runner, a
-//! usage hold), so it needs no host or store, and returns the first wait in this order:
+//! `after` status, the runner's pause, the host's hold, the item's place in its pool's line,
+//! the runner, a usage hold), so it needs no host or store, and returns the first wait in
+//! this order:
 //!
 //! 1. a person: the item is parked (or, while a being-fixed mark counts, being fixed), or
 //!    its run waits at a gate;
 //! 2. a blocker among its `depends_on`;
 //! 3. its `after` hold;
 //! 4. the runner's pause, for an item about to start a phase the pause holds;
-//! 5. a pool place, with its place in line;
-//! 6. a stopped runner;
-//! 7. the usage hold.
+//! 5. the host's hold on the item's start ([`QueueHost::may_start`](crate::QueueHost::may_start));
+//! 6. a pool place, with its place in line;
+//! 7. a stopped runner;
+//! 8. the usage hold.
 //!
 //! A done or running item, or one with a live claim, waits for nothing here; a run's own
 //! wait comes from runkon-flow's `WaitingOn`.
@@ -53,6 +55,12 @@ pub enum Wait {
         reason: String,
         /// When the pause was set.
         since: DateTime<Utc>,
+    },
+    /// The host doesn't let the item start its next phase yet
+    /// ([`QueueHost::may_start`](crate::QueueHost::may_start)).
+    Host {
+        /// Why, in the host's words.
+        reason: String,
     },
     /// A place in a pool.
     Slot {
@@ -161,6 +169,12 @@ pub struct WaitFacts {
     /// ([`Pause::holds`]). One that isn't active at `now` is ignored.
     #[serde(default)]
     pub pause: Option<Pause>,
+    /// Why the host holds the item's next phase, when it does: the reason of the
+    /// [`StartGate::NotYet`](crate::StartGate::NotYet) that
+    /// [`QueueHost::may_start`](crate::QueueHost::may_start) answers (or its error's text),
+    /// or the item's entry in [`Runner::start_holds`](crate::Runner::start_holds).
+    #[serde(default)]
+    pub host_hold: Option<String>,
 }
 
 /// What `item` waits for at `now`, the first in the module's order, or `None`.
@@ -216,6 +230,11 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
         return Some(Wait::Paused {
             reason: pause.reason.clone(),
             since: pause.since,
+        });
+    }
+    if let (true, Some(reason)) = (starting, &facts.host_hold) {
+        return Some(Wait::Host {
+            reason: reason.clone(),
         });
     }
     if let (true, Some(line)) = (starting, &facts.pool_line) {
@@ -306,7 +325,14 @@ mod tests {
             runner: RunnerState::Stopped,
             usage_hold: Some(hold()),
             pause: Some(pause()),
+            host_hold: Some("PR #7 is merging".into()),
         }
+    }
+
+    fn held_by_host() -> Option<Wait> {
+        Some(Wait::Host {
+            reason: "PR #7 is merging".into(),
+        })
     }
 
     fn pause() -> Pause {
@@ -436,6 +462,7 @@ mod tests {
         let facts = WaitFacts {
             blockers: vec![],
             after: None,
+            host_hold: None,
             ..all_facts()
         };
         let until = t0() + Duration::hours(1);
@@ -462,12 +489,59 @@ mod tests {
     }
 
     #[test]
+    fn the_hosts_hold_comes_after_the_pause_and_before_the_pool() {
+        let facts = WaitFacts {
+            blockers: vec![],
+            after: None,
+            ..all_facts()
+        };
+        assert_eq!(wait_for(&waiting(), &facts, t0()), paused());
+        let unpaused = WaitFacts {
+            pause: None,
+            ..facts
+        };
+        assert_eq!(wait_for(&waiting(), &unpaused, t0()), held_by_host());
+        assert_eq!(
+            wait_for(&item(), &unpaused, t0()),
+            held_by_host(),
+            "a pending item too"
+        );
+    }
+
+    #[test]
+    fn a_running_gated_or_claimed_item_is_not_held_by_the_host() {
+        let facts = WaitFacts {
+            host_hold: Some("not yet".into()),
+            ..WaitFacts::default()
+        };
+        let mut running = waiting();
+        running.phase_started("r", t0()).unwrap();
+        assert_eq!(wait_for(&running, &facts, t0()), None);
+        running.phase_gated(None, t0()).unwrap();
+        assert!(matches!(
+            wait_for(&running, &facts, t0()),
+            Some(Wait::Person(PersonRequest::Gate { .. }))
+        ));
+
+        let mut claimed = waiting();
+        claim_on(
+            &mut claimed,
+            &Claimant::agent("a"),
+            Duration::seconds(60),
+            t0(),
+        )
+        .unwrap();
+        assert_eq!(wait_for(&claimed, &facts, t0()), None);
+    }
+
+    #[test]
     fn a_pool_slot_comes_before_runner_and_usage() {
         let it = waiting();
         let facts = WaitFacts {
             blockers: vec![],
             after: None,
             pause: None,
+            host_hold: None,
             ..all_facts()
         };
         assert_eq!(
