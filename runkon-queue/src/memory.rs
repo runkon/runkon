@@ -266,7 +266,7 @@ impl QueueStore for InMemoryQueueStore {
     }
 
     fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
-        Ok(in_list_order(&self.lock()?))
+        Ok(in_list_order(&*self.lock()?))
     }
 
     fn update(
