@@ -56,19 +56,34 @@ struct FakeHost {
     gates: Mutex<HashMap<ItemId, VecDeque<StartGate>>>,
     /// The host methods that fail transiently, by name and item.
     transient: Mutex<HashSet<(&'static str, ItemId)>>,
+    /// When set, the failures above carry a source error, itself caused by this.
+    cause: Mutex<Option<&'static str>>,
 }
 
 impl FakeHost {
+    fn source_error(&self) -> Option<QueueError> {
+        let cause = (*self.cause.lock().unwrap())?;
+        let io = std::io::Error::other(cause);
+        Some(QueueError::host_source("fetch", io))
+    }
+
     fn check(&self, method: &'static str) -> Result<(), QueueError> {
         match self.failing.lock().unwrap().contains(method) {
-            true => Err(QueueError::host(format!("{method} refused"))),
+            true => Err(match self.source_error() {
+                Some(source) => QueueError::host_source(format!("{method} refused"), source),
+                None => QueueError::host(format!("{method} refused")),
+            }),
             false => Ok(()),
         }
     }
 
     fn check_item(&self, method: &'static str, item: ItemId) -> Result<(), QueueError> {
         if self.transient.lock().unwrap().contains(&(method, item)) {
-            return Err(QueueError::transient(format!("{method} timed out")));
+            let message = format!("{method} timed out");
+            return Err(match self.source_error() {
+                Some(source) => QueueError::transient_source(message, source),
+                None => QueueError::transient(message),
+            });
         }
         self.check(method)
     }
@@ -285,6 +300,7 @@ fn world(agent_capacity: u32) -> World {
         failing: Mutex::default(),
         gates: Mutex::default(),
         transient: Mutex::default(),
+        cause: Mutex::default(),
     });
     World {
         clock,
@@ -3113,6 +3129,36 @@ fn a_transient_prepare_error_is_no_attempt_and_the_item_starts_later() {
     w.complete(&run_b);
     assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
     assert!(w.item(a).attempts.is_empty());
+}
+
+#[test]
+fn the_cause_of_a_may_start_or_transient_prepare_error_is_reported() {
+    const CAUSE: &str = "connection reset";
+    let chain = format!("queue host error: fetch: {CAUSE}");
+    let warnings = Warnings::default();
+    // Other tests reach these warnings with no subscriber. With a second one registered,
+    // tracing asks them all, not the registering thread's, whether a log call is enabled.
+    let _second = tracing::Dispatch::new(Warnings::default());
+    tracing::subscriber::with_default(warnings.clone(), || {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let runner = w.runner();
+        *w.host.cause.lock().unwrap() = Some(CAUSE);
+
+        w.fail_host("may_start");
+        w.poll(&runner);
+        let reported = format!("queue host error: may_start refused: {chain}");
+        assert_eq!(runner.start_holds()[0].reason, reported);
+        let logged = std::mem::take(&mut *warnings.0.lock().unwrap());
+        assert!(logged.iter().any(|m| m.ends_with(&reported)), "{logged:?}");
+
+        w.heal_host();
+        w.fail_transiently("prepare", a);
+        w.poll(&runner);
+        let reported = format!("transient queue host error: prepare timed out: {chain}");
+        let logged = warnings.0.lock().unwrap().clone();
+        assert!(logged.iter().any(|m| m.ends_with(&reported)), "{logged:?}");
+    });
 }
 
 #[test]

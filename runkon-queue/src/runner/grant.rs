@@ -346,11 +346,12 @@ where
             }
             Err(e) => {
                 tracing::warn!(
-                    "runner: could not ask the host whether item {}'s phase {} may start: {e}",
+                    "runner: could not ask the host whether item {}'s phase {} may start: {}",
                     item.id,
-                    def.name
+                    def.name,
+                    with_causes(&e)
                 );
-                e.to_string()
+                with_causes(&e)
             }
         };
         Some(StartHold {
@@ -656,9 +657,10 @@ where
             Ok(Launched::NotYet(e)) => {
                 tracing::warn!(
                     "runner: could not prepare item {}'s phase {} for now; trying again next \
-                     poll: {e}",
+                     poll: {}",
                     item.id,
-                    def.name
+                    def.name,
+                    with_causes(&e)
                 );
                 // The claim first, as in `give_back_start`. Not an attempt.
                 self.end_claim(Some(&claim), ClaimEnd::Succeeded, now)?;
@@ -781,6 +783,18 @@ where
         }
         Ok(Launched::Started(run_id))
     }
+}
+
+/// `error`'s text followed by that of each error under it: a host's error keeps its cause
+/// in [`source`](std::error::Error::source), which `Display` leaves out.
+fn with_causes(error: &QueueError) -> String {
+    let mut text = error.to_string();
+    let mut cause = std::error::Error::source(error);
+    while let Some(under) = cause {
+        text = format!("{text}: {under}");
+        cause = under.source();
+    }
+    text
 }
 
 #[cfg(test)]
