@@ -851,13 +851,12 @@ impl PoolStore for SqlitePoolStore {
             [],
             |r| r.get::<_, String>(0),
         )?;
-        let out = self.capacities(&tx, op)?.statuses(
-            stored.into_iter().map(PoolKey::new),
-            |key| {
-                let op = format!("status of pool {key}");
-                Ok((places_in(&tx, &op, key)?, waiters_in(&tx, &op, key)?))
-            },
-        )?;
+        let out =
+            self.capacities(&tx, op)?
+                .statuses(stored.into_iter().map(PoolKey::new), |key| {
+                    let op = format!("status of pool {key}");
+                    Ok((places_in(&tx, &op, key)?, waiters_in(&tx, &op, key)?))
+                })?;
         tx.commit().map_err(db_err(op, "commit"))?;
         Ok(out)
     }
@@ -1101,8 +1100,7 @@ mod tests {
     fn opening_a_migrated_database_records_its_defaults() {
         let conn = shared();
         held_and_waited(&conn);
-        SqlitePoolStore::open_checked(Arc::clone(&conn), vec![PoolSpec::new("agent", 3)])
-            .unwrap();
+        SqlitePoolStore::open_checked(Arc::clone(&conn), vec![PoolSpec::new("agent", 3)]).unwrap();
         assert_eq!(spec_rows(&conn), vec![("agent".to_string(), Some(3), None)]);
     }
 
@@ -1265,7 +1263,10 @@ mod tests {
         assert_eq!(agent.override_capacity, None);
         assert_eq!(agent.places, before[0].places);
         assert_eq!(agent.waiters, before[0].waiters);
-        assert!(acquire(&store, "c").unwrap().is_none(), "agent is still sized");
+        assert!(
+            acquire(&store, "c").unwrap().is_none(),
+            "agent is still sized"
+        );
     }
 
     #[test]

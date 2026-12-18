@@ -79,14 +79,23 @@ mod sqlite {
         let now = runkon_test_support::FakeClock::new().now();
         let acquire = |store: &SqlitePoolStore, id: &str| {
             store
-                .acquire(&agent, &Holder::run(id, "step"), 0, Duration::seconds(60), now)
+                .acquire(
+                    &agent,
+                    &Holder::run(id, "step"),
+                    0,
+                    Duration::seconds(60),
+                    now,
+                )
                 .expect("acquire")
         };
 
         assert!(acquire(&first, "a").is_some());
         assert!(acquire(&first, "b").is_some(), "the stored default is 2");
         assert!(acquire(&second, "c").is_none());
-        assert_eq!(first.status().expect("status"), second.status().expect("status"));
+        assert_eq!(
+            first.status().expect("status"),
+            second.status().expect("status")
+        );
 
         second.set_capacity(&agent, 3).expect("set_capacity");
         assert_eq!(

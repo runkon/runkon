@@ -344,8 +344,16 @@ mod tests {
     fn override_beats_default_then_exact_beats_pattern() {
         let mut c = caps(&[("merge:*", 1), ("merge:main", 3)]).unwrap();
         c.set_override(&PoolKey::new("merge:*"), 0).unwrap();
-        assert_eq!(cap(&c, "merge:other"), Some(0), "the pattern's override applies");
-        assert_eq!(cap(&c, "merge:main"), Some(3), "the exact default still wins");
+        assert_eq!(
+            cap(&c, "merge:other"),
+            Some(0),
+            "the pattern's override applies"
+        );
+        assert_eq!(
+            cap(&c, "merge:main"),
+            Some(3),
+            "the exact default still wins"
+        );
         c.set_override(&PoolKey::new("merge:main"), 5).unwrap();
         assert_eq!(cap(&c, "merge:main"), Some(5));
     }
@@ -357,7 +365,11 @@ mod tests {
         c.record_defaults(&[PoolSpec::new("agent", 2), PoolSpec::new("check", 1)]);
         assert_eq!(cap(&c, "agent"), Some(4));
         assert!(c.clear_override(&PoolKey::new("agent")).unwrap());
-        assert_eq!(cap(&c, "agent"), Some(2), "the last recorded default applies");
+        assert_eq!(
+            cap(&c, "agent"),
+            Some(2),
+            "the last recorded default applies"
+        );
         assert_eq!(cap(&c, "check"), Some(1));
     }
 
