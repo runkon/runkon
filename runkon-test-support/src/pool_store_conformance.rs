@@ -15,6 +15,7 @@
 /// mod sqlite {
 ///     runkon_test_support::pool_store_conformance!(
 ///         sqlite_store,
+///         reopen: |store: &SqlitePoolStore, specs| store.reopen(specs).unwrap(),
 ///         newer_schema: sqlite_newer_schema
 ///     );
 /// }
@@ -23,6 +24,10 @@
 /// - `make_store` is a function or closure taking the `Vec<runkon_pool::PoolSpec>` a test
 ///   sizes its pools with, and returning a fresh store that implements `PoolStore` and
 ///   `SchemaStore`, owns its data (`'static`) and is already migrated.
+/// - `reopen` (optional) is a function or closure taking `(&store, specs)` and returning
+///   another store on the same data opened with `specs`, as a second process opening the
+///   same database: it records `specs` as defaults. With it the suite checks that stores
+///   opened with different specs agree on the stored capacity.
 /// - `newer_schema` (optional) is a function or closure taking no arguments that builds a
 ///   database whose stored pool schema version is newer than this build's, and returns
 ///   `(opened, raw)`: `opened` is the result of opening it the checked way (which must be
@@ -44,7 +49,13 @@
 /// holder; re-acquiring returning the held place; pattern
 /// capacity per concrete key; unknown pools and invalid leases; times from the caller and
 /// ULID tokens; `set_priority` reordering a waiter while keeping its `waiting_since`, and
-/// returning `false` for a holder not waiting or holding a place; idempotent migration and, with `newer_schema`, refusing a newer schema.
+/// returning `false` for a holder not waiting or holding a place; `set_capacity` raising,
+/// lowering (taking no place back) and zeroing capacity, `reset_capacity` bringing back
+/// the default, overrides on patterns and unknown keys, bad keys, and `status` reporting
+/// default, override and capacity in force; idempotent migration; with `reopen`, stores
+/// opened with different specs enforcing the stored capacity, the last open's defaults
+/// winning without touching an override, and a dropped default staying; and, with
+/// `newer_schema`, refusing a newer schema.
 #[macro_export]
 macro_rules! pool_store_conformance {
     (@module $make_store:expr; $($extra:item)*) => {
@@ -99,6 +110,8 @@ macro_rules! pool_store_conformance {
                     .unwrap_or_else(|| PoolStatus {
                         pool: key(pool),
                         capacity: 0,
+                        default_capacity: None,
+                        override_capacity: None,
                         places: Vec::new(),
                         waiters: Vec::new(),
                     })
@@ -657,14 +670,283 @@ macro_rules! pool_store_conformance {
                 assert!(acquire(p, "agent", &run("a"), 0, FakeClock::new().now()).is_some());
             }
 
+            /// The capacity in force, default and override `status` reports for `pool`.
+            fn capacities(p: &dyn PoolStore, pool: &str) -> (u32, Option<u32>, Option<u32>) {
+                let s = pool_status(p, pool);
+                (s.capacity, s.default_capacity, s.override_capacity)
+            }
+
+            /// Raising capacity makes waiters grantable at once, in grant order, with no
+            /// reopen; `acquire` then grants them.
+            #[test]
+            fn set_capacity_up_makes_waiters_grantable_in_grant_order() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                granted(p, "agent", &run("a"), clock.now());
+                for (id, priority) in [("b", 2), ("c", 1), ("d", 3)] {
+                    assert_eq!(acquire(p, "agent", &run(id), priority, clock.advance(1)), None);
+                }
+                assert!(grantable_ids(p, "agent").is_empty());
+
+                p.set_capacity(&key("agent"), 3).expect("set_capacity");
+                assert_eq!(grantable_ids(p, "agent"), ["c", "b"]);
+                assert!(acquire(p, "agent", &run("c"), 1, clock.now()).is_some());
+                assert!(acquire(p, "agent", &run("b"), 2, clock.now()).is_some());
+                assert_eq!(acquire(p, "agent", &run("d"), 3, clock.now()), None);
+                assert_eq!(capacities(p, "agent"), (3, Some(1), Some(3)));
+                assert_eq!(pool_status(p, "agent").places.len(), 3);
+            }
+
+            /// Lowering capacity takes no place back: holders keep (and renew) their
+            /// places, and new holders wait until the count is below the new capacity.
+            #[test]
+            fn set_capacity_down_takes_no_place_back() {
+                let store = ($make_store)(specs(&[("agent", 3)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let a = granted(p, "agent", &run("a"), clock.now());
+                let b = granted(p, "agent", &run("b"), clock.now());
+                let c = granted(p, "agent", &run("c"), clock.now());
+
+                p.set_capacity(&key("agent"), 1).expect("set_capacity");
+                let status = pool_status(p, "agent");
+                assert_eq!(status.capacity, 1);
+                assert_eq!(status.places.len(), 3, "no place is taken back");
+                assert!(p.renew(&c, lease(), clock.advance(1)).expect("renew").is_applied());
+                assert_eq!(acquire(p, "agent", &run("d"), 0, clock.advance(1)), None);
+                assert!(grantable_ids(p, "agent").is_empty());
+
+                assert!(p.release(&a).expect("release").is_applied());
+                assert!(p.release(&b).expect("release").is_applied());
+                assert_eq!(acquire(p, "agent", &run("e"), 0, clock.advance(1)), None);
+                assert!(grantable_ids(p, "agent").is_empty(), "one place is still held");
+
+                let c = pool_status(p, "agent").places.remove(0);
+                assert!(p.release(&c).expect("release").is_applied());
+                assert_eq!(grantable_ids(p, "agent"), ["d"]);
+                assert!(acquire(p, "agent", &run("d"), 0, clock.now()).is_some());
+                assert_eq!(acquire(p, "agent", &run("e"), 0, clock.now()), None);
+            }
+
+            /// A capacity of 0 holds every new `acquire`; places already held renew.
+            #[test]
+            fn set_capacity_zero_holds_every_new_acquire() {
+                let store = ($make_store)(specs(&[("agent", 2)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let a = granted(p, "agent", &run("a"), clock.now());
+
+                p.set_capacity(&key("agent"), 0).expect("set_capacity");
+                assert_eq!(acquire(p, "agent", &run("b"), 0, clock.advance(1)), None);
+                assert!(grantable_ids(p, "agent").is_empty());
+                assert!(p.renew(&a, lease(), clock.advance(1)).expect("renew").is_applied());
+                let a = pool_status(p, "agent").places.remove(0);
+                assert!(p.release(&a).expect("release").is_applied());
+                assert!(grantable_ids(p, "agent").is_empty(), "an empty pool of 0 grants none");
+                assert_eq!(acquire(p, "agent", &run("b"), 0, clock.now()), None);
+                assert_eq!(capacities(p, "agent"), (0, Some(2), Some(0)));
+            }
+
+            /// `reset_capacity` clears the override, so the default applies again; a
+            /// second reset returns `false`.
+            #[test]
+            fn reset_capacity_brings_back_the_default() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+
+                p.set_capacity(&key("agent"), 5).expect("set_capacity");
+                assert_eq!(capacities(p, "agent"), (5, Some(1), Some(5)));
+                granted(p, "agent", &run("a"), clock.now());
+                granted(p, "agent", &run("b"), clock.now());
+
+                assert!(p.reset_capacity(&key("agent")).expect("reset_capacity"));
+                assert_eq!(capacities(p, "agent"), (1, Some(1), None));
+                assert_eq!(pool_status(p, "agent").places.len(), 2, "no place is taken back");
+                assert_eq!(acquire(p, "agent", &run("c"), 0, clock.now()), None);
+                assert!(!p.reset_capacity(&key("agent")).expect("reset_capacity"));
+                assert_eq!(capacities(p, "agent"), (1, Some(1), None));
+            }
+
+            /// An override on a pattern sizes each concrete key it matches, and an exact
+            /// key still beats it.
+            #[test]
+            fn an_override_on_a_pattern_applies_per_concrete_key_and_exact_still_wins() {
+                let store = ($make_store)(specs(&[("merge:*", 2), ("merge:main", 3)]));
+                let p: &dyn PoolStore = &store;
+                let now = FakeClock::new().now();
+
+                p.set_capacity(&key("merge:*"), 0).expect("set_capacity");
+                assert_eq!(acquire(p, "merge:a", &run("a1"), 0, now), None);
+                assert_eq!(acquire(p, "merge:b", &run("b1"), 0, now), None);
+                assert!(acquire(p, "merge:main", &run("m1"), 0, now).is_some());
+                assert_eq!(capacities(p, "merge:a"), (0, Some(2), Some(0)));
+                assert_eq!(capacities(p, "merge:main"), (3, Some(3), None));
+                assert!(
+                    p.status().expect("status").iter().all(|s| s.pool.as_str() != "merge:*"),
+                    "a pattern is listed only through its concrete keys"
+                );
+
+                p.set_capacity(&key("merge:*"), 1).expect("set_capacity");
+                assert_eq!(grantable_ids(p, "merge:a"), ["a1"]);
+                assert!(p.reset_capacity(&key("merge:*")).expect("reset_capacity"));
+                assert_eq!(capacities(p, "merge:b"), (2, Some(2), None));
+            }
+
+            /// `set_capacity` on a key nothing sizes makes it known, and resetting it
+            /// forgets the key again.
+            #[test]
+            fn set_capacity_on_an_unknown_key_makes_it_known_and_reset_forgets_it() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let now = FakeClock::new().now();
+                assert!(matches!(
+                    p.acquire(&key("simulator"), &run("a"), 0, lease(), now),
+                    Err(PoolError::UnknownPool(_))
+                ));
+
+                p.set_capacity(&key("simulator"), 1).expect("set_capacity");
+                let place = granted(p, "simulator", &run("a"), now);
+                assert_eq!(capacities(p, "simulator"), (1, None, Some(1)));
+                assert!(p.release(&place).expect("release").is_applied());
+
+                p.set_capacity(&key("lane:*"), 1).expect("set_capacity on a pattern");
+                assert!(acquire(p, "lane:x", &run("x"), 0, now).is_some());
+
+                assert!(p.reset_capacity(&key("simulator")).expect("reset_capacity"));
+                assert!(matches!(
+                    p.acquire(&key("simulator"), &run("a"), 0, lease(), now),
+                    Err(PoolError::UnknownPool(_))
+                ));
+                assert!(matches!(
+                    p.grantable(&key("simulator")),
+                    Err(PoolError::UnknownPool(_))
+                ));
+                assert!(
+                    p.status().expect("status").iter().all(|s| s.pool.as_str() != "simulator"),
+                    "a forgotten key with no rows isn't listed"
+                );
+                assert!(!p.reset_capacity(&key("nothing")).expect("reset_capacity"));
+            }
+
+            /// An empty key, or a `*` anywhere but at the end, is `InvalidSpec` for both
+            /// `set_capacity` and `reset_capacity`, and changes nothing.
+            #[test]
+            fn bad_capacity_keys_are_invalid_specs() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let before = p.status().expect("status");
+                for bad in ["", "me*rge", "*:x"] {
+                    assert!(matches!(
+                        p.set_capacity(&key(bad), 1),
+                        Err(PoolError::InvalidSpec(_))
+                    ));
+                    assert!(matches!(
+                        p.reset_capacity(&key(bad)),
+                        Err(PoolError::InvalidSpec(_))
+                    ));
+                }
+                assert_eq!(p.status().expect("status"), before, "nothing changed");
+            }
+
+            /// `status` lists every exact key with its capacity in force, default and
+            /// override, whether or not it is in use.
+            #[test]
+            fn status_shows_default_override_and_capacity() {
+                let store = ($make_store)(specs(&[("agent", 2), ("check", 1)]));
+                let p: &dyn PoolStore = &store;
+                p.set_capacity(&key("check"), 4).expect("set_capacity");
+                let listed: Vec<(String, u32, Option<u32>, Option<u32>)> = p
+                    .status()
+                    .expect("status")
+                    .into_iter()
+                    .map(|s| {
+                        (
+                            s.pool.to_string(),
+                            s.capacity,
+                            s.default_capacity,
+                            s.override_capacity,
+                        )
+                    })
+                    .collect();
+                assert_eq!(
+                    listed,
+                    vec![
+                        ("agent".to_string(), 2, Some(2), None),
+                        ("check".to_string(), 4, Some(1), Some(4)),
+                    ]
+                );
+            }
+
             $($extra)*
         }
     };
-    ($make_store:expr $(,)?) => {
-        $crate::pool_store_conformance!(@module $make_store;);
+    (@reopen $make_store:expr, $reopen:expr) => {
+        /// Two stores on the same data opened with different specs enforce the same
+        /// capacity, the stored one (the later open's default), and agree in `status`.
+        #[test]
+        fn stores_opened_with_different_specs_enforce_the_stored_capacity() {
+            let first = ($make_store)(specs(&[("agent", 1)]));
+            let second = ($reopen)(&first, specs(&[("agent", 3)]));
+            let p: &dyn PoolStore = &first;
+            let q: &dyn PoolStore = &second;
+            let now = FakeClock::new().now();
+
+            assert!(acquire(p, "agent", &run("a"), 0, now).is_some());
+            assert!(acquire(p, "agent", &run("b"), 0, now).is_some());
+            assert!(acquire(q, "agent", &run("c"), 0, now).is_some());
+            assert_eq!(acquire(p, "agent", &run("d"), 0, now), None);
+            assert_eq!(acquire(q, "agent", &run("e"), 0, now), None);
+            assert_eq!(capacities(p, "agent"), (3, Some(3), None));
+            assert_eq!(p.status().expect("status"), q.status().expect("status"));
+        }
+
+        /// An open records its specs as defaults (the last open wins) and never
+        /// touches an override; a reset through either store brings back the stored
+        /// default in both.
+        #[test]
+        fn an_open_records_defaults_and_never_touches_an_override() {
+            let first = ($make_store)(specs(&[("agent", 1)]));
+            first.set_capacity(&key("agent"), 5).expect("set_capacity");
+            let second = ($reopen)(&first, specs(&[("agent", 2)]));
+            let p: &dyn PoolStore = &first;
+            let q: &dyn PoolStore = &second;
+            assert_eq!(capacities(p, "agent"), (5, Some(2), Some(5)));
+            assert_eq!(capacities(q, "agent"), (5, Some(2), Some(5)));
+
+            let third = ($reopen)(&first, specs(&[("agent", 4)]));
+            assert_eq!(capacities(&third, "agent"), (5, Some(4), Some(5)));
+
+            assert!(q.reset_capacity(&key("agent")).expect("reset_capacity"));
+            for store in [p, q, &third as &dyn PoolStore] {
+                assert_eq!(capacities(store, "agent"), (4, Some(4), None));
+            }
+            assert!(!p.reset_capacity(&key("agent")).expect("reset_capacity"));
+
+            // A live change through one store is enforced by the other's next call.
+            let now = FakeClock::new().now();
+            q.set_capacity(&key("agent"), 1).expect("set_capacity");
+            assert!(acquire(p, "agent", &run("a"), 0, now).is_some());
+            assert_eq!(acquire(p, "agent", &run("b"), 0, now), None);
+            p.set_capacity(&key("agent"), 2).expect("set_capacity");
+            assert_eq!(grantable_ids(q, "agent"), ["b"]);
+        }
+
+        /// A default whose spec a later open no longer lists stays in force.
+        #[test]
+        fn a_default_a_later_open_drops_stays() {
+            let first = ($make_store)(specs(&[("agent", 1), ("check", 2)]));
+            let second = ($reopen)(&first, specs(&[("agent", 1)]));
+            let q: &dyn PoolStore = &second;
+            assert_eq!(capacities(q, "check"), (2, Some(2), None));
+            let now = FakeClock::new().now();
+            assert!(acquire(q, "check", &run("a"), 0, now).is_some());
+            assert!(acquire(q, "check", &run("b"), 0, now).is_some());
+            assert_eq!(acquire(q, "check", &run("c"), 0, now), None);
+        }
     };
-    ($make_store:expr, newer_schema: $open_newer:expr $(,)?) => {
-        $crate::pool_store_conformance!(@module $make_store;
+    (@newer_schema $open_newer:expr) => {
             /// A database migrated by a newer build is refused when opened the checked
             /// way, and `migrate` won't touch it.
             #[test]
@@ -682,6 +964,24 @@ macro_rules! pool_store_conformance {
                 );
                 assert_eq!(raw.schema_version().expect("schema_version"), v, "unchanged");
             }
+    };
+    ($make_store:expr $(,)?) => {
+        $crate::pool_store_conformance!(@module $make_store;);
+    };
+    ($make_store:expr, newer_schema: $open_newer:expr $(,)?) => {
+        $crate::pool_store_conformance!(@module $make_store;
+            $crate::pool_store_conformance!(@newer_schema $open_newer);
+        );
+    };
+    ($make_store:expr, reopen: $reopen:expr $(,)?) => {
+        $crate::pool_store_conformance!(@module $make_store;
+            $crate::pool_store_conformance!(@reopen $make_store, $reopen);
+        );
+    };
+    ($make_store:expr, reopen: $reopen:expr, newer_schema: $open_newer:expr $(,)?) => {
+        $crate::pool_store_conformance!(@module $make_store;
+            $crate::pool_store_conformance!(@reopen $make_store, $reopen);
+            $crate::pool_store_conformance!(@newer_schema $open_newer);
         );
     };
 }

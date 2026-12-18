@@ -73,7 +73,10 @@ impl From<String> for PoolKey {
 /// each get `capacity`, not a share of it. An exact key beats any pattern, and among
 /// patterns the longest wins. A capacity of 0 is allowed: every `acquire` waits.
 ///
-/// Specs are passed to a store when it is opened and are not stored.
+/// Specs are the defaults: each open records the specs it is given as the stored default
+/// of each key or pattern (the last open wins), and never touches an override set live
+/// with [`set_capacity`](crate::PoolStore::set_capacity), which wins over the default
+/// until [`reset_capacity`](crate::PoolStore::reset_capacity) clears it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PoolSpec {
     /// A concrete key or a pattern ending in `*`.
@@ -215,8 +218,17 @@ pub struct Waiter {
 pub struct PoolStatus {
     /// The concrete pool key.
     pub pool: PoolKey,
-    /// Its capacity, from the spec that matches it.
+    /// The capacity in force: the override of the key or pattern that sizes the pool if
+    /// it has one, else its default. 0 when nothing matches the pool.
     pub capacity: u32,
+    /// The stored default of the key or pattern that sizes the pool (from the specs of
+    /// the latest open that listed it), or `None` when it has none.
+    #[serde(default)]
+    pub default_capacity: Option<u32>,
+    /// The override set with [`set_capacity`](crate::PoolStore::set_capacity) on the key
+    /// or pattern that sizes the pool, or `None` when the default applies.
+    #[serde(default)]
+    pub override_capacity: Option<u32>,
     /// The places taken, expired ones not yet reaped included, ordered by holder.
     pub places: Vec<Place>,
     /// The waiters, in grant order.

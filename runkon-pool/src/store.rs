@@ -9,10 +9,18 @@
 //!   ranks the holder and inserts its place (or its waiter row) without another call
 //!   coming between, across threads and, for a database backend, across processes. So
 //!   concurrent `acquire`s on a full pool take exactly `capacity` places.
-//! - **Capacity.** A pool's capacity comes from the [`PoolSpec`](crate::PoolSpec)s the
-//!   store was opened with and is never stored: an exact key's spec, else the longest
-//!   matching pattern's (`merge:*` gives every `merge:…` key its own `capacity`
-//!   places). A key no spec matches is [`PoolError::UnknownPool`].
+//! - **Capacity.** Capacity is stored per key or pattern as a *default* and an optional
+//!   *override*. Each open records the [`PoolSpec`](crate::PoolSpec)s it is given as
+//!   defaults (an upsert: the last open wins) and never touches an override;
+//!   [`set_capacity`](PoolStore::set_capacity) writes the override and
+//!   [`reset_capacity`](PoolStore::reset_capacity) clears it. A default a later open
+//!   no longer lists stays. The capacity in force for a key or pattern is its override,
+//!   else its default; a concrete pool is sized by its exact key, else by the longest
+//!   matching pattern (`merge:*` gives every `merge:…` key its own places). A key nothing
+//!   stored matches is [`PoolError::UnknownPool`]. Every method reads capacity inside
+//!   its own atomic step, so every store on the same data (every process on one
+//!   database) enforces the same number. Lowering capacity takes no place back, and a
+//!   capacity of 0 makes every new `acquire` wait.
 //! - **Fencing.** A place carries a `token` (a ULID the crate makes on every grant) and a
 //!   `generation` (one more than the highest generation among the pool's places at the
 //!   time, or 1 for an empty pool). `renew`, `release` and `transfer` compare both against
@@ -63,7 +71,7 @@ pub trait PoolStore: Send + Sync {
     /// - Otherwise it joins the waiters with `priority` and `waiting_since = now`, unless it
     ///   is already waiting, in which case its row is kept as it is, and returns `None`.
     ///
-    /// Errors: [`PoolError::UnknownPool`] when no spec matches `pool`, and
+    /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`, and
     /// [`PoolError::InvalidLease`] when `lease` is not positive or `now + lease` runs
     /// past the year 9999. Neither changes anything.
     fn acquire(
@@ -108,7 +116,8 @@ pub trait PoolStore: Send + Sync {
     /// is left as it is. Otherwise it joins with `priority` and `waiting_since = now`.
     /// Returns whether a waiter row was added.
     ///
-    /// Errors: [`PoolError::UnknownPool`] when no spec matches `pool`, changing nothing.
+    /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`, changing
+    /// nothing.
     fn join(
         &self,
         pool: &PoolKey,
@@ -151,7 +160,8 @@ pub trait PoolStore: Send + Sync {
     /// priority), and `false`, changing nothing, when it isn't waiting, including when it
     /// holds a place in `pool`. `now` is the caller's time for the step; nothing stores it.
     ///
-    /// Errors: [`PoolError::UnknownPool`] when no spec matches `pool`, changing nothing.
+    /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`, changing
+    /// nothing.
     fn set_priority(
         &self,
         pool: &PoolKey,
@@ -164,7 +174,7 @@ pub trait PoolStore: Send + Sync {
     /// waiters in grant order, or none when the pool is full. Reads only; the host
     /// grants each by calling `acquire` for it.
     ///
-    /// Errors: [`PoolError::UnknownPool`] when no spec matches `pool`.
+    /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`.
     fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError>;
 
     /// Remove and return every place, in every pool, whose lease ran out before `now`
@@ -173,10 +183,35 @@ pub trait PoolStore: Send + Sync {
     /// [`Fenced::Stale`].
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError>;
 
-    /// Every pool with places or waiters, and every exact-key spec, ordered by key; each
-    /// with its capacity, its places (ordered by holder) and its waiters in grant order.
-    /// A pattern spec appears only through the concrete keys in use. A pool a persistent
-    /// store holds rows for but that no spec given at open matches (the host changed its
-    /// specs) is listed with capacity 0.
+    /// Every pool with places or waiters, and every exact key with a stored default or
+    /// override, ordered by key; each with its capacity in force, the default and the
+    /// override of the key or pattern that sizes it, its places (ordered by holder) and
+    /// its waiters in grant order. A pattern appears only through the concrete keys in
+    /// use. A default a later open no longer lists stays in force and is listed. A pool
+    /// that holds rows but that nothing stored matches is listed with capacity 0 and
+    /// neither value.
     fn status(&self) -> Result<Vec<PoolStatus>, PoolError>;
+
+    /// Set the override capacity of `key`, a concrete key or a pattern ending in `*`, so
+    /// every store on the same data enforces `capacity` from its next call.
+    ///
+    /// Atomic. It never touches places or waiters. Raising capacity makes waiters
+    /// grantable at once, in grant order (the host's next [`grantable`](Self::grantable)
+    /// names them); lowering it takes no place back, so current holders keep their places
+    /// and `acquire` waits until the count is below the new capacity. 0 is allowed: every
+    /// new `acquire` waits. A key with no default becomes known. An open never changes an
+    /// override.
+    ///
+    /// Errors: [`PoolError::InvalidSpec`] for an empty key or a `*` that isn't last,
+    /// changing nothing.
+    fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<(), PoolError>;
+
+    /// Clear the override of `key` (a concrete key or a pattern), so its stored default
+    /// applies again in every store on the same data. Returns whether it had an override;
+    /// a second call returns `false`. A key left with no default is forgotten, and is
+    /// [`PoolError::UnknownPool`] again unless a pattern matches it.
+    ///
+    /// Errors: [`PoolError::InvalidSpec`] for an empty key or a `*` that isn't last,
+    /// changing nothing.
+    fn reset_capacity(&self, key: &PoolKey) -> Result<bool, PoolError>;
 }

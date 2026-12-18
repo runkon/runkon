@@ -8,7 +8,12 @@ mod in_memory {
         InMemoryPoolStore::new(specs).expect("valid specs")
     }
 
-    runkon_test_support::pool_store_conformance!(store);
+    /// Another store on the same data, as a second process opening it.
+    fn reopen(store: &InMemoryPoolStore, specs: Vec<PoolSpec>) -> InMemoryPoolStore {
+        store.reopen(specs).expect("reopen")
+    }
+
+    runkon_test_support::pool_store_conformance!(store, reopen: reopen);
 }
 
 #[cfg(feature = "sqlite")]
@@ -46,10 +51,68 @@ mod sqlite {
         (SqlitePoolStore::open_checked(conn, specs()), raw)
     }
 
+    /// Another store on the same database, as a second process opening it.
+    fn sqlite_reopen(store: &SqlitePoolStore, specs: Vec<PoolSpec>) -> SqlitePoolStore {
+        store.reopen(specs).expect("reopen")
+    }
+
     runkon_test_support::pool_store_conformance!(
         sqlite_store,
+        reopen: sqlite_reopen,
         newer_schema: sqlite_newer_schema
     );
+
+    /// Two stores on one database file, each with its own connection and its own specs,
+    /// as two processes: both enforce the stored capacity (the later open's default), and
+    /// a live `set_capacity` through one is enforced by the other's next call.
+    #[test]
+    fn two_connections_enforce_the_stored_capacity() {
+        use chrono::Duration;
+        use runkon_pool::{Holder, PoolKey, PoolStore};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("pools.db");
+        let first = SqlitePoolStore::open(&path, vec![PoolSpec::new("agent", 1)]).expect("open");
+        first.migrate().expect("migrate");
+        let second = SqlitePoolStore::open(&path, vec![PoolSpec::new("agent", 2)]).expect("open");
+        let agent = PoolKey::new("agent");
+        let now = runkon_test_support::FakeClock::new().now();
+        let acquire = |store: &SqlitePoolStore, id: &str| {
+            store
+                .acquire(
+                    &agent,
+                    &Holder::run(id, "step"),
+                    0,
+                    Duration::seconds(60),
+                    now,
+                )
+                .expect("acquire")
+        };
+
+        assert!(acquire(&first, "a").is_some());
+        assert!(acquire(&first, "b").is_some(), "the stored default is 2");
+        assert!(acquire(&second, "c").is_none());
+        assert_eq!(
+            first.status().expect("status"),
+            second.status().expect("status")
+        );
+
+        second.set_capacity(&agent, 3).expect("set_capacity");
+        assert_eq!(
+            first.grantable(&agent).expect("grantable"),
+            vec![Holder::run("c", "step")]
+        );
+        assert!(acquire(&first, "c").is_some());
+
+        first.set_capacity(&agent, 0).expect("set_capacity");
+        assert!(acquire(&second, "d").is_none(), "0 holds every new acquire");
+        assert!(second.reset_capacity(&agent).expect("reset_capacity"));
+        let status = first.status().expect("status");
+        assert_eq!(status[0].capacity, 2);
+        assert_eq!(status[0].default_capacity, Some(2));
+        assert_eq!(status[0].override_capacity, None);
+        assert_eq!(status[0].places.len(), 3, "no place is taken back");
+    }
 
     /// Two stores on one database file, each with its own connection: concurrent
     /// `acquire`s through both still take exactly `capacity` places, because each runs in
