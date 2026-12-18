@@ -32,7 +32,7 @@ use crate::claim::{
 use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
 use crate::park::Park;
-use crate::placement::{enqueue_moves, reposition_moves, Placement};
+use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::runner_store::{
     acquire_runner_on, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
     RunnerStore,
@@ -1042,21 +1042,16 @@ impl QueueStore for SqliteQueueStore {
         place: Placement,
         now: DateTime<Utc>,
     ) -> Result<Vec<StoredItem>, QueueError> {
-        for item in &items {
-            item.validate()?;
-        }
-        if items.is_empty() {
+        let Some(batch) = EnqueueBatch::new(items)? else {
             return Ok(Vec::new());
-        }
-        let ids: Vec<ItemId> = items.iter().map(|i| i.id).collect();
+        };
+        let ids = batch.ids.clone();
         let op = format!("enqueue_at {} items", ids.len());
         self.write(&op, |conn| {
-            let moves = enqueue_moves(&read_positions(conn, &op)?, &ids, &place)?;
-            move_items(conn, &op, &moves.moved, now)?;
-            for item in items {
-                if let Some(position) = moves.new.get(&item.id) {
-                    save_item(conn, &op, &item.into_item(*position, now))?;
-                }
+            let plan = batch.plan(&read_positions(conn, &op)?, &place, now)?;
+            move_items(conn, &op, &plan.moved, now)?;
+            for item in &plan.new {
+                save_item(conn, &op, item)?;
             }
             let mut by_id: HashMap<ItemId, StoredItem> = load_items(conn, &op, Select::All)?
                 .into_iter()

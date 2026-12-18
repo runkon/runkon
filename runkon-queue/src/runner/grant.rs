@@ -8,7 +8,7 @@ use runkon_flow::types::WaitingOn;
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
-use super::{is_waiting, item_of_root, item_place, pool_err, Next, PollReport, Runner};
+use super::{is_waiting, item_of_root, item_place, phase_run, pool_err, Next, PollReport, Runner};
 use crate::after::{after_status, AfterStatus};
 use crate::claim::{claim_with_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
 use crate::error::QueueError;
@@ -18,6 +18,21 @@ use crate::item::{ItemId, ItemRef, StoredItem};
 use crate::phase::PhaseDef;
 use crate::state::{PhaseState, PhaseStep};
 use crate::wait::BlockerStatus;
+
+/// The root of each of `runs`, from `known` or else `lookup`. A run's parent never
+/// changes, so a root found once is kept while the run is still asked for; runs not asked
+/// for are dropped, and a failed lookup is tried again next time.
+fn waiter_roots<'a>(
+    mut known: HashMap<String, String>,
+    runs: impl Iterator<Item = &'a str>,
+    mut lookup: impl FnMut(&str) -> Option<String>,
+) -> HashMap<String, String> {
+    runs.filter_map(|run| {
+        let root = known.remove(run).or_else(|| lookup(run))?;
+        Some((run.to_string(), root))
+    })
+    .collect()
+}
 
 /// How a phase's run gets going: a new run, or a person's resume of an earlier one.
 enum Launch {
@@ -68,7 +83,7 @@ where
         };
         // Waiters follow the queue's order: an item moved since its waiter joined is set
         // to its new position, then the pools are read again so grants use it.
-        if self.reconcile_priorities(&items, &statuses, now) {
+        if self.reconcile_priorities(&items, &by_id, &statuses, now) {
             let Some(again) = self.pool_statuses() else {
                 return;
             };
@@ -99,29 +114,39 @@ where
     fn reconcile_priorities(
         &self,
         items: &[StoredItem],
+        by_id: &HashMap<ItemId, &StoredItem>,
         statuses: &[PoolStatus],
         now: DateTime<Utc>,
     ) -> bool {
-        let by_id: HashMap<String, &StoredItem> =
-            items.iter().map(|i| (i.id.to_string(), i)).collect();
-        let mut roots: HashMap<String, Option<String>> = HashMap::new();
+        let by_run: HashMap<&str, &StoredItem> = items
+            .iter()
+            .filter_map(|item| Some((phase_run(item)?, item)))
+            .collect();
+        let waiting_runs = statuses
+            .iter()
+            .flat_map(|s| &s.waiters)
+            .filter_map(|w| match &w.holder {
+                Holder::Run { run_id, .. } => Some(run_id.as_str()),
+                Holder::QueueItem { .. } => None,
+            });
+        // Taken out so the memory isn't locked during the run store's reads.
+        let known = std::mem::take(&mut self.memory().waiter_roots);
+        let roots = waiter_roots(known, waiting_runs, |run_id| {
+            self.root_of(run_id)
+                .map_err(|e| tracing::warn!("runner: could not find run {run_id}'s root: {e}"))
+                .ok()
+        });
         let mut changed = false;
         for status in statuses {
             for waiter in &status.waiters {
                 let item = match &waiter.holder {
-                    Holder::QueueItem { item_id, .. } => by_id.get(item_id.as_str()).copied(),
-                    Holder::Run { run_id, .. } => {
-                        let root = roots.entry(run_id.clone()).or_insert_with(|| {
-                            self.root_of(run_id)
-                                .map_err(|e| {
-                                    tracing::warn!(
-                                        "runner: could not find run {run_id}'s root: {e}"
-                                    )
-                                })
-                                .ok()
-                        });
-                        root.as_deref().and_then(|root| item_of_root(items, root))
-                    }
+                    Holder::QueueItem { item_id, .. } => item_id
+                        .parse::<ItemId>()
+                        .ok()
+                        .and_then(|id| by_id.get(&id)),
+                    Holder::Run { run_id, .. } => roots
+                        .get(run_id)
+                        .and_then(|root| by_run.get(root.as_str())),
                 };
                 let Some(item) = item.filter(|item| item.position != waiter.priority) else {
                     continue;
@@ -145,6 +170,7 @@ where
                 }
             }
         }
+        self.memory().waiter_roots = roots;
         changed
     }
 
@@ -582,5 +608,26 @@ where
             }
         }
         Ok(run_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn waiter_roots_looks_up_only_unknown_runs_and_drops_the_rest() {
+        let mut looked_up = Vec::new();
+        let mut lookup = |run: &str| {
+            looked_up.push(run.to_string());
+            (run != "broken").then(|| format!("root-of-{run}"))
+        };
+        let first = waiter_roots(HashMap::new(), ["a", "b", "broken"].into_iter(), &mut lookup);
+        let second = waiter_roots(first, ["a", "broken"].into_iter(), &mut lookup);
+        assert_eq!(looked_up, ["a", "b", "broken", "broken"]);
+        assert_eq!(
+            second,
+            HashMap::from([("a".to_string(), "root-of-a".to_string())])
+        );
     }
 }

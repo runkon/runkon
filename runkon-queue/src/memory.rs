@@ -8,7 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use crate::claim::{self, holds_claim, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed};
 use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
-use crate::placement::{enqueue_moves, reposition_moves, Placement};
+use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::runner_store::{
     acquire_runner_on, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
     RunnerStore,
@@ -228,22 +228,14 @@ impl QueueStore for InMemoryQueueStore {
         place: Placement,
         now: DateTime<Utc>,
     ) -> Result<Vec<StoredItem>, QueueError> {
-        for item in &items {
-            item.validate()?;
-        }
-        if items.is_empty() {
+        let Some(batch) = EnqueueBatch::new(items)? else {
             return Ok(Vec::new());
-        }
-        let ids: Vec<ItemId> = items.iter().map(|i| i.id).collect();
+        };
+        let ids = batch.ids.clone();
         let mut stored = self.lock()?;
-        let moves = enqueue_moves(&positions(&stored), &ids, &place)?;
-        move_items(&mut stored, &moves.moved, now);
-        for item in items {
-            if let Some(position) = moves.new.get(&item.id) {
-                let new = item.into_item(*position, now);
-                stored.insert(new.id, new);
-            }
-        }
+        let plan = batch.plan(&positions(&stored), &place, now)?;
+        move_items(&mut stored, &plan.moved, now);
+        stored.extend(plan.new.into_iter().map(|item| (item.id, item)));
         ids.iter()
             .map(|id| stored.get(id).cloned().ok_or(QueueError::NotFound(*id)))
             .collect()

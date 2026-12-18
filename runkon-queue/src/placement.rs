@@ -4,10 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueueError;
-use crate::item::ItemId;
+use crate::item::{ItemId, NewItem, StoredItem};
 
 /// Where a block of items goes in the queue.
 ///
@@ -211,6 +212,60 @@ pub(crate) struct EnqueueMoves {
     pub(crate) moved: Vec<(ItemId, i64)>,
     /// The position of each new item.
     pub(crate) new: HashMap<ItemId, i64>,
+}
+
+/// A checked, non-empty batch for [`enqueue_at`](crate::QueueStore::enqueue_at), the part
+/// both backends share: they only read the positions, write the plan and read back `ids`.
+pub(crate) struct EnqueueBatch {
+    /// Every item's id, in the order given.
+    pub(crate) ids: Vec<ItemId>,
+    items: Vec<NewItem<serde_json::Value>>,
+}
+
+impl EnqueueBatch {
+    /// Validate `items`; `None` when there are none, so nothing is to be done.
+    ///
+    /// Errors: those of [`NewItem::validate`].
+    pub(crate) fn new(items: Vec<NewItem<serde_json::Value>>) -> Result<Option<Self>, QueueError> {
+        for item in &items {
+            item.validate()?;
+        }
+        let ids: Vec<ItemId> = items.iter().map(|i| i.id).collect();
+        Ok((!items.is_empty()).then_some(Self { ids, items }))
+    }
+
+    /// The writes that place the batch at `place`, given every stored item as
+    /// `(id, position)`: the stored items that move, and the new items to insert.
+    ///
+    /// Errors: those of [`enqueue_moves`].
+    pub(crate) fn plan(
+        self,
+        stored: &[(ItemId, i64)],
+        place: &Placement,
+        now: DateTime<Utc>,
+    ) -> Result<EnqueuePlan, QueueError> {
+        let moves = enqueue_moves(stored, &self.ids, place)?;
+        let new = self
+            .items
+            .into_iter()
+            .filter_map(|item| {
+                let position = *moves.new.get(&item.id)?;
+                Some(item.into_item(position, now))
+            })
+            .collect();
+        Ok(EnqueuePlan {
+            moved: moves.moved,
+            new,
+        })
+    }
+}
+
+/// What an [`EnqueueBatch`] writes.
+pub(crate) struct EnqueuePlan {
+    /// Stored items whose position changes, with the new position.
+    pub(crate) moved: Vec<(ItemId, i64)>,
+    /// The items to insert.
+    pub(crate) new: Vec<StoredItem>,
 }
 
 /// The block's current positions, when they already put it in its slot in the order given:
