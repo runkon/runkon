@@ -27,11 +27,17 @@ fn waiter_roots<'a>(
     runs: impl Iterator<Item = &'a str>,
     mut lookup: impl FnMut(&str) -> Option<String>,
 ) -> HashMap<String, String> {
-    runs.filter_map(|run| {
-        let root = known.remove(run).or_else(|| lookup(run))?;
-        Some((run.to_string(), root))
-    })
-    .collect()
+    let mut roots = HashMap::new();
+    for run in runs {
+        // A run that waits in several pools is asked for more than once.
+        if roots.contains_key(run) {
+            continue;
+        }
+        if let Some(root) = known.remove(run).or_else(|| lookup(run)) {
+            roots.insert(run.to_string(), root);
+        }
+    }
+    roots
 }
 
 /// How a phase's run gets going: a new run, or a person's resume of an earlier one.
@@ -624,10 +630,10 @@ mod tests {
         };
         let first = waiter_roots(
             HashMap::new(),
-            ["a", "b", "broken"].into_iter(),
+            ["a", "b", "a", "broken"].into_iter(),
             &mut lookup,
         );
-        let second = waiter_roots(first, ["a", "broken"].into_iter(), &mut lookup);
+        let second = waiter_roots(first, ["a", "a", "broken"].into_iter(), &mut lookup);
         assert_eq!(looked_up, ["a", "b", "broken", "broken"]);
         assert_eq!(
             second,
