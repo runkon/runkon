@@ -142,8 +142,10 @@ fn handle_child_cancel(
     child_token: &crate::cancellation::CancellationToken,
     prior_child_id: Option<&str>,
 ) -> Option<Result<()>> {
-    let reason = (if state.cancellation.is_cancelled() {
-        state.cancellation.error_if_cancelled().err()
+    // The run's own cancel is read from the store too, with no throttle: a host's cancel
+    // reaches the engine through it, and the child it stopped may come back as a failure.
+    let reason = (if let Some(reason) = super::run_cancel_reason(state) {
+        Some(EngineError::Cancelled(reason))
     } else if let Some(reason) = super::child_user_cancel(outcome, child_token) {
         state.cancellation.cancel(reason.clone());
         Some(EngineError::Cancelled(reason))
@@ -557,6 +559,17 @@ pub fn execute_call_workflow(
     let max_attempts = 1 + node.retries;
 
     for attempt in 0..max_attempts {
+        // A cancelled run starts no retry.
+        if attempt > 0 {
+            if let Some(reason) = super::run_cancel_reason(state) {
+                tracing::info!(
+                    "Step 'workflow:{}': run cancelled, not retrying",
+                    node.workflow
+                );
+                return Err(EngineError::Cancelled(reason));
+            }
+        }
+
         // Insert step record as running (also emits StepRetrying when attempt > 0)
         let step_id =
             super::begin_retry_attempt(state, &wf_step_name, "workflow", pos, iteration, attempt)?;

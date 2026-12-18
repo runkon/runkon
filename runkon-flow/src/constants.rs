@@ -32,6 +32,10 @@ pub const TERMINAL_STATUSES_SQL: &str = "'completed','failed','skipped','timed_o
 /// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
 pub const STOP_MARKER: &str = "FLOW_STOP:";
 
+/// `step_error` of a step row that ended because its run was cancelled: the row is
+/// `failed` (there is no cancelled step status) and this value tells it from a real failure.
+pub(crate) const STEP_ERROR_CANCELLED: &str = "cancelled";
+
 /// Column list for `workflow_run_steps` SELECT queries (used by row mappers in both
 /// conductor-core and runkon-flow). Single source of truth — importers use
 /// `runkon_flow::constants::STEP_COLUMNS` or `pub use` re-export.

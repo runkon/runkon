@@ -878,7 +878,45 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             iteration,
         );
 
-        match run_script_once(node, &script_cmd, &env_vars, &working_dir) {
+        let attempt_result = run_script_once(node, &script_cmd, &env_vars, &working_dir);
+
+        // A cancelled run starts no retry and no `on_fail`, and an attempt that finished
+        // after the cancel isn't recorded `completed`. A run cancel doesn't kill a running
+        // script, so this check is made once the attempt has ended. A deliberate stop is
+        // already final and is recorded as one.
+        let cancel_view = match &attempt_result {
+            ScriptAttempt::Succeeded { output, .. } => Some((
+                "cancelled after the attempt finished".to_string(),
+                Some(output),
+            )),
+            ScriptAttempt::Failed { error, output } => Some((error.clone(), output.as_ref())),
+            ScriptAttempt::Stopped { .. } => None,
+        };
+        if let Some((result_text, output)) = cancel_view {
+            if let Some(reason) = super::run_cancel_reason(state) {
+                let log_file = write_attempt_log(log_path.as_deref(), output);
+                tracing::info!(
+                    "script '{}' (attempt {}/{}): run cancelled, not retrying",
+                    node.name,
+                    attempt + 1,
+                    max_attempts,
+                );
+                super::record_attempt_cancelled(
+                    state,
+                    super::StepRef {
+                        id: &step_id,
+                        name: &node.name,
+                    },
+                    result_text,
+                    attempt,
+                    None,
+                    log_file,
+                )?;
+                return Err(crate::engine_error::EngineError::Cancelled(reason));
+            }
+        }
+
+        match attempt_result {
             ScriptAttempt::Succeeded {
                 markers,
                 context,

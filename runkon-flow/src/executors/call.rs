@@ -302,6 +302,39 @@ fn execute_call_inner(
             }
         }
 
+        // A cancelled run starts no retry and no `on_fail`, and an attempt that finished
+        // after the cancel isn't recorded `completed`. The store is read here with no
+        // throttle: a host's cancel reaches the engine through it, and the agent it killed
+        // returns an ordinary error.
+        if let Some(reason) = super::run_cancel_reason(state) {
+            let (result_text, child_run_id) = match &dispatch_result {
+                Ok(output) => (
+                    "cancelled after the attempt finished".to_string(),
+                    output.child_run_id.clone(),
+                ),
+                Err(EngineError::Cancelled(_)) => ("executor shutdown requested".to_string(), None),
+                Err(e) => (e.to_string(), None),
+            };
+            tracing::info!(
+                "Step '{}' (attempt {}/{}): run cancelled, not retrying",
+                agent_label,
+                attempt + 1,
+                max_attempts,
+            );
+            super::record_attempt_cancelled(
+                state,
+                super::StepRef {
+                    id: &step_id,
+                    name: agent_label,
+                },
+                result_text,
+                attempt,
+                child_run_id,
+                None,
+            )?;
+            return Err(EngineError::Cancelled(reason));
+        }
+
         // Classify the attempt once: a missing required output block fails it like an
         // executor error does.
         let outcome = match dispatch_result {
@@ -365,25 +398,18 @@ fn execute_call_inner(
                 last_error = message;
             }
             AttemptOutcome::Cancelled(reason) => {
-                let generation = state.expect_lease_generation();
-                super::finish_step(
+                // An executor that cancelled itself (e.g. on engine shutdown) for a reason
+                // the run check above doesn't see.
+                super::record_attempt_cancelled(
                     state,
                     super::StepRef {
                         id: &step_id,
                         name: agent_label,
                     },
-                    StepUpdate {
-                        generation,
-                        status: WorkflowStepStatus::Failed,
-                        child_run_id: None,
-                        result_text: Some("executor shutdown requested".to_string()),
-                        context_out: None,
-                        markers_out: None,
-                        retry_count: Some(attempt as i64),
-                        structured_output: None,
-                        step_error: None,
-                        output_file: None,
-                    },
+                    "executor shutdown requested".to_string(),
+                    attempt,
+                    None,
+                    None,
                 )?;
                 return Err(EngineError::Cancelled(reason));
             }

@@ -88,7 +88,15 @@ fn save_branch_result(
                 None => tracing::warn!("parallel: '{}' failed: {e}", pr.agent_name),
             }
             let generation = state.expect_lease_generation();
+            // A branch the run's cancel stopped: failed with `step_error = "cancelled"`, so
+            // it doesn't read as a real failure. A FailFast sibling of a run that isn't
+            // cancelled is a block failure and keeps its plain failed row.
+            let run_cancelled =
+                matches!(e, EngineError::Cancelled(_)) && state.cancellation.is_cancelled();
             let update = match pr.missing_output {
+                _ if run_cancelled => {
+                    super::attempt_cancelled_update(generation, e.to_string(), pr.attempt, None, None)
+                }
                 // The warning is persisted verbatim, without the error's Display prefix.
                 Some(m) => {
                     StepUpdate::failed_with_child(generation, m.warning, pr.attempt, m.child_run_id)
@@ -337,6 +345,8 @@ pub fn execute_parallel(
         let tx = completion_tx.clone();
         let registry = Arc::clone(&state.action_registry);
         let scope = scope_token.clone();
+        let persistence = Arc::clone(&state.persistence);
+        let run_id = state.workflow_run_id.clone();
         std::thread::spawn(move || {
             let max_attempts = 1 + dispatch_input.retries;
             let mut last_error = String::new();
@@ -380,6 +390,34 @@ pub fn execute_parallel(
                     };
                     Err(EngineError::Workflow(msg))
                 });
+
+                // A cancelled run starts no retry, and an attempt that finished after the
+                // cancel isn't recorded `completed`. The store is read with no throttle: a
+                // host's cancel reaches the engine through it, and the agent it killed
+                // returns an ordinary error. A FailFast scope cancel is left to the
+                // pre-dispatch check above.
+                if !matches!(result, Err(EngineError::Cancelled(_))) {
+                    let run_cancel = match scope.reason() {
+                        Some(reason @ CancellationReason::UserRequested(_)) => Some(reason),
+                        Some(_) => None,
+                        None => super::run_cancelled_in_store(
+                            persistence.as_ref(),
+                            &run_id,
+                            super::MAX_ANCESTOR_HOPS,
+                        )
+                        .then_some(CancellationReason::UserRequested(None)),
+                    };
+                    if let Some(reason) = run_cancel {
+                        tracing::info!(
+                            "parallel: '{}' (attempt {}/{}): run cancelled, not retrying",
+                            params.name,
+                            attempt + 1,
+                            max_attempts,
+                        );
+                        result = Err(EngineError::Cancelled(reason));
+                        break;
+                    }
+                }
 
                 if let Ok(output) = &result {
                     if let Some(warning) =

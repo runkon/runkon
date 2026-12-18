@@ -58,8 +58,9 @@ impl<'a> StepRef<'a> {
     }
 }
 
-/// Mark a step row as cancelled. There is no Cancelled step status, so the row is `Failed`
-/// with no `step_error`, as `call.rs` does on a cancel.
+/// Mark a `call workflow` or `foreach` step row as cancelled. There is no Cancelled step
+/// status, so the row is `Failed`, and it keeps no `step_error` (#218). Agent and script
+/// attempts interrupted by a cancel use [`record_attempt_cancelled`] instead.
 pub(super) fn record_step_cancelled(
     state: &crate::engine::ExecutionState,
     step: StepRef<'_>,
@@ -85,6 +86,137 @@ pub(super) fn record_step_cancelled(
             step_error: None,
             output_file: None,
         },
+    )
+}
+
+/// Most ancestor runs [`run_cancelled_in_store`] walks: a guard against a malformed
+/// `parent_workflow_run_id` chain, far deeper than any real nesting of child runs.
+pub(super) const MAX_ANCESTOR_HOPS: u32 = 16;
+
+/// Whether `run_id`, or one of its ancestors up to `max_hops` parent links away, is
+/// cancelled (`cancelling` or `cancelled`) in the store. Reads the store directly, with no
+/// throttle. A read error is logged and counts as not cancelled.
+///
+/// The ancestor walk catches a host that cancels only the root run in the store while a
+/// child run is mid-attempt: the parent's engine thread is blocked waiting on the child
+/// and hasn't passed the cancel down through the token chain yet.
+pub(super) fn run_cancelled_in_store(
+    persistence: &dyn crate::traits::persistence::WorkflowPersistence,
+    run_id: &str,
+    max_hops: u32,
+) -> bool {
+    let mut current = run_id.to_string();
+    for hop in 0..=max_hops {
+        match persistence.is_run_cancelled(&current) {
+            Ok(true) => {
+                if hop > 0 {
+                    tracing::info!("run {run_id}: ancestor run {current} is cancelled");
+                }
+                return true;
+            }
+            Ok(false) => {}
+            Err(e) => {
+                tracing::warn!("run {run_id}: cancellation check failed for run {current}: {e}");
+                return false;
+            }
+        }
+        if hop == max_hops {
+            break;
+        }
+        match persistence.get_run(&current) {
+            Ok(Some(run)) => match run.parent_workflow_run_id {
+                Some(parent) if !parent.is_empty() && parent != current => current = parent,
+                _ => return false,
+            },
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::warn!("run {run_id}: could not read run {current} for its parent: {e}");
+                return false;
+            }
+        }
+    }
+    false
+}
+
+/// Why the run is cancelled, if it is: checked after every step attempt, before its row is
+/// written and before a retry or `on_fail` starts.
+///
+/// Reads the in-memory token first, then the run (and its ancestors) in the store with no
+/// throttle, so a host's cancel written to the store stops the retry at once instead of
+/// after the 5-second poll. A cancel found in the store is set on the token too, so the
+/// rest of the engine agrees, and reported as `UserRequested(None)`.
+pub(super) fn run_cancel_reason(
+    state: &crate::engine::ExecutionState,
+) -> Option<crate::cancellation_reason::CancellationReason> {
+    use crate::cancellation_reason::CancellationReason;
+    if state.cancellation.is_cancelled() {
+        return Some(
+            state
+                .cancellation
+                .reason()
+                .unwrap_or(CancellationReason::ParentCancelled),
+        );
+    }
+    if run_cancelled_in_store(
+        state.persistence.as_ref(),
+        &state.workflow_run_id,
+        MAX_ANCESTOR_HOPS,
+    ) {
+        tracing::info!(
+            "Workflow run {} cancelled, stopping before the next attempt",
+            state.workflow_run_id
+        );
+        let reason = CancellationReason::UserRequested(None);
+        state.cancellation.cancel(reason.clone());
+        return Some(reason);
+    }
+    None
+}
+
+/// The update that marks a step row as ended by a run cancel: `Failed` with
+/// `step_error = "cancelled"`, as gate rows of a cancelled run are.
+pub(super) fn attempt_cancelled_update(
+    generation: i64,
+    result_text: String,
+    retry_count: u32,
+    child_run_id: Option<String>,
+    output_file: Option<String>,
+) -> crate::traits::persistence::StepUpdate {
+    crate::traits::persistence::StepUpdate {
+        generation,
+        status: crate::status::WorkflowStepStatus::Failed,
+        child_run_id,
+        result_text: Some(result_text),
+        context_out: None,
+        markers_out: None,
+        retry_count: Some(retry_count as i64),
+        structured_output: None,
+        step_error: Some(crate::constants::STEP_ERROR_CANCELLED.to_string()),
+        output_file,
+    }
+}
+
+/// Record an agent or script attempt that a run cancel interrupted, or that finished after
+/// the cancel: the row is `Failed` with `step_error = "cancelled"`, so it doesn't read as a
+/// real failure, and never `Completed`.
+pub(super) fn record_attempt_cancelled(
+    state: &crate::engine::ExecutionState,
+    step: StepRef<'_>,
+    result_text: String,
+    retry_count: u32,
+    child_run_id: Option<String>,
+    output_file: Option<String>,
+) -> crate::engine_error::Result<()> {
+    finish_step(
+        state,
+        step,
+        attempt_cancelled_update(
+            state.expect_lease_generation(),
+            result_text,
+            retry_count,
+            child_run_id,
+            output_file,
+        ),
     )
 }
 
@@ -735,6 +867,8 @@ mod tests {
     use super::*;
     use crate::extensions::ClaudeActionParams;
     use crate::traits::action_executor::ActionParams;
+    use crate::traits::persistence::prelude::*;
+    use crate::traits::persistence::RunStatusWrite;
 
     #[test]
     fn missing_required_output_returns_the_warning_only_when_required() {
@@ -765,7 +899,6 @@ mod tests {
         use crate::cancellation_reason::CancellationReason;
         use crate::engine_error::EngineError;
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::persistence::prelude::*;
         use crate::traits::persistence::NewRun;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
@@ -890,6 +1023,112 @@ mod tests {
             child_user_cancel(&Ok(result_with(false, None)), &tok),
             Some(user)
         );
+    }
+
+    fn create_test_run(
+        p: &dyn crate::traits::persistence::WorkflowPersistence,
+        parent: Option<String>,
+    ) -> String {
+        p.create_run(
+            crate::traits::persistence::NewRun {
+                workflow_name: "wf".to_string(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "test".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: parent,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap()
+        .id
+    }
+
+    #[test]
+    fn run_cancel_reason_is_none_for_a_running_run() {
+        let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
+        let run_id = create_test_run(cp.as_ref(), None);
+        let state = crate::test_helpers::make_test_execution_state(cp, run_id);
+        assert_eq!(run_cancel_reason(&state), None);
+        assert!(!state.cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn run_cancel_reason_returns_the_token_reason() {
+        use crate::cancellation_reason::CancellationReason as R;
+        let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
+        let run_id = create_test_run(cp.as_ref(), None);
+        let state = crate::test_helpers::make_test_execution_state(cp, run_id);
+        state.cancellation.cancel(R::EngineShutdown);
+        assert_eq!(run_cancel_reason(&state), Some(R::EngineShutdown));
+    }
+
+    #[test]
+    fn run_cancel_reason_reads_a_cancel_from_the_store_and_sets_the_token() {
+        use crate::cancellation_reason::CancellationReason as R;
+        let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
+        let run_id = create_test_run(cp.as_ref(), None);
+        let state = crate::test_helpers::make_test_execution_state(cp.clone(), run_id);
+        cp.set_cancelled(true);
+        assert_eq!(run_cancel_reason(&state), Some(R::UserRequested(None)));
+        assert_eq!(state.cancellation.reason(), Some(R::UserRequested(None)));
+    }
+
+    #[test]
+    fn run_cancel_reason_sees_a_cancelled_ancestor() {
+        use crate::cancellation_reason::CancellationReason as R;
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+        use crate::status::WorkflowRunStatus;
+        let p = Arc::new(InMemoryWorkflowPersistence::new());
+        let root = create_test_run(p.as_ref(), None);
+        let middle = create_test_run(p.as_ref(), Some(root.clone()));
+        let leaf = create_test_run(p.as_ref(), Some(middle));
+        let state = crate::test_helpers::make_test_execution_state(p.clone(), leaf);
+        assert_eq!(run_cancel_reason(&state), None);
+        let write = p
+            .update_run_status(
+                &root,
+                WorkflowRunStatus::Cancelling,
+                None,
+                None,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(write, RunStatusWrite::Applied);
+        assert_eq!(run_cancel_reason(&state), Some(R::UserRequested(None)));
+        assert!(state.cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn run_cancel_reason_ignores_an_ancestor_past_max_hops() {
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+        use crate::status::WorkflowRunStatus;
+        let p = InMemoryWorkflowPersistence::new();
+        let root = create_test_run(&p, None);
+        let child = create_test_run(&p, Some(root.clone()));
+        let write = p
+            .update_run_status(
+                &root,
+                WorkflowRunStatus::Cancelling,
+                None,
+                None,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(write, RunStatusWrite::Applied);
+        assert!(!run_cancelled_in_store(&p, &child, 0));
+        assert!(run_cancelled_in_store(&p, &child, 1));
+    }
+
+    #[test]
+    fn run_cancel_reason_treats_a_store_error_as_not_cancelled() {
+        let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
+        let run_id = create_test_run(cp.as_ref(), None);
+        let state = crate::test_helpers::make_test_execution_state(cp.clone(), run_id);
+        cp.set_cancelled(true);
+        cp.set_cancel_reads_failing(true);
+        assert_eq!(run_cancel_reason(&state), None);
+        assert!(!state.cancellation.is_cancelled());
     }
 
     #[test]
