@@ -134,9 +134,8 @@ mod tests {
     #[test]
     fn listed_runs_are_not_looked_up() {
         let mut run = pending_run();
-        let lookup = |id: &str| -> Result<Option<WorkflowRun>, QueueError> {
-            panic!("looked up {id}")
-        };
+        let lookup =
+            |id: &str| -> Result<Option<WorkflowRun>, QueueError> { panic!("looked up {id}") };
         let id = run.id.clone();
         let busy = any_working(&[&id], std::slice::from_ref(&run), lookup, Utc::now());
         assert!(busy.unwrap());
