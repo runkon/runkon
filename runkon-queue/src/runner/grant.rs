@@ -122,13 +122,14 @@ where
             .iter()
             .filter_map(|item| Some((phase_run(item)?, item)))
             .collect();
-        let waiting_runs = statuses
-            .iter()
-            .flat_map(|s| &s.waiters)
-            .filter_map(|w| match &w.holder {
-                Holder::Run { run_id, .. } => Some(run_id.as_str()),
-                Holder::QueueItem { .. } => None,
-            });
+        let waiting_runs =
+            statuses
+                .iter()
+                .flat_map(|s| &s.waiters)
+                .filter_map(|w| match &w.holder {
+                    Holder::Run { run_id, .. } => Some(run_id.as_str()),
+                    Holder::QueueItem { .. } => None,
+                });
         // Taken out so the memory isn't locked during the run store's reads.
         let known = std::mem::take(&mut self.memory().waiter_roots);
         let roots = waiter_roots(known, waiting_runs, |run_id| {
@@ -140,13 +141,12 @@ where
         for status in statuses {
             for waiter in &status.waiters {
                 let item = match &waiter.holder {
-                    Holder::QueueItem { item_id, .. } => item_id
-                        .parse::<ItemId>()
-                        .ok()
-                        .and_then(|id| by_id.get(&id)),
-                    Holder::Run { run_id, .. } => roots
-                        .get(run_id)
-                        .and_then(|root| by_run.get(root.as_str())),
+                    Holder::QueueItem { item_id, .. } => {
+                        item_id.parse::<ItemId>().ok().and_then(|id| by_id.get(&id))
+                    }
+                    Holder::Run { run_id, .. } => {
+                        roots.get(run_id).and_then(|root| by_run.get(root.as_str()))
+                    }
                 };
                 let Some(item) = item.filter(|item| item.position != waiter.priority) else {
                     continue;
@@ -622,7 +622,11 @@ mod tests {
             looked_up.push(run.to_string());
             (run != "broken").then(|| format!("root-of-{run}"))
         };
-        let first = waiter_roots(HashMap::new(), ["a", "b", "broken"].into_iter(), &mut lookup);
+        let first = waiter_roots(
+            HashMap::new(),
+            ["a", "b", "broken"].into_iter(),
+            &mut lookup,
+        );
         let second = waiter_roots(first, ["a", "broken"].into_iter(), &mut lookup);
         assert_eq!(looked_up, ["a", "b", "broken", "broken"]);
         assert_eq!(
