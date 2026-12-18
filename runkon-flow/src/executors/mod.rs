@@ -953,7 +953,10 @@ mod tests {
     fn cancelled_result_text_keeps_the_error_or_says_how_the_attempt_ended() {
         use crate::cancellation_reason::CancellationReason;
         let text = |r: crate::engine_error::Result<()>| cancelled_result_text(&r);
-        assert_eq!(text(Ok(())), crate::constants::RESULT_CANCELLED_AFTER_ATTEMPT);
+        assert_eq!(
+            text(Ok(())),
+            crate::constants::RESULT_CANCELLED_AFTER_ATTEMPT
+        );
         assert_eq!(
             text(Err(EngineError::Cancelled(
                 CancellationReason::EngineShutdown
