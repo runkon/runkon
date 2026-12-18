@@ -294,7 +294,7 @@ impl InMemoryStore {
                 .filter(|s| s.workflow_run_id == run_id && s.status == WorkflowStepStatus::Waiting)
             {
                 step.status = WorkflowStepStatus::Failed;
-                step.step_error = Some("cancelled".to_string());
+                step.step_error = Some(crate::constants::STEP_ERROR_CANCELLED.to_string());
                 step.ended_at = Some(now.clone());
             }
         }

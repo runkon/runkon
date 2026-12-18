@@ -197,6 +197,7 @@ pub struct CountingPersistence {
     failing_gate_writes: std::sync::atomic::AtomicUsize,
     failing_gate_reads: std::sync::atomic::AtomicBool,
     failing_step_reads: std::sync::atomic::AtomicBool,
+    failing_cancel_reads: std::sync::atomic::AtomicBool,
     wait_write_fault: std::sync::Mutex<Option<WaitWriteFault>>,
 }
 
@@ -214,6 +215,7 @@ impl CountingPersistence {
             failing_gate_writes: std::sync::atomic::AtomicUsize::new(0),
             failing_gate_reads: std::sync::atomic::AtomicBool::new(false),
             failing_step_reads: std::sync::atomic::AtomicBool::new(false),
+            failing_cancel_reads: std::sync::atomic::AtomicBool::new(false),
             wait_write_fault: Default::default(),
         }
     }
@@ -235,6 +237,11 @@ impl CountingPersistence {
                 |n| n.checked_sub(1),
             )
             .is_ok()
+    }
+    /// While `v` is true, `is_run_cancelled` returns an error.
+    pub fn set_cancel_reads_failing(&self, v: bool) {
+        self.failing_cancel_reads
+            .store(v, std::sync::atomic::Ordering::Relaxed);
     }
     /// While `v` is true, `get_steps` returns an error.
     pub fn set_step_reads_failing(&self, v: bool) {
@@ -493,6 +500,14 @@ impl LeaseStore for CountingPersistence {
     }
 
     fn is_run_cancelled(&self, run_id: &str) -> Result<bool, crate::engine_error::EngineError> {
+        if self
+            .failing_cancel_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(crate::engine_error::EngineError::Persistence(
+                "injected cancel read failure".to_string(),
+            ));
+        }
         if self.cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(true);
         }
