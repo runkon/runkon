@@ -8,4 +8,9 @@ fn store(specs: Vec<PoolSpec>) -> InMemoryPoolStore {
     InMemoryPoolStore::new(specs).expect("valid specs")
 }
 
-runkon_test_support::pool_store_conformance!(store);
+/// Another store on the same data, as a second process opening it.
+fn reopen(store: &InMemoryPoolStore, specs: Vec<PoolSpec>) -> InMemoryPoolStore {
+    store.reopen(specs).expect("reopen")
+}
+
+runkon_test_support::pool_store_conformance!(store, reopen: reopen);

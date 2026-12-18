@@ -9,10 +9,10 @@ Pools of places that runs and queue items take and give back, with leases and fe
 
 ## What it is
 
-- **Pools and specs.** A `PoolKey` names a pool, with an optional scope (`agent`, `simulator`, `merge:conductor-ai/release/0.34.0`). A `PoolSpec` sizes a key, or a pattern such as `merge:*` that gives every concrete key it matches its own capacity. Specs are passed when a store is opened and are not stored.
+- **Pools and specs.** A `PoolKey` names a pool, with an optional scope (`agent`, `simulator`, `merge:conductor-ai/release/0.34.0`). A `PoolSpec` sizes a key, or a pattern such as `merge:*` that gives every concrete key it matches its own capacity. Capacity is stored: each open records its specs as defaults (the last open wins), and `set_capacity` / `reset_capacity` set and clear an override live, so every process on one database enforces the same capacity. `status` shows the capacity in force, the default and the override.
 - **Holders and places.** A `Holder` is a workflow run at a step or a queue item in a phase. `acquire` gives it a `Place` when the pool has room and nobody ranked ahead of it is waiting, and otherwise adds it to the pool's waiters. A place has a lease, a token and a generation: `renew` and `release` are fenced by both, so a holder whose place was reaped can't touch the next one.
 - **`PoolStore`**, the whole interface to a backend, with each method's guarantees (atomicity, fencing, grant order, idempotency, time from the caller) in its rustdoc. Waiters are granted lowest priority value first, then by waiting time, then by holder id.
-- **Backends:** `InMemoryPoolStore`, and `SqlitePoolStore` behind the `sqlite` feature. `SchemaStore::migrate` creates the SQLite tables; opening never migrates, and a database with a newer pool schema is refused.
+- **Backends:** `InMemoryPoolStore`, and `SqlitePoolStore` behind the `sqlite` feature. `SchemaStore::migrate` creates the SQLite tables (including `runkon_pool_specs`, which holds capacities) and records the defaults; opening never migrates, and a database with a newer pool schema is refused.
 
 The crate depends on no other runkon crate. The tables are described in neutral terms in [docs/storage/pool-tables.md](../docs/storage/pool-tables.md), for hosts writing a backend for another database.
 

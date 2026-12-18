@@ -9,9 +9,12 @@
 //! [`reap_expired`](PoolStore::reap_expired). The host grants freed places to the holders
 //! [`grantable`](PoolStore::grantable) names.
 //!
-//! Pools are sized by the [`PoolSpec`]s a store is opened with, never stored. A spec's key
-//! is a concrete key (`agent`) or a pattern (`merge:*`) that gives each concrete key it
-//! matches its own capacity.
+//! Pools are sized by stored capacities. The [`PoolSpec`]s a store is opened with are
+//! recorded as defaults (the last open wins), and a host changes capacity live with
+//! [`PoolStore::set_capacity`], an override that wins over the default until
+//! [`PoolStore::reset_capacity`] clears it. Every call reads the stored capacity, so every
+//! process on one database agrees. A key is a concrete key (`agent`) or a pattern
+//! (`merge:*`) that gives each concrete key it matches its own capacity.
 //!
 //! # Storage boundary
 //!
@@ -44,6 +47,12 @@
 //!     .acquire(&agent, &Holder::run("run-2", "build"), 1, Duration::minutes(5), now)?
 //!     .is_none());
 //!
+//! // A second place, live: run-2 is next in line.
+//! store.set_capacity(&agent, 2)?;
+//! assert_eq!(store.grantable(&agent)?, vec![Holder::run("run-2", "build")]);
+//!
+//! // Back to the default; the places already taken are kept.
+//! assert!(store.reset_capacity(&agent)?);
 //! assert!(store.release(&place)?.is_applied());
 //! assert_eq!(store.grantable(&agent)?, vec![Holder::run("run-2", "build")]);
 //! # Ok(())

@@ -1,7 +1,7 @@
 //! An in-memory pool store, for tests and hosts that need no persistence.
 
 use std::collections::BTreeMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -41,27 +41,53 @@ impl PoolState {
     }
 }
 
+/// Everything the store keeps: the stored capacities and the pools, behind one lock so
+/// capacity is read in the same atomic step as the count.
+#[derive(Debug, Default)]
+struct State {
+    capacities: Capacities,
+    pools: BTreeMap<PoolKey, PoolState>,
+}
+
 /// A [`PoolStore`] that keeps everything in memory behind one mutex, so each call is
-/// atomic. Its [`SchemaStore`] always reports the current version; `migrate` does nothing.
+/// atomic. Capacities (the defaults from the specs and the overrides set live) are kept in
+/// memory too. Its [`SchemaStore`] always reports the current version; `migrate` does
+/// nothing.
 #[derive(Debug)]
 pub struct InMemoryPoolStore {
-    capacities: Capacities,
-    pools: Mutex<BTreeMap<PoolKey, PoolState>>,
+    state: Arc<Mutex<State>>,
 }
 
 impl InMemoryPoolStore {
-    /// An empty store whose pools are sized by `specs`.
+    /// An empty store that records `specs` as its pools' default capacities.
     ///
-    /// Errors: [`PoolError::InvalidSpec`] for a duplicate key or a `*` that isn't last.
+    /// Errors: [`PoolError::InvalidSpec`] for a duplicate key, an empty key or a `*` that
+    /// isn't last.
     pub fn new(specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
         Ok(Self {
-            capacities: Capacities::new(specs)?,
-            pools: Mutex::new(BTreeMap::new()),
+            state: Arc::new(Mutex::new(State {
+                capacities: Capacities::new(specs)?,
+                pools: BTreeMap::new(),
+            })),
         })
     }
 
-    fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<PoolKey, PoolState>>, PoolError> {
-        self.pools
+    /// Another store on this store's data, as a second process opening the same
+    /// database: it shares the places, waiters and capacities, and records `specs` as
+    /// defaults (the last open wins), never touching an override.
+    ///
+    /// Errors: [`PoolError::InvalidSpec`] for bad specs, changing nothing.
+    pub fn reopen(&self, specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
+        // Validate first, so bad specs change nothing.
+        Capacities::new(specs.clone())?;
+        self.lock()?.capacities.record_defaults(&specs);
+        Ok(Self {
+            state: Arc::clone(&self.state),
+        })
+    }
+
+    fn lock(&self) -> Result<MutexGuard<'_, State>, PoolError> {
+        self.state
             .lock()
             .map_err(|_| PoolError::backend("InMemoryPoolStore: mutex poisoned"))
     }
@@ -88,11 +114,12 @@ impl PoolStore for InMemoryPoolStore {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Option<Place>, PoolError> {
-        let capacity = self.capacities.capacity_for(pool)?;
         let lease_until = spec::lease_until(now, lease)?;
         let now = spec::truncate(now);
 
-        let mut pools = self.lock()?;
+        let mut guard = self.lock()?;
+        let State { capacities, pools } = &mut *guard;
+        let capacity = capacities.capacity_for(pool)?;
         let state = pools.entry(pool.clone()).or_default();
         let key = holder_key(holder);
 
@@ -137,8 +164,8 @@ impl PoolStore for InMemoryPoolStore {
         now: DateTime<Utc>,
     ) -> Result<Fenced<Place>, PoolError> {
         let lease_until = spec::lease_until(now, lease)?;
-        let mut pools = self.lock()?;
-        Ok(match current_place(&mut pools, place) {
+        let mut guard = self.lock()?;
+        Ok(match current_place(&mut guard.pools, place) {
             Some(current) => {
                 current.lease_until = lease_until;
                 Fenced::Applied(current.clone())
@@ -148,8 +175,9 @@ impl PoolStore for InMemoryPoolStore {
     }
 
     fn release(&self, place: &Place) -> Result<Fenced<()>, PoolError> {
-        let mut pools = self.lock()?;
-        if current_place(&mut pools, place).is_none() {
+        let mut guard = self.lock()?;
+        let pools = &mut guard.pools;
+        if current_place(pools, place).is_none() {
             return Ok(Fenced::Stale);
         }
         if let Some(state) = pools.get_mut(&place.pool) {
@@ -168,9 +196,10 @@ impl PoolStore for InMemoryPoolStore {
         priority: i64,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
-        self.capacities.capacity_for(pool)?;
         let now = spec::truncate(now);
-        let mut pools = self.lock()?;
+        let mut guard = self.lock()?;
+        let State { capacities, pools } = &mut *guard;
+        capacities.capacity_for(pool)?;
         let state = pools.entry(pool.clone()).or_default();
         let key = holder_key(holder);
         if state.places.contains_key(&key) || state.waiters.contains_key(&key) {
@@ -198,8 +227,9 @@ impl PoolStore for InMemoryPoolStore {
         now: DateTime<Utc>,
     ) -> Result<Fenced<Place>, PoolError> {
         let lease_until = spec::lease_until(now, lease)?;
-        let mut pools = self.lock()?;
-        if current_place(&mut pools, place).is_none() {
+        let mut guard = self.lock()?;
+        let pools = &mut guard.pools;
+        if current_place(pools, place).is_none() {
             return Ok(Fenced::Stale);
         }
         let Some(state) = pools.get_mut(&place.pool) else {
@@ -233,7 +263,8 @@ impl PoolStore for InMemoryPoolStore {
     }
 
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
-        let mut pools = self.lock()?;
+        let mut guard = self.lock()?;
+        let pools = &mut guard.pools;
         let Some(state) = pools.get_mut(pool) else {
             return Ok(false);
         };
@@ -251,8 +282,9 @@ impl PoolStore for InMemoryPoolStore {
         priority: i64,
         _now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
-        self.capacities.capacity_for(pool)?;
-        let mut pools = self.lock()?;
+        let mut guard = self.lock()?;
+        let State { capacities, pools } = &mut *guard;
+        capacities.capacity_for(pool)?;
         let Some(waiter) = pools
             .get_mut(pool)
             .and_then(|state| state.waiters.get_mut(&holder_key(holder)))
@@ -264,9 +296,9 @@ impl PoolStore for InMemoryPoolStore {
     }
 
     fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
-        let capacity = self.capacities.capacity_for(pool)?;
-        let pools = self.lock()?;
-        let Some(state) = pools.get(pool) else {
+        let guard = self.lock()?;
+        let capacity = guard.capacities.capacity_for(pool)?;
+        let Some(state) = guard.pools.get(pool) else {
             return Ok(Vec::new());
         };
         let free = state.free(capacity) as usize;
@@ -280,7 +312,8 @@ impl PoolStore for InMemoryPoolStore {
 
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError> {
         let now = spec::truncate(now);
-        let mut pools = self.lock()?;
+        let mut guard = self.lock()?;
+        let pools = &mut guard.pools;
         let mut reaped = Vec::new();
         for state in pools.values_mut() {
             let expired: Vec<HolderKey> = state
@@ -301,12 +334,13 @@ impl PoolStore for InMemoryPoolStore {
     }
 
     fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
-        let pools = self.lock()?;
+        let guard = self.lock()?;
+        let pools = &guard.pools;
         let stored = pools
             .iter()
             .filter(|(_, s)| !s.is_empty())
             .map(|(key, _)| key.clone());
-        self.capacities.statuses(stored, |key| {
+        guard.capacities.statuses(stored, |key| {
             Ok(pools.get(key).map_or_else(Default::default, |state| {
                 (
                     state.places.values().cloned().collect(),
@@ -314,6 +348,14 @@ impl PoolStore for InMemoryPoolStore {
                 )
             }))
         })
+    }
+
+    fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<(), PoolError> {
+        self.lock()?.capacities.set_override(key, capacity)
+    }
+
+    fn reset_capacity(&self, key: &PoolKey) -> Result<bool, PoolError> {
+        self.lock()?.capacities.clear_override(key)
     }
 }
 
@@ -340,7 +382,7 @@ mod tests {
             std::sync::Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("a", 1)]).unwrap());
         let poisoner = std::sync::Arc::clone(&store);
         let _ = std::thread::spawn(move || {
-            let _guard = poisoner.pools.lock().unwrap();
+            let _guard = poisoner.state.lock().unwrap();
             panic!("poison the mutex");
         })
         .join();
