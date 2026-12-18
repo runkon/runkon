@@ -170,7 +170,7 @@ where
         if trees.is_empty() {
             return Ok(());
         }
-        let items = self.stores.queue.list()?;
+        let items = self.stores.queue.list_open()?;
         for (root, dead) in trees {
             let item = item_of_root(&items, &root);
             if let Err(e) = self.handle_dead_tree(&root, &dead, item, now, report) {

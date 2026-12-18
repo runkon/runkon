@@ -393,9 +393,9 @@ where
         let nothing_left = self
             .stores
             .queue
-            .list()?
+            .list_open()?
             .iter()
-            .all(|item| item.is_done() || item.is_parked());
+            .all(|item| item.is_parked());
         let fire = {
             let mut memory = self.memory();
             let fire = nothing_left && !memory.empty_fired;

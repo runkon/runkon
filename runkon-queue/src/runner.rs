@@ -717,13 +717,13 @@ where
             .ok()
     }
 
-    /// The queue's items and the pools' status, or `None` (logged) when either can't be
-    /// read.
+    /// The queue's open items and the pools' status, or `None` (logged) when either can't
+    /// be read.
     fn snapshot(&self) -> Option<(Vec<StoredItem>, Vec<PoolStatus>)> {
         let items = self
             .stores
             .queue
-            .list()
+            .list_open()
             .map_err(|e| tracing::warn!("runner: could not list the queue: {e}"))
             .ok()?;
         Some((items, self.pool_statuses()?))

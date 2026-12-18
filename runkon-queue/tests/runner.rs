@@ -1311,6 +1311,40 @@ fn an_after_hold_on_an_item_that_fails_parks_the_waiting_item() {
 }
 
 #[test]
+fn an_after_hold_on_an_item_already_done_is_released_and_on_a_removed_one_ends() {
+    let w = world(2);
+    let finished = w.enqueue(&["finish"]);
+    let removed = w.enqueue(&["finish"]);
+    let [released, ended] = [finished, removed].map(|other| {
+        let waiting = w.enqueue(&["run"]);
+        let mut held = w.item(waiting);
+        held.set_after(
+            other,
+            |id| Ok(w.queue.get(id)?.map(|i| AfterTarget::of(&i))),
+            w.clock.now(),
+        )
+        .expect("set_after");
+        w.update(&held);
+        waiting
+    });
+    let mut done = w.item(finished);
+    done.close_as_done(w.clock.now()).expect("close");
+    w.update(&done);
+    assert!(w.queue.remove(&removed).expect("remove"));
+    let runner = w.runner();
+
+    w.poll(&runner);
+    w.poll(&runner);
+    let item = w.item(released);
+    assert_eq!((item.after, item.park), (None, None));
+    assert_eq!(w.step_of(released), Some(PhaseStep::Running));
+    assert!(matches!(
+        w.item(ended).park.expect("parked").reason,
+        ParkReason::AfterEnded { item, end: AfterEnd::OtherLeft, .. } if item == removed
+    ));
+}
+
+#[test]
 fn a_failed_run_parks_its_item_and_a_retry_puts_it_back_in_line() {
     let w = world(1);
     let a = w.enqueue(&["run"]);
@@ -1875,10 +1909,12 @@ fn giving_up_after_failed_resumes_says_why_and_frees_the_merge_lane() {
 // A park that doesn't apply, redundant writes and a lease taken over
 // ---------------------------------------------------------------------------
 
-/// The world's queue, whose `update` is stale while `stale` is set.
+/// The world's queue, whose `update` is stale while `stale` is set, counting the calls of
+/// `list`.
 struct StaleQueue {
     inner: Arc<InMemoryQueueStore>,
     stale: AtomicBool,
+    lists: AtomicUsize,
 }
 
 impl QueueStore for StaleQueue {
@@ -1909,7 +1945,11 @@ impl QueueStore for StaleQueue {
         self.inner.get(id)
     }
     fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
         self.inner.list()
+    }
+    fn list_open(&self) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.list_open()
     }
     fn update(
         &self,
@@ -1972,6 +2012,7 @@ fn a_park_that_does_not_apply_is_tried_again_before_the_run_is_failed() {
     let queue = Arc::new(StaleQueue {
         inner: Arc::clone(&w.queue),
         stale: AtomicBool::new(false),
+        lists: AtomicUsize::new(0),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -2000,6 +2041,52 @@ fn a_park_that_does_not_apply_is_tried_again_before_the_run_is_failed() {
     assert_eq!(w.poll(&runner).failed_dead, vec![run.clone()]);
     assert_eq!(w.status(&run), WorkflowRunStatus::Failed);
     assert!(w.item(a).is_parked());
+}
+
+#[test]
+fn polls_and_queue_busy_read_only_the_open_items() {
+    let w = world(1);
+    let a = w.enqueue(&["run", "finish"]);
+    let queue = Arc::new(StaleQueue {
+        inner: Arc::clone(&w.queue),
+        stale: AtomicBool::new(false),
+        lists: AtomicUsize::new(0),
+    });
+    let runner = Runner::start(
+        RunnerStores {
+            queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        config(),
+        w.clock.now(),
+    )
+    .expect("start");
+
+    let busy = || runkon_queue::queue_busy(queue.as_ref(), w.runs.as_ref(), w.clock.now());
+
+    // A start, a dead run's resume, a move to the next phase, then the end of the item.
+    w.poll(&runner);
+    let run = w.run_of(a);
+    w.engine_takes(&run);
+    assert!(busy().unwrap());
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
+    w.complete(&run);
+    w.poll(&runner);
+    w.poll(&runner);
+    let finish = w.run_of(a);
+    assert_ne!(finish, run);
+    w.engine_takes(&finish);
+    w.complete(&finish);
+    w.poll(&runner);
+    w.poll(&runner);
+    assert!(w.item(a).is_done());
+    assert!(w.events().contains(&"queue.empty"));
+    assert!(!busy().unwrap());
+
+    assert_eq!(queue.lists.load(Ordering::SeqCst), 0);
 }
 
 /// The world's pools, counting the calls that write the line.

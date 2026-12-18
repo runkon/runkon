@@ -377,7 +377,8 @@ where
         self.release_place(place)
     }
 
-    /// Whether nothing holds `item` back: every blocker done, and no `after` hold. An
+    /// Whether nothing holds `item` back: every blocker done, and no `after` hold. `by_id`
+    /// has the open items, so a blocker missing from it is done or has left the queue. An
     /// `after` hold whose other item is done is released (applying its retry option), and
     /// one that ended parks the item; either way the item is looked at again next poll.
     fn ready(
@@ -388,7 +389,7 @@ where
     ) -> Result<bool, QueueError> {
         for blocker in &item.depends_on {
             let done = match blocker {
-                // An item that left the queue no longer blocks.
+                // An item that is done or left the queue isn't in `by_id`: it no longer blocks.
                 ItemRef::Item(id) => by_id.get(id).is_none_or(|other| other.is_done()),
                 ItemRef::External { .. } => matches!(
                     self.host.blocker(&self.decode(item)?, blocker)?,
@@ -402,7 +403,13 @@ where
         let Some(after) = &item.after else {
             return Ok(true);
         };
-        match after_status(after, by_id.get(&after.item).copied(), now) {
+        // Not among the open items: done, which releases the hold, or gone, which ends it.
+        let finished = match by_id.contains_key(&after.item) {
+            true => None,
+            false => self.stores.queue.get(&after.item)?,
+        };
+        let other = by_id.get(&after.item).copied().or(finished.as_ref());
+        match after_status(after, other, now) {
             AfterStatus::Holding => {}
             AfterStatus::Released => {
                 self.update_item(item, now, |it| it.release_after(now))?;

@@ -392,6 +392,8 @@ fn attempt_from(row: AttemptRow, at: &str) -> Result<Attempt, QueueError> {
 #[derive(Clone, Copy)]
 enum Select<'a> {
     All,
+    /// The items that aren't done.
+    Open,
     /// The item with this id.
     One(&'a str),
     /// The items whose claim's lease ran out before this stored time.
@@ -403,6 +405,10 @@ impl<'a> Select<'a> {
     fn filter(self, column: &str) -> String {
         match self {
             Select::All => String::new(),
+            Select::Open => format!(
+                "WHERE {column} IN \
+                 (SELECT id FROM runkon_queue_items WHERE phase_state <> 'done')"
+            ),
             Select::One(_) => format!("WHERE {column} = ?1"),
             Select::Expired(_) => format!(
                 "WHERE {column} IN \
@@ -413,7 +419,7 @@ impl<'a> Select<'a> {
 
     fn param(self) -> Option<&'a str> {
         match self {
-            Select::All => None,
+            Select::All | Select::Open => None,
             Select::One(value) | Select::Expired(value) => Some(value),
         }
     }
@@ -422,6 +428,7 @@ impl<'a> Select<'a> {
     fn step(self) -> &'static str {
         match self {
             Select::All => "read the items",
+            Select::Open => "read the open items",
             Select::One(_) => "read the item",
             Select::Expired(_) => "read expired claims",
         }
@@ -664,9 +671,13 @@ fn move_items(
     Ok(())
 }
 
-/// Every item, ordered by `position` and then id.
-fn list_items(conn: &Connection, op: &str) -> Result<Vec<StoredItem>, QueueError> {
-    let mut list = load_items(conn, op, Select::All)?;
+/// The selected items, ordered by `position` and then id.
+fn list_items(
+    conn: &Connection,
+    op: &str,
+    select: Select<'_>,
+) -> Result<Vec<StoredItem>, QueueError> {
+    let mut list = load_items(conn, op, select)?;
     // The SQL order and this comparator agree (ULID text sorts in ULID order); sort
     // with the in-memory store's comparator anyway so the two backends can't drift.
     list.sort_by(|a, b| a.position.cmp(&b.position).then(a.id.cmp(&b.id)));
@@ -1086,7 +1097,7 @@ impl QueueStore for SqliteQueueStore {
         self.write(&op, |conn| {
             let moves = reposition_moves(&read_positions(conn, &op)?, items, &place)?;
             move_items(conn, &op, &moves, now)?;
-            list_items(conn, &op)
+            list_items(conn, &op, Select::All)
         })
     }
 
@@ -1097,7 +1108,12 @@ impl QueueStore for SqliteQueueStore {
 
     fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
         let op = "list";
-        self.read(op, |conn| list_items(conn, op))
+        self.read(op, |conn| list_items(conn, op, Select::All))
+    }
+
+    fn list_open(&self) -> Result<Vec<StoredItem>, QueueError> {
+        let op = "list_open";
+        self.read(op, |conn| list_items(conn, op, Select::Open))
     }
 
     fn update(
@@ -1990,6 +2006,35 @@ mod tests {
             "{msg}"
         );
         assert!(msg.contains("updated_at"), "{msg}");
+    }
+
+    #[test]
+    fn list_open_never_decodes_a_done_item() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let open = item_with_children(&store);
+        let mut done = item_with_children(&store);
+        let done_id = done.id;
+        done.close_as_done(t0()).unwrap();
+        store.update(&done, t0()).unwrap().applied().unwrap();
+
+        // Neither the done item's own row nor its attempts can be read any more.
+        {
+            let conn = conn.lock().unwrap();
+            for sql in [
+                "UPDATE runkon_queue_items SET payload = '{' WHERE id = ?1",
+                "UPDATE runkon_queue_attempts SET started = '!' WHERE item_id = ?1",
+            ] {
+                assert_eq!(conn.execute(sql, [done_id.to_string()]).unwrap(), 1);
+            }
+        }
+        let msg = message(store.list());
+        assert!(msg.contains(&done_id.to_string()), "{msg}");
+
+        let listed = store.list_open().unwrap();
+        assert_eq!(listed.len(), 3, "the open item and both items held on");
+        assert!(listed.contains(&open), "whole, with its child rows");
+        assert!(listed.iter().all(|item| item.id != done_id));
     }
 
     #[test]
