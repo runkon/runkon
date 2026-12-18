@@ -1,0 +1,131 @@
+//! Remembered phases: a phase's ending, kept by the host's subject and fingerprint so the
+//! same input isn't run, or a person asked about it, twice.
+//!
+//! A phase marked [`PhaseDef::remembered`](crate::PhaseDef::remembered()) has its completed
+//! run's ending stored as a [`RememberedResult`], keyed by the host's lasting name for what
+//! the item works on ([`QueueHost::subject`](crate::QueueHost::subject)) and the phase.
+//! While the host's [`fingerprint`](crate::QueueHost::fingerprint) of the input stays the
+//! same, the [`Runner`](crate::Runner) reuses the ending instead of starting a run.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::phase::PhaseName;
+
+/// How a remembered phase ended.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RememberedOutcome {
+    /// The item moved on.
+    Advance,
+    /// The item was parked for a person, as
+    /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson).
+    Park {
+        /// The host's label for the request.
+        kind: String,
+        /// What the person is told (the park's `message`).
+        reason: String,
+    },
+}
+
+/// The ending of a phase for one subject, against a fingerprint of its input. A store keeps
+/// at most one per subject and phase ([`QueueStore::remember`](crate::QueueStore::remember)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RememberedResult {
+    /// What the item worked on ([`QueueHost::subject`](crate::QueueHost::subject)).
+    pub subject: String,
+    /// The phase.
+    pub phase: PhaseName,
+    /// The input's fingerprint when the phase's run started
+    /// ([`QueueHost::fingerprint`](crate::QueueHost::fingerprint)).
+    pub fingerprint: String,
+    /// How the phase ended.
+    pub outcome: RememberedOutcome,
+    /// The run that ended so; `None` for an answer brought from elsewhere.
+    pub run_id: Option<String>,
+    /// When it was recorded. A store truncates it to whole microseconds.
+    pub recorded_at: DateTime<Utc>,
+}
+
+/// What an item keeps about remembering its current phase, in
+/// [`PhaseState::InPhase`](crate::PhaseState::InPhase). The queue sets it; leaving the phase
+/// clears it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct PhaseMemo {
+    /// The fingerprint the phase's run saw when it started, or that of the stored result the
+    /// phase reused. `None` when nothing is remembered for the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<String>,
+    /// A person's retry put the item in this phase: it runs whatever result is stored.
+    #[serde(default)]
+    pub forced: bool,
+    /// The item's park is a remembered answer, so the runner checks at each poll whether the
+    /// fingerprint changed.
+    #[serde(default)]
+    pub parked: bool,
+}
+
+impl PhaseMemo {
+    /// Whether there is nothing to keep, so the stored phase leaves it out.
+    pub(crate) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The memo of a phase a person's retry landed on, whose run (if it resumes one) keeps
+    /// `fingerprint`.
+    pub(crate) fn forced(fingerprint: Option<String>) -> Self {
+        Self {
+            fingerprint,
+            forced: true,
+            parked: false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::t0;
+
+    #[test]
+    fn results_round_trip_through_json() {
+        for (outcome, tag) in [
+            (RememberedOutcome::Advance, "advance"),
+            (
+                RememberedOutcome::Park {
+                    kind: "questions".into(),
+                    reason: "which page?".into(),
+                },
+                "park",
+            ),
+        ] {
+            let json = serde_json::to_value(&outcome).unwrap();
+            assert_eq!(json["outcome"], tag);
+            let result = RememberedResult {
+                subject: "ticket-1".into(),
+                phase: "check".into(),
+                fingerprint: "v1".into(),
+                outcome,
+                run_id: None,
+                recorded_at: t0(),
+            };
+            let json = serde_json::to_string(&result).unwrap();
+            assert_eq!(
+                serde_json::from_str::<RememberedResult>(&json).unwrap(),
+                result
+            );
+        }
+    }
+
+    #[test]
+    fn a_memo_reads_back_with_any_field_missing() {
+        let empty: PhaseMemo = serde_json::from_str("{}").unwrap();
+        assert!(empty.is_empty());
+        let memo = PhaseMemo::forced(Some("v1".into()));
+        assert!(!memo.is_empty());
+        let json = serde_json::to_string(&memo).unwrap();
+        assert_eq!(serde_json::from_str::<PhaseMemo>(&json).unwrap(), memo);
+    }
+}

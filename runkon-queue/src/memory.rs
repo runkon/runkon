@@ -8,7 +8,9 @@ use chrono::{DateTime, Duration, Utc};
 use crate::claim::{self, holds_claim, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed};
 use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
+use crate::phase::PhaseName;
 use crate::placement::{reposition_moves, EnqueueBatch, Placement};
+use crate::remember::RememberedResult;
 use crate::runner_store::{
     acquire_runner_on, Pause, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease,
     RunnerRecord, RunnerStore,
@@ -24,7 +26,11 @@ use crate::Fenced;
 pub struct InMemoryQueueStore {
     items: Mutex<BTreeMap<ItemId, StoredItem>>,
     runner: Mutex<RunnerTables>,
+    results: Mutex<Results>,
 }
+
+/// The remembered results, by subject and phase.
+type Results = BTreeMap<(String, PhaseName), RememberedResult>;
 
 /// The runner record (with its lease token), the pause (kept apart from the record, so it
 /// exists with no runner) and the resume counts.
@@ -51,6 +57,12 @@ impl InMemoryQueueStore {
         self.runner
             .lock()
             .map_err(|_| QueueError::backend("InMemoryQueueStore: runner mutex poisoned"))
+    }
+
+    fn lock_results(&self) -> Result<MutexGuard<'_, Results>, QueueError> {
+        self.results
+            .lock()
+            .map_err(|_| QueueError::backend("InMemoryQueueStore: results mutex poisoned"))
     }
 }
 
@@ -382,6 +394,32 @@ impl QueueStore for InMemoryQueueStore {
             .values_mut()
             .filter_map(|item| claim::expire_claim_on(item, now))
             .collect())
+    }
+
+    fn remembered(
+        &self,
+        subject: &str,
+        phase: &PhaseName,
+    ) -> Result<Option<RememberedResult>, QueueError> {
+        let key = (subject.to_string(), phase.clone());
+        Ok(self.lock_results()?.get(&key).cloned())
+    }
+
+    fn remember(&self, result: &RememberedResult) -> Result<(), QueueError> {
+        let stored = RememberedResult {
+            recorded_at: truncate(result.recorded_at),
+            ..result.clone()
+        };
+        let key = (stored.subject.clone(), stored.phase.clone());
+        self.lock_results()?.insert(key, stored);
+        Ok(())
+    }
+
+    fn forget(&self, subject: &str) -> Result<usize, QueueError> {
+        let mut results = self.lock_results()?;
+        let before = results.len();
+        results.retain(|(of, _), _| of != subject);
+        Ok(before - results.len())
     }
 }
 

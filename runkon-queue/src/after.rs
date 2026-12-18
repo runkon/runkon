@@ -15,7 +15,8 @@ use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::item::{ItemId, QueueItem};
 use crate::park::{ParkReason, RetryOption};
-use crate::state::{PhaseState, PhaseStep};
+use crate::remember::PhaseMemo;
+use crate::state::PhaseState;
 
 /// An item's hold on another item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -182,7 +183,17 @@ impl<P> QueueItem<P> {
         self.park = None;
         self.attempts.clear();
         if let PhaseState::InPhase { name, .. } = &self.phase {
-            self.phase = PhaseState::in_phase(name.clone(), PhaseStep::Waiting);
+            // The release applies the option once the phase's run is gone from here, so a
+            // resume of that run takes its start fingerprint along.
+            let fingerprint = match &option {
+                RetryOption::ResumeFrom { run_id, .. } => self.phase.fingerprint_for_resume(run_id),
+                _ => None,
+            };
+            let memo = PhaseMemo {
+                fingerprint,
+                ..PhaseMemo::default()
+            };
+            self.phase = PhaseState::waiting(name.clone(), None, memo);
         }
         self.after = Some(After {
             item: other,
@@ -245,6 +256,7 @@ impl<P> QueueItem<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::PhaseStep;
     use crate::test_util::{item, t0};
     use chrono::Duration;
     use std::collections::HashMap;
@@ -443,6 +455,33 @@ mod tests {
         let events = a.release_after(t0()).unwrap();
         assert_eq!(events[0].name(), "queue.item_retried");
         assert_eq!(a.after, None);
+    }
+
+    #[test]
+    fn a_held_resume_keeps_the_start_fingerprint_of_the_phases_own_run_only() {
+        for (failed_run, kept) in [("run-a", Some("v1")), ("child-run", None)] {
+            let (mut a, b, items) = two();
+            a.advance(t0()).unwrap();
+            a.phase_started("run-a", t0()).unwrap();
+            a.record_fingerprint(Some("v1".into())).unwrap();
+            let reason = ParkReason::Failed {
+                phase: None,
+                run_id: Some(failed_run.into()),
+                error: "boom".into(),
+            };
+            a.park(reason, t0()).unwrap();
+            let resume = RetryOption::ResumeFrom {
+                run_id: failed_run.into(),
+                step: None,
+            };
+            a.retry_after(resume, b.id, lookup(&items), t0()).unwrap();
+            a.release_after(t0()).unwrap();
+            let PhaseState::InPhase { memo, resume, .. } = &a.phase else {
+                panic!("in phase");
+            };
+            assert!(resume.is_some());
+            assert_eq!(memo, &PhaseMemo::forced(kept.map(str::to_string)));
+        }
     }
 
     #[test]

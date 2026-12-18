@@ -136,14 +136,33 @@ The claims that failed or expired since the item was enqueued or a person last r
 
 Primary key: `(item_id, ordinal)`.
 
+## `runkon_queue_results`
+
+How a remembered phase last ended for a subject, reused while the input's fingerprint stays the same. At most one row per subject and phase; `remember` replaces it whole. It came with schema version 4.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `subject` | text | The host's lasting name for what an item works on (`QueueHost::subject`): a ticket or document id, or the item's id by default. |
+| `phase` | text | The phase's name. |
+| `fingerprint` | text | The input's fingerprint when the phase's run started (`QueueHost::fingerprint`). Opaque to the store. |
+| `outcome_kind` | text | The `outcome` tag of `outcome`: `advance` or `park`, and any outcome a later build adds. Written from `outcome`, for queries; never read back. |
+| `outcome` | JSON | The whole `RememberedOutcome`. |
+| `run_id` | text, nullable | The run that ended so. Missing for an answer the host brought from elsewhere. Not a reference: the run tables are another crate's. |
+| `recorded_at` | timestamp | When the result was recorded, from the caller. |
+
+Primary key: `(subject, phase)`. `forget` deletes by `subject` alone.
+
+The table refers to no item, on purpose: a result outlives the item it came from, so `remove` never touches it.
+
 ## JSON shapes
 
 The JSON columns hold the serde form of the crate's types, so their rustdoc (on docs.rs) is the full shape. In short:
 
 - Times inside JSON are RFC 3339 strings in UTC (for example `"2031-01-01T00:00:00.000001Z"`).
-- `PhaseState` is an object tagged by `state`: `{"state": "pending"}`, `{"state": "in_phase", "name": …, "step": …, "run_id": …, "resume": …}` or `{"state": "done", "closed_by_person": …, "at": …}`. Its `step` is tagged by `kind`: `waiting`, `running`, `gated` (with an optional `gate`) or `done`.
+- `PhaseState` is an object tagged by `state`: `{"state": "pending"}`, `{"state": "in_phase", "name": …, "step": …, "run_id": …, "resume": …, "memo": …}` or `{"state": "done", "closed_by_person": …, "at": …}`. Its `step` is tagged by `kind`: `waiting`, `running`, `gated` (with an optional `gate`) or `done`. `memo` is there only for a remembered phase with something to keep: `{"fingerprint": …, "forced": …, "parked": …}`, the fingerprint its run saw at its start, whether a person's retry forced the phase, and whether the item's park is a remembered answer. Rows written before version 4 have no `memo`.
 - `ItemRef` is `{"item": "<id>"}` or `{"external": {"kind": …, "id": …}}`.
 - `ParkReason` is tagged by `reason`; `RetryOption` by `option` (`resume_from`, `run_phase_again`, `start_over`, `close_as_done`). An `attempts_exhausted` reason lists the attempts, each `{"claimant": {"kind": …, "id": …}, "run_id": …, "started": …, "ended": …, "end": {"end": "failed", "why": …}}` or with `"end": {"end": "expired"}`.
+- `RememberedOutcome` is tagged by `outcome`: `{"outcome": "advance"}` or `{"outcome": "park", "kind": …, "reason": …}`.
 - `BeingFixed` is `{"note": …, "by": …, "since": …, "until": …}`.
 
 A backend stores these documents as the crate gives them. It needn't understand them.
@@ -202,6 +221,6 @@ One row per schema migration applied to the store.
 | `description` | text | |
 | `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
 
-The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, and `migrate` on an older database adds it without touching the other rows. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, and version 4 adds `runkon_queue_results`; `migrate` on an older database adds each without touching the other rows. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
 These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.

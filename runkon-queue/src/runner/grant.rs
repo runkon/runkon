@@ -9,7 +9,8 @@ use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::{
-    is_waiting, item_of_root, item_place, phase_run, pool_err, Next, PollReport, Runner, StartHold,
+    is_waiting, item_of_root, item_place, phase_run, pool_err, with_causes, Next, PollReport,
+    Runner, StartHold,
 };
 use crate::after::{after_status, AfterStatus};
 use crate::claim::{claim_with_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
@@ -64,9 +65,12 @@ where
     /// Put ready items in line, then grant each pool's free places to the holders next in
     /// line. Each failure is logged.
     pub(super) fn grant(&self, now: DateTime<Utc>, report: &mut PollReport) {
-        let Some((items, statuses)) = self.snapshot() else {
+        let Some((mut items, statuses)) = self.snapshot() else {
             return;
         };
+        // First, so an item whose input changed lines up in this poll, and no later check
+        // sees it parked.
+        self.recheck_parked(&mut items, now);
         let by_id: HashMap<ItemId, &StoredItem> = items.iter().map(|i| (i.id, i)).collect();
 
         // Items that already hold their phase's place (a start interrupted before the run
@@ -235,7 +239,8 @@ where
     /// Bring a pending item, or one whose phase is done, into its next phase; then put an
     /// item waiting to start a phase in its pool's line when nothing holds it back, or take
     /// it out of line when something does (the pause among them). An item the host holds is
-    /// added to `holds`. Returns the item, its phase and its place when it already holds the
+    /// added to `holds`, and one whose phase has a remembered result that still holds ends
+    /// the phase with it. Returns the item, its phase and its place when it already holds the
     /// place.
     fn line_up(
         &self,
@@ -283,9 +288,13 @@ where
             return Ok(None);
         }
         let place = item_place(statuses, &def.pool, &item.id);
-        if let Some(hold) = self.host_hold(&item, &def, now) {
+        let on_hold = |hold| {
             holds.insert(item.id, hold);
-            self.give_back_start(&item, place.as_ref(), now)?;
+        };
+        if self
+            .check_start(&item, &def, place.as_ref(), on_hold, now)?
+            .is_none()
+        {
             if waiting {
                 self.leave_line(&def.pool, &holder)?;
             }
@@ -312,7 +321,7 @@ where
 
     /// Ask the host whether `item` may start the phase `def`: the hold when it may not, or
     /// when it couldn't answer (logged).
-    fn host_hold(
+    pub(super) fn host_hold(
         &self,
         item: &StoredItem,
         def: &PhaseDef,
@@ -361,11 +370,11 @@ where
         })
     }
 
-    /// Give back what an interrupted start left on `item`, which the host now holds: the
-    /// runner's own claim, not as an attempt (left alone, its lease would run out and count
-    /// as one), then `place`. In that order, so that should the release fail, the next poll
-    /// finds the place and tries again.
-    fn give_back_start(
+    /// Give back what an interrupted start left on `item`, which the host now holds or
+    /// whose phase needs no run: the runner's own claim, not as an attempt (left alone, its
+    /// lease would run out and count as one), then `place`. In that order, so that should
+    /// the release fail, the next poll finds the place and tries again.
+    pub(super) fn give_back_start(
         &self,
         item: &StoredItem,
         place: Option<&Place>,
@@ -579,8 +588,9 @@ where
     }
 
     /// Claim `item` (through the host's admission check), take its place (or use `held`),
-    /// and start its phase's run. The host is asked first whether it may start: it was asked
-    /// when the item lined up, but items started since may have changed the answer.
+    /// and start its phase's run. The host is asked first whether it may start, and whether a
+    /// remembered result holds: it was asked when the item lined up, but items started since
+    /// may have changed the answer.
     fn start_phase(
         &self,
         item: &StoredItem,
@@ -590,14 +600,15 @@ where
         report: &mut PollReport,
     ) -> Result<Next, QueueError> {
         let holder = Holder::queue_item(item.id.to_string(), def.name.as_str());
-        if let Some(hold) = self.host_hold(item, def, now) {
+        let on_hold = |hold| {
             self.memory().start_holds.insert(item.id, hold);
-            self.give_back_start(item, held.as_ref(), now)?;
+        };
+        let Some(fingerprint) = self.check_start(item, def, held.as_ref(), on_hold, now)? else {
             if held.is_none() {
                 self.leave_line(&def.pool, &holder)?;
             }
             return Ok(Next::PassedOver);
-        }
+        };
         let claimed = claim_with_admission::<P, H, _>(
             self.stores.queue.as_ref(),
             self.host.as_ref(),
@@ -659,7 +670,7 @@ where
             }]);
         }
 
-        match self.launch_phase(&claim, def, &place, now) {
+        match self.launch_phase(&claim, def, &place, fingerprint, now) {
             Ok(Launched::Started(run_id)) => report.started.push(run_id),
             Ok(Launched::NotYet(e)) => {
                 tracing::warn!(
@@ -687,16 +698,18 @@ where
     }
 
     /// Create (or, for a person's resume, pick) the phase's run, record it on the item,
-    /// then start it through the host. An error before the item records the run undoes
-    /// the start, as does a failed resume (the caller releases the place and fails the
-    /// claim); a failed start of a recorded run is logged and the run is started again
-    /// after `start_grace`. A transient error from the host's `prepare` isn't a failure:
-    /// see [`Launched::NotYet`].
+    /// then start it through the host. `fingerprint`, taken just before the claim, is kept
+    /// with a new run; a resumed run keeps the one its start saw. An error before the item
+    /// records the run undoes the start, as does a failed resume (the caller releases the
+    /// place and fails the claim); a failed start of a recorded run is logged and the run
+    /// is started again after `start_grace`. A transient error from the host's `prepare`
+    /// isn't a failure: see [`Launched::NotYet`].
     fn launch_phase(
         &self,
         claim: &Claim,
         def: &PhaseDef,
         place: &Place,
+        fingerprint: Option<String>,
         now: DateTime<Utc>,
     ) -> Result<Launched, QueueError> {
         let stored = self
@@ -709,6 +722,7 @@ where
             PhaseState::InPhase { resume, .. } => resume.clone(),
             _ => None,
         };
+        let new_run = resume_from.is_none();
         let start_place = def.runs_agents.then(|| place.clone());
         let agent_pool = def.agent_pool();
 
@@ -746,8 +760,13 @@ where
 
         // Record the run before any process exists, so a crash from here on leaves a run
         // the runner finds again, never a second run for the phase.
-        let recorded =
-            self.update_item(&stored, now, |it| it.phase_started(run_id.clone(), now))?;
+        let recorded = self.update_item(&stored, now, |it| {
+            let events = it.phase_started(run_id.clone(), now)?;
+            if new_run {
+                it.record_fingerprint(fingerprint.clone())?;
+            }
+            Ok(events)
+        })?;
         if recorded.is_none() {
             return Err(QueueError::backend(format!(
                 "item {} changed while its phase {} started",
@@ -790,18 +809,6 @@ where
         }
         Ok(Launched::Started(run_id))
     }
-}
-
-/// `error`'s text followed by that of each error under it: a host's error keeps its cause
-/// in [`source`](std::error::Error::source), which `Display` leaves out.
-fn with_causes(error: &QueueError) -> String {
-    let mut text = error.to_string();
-    let mut cause = std::error::Error::source(error);
-    while let Some(under) = cause {
-        text = format!("{text}: {under}");
-        cause = under.source();
-    }
-    text
 }
 
 #[cfg(test)]
