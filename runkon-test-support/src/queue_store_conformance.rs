@@ -34,6 +34,7 @@
 /// the real one, which catches a backend that reads its own clock.
 ///
 /// It covers: ordering by position then id, and appending after the highest position;
+/// `list_open` returning exactly the items that aren't done, whole and in `list`'s order;
 /// idempotent enqueue by id; concurrent claims granting exactly one; a second claimant
 /// refused while the lease holds (at exactly `lease_until` too); claim generations and
 /// ULID tokens; fencing of `renew_claim`, `attach_run` and `end_claim` by token and
@@ -141,6 +142,93 @@ macro_rules! queue_store_conformance {
                 let order: Vec<ItemId> =
                     p.list().expect("list").into_iter().map(|i| i.id).collect();
                 assert_eq!(order, vec![id(1), id(9), id(8), id(2), id(3), id(7)]);
+            }
+
+            /// `list_open` returns exactly the items that aren't done (pending, in a phase
+            /// or parked), ordered as `list` orders them.
+            #[test]
+            fn list_open_returns_the_undone_items_in_list_order() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                // Out of id order, with ids 2 to 5 sharing a position.
+                for (n, position) in [(6, 9), (5, 4), (4, 4), (3, 4), (2, 4), (1, 7), (7, 1)] {
+                    enqueue(p, new_item().with_id(id(n)).at_position(position), now);
+                }
+                let park = |n: u128| {
+                    let mut item = get(p, &id(n));
+                    item.park(ParkReason::Held { note: "wait".into() }, now)
+                        .expect("park");
+                    update(p, &item, now)
+                };
+                // 4 is in its phase, 2 and 6 are parked, 3 (parked first) and 7 are done.
+                let mut in_phase = get(p, &id(4));
+                in_phase.advance(now).expect("advance");
+                update(p, &in_phase, now);
+                park(2);
+                park(6);
+                for mut done in [park(3), get(p, &id(7))] {
+                    done.close_as_done(now).expect("close");
+                    update(p, &done, now);
+                }
+
+                let open = p.list_open().expect("list_open");
+                assert_eq!(ids_of(&open), vec![id(2), id(4), id(5), id(1), id(6)]);
+                let mut undone = p.list().expect("list");
+                assert_eq!(undone.len(), 7, "`list` keeps the done items");
+                undone.retain(|item| !item.is_done());
+                assert_eq!(open, undone);
+            }
+
+            /// `list_open` returns an item whole: its claim, attempts, park and `after`.
+            #[test]
+            fn list_open_returns_items_whole() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let other = enqueue(p, new_item(), now);
+                let item = enqueue(p, new_item().with_max_attempts(3), now);
+                let first = granted(p, &item.id, "a", now);
+                assert!(p
+                    .end_claim(&first, failed("x"), now)
+                    .expect("end_claim")
+                    .is_applied());
+                granted(p, &item.id, "a", now);
+                let mut edited = get(p, &item.id);
+                edited
+                    .set_after(
+                        other.id,
+                        |id| p.get(id).map(|item| item.as_ref().map(AfterTarget::of)),
+                        now,
+                    )
+                    .expect("set_after");
+                edited
+                    .park(ParkReason::Held { note: "wait".into() }, now)
+                    .expect("park");
+                update(p, &edited, now);
+
+                let stored = get(p, &item.id);
+                assert!(stored.claim.is_some() && stored.park.is_some());
+                assert_eq!(stored.attempts.len(), 1);
+                let open = p.list_open().expect("list_open");
+                assert_eq!(open, vec![get(p, &other.id), stored]);
+            }
+
+            /// `list_open` is empty for an empty store and for one whose every item is done.
+            #[test]
+            fn list_open_is_empty_when_nothing_is_open() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                assert!(p.list_open().expect("list_open").is_empty());
+
+                for _ in 0..2 {
+                    let mut item = enqueue(p, new_item(), now);
+                    item.close_as_done(now).expect("close");
+                    update(p, &item, now);
+                }
+                assert!(p.list_open().expect("list_open").is_empty());
+                assert_eq!(p.list().expect("list").len(), 2);
             }
 
             /// Enqueuing an id already stored returns the stored item unchanged.
