@@ -1,5 +1,9 @@
 # Changelog — runkon-flow
 
+## 0.19.0 — Breaking
+
+- **Fixed:** cancelling a run during a step with `retries` no longer starts the retry. After each attempt of a `call`, `script`, `parallel` branch or `call workflow` step, including those in child runs, the engine checks whether the run (or an ancestor run) is cancelled, reading the store directly rather than waiting for the 5-second poll. If it is, no retry or `on_fail` starts, and the attempt rows of `call`, `script` and `parallel` steps, including those in child runs, are recorded `failed` with `step_error = "cancelled"`, as gate rows of a cancelled run already are. An attempt that finishes after the cancel is recorded that way too, not `completed`. The `call workflow` step's own row starts no retry but, like a `foreach` step row, is still `failed` with no `step_error`. Agent and script attempts interrupted by a cancel used to have no `step_error`; hosts that tell a cancel from a failure can read `step_error = "cancelled"`. No step status is added.
+
 ## 0.18.0 — Breaking
 
 - **Added:** resource pools at step boundaries. `resource = "<pool key>"` (which may use the workflow's inputs, as in `merge:{{repo}}`) is allowed on `call`, `script`, `call workflow`, `parallel` and `foreach`; anywhere else it is a parse error that says where it is allowed. Give the engine a runkon-pool `PoolStore` with `FlowEngineBuilder::pool_store` (and its agent pool with `agent_pool`, default `agent`) and, before each step, a run keeps, releases or swaps its one pool place: a `call` defaults to the agent pool, a `parallel` block takes one agent place, a gate releases the place, and child runs use the places their ancestors hold. Places are renewed with the run's lease and released on every ending. Without a pool store nothing changes. See `docs/resource-pools.md`.
