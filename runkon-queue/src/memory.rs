@@ -10,8 +10,8 @@ use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
 use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::runner_store::{
-    acquire_runner_on, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
-    RunnerStore,
+    acquire_runner_on, Pause, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease,
+    RunnerRecord, RunnerStore,
 };
 use crate::schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::store::QueueStore;
@@ -26,10 +26,12 @@ pub struct InMemoryQueueStore {
     runner: Mutex<RunnerTables>,
 }
 
-/// The runner record (with its lease token) and the resume counts.
+/// The runner record (with its lease token), the pause (kept apart from the record, so it
+/// exists with no runner) and the resume counts.
 #[derive(Debug, Default)]
 struct RunnerTables {
     record: Option<(RunnerRecord, String)>,
+    pause: Option<Pause>,
     resumes: HashMap<String, u32>,
 }
 
@@ -69,14 +71,16 @@ impl RunnerStore for InMemoryQueueStore {
     ) -> Result<RunnerClaim, QueueError> {
         let mut tables = self.lock_runner()?;
         let previous = tables.record.as_ref().map(|(r, _)| r);
-        Ok(match acquire_runner_on(previous, info, lease, now)? {
-            Ok((record, token)) => {
-                let granted = RunnerLease::of(&record, token.clone());
-                tables.record = Some((record, token));
-                RunnerClaim::Granted(granted)
-            }
-            Err(live) => RunnerClaim::Held(live),
-        })
+        Ok(
+            match acquire_runner_on(previous, info, lease, now, tables.pause.as_ref())? {
+                Ok((record, token)) => {
+                    let granted = RunnerLease::of(&record, token.clone());
+                    tables.record = Some((record, token));
+                    RunnerClaim::Granted(granted)
+                }
+                Err(live) => RunnerClaim::Held(live),
+            },
+        )
     }
 
     fn heartbeat(
@@ -89,10 +93,17 @@ impl RunnerStore for InMemoryQueueStore {
         let now = truncate(now);
         let until = claim::lease_until(now, ttl)?;
         let mut tables = self.lock_runner()?;
+        let pause = tables.pause.clone();
         let Some(record) = leased(&mut tables, lease) else {
             return Ok(Fenced::Stale);
         };
-        Ok(Fenced::Applied(record.beat(lease, until, now, holds)))
+        Ok(Fenced::Applied(record.beat(
+            lease,
+            until,
+            now,
+            holds,
+            pause.as_ref(),
+        )))
     }
 
     fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
@@ -118,7 +129,25 @@ impl RunnerStore for InMemoryQueueStore {
     }
 
     fn runner(&self) -> Result<Option<RunnerRecord>, QueueError> {
-        Ok(self.lock_runner()?.record.as_ref().map(|(r, _)| r.clone()))
+        let tables = self.lock_runner()?;
+        Ok(tables.record.as_ref().map(|(r, _)| RunnerRecord {
+            paused: tables.pause.clone(),
+            ..r.clone()
+        }))
+    }
+
+    fn set_paused(
+        &self,
+        paused: Option<Pause>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Pause>, QueueError> {
+        let paused = Pause::prepare(paused, now)?;
+        let mut tables = self.lock_runner()?;
+        Ok(std::mem::replace(&mut tables.pause, paused))
+    }
+
+    fn pause(&self) -> Result<Option<Pause>, QueueError> {
+        Ok(self.lock_runner()?.pause.clone())
     }
 
     fn run_resumes(&self, run_id: &str) -> Result<u32, QueueError> {
