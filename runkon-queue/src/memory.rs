@@ -141,11 +141,7 @@ impl RunnerStore for InMemoryQueueStore {
         paused: Option<Pause>,
         now: DateTime<Utc>,
     ) -> Result<Option<Pause>, QueueError> {
-        let now = truncate(now);
-        let paused = paused.map(Pause::truncated);
-        if let Some(pause) = &paused {
-            pause.check(now)?;
-        }
+        let paused = Pause::prepare(paused, now)?;
         let mut tables = self.lock_runner()?;
         Ok(std::mem::replace(&mut tables.pause, paused))
     }

@@ -141,6 +141,19 @@ impl Pause {
         !(self.allow == PauseAllow::FinishPhases && def.finishing)
     }
 
+    /// What [`set_paused`](RunnerStore::set_paused) stores when asked for `paused` at
+    /// `now`: the pause truncated and checked. Errors: as [`check`](Self::check).
+    pub(crate) fn prepare(
+        paused: Option<Self>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Self>, QueueError> {
+        let paused = paused.map(Self::truncated);
+        if let Some(pause) = &paused {
+            pause.check(crate::item::truncate(now))?;
+        }
+        Ok(paused)
+    }
+
     /// The pause with its times truncated to whole microseconds, as a store keeps them.
     pub(crate) fn truncated(mut self) -> Self {
         self.since = crate::item::truncate(self.since);

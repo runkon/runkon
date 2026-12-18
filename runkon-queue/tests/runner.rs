@@ -2366,3 +2366,40 @@ fn busy_counts_working_and_dead_runs_but_not_gated_or_suspended_ones() {
         "a dead run waiting for its resume"
     );
 }
+
+#[test]
+fn a_changed_pause_is_announced_again() {
+    let w = world(1);
+    let runner = w.runner();
+    w.pause(PauseAllow::Nothing);
+    w.poll(&runner);
+    let changed = w.pause(PauseAllow::FinishPhases);
+    w.poll(&runner);
+    w.poll(&runner);
+    assert_eq!(w.count("queue.paused"), 2, "once for each pause");
+    assert_eq!(w.count("queue.resumed"), 0);
+    assert_eq!(runner.pause(), Some(changed));
+}
+
+#[test]
+fn a_suspended_run_outside_the_queue_stays_suspended_while_paused_with_finish_phases() {
+    let w = world(1);
+    let runner = w.runner();
+    let other = w.occupy("agent", "outside-run");
+    let run = w.manual_run();
+    let engine = w.engine_takes(&run);
+    w.suspend(&run, &engine, "agent", "review");
+    w.poll(&runner);
+
+    w.pause(PauseAllow::FinishPhases);
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    for _ in 0..2 {
+        assert!(w.poll(&runner).resumed.is_empty());
+    }
+    assert!(w.resumes().is_empty());
+    assert_eq!(w.status(&run), WorkflowRunStatus::Waiting);
+    assert!(w.places("agent").is_empty());
+
+    w.unpause();
+    assert_eq!(w.poll(&runner).resumed, vec![run]);
+}

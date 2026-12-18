@@ -135,13 +135,19 @@ where
                 };
                 let item = item_of_root(items, &self.root_of(run_id)?);
                 if self.pause_holds_run(item, now)? {
-                    self.stores
-                        .pools
-                        .cancel_wait(&status.pool, &waiter.holder)
-                        .map_err(pool_err)?;
+                    self.leave_line(&status.pool, &waiter.holder)?;
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Take `holder` out of `pool`'s line.
+    fn leave_line(&self, pool: &PoolKey, holder: &Holder) -> Result<(), QueueError> {
+        self.stores
+            .pools
+            .cancel_wait(pool, holder)
+            .map_err(pool_err)?;
         Ok(())
     }
 
@@ -257,10 +263,7 @@ where
         let waiting = is_waiting(statuses, &def.pool, &holder);
         if claimed_by_other || !self.ready(&item, by_id, now)? || self.pause_holds(&def, now) {
             if waiting {
-                self.stores
-                    .pools
-                    .cancel_wait(&def.pool, &holder)
-                    .map_err(pool_err)?;
+                self.leave_line(&def.pool, &holder)?;
             }
             return Ok(None);
         }
@@ -373,20 +376,14 @@ where
         });
         if !waits_here {
             // Cancelled, resumed by someone else, or gone: it no longer waits here.
-            self.stores
-                .pools
-                .cancel_wait(pool, holder)
-                .map_err(pool_err)?;
+            self.leave_line(pool, holder)?;
             return Ok(Next::Continue);
         }
         let root = self.root_of(run_id)?;
         let item = item_of_root(items, &root);
         if self.pause_holds_run(item, now)? {
             // Out of line until the pause clears, so it doesn't block the holders behind it.
-            self.stores
-                .pools
-                .cancel_wait(pool, holder)
-                .map_err(pool_err)?;
+            self.leave_line(pool, holder)?;
             return Ok(Next::Continue);
         }
         if self.is_agent_pool(pool) && !self.admit_resume(item, run_id, pool, now)? {
@@ -457,18 +454,12 @@ where
                 } if name.as_str() == phase)
         });
         let Some(item) = waiting else {
-            self.stores
-                .pools
-                .cancel_wait(pool, holder)
-                .map_err(pool_err)?;
+            self.leave_line(pool, holder)?;
             return Ok(Next::Continue);
         };
         let def = self.phase_def(&phase.into())?;
         if self.pause_holds(&def, now) {
-            self.stores
-                .pools
-                .cancel_wait(pool, holder)
-                .map_err(pool_err)?;
+            self.leave_line(pool, holder)?;
             return Ok(Next::Continue);
         }
         self.start_phase(item, &def, None, now, report)
@@ -504,10 +495,7 @@ where
             }
             ClaimOutcome::Refused(refusal) => {
                 tracing::info!("runner: item {} can't be claimed: {refusal:?}", item.id);
-                self.stores
-                    .pools
-                    .cancel_wait(&def.pool, &holder)
-                    .map_err(pool_err)?;
+                self.leave_line(&def.pool, &holder)?;
                 return Ok(Next::Continue);
             }
         };

@@ -1452,11 +1452,7 @@ impl RunnerStore for SqliteQueueStore {
         now: DateTime<Utc>,
     ) -> Result<Option<Pause>, QueueError> {
         let op = "set_paused";
-        let now = truncate(now);
-        let paused = paused.map(Pause::truncated);
-        if let Some(pause) = &paused {
-            pause.check(now)?;
-        }
+        let paused = Pause::prepare(paused, now)?;
         self.write(op, |conn| {
             let previous = pause_row(conn, op)?;
             match &paused {
