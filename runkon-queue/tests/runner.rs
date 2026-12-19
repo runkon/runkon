@@ -3682,7 +3682,7 @@ fn an_advance_verdict_moves_an_item_on_from_a_failed_run() {
     let a = w.enqueue(&["run", "finish"]);
     let runner = w.runner();
     let (run, _) = w.start_phase(&runner, a);
-    w.answer(RunVerdict::Advance { note: None });
+    w.answer(RunVerdict::advance());
     w.fail(&run);
     assert_eq!(w.poll(&runner).advanced, 1);
     let item = w.item(a);
@@ -4070,7 +4070,7 @@ fn an_advance_verdict_moves_an_item_on_from_a_stopped_run() {
     let a = w.enqueue(&["finish"]);
     let runner = w.runner();
     let (run, _) = w.start_phase(&runner, a);
-    w.answer(RunVerdict::Advance { note: None });
+    w.answer(RunVerdict::advance());
     w.end_run(&run, WorkflowRunStatus::Stopped, Some("not ready"));
     assert_eq!(w.poll(&runner).advanced, 1);
     assert_eq!(w.verdicts_asked(), 1);
@@ -4147,7 +4147,7 @@ fn a_stopped_run_a_retry_resumed_is_asked_about_only_after_the_start_grace() {
             step: None,
         },
     );
-    w.answer(RunVerdict::Advance { note: None });
+    w.answer(RunVerdict::advance());
 
     assert_eq!(w.poll(&runner).started, vec![run.clone()]);
     w.poll(&runner);
@@ -4221,7 +4221,7 @@ fn an_advance_verdict_moves_an_item_on_from_a_missing_run() {
     let runner = w.runner();
     w.start_phase(&runner, a);
     w.lose_run(a);
-    w.answer(RunVerdict::Advance { note: None });
+    w.answer(RunVerdict::advance());
     assert_eq!(w.poll(&runner).advanced, 1);
     w.assert_moved_on(a);
 }
@@ -5197,6 +5197,13 @@ impl World {
             .expect("remember");
     }
 
+    /// The whole result stored for `TICKET` in `check`.
+    fn stored_result(&self) -> Option<RememberedResult> {
+        self.queue
+            .remembered(TICKET, &"check".into())
+            .expect("remembered")
+    }
+
     /// What is stored for `TICKET` in `check`: the fingerprint, the outcome and the run.
     fn stored(&self) -> Option<(String, RememberedOutcome, Option<String>)> {
         self.queue
@@ -5236,9 +5243,7 @@ const NOTE: &str = "read the body and 2 comments";
 
 /// An advance with `NOTE`.
 fn noted_verdict() -> RunVerdict {
-    RunVerdict::Advance {
-        note: Some(NOTE.into()),
-    }
+    RunVerdict::advance_with_note(NOTE)
 }
 
 /// What `noted_verdict` is remembered as.
@@ -5414,6 +5419,94 @@ fn a_note_on_a_phase_that_is_not_remembered_is_ignored() {
 }
 
 #[test]
+fn an_unremembered_advance_stores_nothing_and_the_same_input_runs_again() {
+    let w = world(1);
+    let a = w.ticket(&["check", "run"]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.answer(RunVerdict::Advance {
+        note: Some(NOTE.into()),
+        remember: false,
+    });
+    w.complete(&run);
+    assert_eq!(w.poll(&runner).advanced, 1);
+    let item = w.item(a);
+    assert_eq!(item.current_phase().map(|p| p.as_str()), Some("run"));
+    assert!(item.attempts.is_empty() && !item.is_parked());
+    assert_eq!(w.stored(), None);
+
+    assert!(w.queue.remove(&a).expect("remove"));
+    let started = w.start_count();
+    let b = w.ticket(&["check", "run"]);
+    let (again, _) = w.start_phase(&runner, b);
+    assert_ne!(again, run);
+    assert_eq!(w.start_count(), started + 1);
+    assert_eq!(w.start_of(&again).launch.workflow, "check-ticket");
+    assert!(w.reused().is_empty());
+}
+
+#[test]
+fn an_unremembered_advance_leaves_an_earlier_result_as_it_was() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    w.remember("check", "v0", noted_outcome());
+    let before = w.stored_result();
+    assert!(before.is_some());
+    w.clock.advance(5);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.answer(RunVerdict::advance_unremembered());
+    w.complete(&run);
+    w.poll(&runner);
+    assert!(w.item(a).is_done());
+    assert_eq!(w.stored_result(), before);
+}
+
+#[test]
+fn an_unremembered_advance_after_a_persons_retry_leaves_the_stored_park() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    w.remember("check", "v1", park_outcome());
+    let before = w.stored_result();
+    assert!(before.is_some());
+    w.clock.advance(5);
+    let runner = w.runner();
+    w.poll(&runner);
+    assert!(w.item(a).is_parked());
+
+    w.retry(a, RetryOption::RunPhaseAgain);
+    let (run, _) = w.start_phase(&runner, a);
+    w.answer(RunVerdict::advance_unremembered());
+    w.complete(&run);
+    w.poll(&runner);
+    assert!(w.item(a).is_done());
+    assert_eq!(w.stored_result(), before);
+}
+
+#[test]
+fn an_unremembered_advance_changes_nothing_in_a_phase_that_is_not_remembered() {
+    for verdict in [RunVerdict::advance(), RunVerdict::advance_unremembered()] {
+        let case = format!("{verdict:?}");
+        let w = world(1);
+        let a = w.ticket(&["run", "finish"]);
+        let runner = w.runner();
+        let (run, _) = w.start_phase(&runner, a);
+        w.answer(verdict);
+        w.complete(&run);
+        assert_eq!(w.poll(&runner).advanced, 1, "{case}");
+        let item = w.item(a);
+        assert_eq!(
+            item.current_phase().map(|p| p.as_str()),
+            Some("finish"),
+            "{case}"
+        );
+        assert!(item.attempts.is_empty() && !item.is_parked(), "{case}");
+        let stored = w.queue.remembered(TICKET, &"run".into());
+        assert_eq!(stored.expect("remembered"), None, "{case}");
+    }
+}
+
+#[test]
 fn a_parked_item_is_checked_again_only_when_its_fingerprint_changes() {
     let w = world(1);
     let a = w.ticket(&["check"]);
@@ -5530,6 +5623,7 @@ fn a_forced_run_that_fails_below_the_cap_runs_again() {
 
 #[test]
 fn other_endings_store_nothing_and_their_parks_stay() {
+    let unremembered = RunVerdict::advance_unremembered;
     for (verdict, status) in [
         (fail_verdict(), WorkflowRunStatus::Completed),
         (RunVerdict::Wait, WorkflowRunStatus::Completed),
@@ -5541,6 +5635,9 @@ fn other_endings_store_nothing_and_their_parks_stay() {
         (park_verdict(), WorkflowRunStatus::Cancelled),
         (noted_verdict(), WorkflowRunStatus::Stopped),
         (park_verdict(), WorkflowRunStatus::Stopped),
+        (unremembered(), WorkflowRunStatus::Failed),
+        (unremembered(), WorkflowRunStatus::Cancelled),
+        (unremembered(), WorkflowRunStatus::Stopped),
     ] {
         let case = format!("{verdict:?} on {status}");
         let w = world(1);
@@ -5563,7 +5660,11 @@ fn other_endings_store_nothing_and_their_parks_stay() {
 
 #[test]
 fn a_missing_run_stores_nothing_and_its_park_stays() {
-    for (verdict, parks) in [(noted_verdict(), false), (park_verdict(), true)] {
+    for (verdict, parks) in [
+        (noted_verdict(), false),
+        (RunVerdict::advance_unremembered(), false),
+        (park_verdict(), true),
+    ] {
         let w = world(1);
         let a = w.ticket(&["check"]);
         let runner = w.runner();

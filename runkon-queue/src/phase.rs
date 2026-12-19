@@ -134,7 +134,9 @@ impl PhaseDef {
     }
 
     /// The phase, marked as [remembered](Self::remembered()): once its run completes and the
-    /// item advances or is parked for a person, the same input isn't run again.
+    /// item advances or is parked for a person, the same input isn't run again, unless the
+    /// host says not to remember the advance
+    /// ([`RunVerdict::advance_unremembered`](crate::RunVerdict::advance_unremembered)).
     pub fn remembered(mut self) -> Self {
         self.remembered = true;
         self
