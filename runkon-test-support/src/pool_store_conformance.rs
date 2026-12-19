@@ -46,7 +46,9 @@
 /// capped at the free places; fencing of `renew` and `release` by token and generation;
 /// `reap_expired` at the lease boundary; an expired place held until reaped; joining the waiters twice, releasing twice and
 /// cancelling a wait twice as no-ops; `join` without a grant; fenced `transfer` to another
-/// holder; re-acquiring returning the held place; pattern
+/// holder; `reinstate` over a full pool and a capacity of 0, ahead of waiters, removing the
+/// holder's own waiter row, renewing a held or expired place and granting a reaped one anew;
+/// re-acquiring returning the held place; pattern
 /// capacity per concrete key; unknown pools and invalid leases; times from the caller and
 /// ULID tokens; `set_priority` reordering a waiter while keeping its `waiting_since`, and
 /// returning `false` for a holder not waiting or holding a place; `set_capacity` raising,
@@ -651,6 +653,169 @@ macro_rules! pool_store_conformance {
                     p.transfer(&a, &run("c"), ::chrono::Duration::zero(), clock.now()),
                     Err(PoolError::InvalidLease(_))
                 ));
+            }
+
+            /// `reinstate` grants a place over a full pool; nobody else is granted until the
+            /// count is below the capacity.
+            #[test]
+            fn reinstate_grants_over_a_full_pool() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let a = granted(p, "agent", &run("a"), clock.now());
+                let now = clock.advance(5);
+                let b = p
+                    .reinstate(&key("agent"), &run("b"), lease(), now)
+                    .expect("reinstate");
+                assert_eq!(b.pool, key("agent"));
+                assert_eq!(b.holder, run("b"));
+                assert_eq!(b.generation, a.generation + 1);
+                assert_eq!(b.lease_until, now + lease());
+                assert_eq!(pool_status(p, "agent").places, vec![a.clone(), b.clone()]);
+
+                assert_eq!(acquire(p, "agent", &run("c"), 0, now), None);
+                assert!(grantable_ids(p, "agent").is_empty());
+                assert!(p.release(&a).expect("release").is_applied());
+                assert!(grantable_ids(p, "agent").is_empty(), "b still fills the pool");
+                assert_eq!(acquire(p, "agent", &run("c"), 0, now), None);
+                assert!(p.release(&b).expect("release").is_applied());
+                assert_eq!(grantable_ids(p, "agent"), ["c"]);
+                assert!(acquire(p, "agent", &run("c"), 0, now).is_some());
+            }
+
+            /// `reinstate` grants a place in a pool of capacity 0, which still grants
+            /// nobody else.
+            #[test]
+            fn reinstate_grants_in_a_pool_of_zero() {
+                let store = ($make_store)(specs(&[("agent", 0)]));
+                let p: &dyn PoolStore = &store;
+                let now = FakeClock::new().now();
+                let a = p
+                    .reinstate(&key("agent"), &run("a"), lease(), now)
+                    .expect("reinstate");
+                assert_eq!(a.generation, 1);
+                assert_eq!(pool_status(p, "agent").places, vec![a.clone()]);
+                assert_eq!(acquire(p, "agent", &run("b"), 0, now), None);
+                assert!(p.release(&a).expect("release").is_applied());
+                assert!(grantable_ids(p, "agent").is_empty());
+            }
+
+            /// `reinstate` goes ahead of a waiter ranked first, whose row is kept, and
+            /// removes the holder's own waiter row.
+            #[test]
+            fn reinstate_passes_the_line_by() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let first = clock.now();
+                assert!(p.join(&key("agent"), &run("first"), 0, first).expect("join"));
+                let now = clock.advance(1);
+                assert!(p.join(&key("agent"), &run("a"), 5, now).expect("join"));
+
+                let a = p
+                    .reinstate(&key("agent"), &run("a"), lease(), now)
+                    .expect("reinstate");
+                let status = pool_status(p, "agent");
+                assert_eq!(status.places, vec![a.clone()]);
+                assert_eq!(status.waiters.len(), 1, "only a's own row is gone");
+                assert_eq!(status.waiters[0].holder, run("first"));
+                assert_eq!(status.waiters[0].priority, 0);
+                assert_eq!(status.waiters[0].waiting_since, first);
+                assert!(p.release(&a).expect("release").is_applied());
+                assert_eq!(grantable_ids(p, "agent"), ["first"]);
+            }
+
+            /// `reinstate` on a held place, also one whose lease ran out, only extends its
+            /// lease: the token, generation and step or phase stay.
+            #[test]
+            fn reinstate_renews_a_held_place() {
+                let store = ($make_store)(specs(&[("merge", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let place = granted(p, "merge", &Holder::queue_item("i", "merge"), clock.now());
+                let holder = Holder::queue_item("i", "other-phase");
+                // Once while the lease holds, once after it ran out.
+                for secs in [10, 600] {
+                    let now = clock.advance(secs);
+                    let renewed = p
+                        .reinstate(&key("merge"), &holder, lease(), now)
+                        .expect("reinstate");
+                    let expected = Place {
+                        lease_until: now + lease(),
+                        ..place.clone()
+                    };
+                    assert_eq!(renewed, expected);
+                    assert_eq!(pool_status(p, "merge").places, vec![expected]);
+                }
+                // The first copy is still good.
+                assert!(p.release(&place).expect("release").is_applied());
+            }
+
+            /// `reinstate` after the place was reaped grants a new one, and the old copy
+            /// stays stale.
+            #[test]
+            fn reinstate_after_a_reap_fences_the_old_copy() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let old = granted(p, "agent", &run("a"), clock.now());
+                let now = clock.advance(600);
+                assert_eq!(p.reap_expired(now).expect("reap"), vec![old.clone()]);
+
+                let new = p
+                    .reinstate(&key("agent"), &run("a"), lease(), now)
+                    .expect("reinstate");
+                ::ulid::Ulid::from_string(&new.token).expect("the token is a ULID");
+                assert_ne!(new.token, old.token);
+                assert!(p.renew(&old, lease(), now).expect("renew").is_stale());
+                assert!(p.release(&old).expect("release").is_stale());
+                assert_eq!(pool_status(p, "agent").places, vec![new.clone()]);
+                assert!(p.renew(&new, lease(), now).expect("renew").is_applied());
+            }
+
+            /// `reinstate` in an unknown pool or with an invalid lease is an error that
+            /// changes nothing.
+            #[test]
+            fn reinstate_errors_change_nothing() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let place = granted(p, "agent", &run("a"), clock.now());
+                assert_eq!(acquire(p, "agent", &run("b"), 0, clock.now()), None);
+                let before = p.status().expect("status");
+                let now = clock.advance(1);
+
+                assert!(matches!(
+                    p.reinstate(&key("nope"), &run("a"), lease(), now),
+                    Err(PoolError::UnknownPool(_))
+                ));
+                for bad in [::chrono::Duration::zero(), ::chrono::Duration::seconds(-5)] {
+                    for holder in [&place.holder, &run("b")] {
+                        assert!(matches!(
+                            p.reinstate(&key("agent"), holder, bad, now),
+                            Err(PoolError::InvalidLease(_))
+                        ));
+                    }
+                }
+                assert_eq!(p.status().expect("status"), before);
+            }
+
+            /// The lease `reinstate` sets comes from the caller's time, truncated to whole
+            /// microseconds, on a new place and on a held one.
+            #[test]
+            fn reinstate_takes_its_time_from_the_caller() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let micros = FakeClock::new().now() + ::chrono::Duration::microseconds(123_456);
+                for secs in [0, 1] {
+                    let now = micros + ::chrono::Duration::seconds(secs);
+                    let nanos = now + ::chrono::Duration::nanoseconds(789);
+                    let place = p
+                        .reinstate(&key("agent"), &run("a"), lease(), nanos)
+                        .expect("reinstate");
+                    assert_eq!(place.lease_until, now + lease());
+                    assert_eq!(pool_status(p, "agent").places, vec![place]);
+                }
             }
 
             /// `migrate` is idempotent, and a migrated store holds this build's version.

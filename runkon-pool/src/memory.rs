@@ -39,6 +39,28 @@ impl PoolState {
         let taken = u32::try_from(self.places.len()).unwrap_or(u32::MAX);
         capacity.saturating_sub(taken)
     }
+
+    /// One more than the highest generation among the places.
+    fn next_generation(&self) -> u64 {
+        let highest = self.places.values().map(|p| p.generation).max();
+        highest.unwrap_or(0) + 1
+    }
+
+    /// Give `holder`, which has no place here, a new one in this pool, `pool`, and remove
+    /// its waiter row. The caller has decided that it may have one.
+    fn grant(&mut self, pool: &PoolKey, holder: &Holder, lease_until: DateTime<Utc>) -> Place {
+        let key = holder_key(holder);
+        self.waiters.remove(&key);
+        let place = Place {
+            pool: pool.clone(),
+            holder: holder.clone(),
+            token: ulid::Ulid::new().to_string(),
+            generation: self.next_generation(),
+            lease_until,
+        };
+        self.places.insert(key, place.clone());
+        place
+    }
 }
 
 /// Everything the store keeps: the stored capacities and the pools, behind one lock so
@@ -134,27 +156,34 @@ impl PoolStore for InMemoryPoolStore {
         });
         let waiters: Vec<Waiter> = state.waiters.values().cloned().collect();
         if spec::may_take(&candidate, &waiters, state.free(capacity)) {
-            state.waiters.remove(&key);
-            let generation = state
-                .places
-                .values()
-                .map(|p| p.generation)
-                .max()
-                .unwrap_or(0)
-                + 1;
-            let place = Place {
-                pool: pool.clone(),
-                holder: holder.clone(),
-                token: ulid::Ulid::new().to_string(),
-                generation,
-                lease_until,
-            };
-            state.places.insert(key, place.clone());
-            return Ok(Some(place));
+            return Ok(Some(state.grant(pool, holder, lease_until)));
         }
 
         state.waiters.entry(key).or_insert(candidate);
         Ok(None)
+    }
+
+    fn reinstate(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Place, PoolError> {
+        let lease_until = spec::lease_until(now, lease)?;
+        let mut guard = self.lock()?;
+        let State { capacities, pools } = &mut *guard;
+        // Only whether the pool is known: its size doesn't matter here.
+        capacities.capacity_for(pool)?;
+        let state = pools.entry(pool.clone()).or_default();
+        let key = holder_key(holder);
+        if let Some(place) = state.places.get_mut(&key) {
+            place.lease_until = lease_until;
+            let place = place.clone();
+            state.waiters.remove(&key);
+            return Ok(place);
+        }
+        Ok(state.grant(pool, holder, lease_until))
     }
 
     fn renew(
@@ -242,13 +271,7 @@ impl PoolStore for InMemoryPoolStore {
                 reason: format!("{} {:?} already holds a place in it", to.kind(), to.id()),
             });
         }
-        let generation = state
-            .places
-            .values()
-            .map(|p| p.generation)
-            .max()
-            .unwrap_or(0)
-            + 1;
+        let generation = state.next_generation();
         state.places.remove(&holder_key(&place.holder));
         state.waiters.remove(&to_key);
         let moved = Place {

@@ -666,15 +666,11 @@ where
         } else {
             None
         };
-        let (queue, lease) = (&self.stores.queue, self.config.claim_lease);
-        let claimed = match refused {
-            Some(refused) => refused,
-            None => queue.claim(&item.id, &self.claimant(), lease, now)?,
+        let outcome = match refused {
+            Some(refused) => refused.outcome,
+            None => self.take_claim(item.id, now)?,
         };
-        if let Some(expired) = &claimed.expired {
-            self.notify(expired.events());
-        }
-        let claim = match claimed.outcome {
+        let claim = match outcome {
             ClaimOutcome::Granted(claim) => claim,
             ClaimOutcome::Refused(ClaimRefusal::NotAdmitted { until, reason }) => {
                 self.set_hold(pool, until, reason);
@@ -686,13 +682,6 @@ where
                 return Ok(Next::Continue);
             }
         };
-        if claim.since == crate::item::truncate(now) {
-            self.notify(vec![QueueEvent::ClaimStarted {
-                item: item.id,
-                claimant: claim.claimant.clone(),
-            }]);
-        }
-
         let granted_now = held.is_none();
         let place = match held {
             Some(place) => place,

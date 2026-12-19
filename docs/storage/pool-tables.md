@@ -42,14 +42,14 @@ One row per place taken.
 | `holder_part` | text | The step or phase that took the place. |
 | `token` | id | Made on every grant. Fences `renew` and `release`. |
 | `generation` | integer | One more than the highest generation among the pool's places at the grant, or 1 in an empty pool. Fences `renew` and `release` with the token. |
-| `lease_until` | timestamp | The lease holds until this time, inclusive. Set to `now + lease` by `acquire` and `renew`. |
-| `granted_at` | timestamp | The `now` of the `acquire` that granted the place. Informational. |
+| `lease_until` | timestamp | The lease holds until this time, inclusive. Set to `now + lease` by `acquire`, `reinstate`, `renew` and `transfer`. |
+| `granted_at` | timestamp | The `now` of the `acquire`, `reinstate` or `transfer` that granted the place; a renewal keeps it. Informational. |
 
 Primary key: `(pool, holder_kind, holder_id)`.
 
 Index: `lease_until`, for `reap_expired`, which finds the places in every pool whose `lease_until` is before `now`.
 
-**Capacity.** A pool holds at most `capacity` rows, enforced inside `acquire` rather than by the schema: in one atomic step (`BEGIN IMMEDIATE` on SQLite; a serializable transaction or a lock on another database) `acquire` reads the pool's capacity from `runkon_pool_specs`, counts the pool's rows, ranks the holder among the waiters and inserts its row only when a place is free and fewer than that many waiters rank ahead of it. Rows whose lease ran out still count until `reap_expired` removes them. Capacity must be read in the same atomic step as the count, so a change made by another process is enforced at once; `join`, `set_priority`, `grantable` and `status` read it the same way. Lowering capacity below the count deletes no row: holders keep their places and new holders wait.
+**Capacity.** `acquire` adds a row only while the pool holds fewer than `capacity`, enforced inside the call rather than by the schema: in one atomic step (`BEGIN IMMEDIATE` on SQLite; a serializable transaction or a lock on another database) `acquire` reads the pool's capacity from `runkon_pool_specs`, counts the pool's rows, ranks the holder among the waiters and inserts its row only when a place is free and fewer than that many waiters rank ahead of it. Rows whose lease ran out still count until `reap_expired` removes them. Capacity must be read in the same atomic step as the count, so a change made by another process is enforced at once; `join`, `set_priority`, `grantable` and `status` read it the same way. Lowering capacity below the count deletes no row: holders keep their places and new holders wait. `reinstate` may also take a pool over its capacity, so a schema must not enforce the limit: in one atomic step it checks that the pool is known, sets `lease_until` on the holder's row if it has one (keeping `token`, `generation`, `holder_part` and `granted_at`) or else inserts a row whatever the count and the waiters, and deletes the holder's waiter row.
 
 ## `runkon_pool_waiters`
 
