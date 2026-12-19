@@ -622,6 +622,16 @@ impl World {
             .expect("the pool has room")
     }
 
+    /// [`occupy`](Self::occupy) with a place that outlasts a run's lease, so those in line
+    /// for the pool stay there when a run dies.
+    fn occupy_long(&self, pool: &str, holder: &str) {
+        let place = self.occupy(pool, holder);
+        let renewed = self
+            .pools
+            .renew(&place, Duration::seconds(1000), self.clock.now());
+        assert!(renewed.expect("renew").is_applied());
+    }
+
     /// What an engine does when it starts (or resumes) the run: take its lease, mark it
     /// running, and take over the start place it was given, if any.
     fn engine_takes(&self, run_id: &str) -> Engine {
@@ -6855,4 +6865,66 @@ fn a_dead_cancelling_child_ends_and_its_live_root_goes_on() {
     assert_eq!(w.status(&root), WorkflowRunStatus::Running);
     assert_eq!(w.counted(&root), 0);
     assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+}
+
+#[test]
+fn finishing_a_cancelling_run_leaves_abandoned_runs_outside_it_alone() {
+    let w = world(1);
+    w.occupy_long("agent", "outside-run");
+    let runner = w.runner();
+    let cancelling = w.manual_run();
+    w.engine_takes(&cancelling);
+    let child = w.child_of(&cancelling);
+    let suspended = w.manual_run();
+    let engine = w.engine_takes(&suspended);
+    w.suspend(&suspended, &engine, "agent", "build");
+    let pending = w.child_of(&suspended);
+    let waiters = w.waiters("agent");
+    w.ask_cancel(&cancelling, None);
+    run_dies(&w);
+
+    w.poll(&runner);
+    assert_eq!(w.status(&cancelling), WorkflowRunStatus::Cancelled);
+    assert_eq!(w.status(&child), WorkflowRunStatus::Cancelled);
+    assert_eq!(w.status(&suspended), WorkflowRunStatus::Waiting);
+    assert_eq!(w.status(&pending), WorkflowRunStatus::Pending);
+    assert_eq!(w.waiters("agent"), waiters, "still in line");
+}
+
+#[test]
+fn suspended_and_pending_runs_under_an_ended_root_stay_while_the_tree_is_held() {
+    let w = world(1);
+    w.occupy_long("agent", "outside-run");
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (root, _) = w.start_phase(&runner, a);
+    let dead = w.child_of(&root);
+    w.engine_takes(&dead);
+    let suspended = w.child_of(&root);
+    let engine = w.engine_takes(&suspended);
+    w.suspend(&suspended, &engine, "agent", "build");
+    let pending = w.child_of(&root);
+    let held = w.child_of(&root);
+    let holder = w.engine_takes(&held);
+    w.fail(&root);
+    w.clock.advance(20);
+    w.renew_lease(&held, &holder);
+    w.clock.advance(RUN_TTL - 19);
+    let waiters = w.waiters("agent");
+
+    w.poll(&runner);
+    assert_eq!(w.status(&dead), WorkflowRunStatus::Failed);
+    assert_eq!(w.status(&suspended), WorkflowRunStatus::Waiting);
+    assert_eq!(w.status(&pending), WorkflowRunStatus::Pending);
+    assert_eq!(w.status(&held), WorkflowRunStatus::Running);
+    assert_eq!(w.waiters("agent"), waiters, "still in line");
+
+    // The held run's engine dies too.
+    w.clock.advance(20);
+    w.poll(&runner);
+    for run in [&held, &suspended, &pending] {
+        assert_eq!(w.status(run), WorkflowRunStatus::Failed);
+    }
+    assert!(w.waiters("agent").is_empty(), "out of line");
+    assert!(w.resumes().is_empty());
 }
