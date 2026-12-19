@@ -73,8 +73,10 @@ where
         else {
             return Ok(());
         };
+        // Owned: `item` is replaced below, when its failed starts are cleared.
+        let step = step.clone();
         let gated = matches!(step, PhaseStep::Gated { .. });
-        let stored_gate = match step {
+        let stored_gate = match &step {
             PhaseStep::Gated { gate } => gate.as_deref(),
             _ => None,
         };
