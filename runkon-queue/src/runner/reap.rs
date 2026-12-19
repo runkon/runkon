@@ -1,8 +1,9 @@
 //! Step 1 of a poll: reap expired places, expired claims and dead runs.
 //!
 //! A dead run is resumed through the root of its run tree, unless that root has ended: then
-//! the dead run is ended too. A `cancelling` run that no engine holds is finished as
-//! `cancelled`.
+//! the dead run is ended too. The tree is resumed once the leases of all its runs have run
+//! out, or at most one lease after its first dead run was found. A `cancelling` run that no
+//! engine holds is finished as `cancelled`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -540,22 +541,22 @@ where
         Ok(())
     }
 
-    /// Whether to leave a dead tree alone at this poll: it waits for a person, and another
-    /// of its runs still has a live lease. The runs of one process renew their leases at
-    /// different times, so after it dies they run out at different polls; handling the first
-    /// one alone would resume a tree that can't be resumed yet, and count that as a failure.
-    /// Bounded by the leases seen first, in case the other process is alive and renews.
+    /// Whether to leave a dead tree alone at this poll: another of its runs still has a live
+    /// lease. The runs of one process renew their leases at different times, so after it dies
+    /// they run out at different polls. Handling the first one alone would resume a root that
+    /// still looks held, and count one death twice, or have the parent start a nested run
+    /// over that still looks alive.
+    ///
+    /// Bounded by the leases seen first, in case the other process is alive and renews. The
+    /// bound is kept until the tree is resumed ([`handle_dead_tree`](Self::handle_dead_tree))
+    /// or no longer dead, so a resume that isn't admitted yet doesn't start another wait.
     fn waits_for_leases(&self, root: &str, tree: &RunTree, now: DateTime<Utc>) -> bool {
-        let leased_until = tree.leased_until().filter(|_| tree.waits_for_person());
+        let Some(until) = tree.leased_until() else {
+            return false;
+        };
         let mut memory = self.memory();
-        if let Some(until) = leased_until {
-            let bound = *memory.lease_waits.entry(root.to_string()).or_insert(until);
-            if now <= bound {
-                return true;
-            }
-        }
-        memory.lease_waits.remove(root);
-        false
+        let bound = *memory.lease_waits.entry(root.to_string()).or_insert(until);
+        now <= bound
     }
 
     /// Mark the tree's dead runs `needs_resume` and resume its root, or give it up when it
@@ -659,6 +660,8 @@ where
         for run in dead {
             self.mark_started(&run.id, now);
         }
+        // The next death gets a wait of its own.
+        self.memory().lease_waits.remove(root);
         if let Err(e) = self.host.resume_run(root, &resume) {
             let why = format!("resuming run {root} failed: {e}");
             if let Err(lost) = self.check_lease() {

@@ -6520,6 +6520,103 @@ fn leases_that_run_out_at_different_polls_are_one_death() {
 }
 
 #[test]
+fn leases_that_run_out_at_different_polls_are_one_death_in_a_step() {
+    for child_first in [true, false] {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let runner = w.runner();
+        let (root, mut root_engine) = w.start_phase(&runner, a);
+        let child = w.child_of(&root);
+        let mut child_engine = w.engine_takes(&child);
+
+        // Three resumes, then the death that gives the run up.
+        for death in 1..=4 {
+            w.clock.advance(5);
+            match child_first {
+                true => w.renew_lease(&root, &root_engine),
+                false => w.renew_lease(&child, &child_engine),
+            }
+
+            w.clock.advance(RUN_TTL - 4);
+            let report = w.poll(&runner);
+            assert!(report.resumed_dead.is_empty() && report.failed_dead.is_empty());
+            for run in [&root, &child] {
+                assert_eq!(w.status(run), WorkflowRunStatus::Running, "left alone");
+            }
+            assert_eq!(w.counted(&root), death - 1, "child first: {child_first}");
+
+            w.clock.advance(5);
+            let report = w.poll(&runner);
+            if death == 4 {
+                assert_eq!(report.failed_dead, vec![root.clone()]);
+                break;
+            }
+            assert_eq!(report.resumed_dead, vec![root.clone()], "death {death}");
+            assert!(w.poll(&runner).resumed_dead.is_empty(), "resumed once");
+            assert_eq!(w.resumes().len(), death as usize);
+            assert_eq!(w.counted(&root), death, "child first: {child_first}");
+
+            root_engine = w.engine_takes(&root);
+            child_engine = w.engine_takes(&child);
+        }
+        assert_eq!(w.resumes().len(), 3, "no fourth resume");
+        assert_eq!(w.died(a).0, 3);
+    }
+}
+
+#[test]
+fn a_tree_that_waits_for_its_leases_holds_up_no_other() {
+    let w = world(3);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (root, engine) = w.start_phase(&runner, a);
+    w.engine_takes(&w.child_of(&root));
+    let b = w.enqueue(&["run"]);
+    let (alone, _) = w.start_phase(&runner, b);
+    w.clock.advance(5);
+    w.renew_lease(&root, &engine);
+    w.clock.advance(RUN_TTL - 4);
+    let c = w.enqueue(&["run"]);
+
+    let report = w.poll(&runner);
+    assert_eq!(report.resumed_dead, vec![alone], "the first tree waits");
+    assert_eq!(report.started, vec![w.run_of(c)]);
+
+    w.clock.advance(5);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![root]);
+}
+
+#[test]
+fn a_refused_admission_starts_no_second_wait_for_the_leases() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (root, engine) = w.start_phase(&runner, a);
+    let child = w.child_of(&root);
+    w.engine_takes(&child);
+
+    w.clock.advance(20);
+    w.renew_lease(&root, &engine);
+    w.clock.advance(RUN_TTL - 19);
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    assert_eq!(w.status(&child), WorkflowRunStatus::Running, "left alone");
+
+    // Past the wait, but not admitted.
+    w.renew_lease(&root, &engine);
+    w.clock.advance(20);
+    w.refuse_admission("agent", 5);
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    assert_eq!(w.status(&child), WorkflowRunStatus::NeedsResume);
+    assert_eq!(w.counted(&root), 0);
+
+    w.host.admission.lock().unwrap().clear();
+    w.renew_lease(&root, &engine);
+    w.clock.advance(6);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![root.clone()]);
+    assert_eq!(w.counted(&root), 1);
+}
+
+#[test]
 fn a_run_that_keeps_its_lease_holds_a_dead_tree_for_one_lease_at_most() {
     let w = world(1);
     let a = w.enqueue(&["run"]);
@@ -7627,6 +7724,10 @@ fn a_dead_child_of_a_live_root_is_resumed_through_the_root() {
     w.clock.advance(20);
     w.renew_lease(&root, &engine);
     w.clock.advance(RUN_TTL - 19);
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    w.renew_lease(&root, &engine);
+    // Past the lease the root had when the child was found dead, not past its new one.
+    w.clock.advance(20);
 
     assert_eq!(w.poll(&runner).resumed_dead, vec![root.clone()]);
     assert_eq!(w.resumes().len(), 1);
