@@ -570,13 +570,7 @@ mod tests {
 
     #[test]
     fn sized_by_names_the_key_or_pattern_in_force() {
-        let mut c = caps(&[
-            ("agent", 2),
-            ("check", 1),
-            ("merge:*", 3),
-            ("lane:*", 4),
-        ])
-        .unwrap();
+        let mut c = caps(&[("agent", 2), ("check", 1), ("merge:*", 3), ("lane:*", 4)]).unwrap();
         c.set_override(&PoolKey::new("check"), 5, None, t0())
             .unwrap();
         c.set_override(&PoolKey::new("lane:*"), 6, None, t0())
@@ -598,7 +592,10 @@ mod tests {
         let mut c = caps(&[("merge:*", 1), ("merge:main", 3)]).unwrap();
         c.set_override(&PoolKey::new("merge:*"), 7, None, t0())
             .unwrap();
-        assert_eq!(sized(&c, "merge:main", t0()), (3, Some("merge:main".into())));
+        assert_eq!(
+            sized(&c, "merge:main", t0()),
+            (3, Some("merge:main".into()))
+        );
         assert_eq!(sized(&c, "merge:a", t0()), (7, Some("merge:*".into())));
     }
 

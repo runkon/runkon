@@ -464,9 +464,7 @@ fn stored_capacities(conn: &Connection, op: &str) -> Result<Capacities, PoolErro
         conn,
         op,
         "read the capacities",
-        &format!(
-            "SELECT key, default_capacity, override_capacity, {until} FROM runkon_pool_specs"
-        ),
+        &format!("SELECT key, default_capacity, override_capacity, {until} FROM runkon_pool_specs"),
         [],
         |r| {
             Ok((
@@ -1003,12 +1001,14 @@ impl PoolStore for SqlitePoolStore {
             [],
             |r| r.get::<_, String>(0),
         )?;
-        let out =
-            self.capacities(&tx, op)?
-                .statuses(now, stored.into_iter().map(PoolKey::new), |key| {
-                    let op = format!("status of pool {key}");
-                    Ok((places_in(&tx, &op, key)?, waiters_in(&tx, &op, key)?))
-                })?;
+        let out = self.capacities(&tx, op)?.statuses(
+            now,
+            stored.into_iter().map(PoolKey::new),
+            |key| {
+                let op = format!("status of pool {key}");
+                Ok((places_in(&tx, &op, key)?, waiters_in(&tx, &op, key)?))
+            },
+        )?;
         tx.commit().map_err(db_err(op, "commit"))?;
         Ok(out)
     }
