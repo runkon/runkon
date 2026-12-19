@@ -778,8 +778,10 @@ the resume is counted after all, and a run that can't be resumed still parks. De
 step was running, or while the tree waited only for a pool or an automatic gate, always count.
 
 The runs of one tree renew their own leases, which run out at different times. The runner
-resumes a tree that waits for a person once all of them have run out, or at most one lease
-after it found the first one dead. Other trees are resumed at the first dead run.
+resumes a tree once all of them have run out, or at most one lease after it found the first
+run dead, so one death is one resume. This holds wherever the tree died, in a step or at a
+gate. A dead run with no other run in its tree is resumed at once, and other trees and items
+don't wait.
 
 A dead run whose root has ended is never resumed. When the root is `completed`, `failed`,
 `cancelled` or `stopped`, the runner ends the dead runs under it, with an error that says their
