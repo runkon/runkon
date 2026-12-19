@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{Admission, QueueHost};
-use crate::item::{truncate, ItemId, QueueItem};
+use crate::item::{truncate, ItemId, QueueItem, StoredItem};
 use crate::park::{Park, ParkReason};
 use crate::store::QueueStore;
 
@@ -422,7 +422,7 @@ fn finish_claim<P>(
 /// Claim an item through the host: the entry point for a runner or a person.
 ///
 /// For an agent claimant whose item's next phase runs agents, it first asks
-/// [`QueueHost::admit`] for that phase's pool, and returns
+/// [`QueueHost::admit`] for the item's [`pool`](QueueHost::pool) in that phase, and returns
 /// [`ClaimRefusal::NotAdmitted`] without touching the store when the host holds it back. A
 /// person claimant, or a phase that runs no agents, skips admission. Then it calls
 /// [`QueueStore::claim`].
@@ -445,22 +445,40 @@ where
 {
     if claimant.kind == ClaimantKind::Agent {
         let stored = store.get(id)?.ok_or(QueueError::NotFound(*id))?;
-        if let Some(pool) = agent_pool::<P, _, _>(host, &stored)? {
-            let item = stored.decode::<P>()?;
-            if let Admission::Held { until, reason } = host.admit(&item, &pool, now)? {
-                return Ok(Claimed {
-                    outcome: ClaimOutcome::Refused(ClaimRefusal::NotAdmitted { until, reason }),
-                    expired: None,
-                });
+        if let Some(pool) = agent_pool::<P, _>(host, &stored)? {
+            if let Some(refused) = check_admission::<P, _>(host, &stored, &pool, now)? {
+                return Ok(refused);
             }
         }
     }
     store.claim(id, claimant, lease, now)
 }
 
-/// The pool of the item's next phase, when that phase runs agents.
-fn agent_pool<P, Q, H>(host: &H, item: &QueueItem<Q>) -> Result<Option<PoolKey>, QueueError>
+/// Ask the host whether an agent may claim `item` for a phase in `pool`, which runs agents:
+/// the refused claim when it may not.
+pub(crate) fn check_admission<P, H>(
+    host: &H,
+    item: &StoredItem,
+    pool: &PoolKey,
+    now: DateTime<Utc>,
+) -> Result<Option<Claimed>, QueueError>
 where
+    P: DeserializeOwned,
+    H: QueueHost<P> + ?Sized,
+{
+    Ok(match host.admit(&item.decode::<P>()?, pool, now)? {
+        Admission::Admitted => None,
+        Admission::Held { until, reason } => Some(Claimed {
+            outcome: ClaimOutcome::Refused(ClaimRefusal::NotAdmitted { until, reason }),
+            expired: None,
+        }),
+    })
+}
+
+/// The item's pool for its next phase, when that phase runs agents.
+fn agent_pool<P, H>(host: &H, item: &StoredItem) -> Result<Option<PoolKey>, QueueError>
+where
+    P: DeserializeOwned,
     H: QueueHost<P> + ?Sized,
 {
     let Some(phase) = item.next_phase() else {
@@ -470,7 +488,10 @@ where
         .phases()
         .get(phase)
         .ok_or_else(|| QueueError::UnknownPhase(phase.clone()))?;
-    Ok(def.runs_agents.then(|| def.pool.clone()))
+    if !def.runs_agents {
+        return Ok(None);
+    }
+    host.pool(&item.decode::<P>()?, def).map(Some)
 }
 
 #[cfg(test)]
@@ -687,6 +708,8 @@ mod tests {
         phases: Phases,
         held: Option<String>,
         asked: Mutex<Vec<PoolKey>>,
+        /// The answer to `pool`, or the error's text; `None` answers the phase's pool.
+        pool: Option<Result<&'static str, &'static str>>,
     }
 
     impl FakeHost {
@@ -699,6 +722,7 @@ mod tests {
                 .unwrap(),
                 held: held.map(str::to_string),
                 asked: Mutex::new(Vec::new()),
+                pool: None,
             }
         }
     }
@@ -740,6 +764,14 @@ mod tests {
             _resume: &crate::host::RunResume,
         ) -> Result<(), QueueError> {
             Ok(())
+        }
+
+        fn pool(&self, _item: &QueueItem<()>, phase: &PhaseDef) -> Result<PoolKey, QueueError> {
+            match self.pool {
+                None => Ok(phase.pool.clone()),
+                Some(Ok(pool)) => Ok(PoolKey::new(pool)),
+                Some(Err(why)) => Err(QueueError::host(why)),
+            }
         }
 
         fn admit(
@@ -796,6 +828,35 @@ mod tests {
         );
         assert_eq!(store.get(&id).unwrap(), before);
         assert_eq!(*host.asked.lock().unwrap(), vec![PoolKey::new("agent")]);
+    }
+
+    #[test]
+    fn admission_is_asked_about_the_pool_the_host_chose() {
+        let (store, id) = store_with_item_in("run");
+        let mut host = FakeHost::new(Some("held"));
+        host.pool = Some(Ok("agent:a"));
+        let before = store.get(&id).unwrap();
+        let claim = |host: &FakeHost| {
+            claim_with_admission::<(), _, _>(
+                &store,
+                host,
+                &id,
+                &Claimant::agent("a"),
+                lease(),
+                t0(),
+            )
+        };
+        assert!(matches!(
+            claim(&host).unwrap().refusal(),
+            Some(ClaimRefusal::NotAdmitted { .. })
+        ));
+        assert_eq!(*host.asked.lock().unwrap(), vec![PoolKey::new("agent:a")]);
+
+        host.pool = Some(Err("no base branch"));
+        let error = claim(&host).unwrap_err();
+        assert!(error.to_string().contains("no base branch"), "{error}");
+        assert_eq!(host.asked.lock().unwrap().len(), 1, "admission isn't asked");
+        assert_eq!(store.get(&id).unwrap(), before);
     }
 
     #[test]

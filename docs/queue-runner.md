@@ -135,7 +135,7 @@ The runner starts and resumes runs only through `QueueHost`:
   belongs to an item is asked about with `admit(item, pool, now)`.
 
 `RunStart::apply` and `RunResume::apply` set the run's `pool_priority` (the item's
-position), its `agent_pool` (the phase's pool, for a phase that runs agents) and its
+position), its `agent_pool` (the item's pool, for a phase that runs agents) and its
 `start_place`. With a `start_place`, the engine takes the item's place over before the
 run's first step, so the run never finds its pool full of its own item's place.
 
@@ -329,7 +329,7 @@ phase)` reads one.
 ## Phases and places
 
 For a phase whose `PhaseDef::runs_agents` is true, the runner grants the item a place in
-the phase's pool, then hands it to the run as `start_place`; the run keeps it while it
+its pool for the phase, then hands it to the run as `start_place`; the run keeps it while it
 runs. Any other phase (a `merge:*` pool, say) keeps the place on the item for the whole
 phase: the runner renews it each poll and releases it when the phase ends.
 
@@ -337,6 +337,54 @@ Items line up in queue order. In each pool the runner grants in priority order a
 the first holder it can't grant, so a later item never overtakes an earlier one, except an
 item the host holds or whose `prepare` failed transiently (see
 [Holding one item's start](#holding-one-items-start)).
+
+### Choosing an item's pool
+
+A phase's `PhaseDef::pool` is the same for every item. To give items their own, such as one
+merge at a time per repository and branch, answer `pool(item, phase)`:
+
+```rust
+fn pool(
+    &self,
+    item: &QueueItem<MyPayload>,
+    phase: &PhaseDef,
+) -> Result<PoolKey, QueueError> {
+    Ok(match phase.name.as_str() {
+        "finish" => PoolKey::scoped(
+            "merge",
+            format!("{}/{}", item.payload.repo, item.payload.base),
+        ),
+        _ => phase.pool.clone(),
+    })
+}
+```
+
+Size the keys with a pattern, `PoolSpec::new("merge:*", 1)`: each key gets its own place.
+The answer is a concrete key, never a pattern. The default is the phase's pool.
+
+Pools are independent. A full pool, or an admission hold on one, holds back only the items
+that resolve to it, and the other items in the phase go on.
+
+**Keep the answer stable while an item is in a phase.** A place already held is renewed and
+released under the key it was taken with, whatever the host answers later, and an item still
+in line moves to the new pool's line. But a run that is already going may be resumed with
+the new key as its `agent_pool`.
+
+The runner asks at every poll about each item that is otherwise ready to start, before
+`may_start`, and before it resumes a suspended or dead run of a phase that runs agents. Keep
+the method quick and repeatable. An error is logged, holds only that item or run until the
+next poll and counts no attempt. An item it keeps from starting shows in
+`Runner::start_holds()`.
+
+In a phase that runs agents, the item's pool counts as an agent pool: its starts and resumes
+go through admission. The runner learns these keys from the host's answers, for the items
+already in such a phase when it starts too. If runs outside the queue also wait in such
+pools, list the pattern (`agent:*`) in `RunnerConfig::extra_agent_pools`, so that a key no
+item has used since the runner started counts as well.
+
+To show what an item waits for, pass the host's answer to `pool_line(&statuses, &pool,
+&item.id)` and set the result as `WaitFacts::pool_line`. `wait_for` then names the concrete
+pool, even one nobody uses yet.
 
 ## Reordering the queue
 
@@ -416,7 +464,8 @@ or dead run resumes.
 An error from `may_start` is logged and holds the item, with the error as the reason.
 
 `Runner::start_holds()` lists the items held at the last poll with their reasons, among them
-the items whose [`fingerprint`](#remembering-a-phases-ending) failed. In a
+the items whose [`pool`](#choosing-an-items-pool) or
+[`fingerprint`](#remembering-a-phases-ending) failed. In a
 process with no runner, ask the host's `may_start` itself. Either way, set the reason as
 `WaitFacts::host_hold`, and `wait_for` reports `Wait::Host { reason }`, after a pause and
 before a pool wait.

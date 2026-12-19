@@ -121,7 +121,8 @@ pub struct RunStart {
     /// [runs agents](PhaseDef::runs_agents), so the run holds the item's place.
     pub start_place: Option<Place>,
     /// The pool the run's agent steps use ([`WorkflowExecConfig::agent_pool`]): the
-    /// phase's pool for a phase that runs agents (`check` for a check), else `None`.
+    /// item's [pool](QueueHost::pool) for a phase that runs agents (`check` for a check),
+    /// else `None`.
     pub agent_pool: Option<PoolKey>,
     /// The priority the run's pool waits rank by ([`WorkflowExecConfig::pool_priority`]):
     /// the item's position.
@@ -232,6 +233,34 @@ pub trait QueueHost<P>: Send + Sync {
         })
     }
 
+    /// The pool `item` takes its place in for `phase`, such as one merge at a time per
+    /// repository and branch (`merge:{repo}/{base}`). The default is the phase's own
+    /// [`pool`](PhaseDef::pool).
+    ///
+    /// Return a concrete key that a [`PoolSpec`](runkon_pool::PoolSpec) sizes (by a pattern
+    /// such as `merge:*`, say), never a pattern. Pools are independent: a full pool, or an
+    /// [`admit`](Self::admit) refusal in it, holds back only the items this answers it for,
+    /// not others in the same phase.
+    ///
+    /// **The answer must be stable while the item is in the phase.** A place already held
+    /// is renewed and released under the key it was taken with, whatever this answers
+    /// later, and an item still in line moves to the new pool's line. But a run that is
+    /// already going may be resumed with the new key as its agent pool.
+    ///
+    /// The runner asks at every poll about each item that is otherwise ready to start,
+    /// before [`may_start`](Self::may_start), and before it resumes a suspended or dead run
+    /// of a phase that [runs agents](PhaseDef::runs_agents).
+    /// [`claim_with_admission`](crate::claim_with_admission) asks too. So the method must
+    /// be quick, since a slow answer delays every item, and repeatable.
+    ///
+    /// An error is logged, holds only this item (or its run) until the next poll and counts
+    /// no attempt. An item it keeps from starting shows in
+    /// [`Runner::start_holds`](crate::Runner::start_holds).
+    fn pool(&self, item: &QueueItem<P>, phase: &PhaseDef) -> Result<PoolKey, QueueError> {
+        let _ = item;
+        Ok(phase.pool.clone())
+    }
+
     /// Whether `blocker`, one of `item`'s [`depends_on`](QueueItem::depends_on), is done.
     ///
     /// The queue asks only about [`ItemRef::External`] refs; it resolves
@@ -315,12 +344,14 @@ pub trait QueueHost<P>: Send + Sync {
     }
 
     /// Whether an agent may claim `item` now to start a phase in `pool`, which runs
-    /// agents (a usage limit, a budget).
+    /// agents (a usage limit, a budget). `pool` is the item's [`pool`](Self::pool) for the
+    /// phase, or the one its run waits in.
     ///
-    /// Called by [`claim_with_admission`](crate::claim_with_admission) before the store
-    /// claim, only for an agent claimant and a phase that
+    /// Called by the runner and by [`claim_with_admission`](crate::claim_with_admission)
+    /// before the store claim, only for an agent claimant and a phase that
     /// [runs agents](PhaseDef::runs_agents); a refusal changes nothing in the store. The
-    /// default admits everything.
+    /// runner also asks before it resumes an item's run in such a pool, and a refusal holds
+    /// that pool only. The default admits everything.
     fn admit(
         &self,
         item: &QueueItem<P>,
@@ -359,7 +390,7 @@ pub trait QueueHost<P>: Send + Sync {
     /// Start the run `run_id` (made by [`create_run`](Self::create_run)) in a new process
     /// or thread, and return without waiting for it. Call
     /// [`RunStart::apply`] on the run's `WorkflowExecConfig` so it takes over the item's
-    /// place and uses the phase's agent pool.
+    /// place and uses its agent pool.
     ///
     /// The runner calls it again for a run still `pending` and unleased after its
     /// `start_grace`, so it must be idempotent per run id: starting a run that a process
@@ -516,6 +547,7 @@ mod tests {
             host.may_start(&it, &def, crate::test_util::t0()).unwrap(),
             StartGate::Go
         );
+        assert_eq!(host.pool(&it, &def).unwrap(), def.pool);
         assert_eq!(host.subject(&it), it.id.to_string());
         assert_eq!(host.fingerprint(&it, &def).unwrap(), None);
         assert!(host.prepare(&it, &def).unwrap().is_empty());
