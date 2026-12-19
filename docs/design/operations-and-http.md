@@ -1,0 +1,260 @@
+# Design: shared operations and an HTTP layer
+
+Status: **draft for review** (2026-12-19). Covers #355. The owner agreed to the five decisions below on 2026-12-19; the rest is proposed. Signatures are sketches: they fix what goes in and out, not the exact Rust.
+
+## Problem
+
+runkon has the stores and the rules for a queue, its pools and its runs. A host that wants people to see and control them still writes the layer between the stores and its screens: gathering what an item waits for, repeating a write that lost a race, wording refusals, routes, live updates and an API description. Each host does it a little differently and can get the same details wrong.
+
+What exists today, on `main` at 0.20.0-alpha:
+
+| Area | In runkon | What a host still writes |
+|---|---|---|
+| Pools | `PoolStore::status`, `set_capacity`, `reset_capacity`, each one step | labels for holders and waiters, the routes |
+| Queue writes | `enqueue_at`, `reposition`, `remove_unchanged`, `set_paused`, `request_stop`, `cancel_stop`, each one step | the read-change-write loop around `update` (retry, `after`, being fixed), the checks before a removal |
+| Why an item waits | `wait_for(item, facts, now)` | gathering `WaitFacts`: blockers, `after`, the pool line, the runner, its holds and pause |
+| Runs | `get_run`, `get_steps`, `list_active_runs`, gate answers as a compare-and-set on the step | a list with ended runs, a cancel from another process, the check that a step belongs to the run named |
+
+## Goals and non-goals
+
+Goals:
+
+- One function per thing a person does, with a typed request, result and refusal. A CLI, a terminal UI and an MCP server call them directly.
+- An HTTP layer over the same functions that a host mounts in its own server.
+- Everything works from a process that isn't the queue runner.
+- A host can't expose a changing route without deciding who may call it.
+
+Non-goals:
+
+- A server or a binary. The host owns the process, the port, TLS and login.
+- Starting runs and adding a runner. The runner and `QueueHost` keep that.
+- The text of step logs. Where an executor writes them is the host's.
+- MCP tools (decision 5).
+
+## Decisions (owner, 2026-12-19)
+
+1. **Two new crates:** `runkon-ops` for the operations and `runkon-http` for the routes.
+2. **Order: pools, then queue, then runs.** Each part ships by itself.
+3. **Changing routes need an authorizer.** Without one a host gets a router with the reads only. Cross-origin writes are refused by default.
+4. **Live updates say what changed, and the client fetches it again.**
+5. **No MCP crate yet.** A host's MCP tools call `runkon-ops`. Revisit when the operations have settled.
+
+## Layers
+
+```
+host (CLI, TUI, MCP server)      host's web server
+  │                                │
+  │                              runkon-http   router, authorizer, origin and host checks, events, OpenAPI
+  │                                │
+  └──────────── runkon-ops ────────┘           operations, views, refusals, the change watcher
+                  │
+   runkon-queue · runkon-flow · runkon-pool
+```
+
+- `runkon-ops` depends on `runkon-queue`, `runkon-flow` and `runkon-pool`, and has no async runtime and no HTTP dependency. It needs its own crate because gate answers and wait reasons use all three.
+- It has one struct per area, so a host takes what it uses: `PoolOps`, `QueueOps`, `RunOps`. A host with no queue can use `PoolOps` and `RunOps`.
+- `runkon-http` depends on `runkon-ops`, `axum` and, behind a `utoipa` feature, the OpenAPI types. The same feature goes on `runkon-pool`, `runkon-queue` and `runkon-ops`; `runkon-flow` and `runkon-runtimes` have it.
+
+## What the host supplies
+
+```rust
+/// What runkon-ops asks a host about its own things. Everything but `item` has a default.
+pub trait OpsHost<P>: Send + Sync {
+    /// What the API shows of an item, beside the fields runkon knows.
+    type ItemDetail: Serialize;
+    /// What a caller sends to add an item.
+    type AddRequest: DeserializeOwned;
+
+    fn item(&self, item: &QueueItem<P>) -> ItemText<Self::ItemDetail>; // label, url, detail
+    fn new_item(&self, request: Self::AddRequest) -> Result<NewItem<P>, Refusal>;
+    fn blocker(&self, item: &QueueItem<P>, blocker: &ItemRef) -> BlockerStatus;
+    fn may(&self, item: &QueueItem<P>, action: ItemAction) -> Result<(), Refusal>;
+    fn run_label(&self, run: &WorkflowRun) -> Option<String>;
+}
+```
+
+It is a trait of its own and not part of `QueueHost`, because the two are used in different processes: the runner calls `QueueHost`, which starts and resumes runs, and a web server or a CLI command calls `OpsHost`.
+
+**Reads must be quick.** `item`, `blocker` and `run_label` are called for every row of a list, so they read the host's own database and never the network. A host whose blockers live in a remote tracker answers from what it last stored.
+
+`may` is where a host refuses an action on an item for its own reasons (don't remove an item while its PR is open, say). runkon's own checks run as well; a host can add a refusal but not lift one.
+
+## Operations
+
+Conventions for all of them:
+
+- **Time is passed in** as `now`, as in the stores.
+- **A refusal isn't an error.** Each returns `Result<T, OpError>`, where `OpError` is `Refused(Refusal)` (nothing changed, and the caller can act on it) or `Failed(…)` (a store or host error). A `Refusal` has a stable `code`, a `message` for a person and the ids involved.
+- **Lost races are retried inside.** An operation that reads, decides and writes does it again when the write is `Stale`, at most 5 times, and then refuses with `changed_meanwhile`. Each try checks everything again, so a retry never acts on an old reading.
+- **Every operation works with no runner live.** A change that only a runner acts on returns `runner_live: bool`, so the caller can say that nothing starts until one runs.
+
+### Pools (`PoolOps`)
+
+| Operation | Request | Result | Refusals |
+|---|---|---|---|
+| `list` | none | `Vec<PoolView>`: key, capacity, default and override, `sized_by`, holders and waiters with label, step or phase, and since | none |
+| `set_capacity` | key or pattern, capacity | the pools it sizes, after the change | `unknown_pool`, `invalid_pool_key`, `capacity_too_large` |
+| `reset_capacity` | key or pattern | the pools, and whether there was an override | `unknown_pool`, `invalid_pool_key` |
+
+- **`sized_by` is new in `runkon-pool`.** A concrete pool such as `merge:a` may get its size from the pattern `merge:*`, and `PoolStatus` doesn't say which key that is. Without it a caller can't tell which key to reset, or that a change also resizes other pools.
+- `PoolStore::set_capacity` accepts a key nothing knows, and makes it known. The operation refuses that as `unknown_pool`, so a typo doesn't create a pool.
+- A capacity of 0 is allowed: it holds the pool. Places already taken are kept, and the result shows more holders than places until they leave.
+- `capacity_too_large` is a limit the host sets when it builds `PoolOps`, with no default limit.
+
+### Queue (`QueueOps`)
+
+| Operation | Request | Result | Refusals |
+|---|---|---|---|
+| `list` | open items only, or all | `QueueView`: the runner, `busy`, and an `ItemView` per item | none |
+| `get` | item id | `ItemView` | `item_not_found` |
+| `add` | the host's `AddRequest`s, a `Placement` | per request: added, or already queued as which item | the host's, `anchor_not_found`, `invalid_placement` |
+| `move_items` | item ids, a `Placement` | the new order | `item_not_found`, `anchor_not_found`, `invalid_placement` |
+| `remove` | item ids; all or none | the removed items | `item_not_found`, `item_in_flight` (with its run), the host's |
+| `retry` | item id, a `RetryOption` or the recommended one | the item | `item_not_found`, `item_not_parked`, `option_not_offered` (with those that are) |
+| `set_after`, `release_after` | item id, the other item | the item | `item_not_found`, `item_not_parked`, `invalid_after` (a cycle, itself, a done item) |
+| `mark_being_fixed`, `clear_being_fixed` | item id, by whom, until | the item | `item_not_found`, `item_not_parked` |
+| `pause`, `resume` | reason, until, `PauseAllow` | the pause in force, or the one cleared | `invalid_pause` |
+| `stop_runner`, `cancel_stop` | none | whether a runner was live; whether a stop was withdrawn | `stop_already_delivered` |
+| `drop_holds` | none | whether a runner was live | none |
+
+`ItemView` has the fields runkon knows (id, position, phase, step, run, attempts, park with its options, `wait`, claim times) and one `detail` field with the host's `ItemDetail`.
+
+`remove` refuses an item whose run hasn't ended. An item whose run ended but that the runner hasn't noticed yet is removed: the operation ends the claim it read, and no newer one, and tries again.
+
+**One wait reason can't be read from another process today.** When `QueueHost::may_start` holds an item, the reason lives only in the runner's memory (`Runner::start_holds`). Pool holds are in the runner's record and these aren't. The proposal is to report them at the heartbeat as well, in `RunnerRecord`, so `list` can fill `WaitFacts` fully.
+
+### Runs (`RunOps`)
+
+| Operation | Request | Result | Refusals |
+|---|---|---|---|
+| `list` | statuses, workflow, roots only, a cursor and a limit | a page of `RunView`s and the next cursor | `invalid_cursor` |
+| `get` | run id | `RunView` with its steps and child runs | `run_not_found` |
+| `cancel` | run id, reason | the status it has now | `run_not_found`, `run_ended` |
+| `resume` | run id, step | the item that will resume it | `run_not_found`, `run_not_resumable`, `run_not_queued` |
+| `gate` | run id, step id | the gate: prompt, options, feedback so far | `gate_not_waiting` |
+| `answer_gate` | run id, step id, approve or reject, feedback, selections | recorded, and what the run waits for next | `step_id_missing`, `gate_not_waiting` (with its status), `gate_of_other_run`, `unknown_selection` |
+| `needs_person` | none | open gates and parked items a person must act on, oldest first | none |
+
+- **`list` needs a new read in `runkon-flow`.** `RunStore` can list active runs only. Add `list_runs(filter, after, limit)`, newest first by id: run ids are ULIDs, so the id is the cursor.
+- **`cancel` needs no new mechanism.** `FlowEngine::cancel_run` only knows runs of its own process, but an engine also watches the stored status, and the queue runner finishes a `cancelling` run that has no engine. The operation writes `cancelling` with the reason. When no runner is live and no engine holds the run, it ends the run itself, with the code the runner uses, which moves where both can call it.
+- **`resume` is for runs of the queue,** where the runner does it: the operation is a `retry` with `ResumeFrom`. Resuming a run outside the queue means starting a process, which is the host's.
+- **An answer names its step,** so it can't land on a later gate of the same run. The check that the step belongs to the run and the write are one step.
+- **`RunView` is a chosen set of fields.** A `WorkflowRun` also has the definition snapshot, inputs, host extensions and lease token. Inputs and the snapshot are separate reads; the lease token is never returned.
+
+## HTTP
+
+```rust
+// Reads only. No authorizer is asked.
+let api = runkon_http::read_only(ops, http_config);
+
+// Reads and changes. Doesn't compile without an authorizer, which is asked about both.
+let api = runkon_http::with_changes(ops, http_config, authorizer);
+
+let app = Router::new().nest("/api", api).merge(my_routes);
+```
+
+| Method and path | Operation |
+|---|---|
+| `GET /pools` | `pools.list` |
+| `PUT /pools/capacity`, `DELETE /pools/capacity` | `set_capacity`, `reset_capacity`; the key is in the body or query |
+| `GET /queue`, `GET /queue/{item}` | `queue.list`, `queue.get` |
+| `POST /queue` | `add` |
+| `POST /queue/move`, `POST /queue/remove` | `move_items`, `remove` |
+| `POST /queue/{item}/retry`, `/after`, `/fixing` | `retry`, `set_after`, `mark_being_fixed`; `DELETE` on the last two clears |
+| `PUT /queue/pause`, `DELETE /queue/pause` | `pause`, `resume` |
+| `POST /queue/runner/stop`, `/cancel-stop`, `/drop-holds` | the runner's |
+| `GET /runs`, `GET /runs/{run}` | `runs.list`, `runs.get` |
+| `POST /runs/{run}/cancel`, `/resume` | `cancel`, `resume` |
+| `GET` and `POST /runs/{run}/gates/{step}` | `gate`, `answer_gate` |
+| `GET /needs-person` | `needs_person` |
+| `GET /events` | live updates |
+
+A pool key isn't in a path because it can contain `/` (`merge:owner/repo/main`), which proxies decode differently.
+
+**Refusals** map to one status per kind: 404 for something that isn't there, 409 when the state doesn't allow it, 422 for a request that can't be right. The body has the same `code` and `message` as the operation. A `Failed` is a 500 with a generic message, and the detail goes to the log.
+
+**The stores block,** so each handler runs its operation on tokio's blocking pool. The host sets how many run at once (default 8), so a slow store can't use every blocking thread its server has.
+
+### Who may do what
+
+```rust
+pub trait Authorizer: Send + Sync {
+    /// Who is calling, or a refusal. Asked before the body is read.
+    fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied>;
+}
+```
+
+- `Action` names the operation and the item, run or pool from the path, and says whether it is a read.
+- **The `Actor` is what gets recorded,** as the gate's `approved_by` for example. A request body can't name who is acting.
+- `runkon-http` has no "allow everyone" authorizer. A host that wants one writes it, in its own code, where a reviewer sees it.
+
+**Browsers.** A local server is reachable by any page the user has open, whether or not it has a login. Two checks run before the authorizer:
+
+- A request other than `GET`, `HEAD` or `OPTIONS` is refused when its `Origin` isn't in the host's list (empty by default), or when `Sec-Fetch-Site` is `cross-site`. A request with neither header isn't from a browser and passes to the authorizer.
+- Every request, reads and events included, is refused when its `Host` isn't in the host's list, which defaults to the loopback names. This stops a page that points its own domain name at the local machine, and it matters most for `read_only`.
+
+### Live updates
+
+`GET /events` is a stream of server-sent events with one kind of message:
+
+```
+event: changed
+data: {"topics": ["queue", "pools"]}
+```
+
+The topics are `queue`, `pools` and `runs`; for `runs` the message also lists the run ids. The client fetches what it shows again. A new connection first gets `changed` with every topic, so nothing is replayed after a reconnect, and a client that falls behind gets the same message.
+
+**What drives it** is `ChangeWatcher` in `runkon-ops`. It reads the pools, the queue and the active runs at an interval (2 seconds by default), compares them with the last reading and reports the topics that differ. It ignores fields that move at every poll, such as heartbeats and lease times. Comparing readings works when the runner is another process, and it notices a pause that runs out, which no write announces. The runner's `QueueEvent`s can't do this, because they only exist in the runner's process.
+
+The watcher has no HTTP in it, so a terminal UI can use it too. One watcher serves every connection, and it can be shared with the host's own events.
+
+## How two hosts mount it
+
+**A host whose items are tickets** (conductor):
+
+- `ItemDetail` has the repo, the ticket and its link, the PR, and the state of its ticket check. `AddRequest` is a list of tickets or a milestone.
+- `blocker` answers from the tickets table, `may` refuses to remove an item while its merge runs.
+- The authorizer checks the bearer token, allows changes from loopback only, and returns the caller's name.
+- Its routes for repos, worktrees, sessions and step logs stay beside the router. So do its own item actions: closing a ticket as already fixed, and the sign-off for old merge workflows.
+
+**A host whose items are messages to sort:**
+
+- `ItemDetail` has the channel, the sender and a link. There is no `AddRequest` from people, because a listener adds items, so `AddRequest` is an empty enum and `add` can't be called.
+- `blocker` keeps its default, as nothing depends on anything.
+- It has two pools, one for model calls and one for sending. It uses `read_only` at first, and `PoolOps` from its CLI to change sizes.
+
+The second host is a check on paper. The API isn't called stable until a host like it runs.
+
+## Versions
+
+While the crates are alpha, the HTTP API has the crate's version. The OpenAPI description states it, breaking changes are allowed in a breaking release, and the release notes list them. There is no `/v1` in the paths; a host that needs one nests the router under it. Enums can gain values in any release, so a client must accept ones it doesn't know.
+
+## Testing
+
+- Each operation is tested against the in-memory and the SQLite stores with the same cases, as the stores' conformance tests are.
+- Every operation that retries has a test where another writer gets in between, and one where it keeps losing.
+- For `runkon-http`: every changing route refuses without the authorizer's yes, and refuses a foreign `Origin` and a foreign `Host`. The test goes through the route table, so a new route is covered without adding it by hand.
+
+## Open questions for review
+
+1. **Reads under `with_changes`:** the authorizer is asked about reads too, so one login covers everything. The other way is to leave reads open and ask about changes only.
+2. **`unknown_pool` on `set_capacity`:** the refusal means a pool must be in the host's config, or in use, before its size can be set live.
+3. **Start holds in `RunnerRecord`:** this adds a stored field, and with it a step in the queue's schema. The other way is an `OpsHost` method that works the reason out again.
+
+4. **A pool size with a time limit** ("2 places for an hour"): conductor wants it (conductor-ai#4038), and it isn't in the table above. Either the host stores the end time and resets the size, or `runkon-pool` stores it with the override, as a pause stores its `until`. The second is proposed: it then holds with no runner live and every host gets it. It would go in sub-ticket 1.
+
+## Sub-tickets
+
+To be filed after review, in this order. Each is one PR.
+
+1. **runkon-pool:** `sized_by` in `PoolStatus`; the `utoipa` feature.
+2. **`runkon-ops` with `PoolOps`:** the crate, `OpError` and `Refusal`, holder labels.
+3. **`runkon-http` with the pool routes:** the router, `Authorizer`, the `Origin` and `Host` checks, OpenAPI.
+4. **`ChangeWatcher` and `GET /events`,** for pools.
+5. **runkon-queue:** report start holds at the heartbeat; the `utoipa` feature.
+6. **`QueueOps` reads:** `list`, `get`, gathering `WaitFacts`, and their routes and topic.
+7. **`QueueOps` changes,** and their routes.
+8. **runkon-flow:** `list_runs` with a cursor.
+9. **`RunOps`,** including `needs_person`, and its routes and topic.
+
+1 to 4 are a release by themselves: conductor can then show pools and change their sizes live (devinrosen/conductor-ai#4038). 5 to 7 replace its queue routes, and 8 and 9 its run and gate routes.
