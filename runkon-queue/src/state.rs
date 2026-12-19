@@ -1004,7 +1004,9 @@ mod tests {
         assert!(it.record_start("r", StartOutcome::Failed, t0()).is_err());
         it.phase_started("r", t0()).unwrap();
         assert_eq!(it.starts(), None);
-        assert!(it.record_start("other", StartOutcome::Failed, t0()).is_err());
+        assert!(it
+            .record_start("other", StartOutcome::Failed, t0())
+            .is_err());
 
         let later = t0() + chrono::Duration::seconds(5);
         for (outcome, failed, settled) in [
