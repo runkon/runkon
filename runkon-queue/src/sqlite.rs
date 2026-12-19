@@ -311,6 +311,12 @@ fn item_id_from(s: &str, at: &str) -> Result<ItemId, QueueError> {
     ItemId::from_str(s).map_err(|_| QueueError::backend(format!("{at}: unreadable item id {s:?}")))
 }
 
+/// The id of an items row, read from its `id` column. The error names the row, and its text
+/// is built only when the id is unreadable.
+fn item_id_at(op: &str, raw: &str) -> Result<ItemId, QueueError> {
+    ItemId::from_str(raw).or_else(|_| item_id_from(raw, &child_at(op, "items row", raw)))
+}
+
 /// The `phase_state` and `phase_name` columns, written from the item's [`PhaseState`].
 fn phase_columns(phase: &PhaseState) -> (&'static str, Option<&str>) {
     match phase {
@@ -646,7 +652,7 @@ fn child_at(op: &str, row: &str, key: &str) -> String {
 /// The item an items row and its child rows describe.
 fn item_from(op: &str, row: ItemRow, children: ChildRows) -> Result<StoredItem, QueueError> {
     let at = child_at(op, "items row", &row.id);
-    let id = item_id_from(&row.id, &at)?;
+    let id = item_id_at(op, &row.id)?;
     let key = row.id;
 
     let park = children
@@ -723,17 +729,7 @@ fn load_item(conn: &Connection, op: &str, id: &ItemId) -> Result<Option<StoredIt
 /// The item that isn't done and has the unique key `key`, if any. The unique index allows
 /// one at most.
 fn key_holder(conn: &Connection, op: &str, key: &str) -> Result<Option<ItemId>, QueueError> {
-    query_all(
-        conn,
-        op,
-        "look for the unique key",
-        "SELECT id FROM runkon_queue_items WHERE unique_key = ?1 AND phase_state <> 'done'",
-        params![key],
-        |r| r.get::<_, String>(0),
-    )?
-    .first()
-    .map(|id| item_id_from(id, &child_at(op, "items row", id)))
-    .transpose()
+    Ok(read_open_keys(conn, op, &[key])?.remove(key))
 }
 
 /// The item that isn't done and has each of `keys`, for the keys one has.
@@ -755,11 +751,7 @@ fn read_open_keys(
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )?
     .into_iter()
-    .map(|(key, id)| {
-        let id = ItemId::from_str(&id)
-            .map_or_else(|_| item_id_from(&id, &child_at(op, "items row", &id)), Ok)?;
-        Ok((key, id))
-    })
+    .map(|(key, id)| Ok((key, item_id_at(op, &id)?)))
     .collect()
 }
 
@@ -785,7 +777,7 @@ fn read_standings(
     rows.into_iter()
         .map(|(key, revision)| {
             let at = child_at(op, "items row", &key);
-            let id = item_id_from(&key, &at)?;
+            let id = item_id_at(op, &key)?;
             let claim = claims
                 .remove(&key)
                 .map(|row| claim_from(id, row, &child_at(op, "claim row", &key)))
@@ -807,10 +799,7 @@ fn read_positions(conn: &Connection, op: &str) -> Result<Vec<(ItemId, i64)>, Que
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
     )?
     .into_iter()
-    .map(|(id, position)| {
-        let at = child_at(op, "items row", &id);
-        Ok((item_id_from(&id, &at)?, position))
-    })
+    .map(|(id, position)| Ok((item_id_at(op, &id)?, position)))
     .collect()
 }
 
@@ -2150,6 +2139,18 @@ mod tests {
         migrated(&conn);
         record_newer_version(&conn.lock().unwrap());
         conn
+    }
+
+    #[test]
+    fn an_unreadable_items_row_id_names_the_operation_and_the_row() {
+        let error = item_id_at("list", "not-an-id").unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "SQLite queue store: list: items row of item not-an-id: \
+                 unreadable item id \"not-an-id\""
+            ),
+            "{error}"
+        );
     }
 
     fn new_item() -> NewItem<serde_json::Value> {
