@@ -756,10 +756,8 @@ fn read_open_keys(
     )?
     .into_iter()
     .map(|(key, id)| {
-        let id = ItemId::from_str(&id).map_or_else(
-            |_| item_id_from(&id, &child_at(op, "items row", &id)),
-            Ok,
-        )?;
+        let id = ItemId::from_str(&id)
+            .map_or_else(|_| item_id_from(&id, &child_at(op, "items row", &id)), Ok)?;
         Ok((key, id))
     })
     .collect()
@@ -783,8 +781,7 @@ fn read_standings(
         params_from_iter(select.param()),
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
     )?;
-    let mut claims: HashMap<String, ClaimRow> =
-        claim_rows(conn, op, select)?.into_iter().collect();
+    let mut claims: HashMap<String, ClaimRow> = claim_rows(conn, op, select)?.into_iter().collect();
     rows.into_iter()
         .map(|(key, revision)| {
             let at = child_at(op, "items row", &key);
