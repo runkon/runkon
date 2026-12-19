@@ -755,6 +755,7 @@ pub(crate) mod run_status_contract {
     fn gate_wait(run_id: &str, kind: GateKind, since: &str) -> GateWait {
         GateWait {
             run_id: run_id.to_string(),
+            step_id: None,
             gate_name: "approve".to_string(),
             kind,
             prompt: None,
@@ -1385,7 +1386,7 @@ pub(crate) mod run_status_contract {
     ) {
         // The parent waits at its own human_approval gate.
         let (parent, pgen) = running_run_under(p, None);
-        waiting_gate(p, &parent, pgen);
+        let gate = waiting_gate(p, &parent, pgen);
         let own = person_wait_at(&parent, T2);
         assert!(p.set_run_waiting(&parent, "tok", pgen, &own).unwrap());
 
@@ -1402,8 +1403,8 @@ pub(crate) mod run_status_contract {
         assert!(
             matches!(
                 &got.waiting_on,
-                Some(WaitingOn::Person(GateWait { run_id, gate_name, kind: GateKind::HumanApproval, .. }))
-                    if *run_id == parent && gate_name == "approve"
+                Some(WaitingOn::Person(GateWait { run_id, step_id, gate_name, kind: GateKind::HumanApproval, .. }))
+                    if *run_id == parent && gate_name == "approve" && step_id.as_ref() == Some(&gate)
             ),
             "{:?}",
             got.waiting_on

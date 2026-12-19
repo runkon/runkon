@@ -34,6 +34,21 @@ pub enum PhaseStep {
     Done,
 }
 
+impl PhaseStep {
+    /// Whether the run is already waiting at `gate` ([`GateWait::is_same_gate`]); `None`
+    /// is a gate the run did not report.
+    pub(crate) fn is_gated_at(&self, gate: Option<&GateWait>) -> bool {
+        let Self::Gated { gate: stored } = self else {
+            return false;
+        };
+        match (stored.as_deref(), gate) {
+            (Some(stored), Some(gate)) => stored.is_same_gate(gate),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Where a retried phase resumes: the run to resume and, optionally, the step to resume
 /// from (else the step that stopped it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,10 +238,12 @@ impl<P> QueueItem<P> {
         Err(self.refuse("start a phase"))
     }
 
-    /// The phase's run waits at a gate: running → gated.
+    /// The phase's run waits at a gate: running → gated, or gated at another gate than
+    /// before. For the gate the item already has ([`GateWait::is_same_gate`]) nothing
+    /// changes.
     ///
-    /// Returns [`QueueEvent::ItemGated`]. Errors: [`QueueError::InvalidTransition`] unless
-    /// the item is running and not parked.
+    /// Returns [`QueueEvent::ItemGated`], or no event when nothing changed. Errors:
+    /// [`QueueError::InvalidTransition`] unless the item is running or gated and not parked.
     pub fn phase_gated(
         &mut self,
         gate: Option<GateWait>,
@@ -235,10 +252,13 @@ impl<P> QueueItem<P> {
         self.ensure_movable("wait at a gate")?;
         if let PhaseState::InPhase {
             name,
-            step: step @ PhaseStep::Running,
+            step: step @ (PhaseStep::Running | PhaseStep::Gated { .. }),
             ..
         } = &mut self.phase
         {
+            if step.is_gated_at(gate.as_ref()) {
+                return Ok(Vec::new());
+            }
             *step = PhaseStep::Gated {
                 gate: gate.clone().map(Box::new),
             };
@@ -550,6 +570,40 @@ mod tests {
         it.phase_gated(None, t0()).unwrap();
         it.phase_done(t0()).unwrap();
         assert_eq!(step(&it), Some(&PhaseStep::Done));
+    }
+
+    #[test]
+    fn a_gated_item_takes_another_gate_but_not_the_same_one_again() {
+        let mut it = item();
+        it.advance(t0()).unwrap();
+        it.phase_started("r", t0()).unwrap();
+        let at = |step: &str| {
+            Some(GateWait {
+                step_id: Some(step.into()),
+                ..gate("r")
+            })
+        };
+        // No gate reported, then one, then a later round of the same step.
+        for gate in [None, at("s1"), at("s2")] {
+            let events = it.phase_gated(gate.clone(), t0()).unwrap();
+            assert_eq!(
+                events,
+                vec![QueueEvent::ItemGated {
+                    item: it.id,
+                    phase: "check".into(),
+                    gate: gate.clone(),
+                }]
+            );
+            assert_eq!(
+                step(&it),
+                Some(&PhaseStep::Gated {
+                    gate: gate.clone().map(Box::new)
+                })
+            );
+            let before = it.clone();
+            assert!(it.phase_gated(gate, t0()).unwrap().is_empty());
+            assert_eq!(it, before);
+        }
     }
 
     #[test]

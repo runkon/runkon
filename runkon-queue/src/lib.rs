@@ -181,6 +181,7 @@ pub(crate) mod test_util {
     pub fn gate(run_id: &str) -> GateWait {
         GateWait {
             run_id: run_id.into(),
+            step_id: None,
             gate_name: "approve".into(),
             kind: GateKind::HumanApproval,
             prompt: Some("ship it?".into()),
