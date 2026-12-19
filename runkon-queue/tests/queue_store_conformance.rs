@@ -153,6 +153,107 @@ mod sqlite {
         let stored = stores[1].get(&item.id).expect("get").expect("stored");
         assert_eq!(stored.claim_generation, 1);
     }
+
+    /// Two stores on one database file, each with its own connection: concurrent enqueues
+    /// with one unique key through both store one item, and every call returns it.
+    #[test]
+    fn two_connections_store_one_item_per_key() {
+        use runkon_queue::{NewItem, QueueStore, SchemaStore, StoredItem};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("queue.db");
+        let first = SqliteQueueStore::open(&path).expect("open");
+        first.migrate().expect("migrate");
+        let stores = [first, SqliteQueueStore::open(&path).expect("open")];
+        let now = runkon_test_support::FakeClock::new().now();
+
+        for round in 1..=10 {
+            let key = format!("ticket-{round}");
+            let barrier = std::sync::Barrier::new(8);
+            let (key, barrier) = (&key, &barrier);
+            let returned: Vec<StoredItem> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..8)
+                    .map(|i| {
+                        let store = &stores[i % 2];
+                        scope.spawn(move || {
+                            let item =
+                                NewItem::new(serde_json::json!({ "n": i }), vec!["run".into()])
+                                    .with_unique_key(key);
+                            barrier.wait();
+                            store.enqueue(item, now).expect("enqueue")
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("enqueue thread"))
+                    .collect()
+            });
+            assert!(returned.iter().all(|item| *item == returned[0]));
+            assert_eq!(stores[1].list().expect("list").len(), round);
+        }
+    }
+
+    /// A claim on one connection racing a `remove_unchanged` on another leaves either a
+    /// claimed item that is still there, with the rest of the batch, or no item.
+    #[test]
+    fn a_claim_on_another_connection_races_remove_unchanged() {
+        use chrono::Duration;
+        use runkon_queue::{
+            Claimant, ItemRevision, NewItem, QueueStore, RemoveBlocked, RemoveOutcome, SchemaStore,
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("queue.db");
+        let remover = SqliteQueueStore::open(&path).expect("open");
+        remover.migrate().expect("migrate");
+        let runner = SqliteQueueStore::open(&path).expect("open");
+        let now = runkon_test_support::FakeClock::new().now();
+
+        for _ in 0..25 {
+            let given: Vec<ItemRevision> = (0..3)
+                .map(|n| {
+                    let item = NewItem::new(serde_json::json!({ "n": n }), vec!["run".into()]);
+                    ItemRevision::of(&remover.enqueue(item, now).expect("enqueue"))
+                })
+                .collect();
+            let target = given[2].id;
+            let barrier = std::sync::Barrier::new(2);
+            let (claimed, outcome) = std::thread::scope(|scope| {
+                let claiming = scope.spawn(|| {
+                    barrier.wait();
+                    runner.claim(
+                        &target,
+                        &Claimant::agent("runner"),
+                        Duration::seconds(60),
+                        now,
+                    )
+                });
+                barrier.wait();
+                let outcome = remover.remove_unchanged(&given, now);
+                (claiming.join().expect("claim thread"), outcome)
+            });
+            let outcome = outcome.expect("remove_unchanged");
+            match claimed {
+                Ok(claimed) => {
+                    assert!(claimed.granted().is_some());
+                    let blocks = outcome.blocks();
+                    assert_eq!(blocks.len(), 1, "{blocks:?}");
+                    assert_eq!(blocks[0].item, target);
+                    assert!(matches!(blocks[0].why, RemoveBlocked::Claimed { .. }));
+                    for item in &given {
+                        assert!(remover.remove(&item.id).expect("remove"), "still there");
+                    }
+                }
+                Err(QueueError::NotFound(missing)) => {
+                    assert_eq!(missing, target);
+                    assert_eq!(outcome, RemoveOutcome::Removed);
+                    assert!(runner.list().expect("list").is_empty());
+                }
+                Err(other) => panic!("claim: {other}"),
+            }
+        }
+    }
 }
 
 /// A `reposition` on one connection is seen whole or not at all from others: while one

@@ -7,6 +7,12 @@
 //!   [`Claim`] and [`Attempt`]s. [`QueueStore::reposition`] moves a block of items
 //!   before or after another, or to the front or the end, in one atomic step, and
 //!   [`QueueStore::enqueue_at`] places a batch of new items the same way ([`Placement`]).
+//! - **Unique keys.** An item may carry a key for the work it stands for
+//!   ([`NewItem::with_unique_key`]). At most one item that isn't done has a given key:
+//!   enqueuing another returns the one that has it.
+//! - **Removing.** [`QueueStore::remove_unchanged`] removes several items in one atomic
+//!   step, or none when any of them changed, is gone or is claimed ([`RemoveOutcome`]).
+//!   [`QueueStore::remove`] removes one whatever its state.
 //! - **Phases.** The host defines its [`Phases`], each with a workflow and the pool its
 //!   start needs; an item may skip the optional ones. An item goes pending → each phase
 //!   (waiting, running, gated, done) → done, or is parked. The transition methods on
@@ -102,6 +108,7 @@ pub mod park;
 pub mod phase;
 pub mod placement;
 pub mod remember;
+pub mod remove;
 pub mod runner;
 pub mod runner_store;
 pub mod schema;
@@ -129,6 +136,7 @@ pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
 pub use phase::{PhaseDef, PhaseName, Phases};
 pub use placement::Placement;
 pub use remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries};
+pub use remove::{ItemRevision, RemoveBlock, RemoveBlocked, RemoveOutcome};
 pub use runkon_pool::{Fenced, PoolKey};
 pub use runner::{
     queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, StartHold,

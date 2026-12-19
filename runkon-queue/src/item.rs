@@ -118,6 +118,11 @@ pub struct QueueItem<P> {
     pub attempts: Vec<Attempt>,
     /// How many failed or expired claims park the item for a person. At least 1.
     pub max_attempts: u32,
+    /// The host's key for the work the item stands for, if it gave one. At most one item
+    /// that isn't done has a given key; a done item keeps its key as history, and no longer
+    /// counts. See [`QueueStore::enqueue`](crate::QueueStore::enqueue).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_key: Option<String>,
     /// The highest claim generation granted on this item. Store-owned.
     pub claim_generation: u64,
     /// The item's revision, which fences [`QueueStore::update`](crate::QueueStore::update).
@@ -141,6 +146,11 @@ impl<P> QueueItem<P> {
     /// Whether the item is done.
     pub fn is_done(&self) -> bool {
         matches!(self.phase, PhaseState::Done { .. })
+    }
+
+    /// The item's unique key while it counts: `None` when it has none or is done.
+    pub(crate) fn open_key(&self) -> Option<&str> {
+        self.unique_key.as_deref().filter(|_| !self.is_done())
     }
 
     /// The phase the item is in, or `None` when pending or done.
@@ -176,11 +186,12 @@ impl<P> QueueItem<P> {
         self.claim.as_ref().is_some_and(|c| c.lease_until >= now)
     }
 
-    /// Check the item's shape: a non-empty phase plan and a `max_attempts` of at least 1.
+    /// Check the item's shape: a non-empty phase plan, a `max_attempts` of at least 1, and
+    /// a `unique_key` that isn't empty.
     ///
     /// Errors: [`QueueError::InvalidItem`].
     pub fn validate(&self) -> Result<(), QueueError> {
-        check_shape(&self.phases, self.max_attempts)
+        check_shape(&self.phases, self.max_attempts, self.unique_key.as_deref())
     }
 
     /// The item with `payload` in place of its own.
@@ -197,6 +208,7 @@ impl<P> QueueItem<P> {
             claim: self.claim.clone(),
             attempts: self.attempts.clone(),
             max_attempts: self.max_attempts,
+            unique_key: self.unique_key.clone(),
             claim_generation: self.claim_generation,
             revision: self.revision,
             created_at: self.created_at,
@@ -242,11 +254,15 @@ pub struct NewItem<P> {
     pub depends_on: Vec<ItemRef>,
     /// How many failed or expired claims park it for a person. At least 1.
     pub max_attempts: u32,
+    /// The host's key for the work it stands for. Enqueuing an item whose key an item that
+    /// isn't done already has stores nothing and returns that item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unique_key: Option<String>,
 }
 
 impl<P> NewItem<P> {
-    /// A new item with a fresh id, placed at the end, with no dependencies and
-    /// [`DEFAULT_MAX_ATTEMPTS`].
+    /// A new item with a fresh id, placed at the end, with no dependencies, no unique key
+    /// and [`DEFAULT_MAX_ATTEMPTS`].
     pub fn new(payload: P, phases: Vec<PhaseName>) -> Self {
         Self {
             id: ItemId::new(),
@@ -255,6 +271,7 @@ impl<P> NewItem<P> {
             phases,
             depends_on: Vec::new(),
             max_attempts: DEFAULT_MAX_ATTEMPTS,
+            unique_key: None,
         }
     }
 
@@ -282,11 +299,18 @@ impl<P> NewItem<P> {
         self
     }
 
-    /// Check the item's shape: a non-empty phase plan and a `max_attempts` of at least 1.
+    /// The item with the unique key `key`.
+    pub fn with_unique_key(mut self, key: impl Into<String>) -> Self {
+        self.unique_key = Some(key.into());
+        self
+    }
+
+    /// Check the item's shape: a non-empty phase plan, a `max_attempts` of at least 1, and
+    /// a `unique_key` that isn't empty.
     ///
     /// Errors: [`QueueError::InvalidItem`].
     pub fn validate(&self) -> Result<(), QueueError> {
-        check_shape(&self.phases, self.max_attempts)
+        check_shape(&self.phases, self.max_attempts, self.unique_key.as_deref())
     }
 
     /// The queue item a store writes for this one: pending, at `position`, revision 1, with
@@ -306,6 +330,7 @@ impl<P> NewItem<P> {
             claim: None,
             attempts: Vec::new(),
             max_attempts: self.max_attempts,
+            unique_key: self.unique_key,
             claim_generation: 0,
             revision: 1,
             created_at: now,
@@ -327,11 +352,16 @@ impl<P: Serialize> NewItem<P> {
             phases: self.phases,
             depends_on: self.depends_on,
             max_attempts: self.max_attempts,
+            unique_key: self.unique_key,
         })
     }
 }
 
-fn check_shape(phases: &[PhaseName], max_attempts: u32) -> Result<(), QueueError> {
+fn check_shape(
+    phases: &[PhaseName],
+    max_attempts: u32,
+    unique_key: Option<&str>,
+) -> Result<(), QueueError> {
     if phases.is_empty() {
         return Err(QueueError::InvalidItem("the phase plan is empty".into()));
     }
@@ -339,6 +369,9 @@ fn check_shape(phases: &[PhaseName], max_attempts: u32) -> Result<(), QueueError
         return Err(QueueError::InvalidItem(
             "max_attempts must be at least 1".into(),
         ));
+    }
+    if unique_key.is_some_and(str::is_empty) {
+        return Err(QueueError::InvalidItem("the unique key is empty".into()));
     }
     Ok(())
 }
@@ -436,7 +469,43 @@ mod tests {
                 .validate(),
             Err(QueueError::InvalidItem(_))
         ));
-        assert!(item().validate().is_ok());
+        assert!(matches!(
+            NewItem::new((), vec!["a".into()])
+                .with_unique_key("")
+                .validate(),
+            Err(QueueError::InvalidItem(_))
+        ));
+        let mut it = item();
+        assert!(it.validate().is_ok());
+        it.unique_key = Some(String::new());
+        assert!(matches!(it.validate(), Err(QueueError::InvalidItem(_))));
+    }
+
+    #[test]
+    fn a_unique_key_is_carried_and_counts_until_the_item_is_done() {
+        let new = NewItem::new(1u8, vec!["a".into()]).with_unique_key("ticket-1");
+        let mut stored = new.encode().unwrap().into_item(0, t0());
+        assert_eq!(stored.open_key(), Some("ticket-1"));
+        let decoded: QueueItem<u8> = stored.decode().unwrap();
+        assert_eq!(decoded.unique_key.as_deref(), Some("ticket-1"));
+        stored.phase = PhaseState::Done {
+            closed_by_person: false,
+            at: t0(),
+        };
+        assert_eq!(stored.open_key(), None);
+        assert_eq!(stored.unique_key.as_deref(), Some("ticket-1"));
+    }
+
+    #[test]
+    fn an_item_written_without_a_unique_key_still_reads() {
+        let it = item();
+        let json = serde_json::to_value(&it).unwrap();
+        assert!(json.get("unique_key").is_none());
+        assert_eq!(serde_json::from_value::<QueueItem<()>>(json).unwrap(), it);
+        let new = NewItem::new((), vec!["a".into()]);
+        let json = serde_json::to_value(&new).unwrap();
+        assert!(json.get("unique_key").is_none());
+        assert_eq!(serde_json::from_value::<NewItem<()>>(json).unwrap(), new);
     }
 
     #[test]

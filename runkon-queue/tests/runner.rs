@@ -20,12 +20,12 @@ use runkon_pool::{
 };
 use runkon_queue::{
     Admission, AfterEnd, AfterTarget, AttemptEnd, BlockerStatus, Claim, ClaimEnd, ClaimEnded,
-    Claimant, Claimed, GateDeath, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem,
-    ParkReason, Pause, PauseAllow, PersonRequest, PhaseDef, PhaseLaunch, PhaseName, PhaseState,
-    PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost, QueueItem,
-    QueueStore, RememberedOutcome, RememberedResult, ResumeReason, RetryOption, RunResume,
-    RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate,
-    StartHold, StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
+    Claimant, Claimed, GateDeath, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, ItemRevision,
+    NewItem, ParkReason, Pause, PauseAllow, PersonRequest, PhaseDef, PhaseLaunch, PhaseName,
+    PhaseState, PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost,
+    QueueItem, QueueStore, RememberedOutcome, RememberedResult, RemoveOutcome, ResumeReason,
+    RetryOption, RunResume, RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore,
+    RunnerStores, StartGate, StartHold, StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -2123,6 +2123,13 @@ impl QueueStore for StaleQueue {
     }
     fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
         self.inner.remove(id)
+    }
+    fn remove_unchanged(
+        &self,
+        items: &[ItemRevision],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<RemoveOutcome, QueueError> {
+        self.inner.remove_unchanged(items, now)
     }
     fn claim(
         &self,

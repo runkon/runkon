@@ -172,26 +172,19 @@ pub(crate) fn reposition_moves(
         .collect())
 }
 
-/// The writes an [`enqueue_at`](crate::QueueStore::enqueue_at) of the items `ids` at
+/// The writes an [`enqueue_at`](crate::QueueStore::enqueue_at) of the new items `new` at
 /// `place` makes, given every stored item as `(id, position)`: the stored items whose
-/// position changes, and the position of each new item (an id not stored). Ids already
-/// stored aren't placed.
+/// position changes, and the position of each new item. None of `new` is stored.
 ///
-/// Errors: [`QueueError::InvalidPlacement`] for an id given twice or the anchor among
-/// `ids`, then [`QueueError::NotFound`] for an anchor not stored.
-pub(crate) fn enqueue_moves(
+/// Errors: [`QueueError::NotFound`] for an anchor not stored.
+fn enqueue_moves(
     stored: &[(ItemId, i64)],
-    ids: &[ItemId],
+    new: &[ItemId],
     place: &Placement,
 ) -> Result<EnqueueMoves, QueueError> {
-    check_block(ids, place, true)?;
     let rest = in_list_order(stored);
     let current: HashMap<ItemId, i64> = rest.iter().copied().collect();
-    let block: Vec<(ItemId, Option<i64>)> = ids
-        .iter()
-        .filter(|id| !current.contains_key(id))
-        .map(|id| (*id, None))
-        .collect();
+    let block: Vec<(ItemId, Option<i64>)> = new.iter().map(|id| (*id, None)).collect();
     let mut moves = EnqueueMoves::default();
     for (id, position) in place_block(&rest, &block, place)? {
         match current.get(&id) {
@@ -207,18 +200,17 @@ pub(crate) fn enqueue_moves(
 
 /// The writes of an [`enqueue_at`](crate::QueueStore::enqueue_at).
 #[derive(Debug, Default)]
-pub(crate) struct EnqueueMoves {
+struct EnqueueMoves {
     /// Stored items whose position changes, with the new position.
-    pub(crate) moved: Vec<(ItemId, i64)>,
+    moved: Vec<(ItemId, i64)>,
     /// The position of each new item.
-    pub(crate) new: HashMap<ItemId, i64>,
+    new: HashMap<ItemId, i64>,
 }
 
 /// A checked, non-empty batch for [`enqueue_at`](crate::QueueStore::enqueue_at), the part
-/// both backends share: they only read the positions, write the plan and read back `ids`.
+/// both backends share: they only read the positions and the open keys, write the plan and
+/// read back the plan's `ids`.
 pub(crate) struct EnqueueBatch {
-    /// Every item's id, in the order given.
-    pub(crate) ids: Vec<ItemId>,
     items: Vec<NewItem<serde_json::Value>>,
 }
 
@@ -230,23 +222,55 @@ impl EnqueueBatch {
         for item in &items {
             item.validate()?;
         }
-        let ids: Vec<ItemId> = items.iter().map(|i| i.id).collect();
-        Ok((!items.is_empty()).then_some(Self { ids, items }))
+        Ok((!items.is_empty()).then_some(Self { items }))
+    }
+
+    /// How many items were given. At least 1.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn size(&self) -> usize {
+        self.items.len()
     }
 
     /// The writes that place the batch at `place`, given every stored item as
-    /// `(id, position)`: the stored items that move, and the new items to insert.
+    /// `(id, position)` and the unique key of every stored item that isn't done, with its
+    /// item: the stored items that move, and the new items to insert.
     ///
-    /// Errors: those of [`enqueue_moves`].
+    /// Each item given is, in this order: the stored item with its id, the item that has
+    /// its key (stored, or new earlier in the batch), or new. Only new items are placed.
+    ///
+    /// Errors: [`QueueError::InvalidPlacement`] for an id given twice or the anchor among
+    /// the ids given, then [`QueueError::NotFound`] for an anchor not stored.
     pub(crate) fn plan(
         self,
         stored: &[(ItemId, i64)],
+        mut open_keys: HashMap<String, ItemId>,
         place: &Placement,
         now: DateTime<Utc>,
     ) -> Result<EnqueuePlan, QueueError> {
-        let moves = enqueue_moves(stored, &self.ids, place)?;
-        let new = self
-            .items
+        let given: Vec<ItemId> = self.items.iter().map(|i| i.id).collect();
+        check_block(&given, place, true)?;
+        let known: HashSet<ItemId> = stored.iter().map(|(id, _)| *id).collect();
+        let mut ids = Vec::with_capacity(given.len());
+        let mut new = Vec::new();
+        for item in self.items {
+            if known.contains(&item.id) {
+                ids.push(item.id);
+                continue;
+            }
+            if let Some(key) = &item.unique_key {
+                if let Some(holder) = open_keys.get(key) {
+                    ids.push(*holder);
+                    continue;
+                }
+                open_keys.insert(key.clone(), item.id);
+            }
+            ids.push(item.id);
+            new.push(item);
+        }
+
+        let new_ids: Vec<ItemId> = new.iter().map(|i| i.id).collect();
+        let moves = enqueue_moves(stored, &new_ids, place)?;
+        let new = new
             .into_iter()
             .filter_map(|item| {
                 let position = *moves.new.get(&item.id)?;
@@ -256,16 +280,19 @@ impl EnqueueBatch {
         Ok(EnqueuePlan {
             moved: moves.moved,
             new,
+            ids,
         })
     }
 }
 
-/// What an [`EnqueueBatch`] writes.
+/// What an [`EnqueueBatch`] writes, and the items it returns.
 pub(crate) struct EnqueuePlan {
     /// Stored items whose position changes, with the new position.
     pub(crate) moved: Vec<(ItemId, i64)>,
     /// The items to insert.
     pub(crate) new: Vec<StoredItem>,
+    /// The item each one given turned out to be, in the order given. An id may repeat.
+    pub(crate) ids: Vec<ItemId>,
 }
 
 /// The block's current positions, when they already put it in its slot in the order given:
@@ -424,6 +451,42 @@ mod tests {
             &Placement::Before(ItemId::new()),
         );
         assert!(matches!(err, Err(QueueError::NotFound(_))));
+    }
+
+    #[test]
+    fn a_batch_resolves_ids_then_keys_and_places_only_new_items() {
+        let v = ids(6);
+        let new_item = |id: ItemId, key: Option<&str>| {
+            let item = NewItem::new(serde_json::Value::Null, vec!["run".into()]).with_id(id);
+            match key {
+                Some(key) => item.with_unique_key(key),
+                None => item,
+            }
+        };
+        let stored = [(v[0], 0), (v[1], 1)];
+        let keys = HashMap::from([("a".to_string(), v[0])]);
+        let batch = EnqueueBatch::new(vec![
+            new_item(v[1], Some("a")), // Its id is stored, which counts before its key.
+            new_item(v[2], Some("a")), // The stored item has the key.
+            new_item(v[3], Some("b")), // New.
+            new_item(v[4], Some("b")), // The item before it has the key.
+            new_item(v[5], None),      // New.
+        ])
+        .unwrap()
+        .unwrap();
+        // The anchor may be the item that has a key.
+        let plan = batch
+            .plan(
+                &stored,
+                keys,
+                &Placement::After(v[0]),
+                crate::test_util::t0(),
+            )
+            .unwrap();
+        assert_eq!(plan.ids, vec![v[1], v[0], v[3], v[3], v[5]]);
+        let new: Vec<(ItemId, i64)> = plan.new.iter().map(|i| (i.id, i.position)).collect();
+        assert_eq!(new, vec![(v[3], 1), (v[5], 2)]);
+        assert_eq!(plan.moved, vec![(v[1], 3)]);
     }
 
     #[test]
