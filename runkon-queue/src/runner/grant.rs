@@ -1,6 +1,6 @@
 //! Step 2 of a poll: put ready items in line, then grant free places in queue order.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
@@ -41,6 +41,41 @@ fn waiter_roots<'a>(
         }
     }
     roots
+}
+
+/// The open items as read again during a poll's grants, for runs of items that started a run
+/// after the poll's items were read. One read serves every run that was in line before it: a
+/// run is recorded on its item before it starts, so before it can wait for a place.
+#[derive(Default)]
+struct Reread {
+    items: Vec<StoredItem>,
+    /// The runs seen in a pool's line.
+    in_line: HashSet<String>,
+    /// Those of `in_line` when `items` was last read.
+    covered: HashSet<String>,
+}
+
+impl Reread {
+    /// Note the runs among `holders`, each seen in a pool's line.
+    fn saw<'a>(&mut self, holders: impl Iterator<Item = &'a Holder>) {
+        self.in_line.extend(holders.filter_map(|holder| match holder {
+            Holder::Run { run_id, .. } => Some(run_id.clone()),
+            Holder::QueueItem { .. } => None,
+        }));
+    }
+
+    /// The open items, read with `list` unless the last read covers `run_id`.
+    fn items_for(
+        &mut self,
+        run_id: &str,
+        list: impl FnOnce() -> Result<Vec<StoredItem>, QueueError>,
+    ) -> Result<&[StoredItem], QueueError> {
+        if !self.covered.contains(run_id) {
+            self.items = list()?;
+            self.covered.clone_from(&self.in_line);
+        }
+        Ok(&self.items)
+    }
 }
 
 /// How a phase's run gets going: a new run, or a person's resume of an earlier one.
@@ -139,6 +174,8 @@ where
             };
             statuses = again;
         }
+        let mut reread = Reread::default();
+        reread.saw(statuses.iter().flat_map(|s| &s.waiters).map(|w| &w.holder));
         for status in statuses {
             let taken = u32::try_from(status.places.len()).unwrap_or(u32::MAX);
             if status.capacity <= taken || status.waiters.is_empty() {
@@ -147,7 +184,7 @@ where
             if self.hold_active(&status.pool, now) {
                 continue;
             }
-            if let Err(e) = self.grant_pool(&status, &items, now, report) {
+            if let Err(e) = self.grant_pool(&status, &items, &mut reread, now, report) {
                 tracing::warn!(
                     "runner: could not grant places in pool {}: {e}",
                     status.pool
@@ -498,6 +535,7 @@ where
         &self,
         status: &PoolStatus,
         items: &[StoredItem],
+        reread: &mut Reread,
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<(), QueueError> {
@@ -508,6 +546,7 @@ where
                 .pools
                 .grantable(&status.pool)
                 .map_err(pool_err)?;
+            reread.saw(holders.iter());
             let mut passed_over = false;
             for holder in holders {
                 if tried.iter().any(|t| t.same_as(&holder)) {
@@ -521,7 +560,7 @@ where
                 let next = match &holder {
                     Holder::Run { run_id, .. } => {
                         let waiter = (&status.pool, &holder, priority);
-                        self.grant_run(waiter, run_id, items, now, report)?
+                        self.grant_run(waiter, run_id, items, reread, now, report)?
                     }
                     Holder::QueueItem { item_id, phase } => {
                         self.grant_item(&status.pool, &holder, item_id, phase, now, report)?
@@ -547,6 +586,7 @@ where
         (pool, holder, priority): (&PoolKey, &Holder, i64),
         run_id: &str,
         items: &[StoredItem],
+        reread: &mut Reread,
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<Next, QueueError> {
@@ -564,11 +604,13 @@ where
         let root = self.root_of(run_id)?;
         // A run started since `items` was read may have suspended already. Resumed as a run of
         // no item, it would go on without what its item says, such as its gate place.
-        let fresh = match item_of_root(items, &root) {
-            Some(_) => Vec::new(),
-            None => self.stores.queue.list_open()?,
+        let item = match item_of_root(items, &root) {
+            Some(item) => Some(item),
+            None => {
+                let list = || self.stores.queue.list_open();
+                item_of_root(reread.items_for(run_id, list)?, &root)
+            }
         };
-        let item = item_of_root(items, &root).or_else(|| item_of_root(&fresh, &root));
         if self.pause_holds_run(item, now)? {
             // Out of line until the pause clears, so it doesn't block the holders behind it.
             self.leave_line(pool, holder)?;
@@ -592,34 +634,50 @@ where
         if runs_agents && !self.admit_resume(item, run_id, pool, now)? {
             return Ok(Next::StopPool);
         }
-        let Some(place) = self
-            .stores
-            .pools
+        let resume = RunResume::new(
+            ResumeReason::Granted { pool: pool.clone() },
+            priority,
+            agent_pool,
+            item.and_then(StoredItem::gate_place),
+        );
+        let waiter = (pool, holder, priority);
+        let item = item.map(|i| i.id);
+        self.grant_and_resume(waiter, &root, item, &resume, now, report)
+    }
+
+    /// Take `holder`'s place in `pool`, unless it has it already, and resume the run `root`
+    /// with it through the host. When that fails, the holder goes back in line.
+    pub(super) fn grant_and_resume(
+        &self,
+        (pool, holder, priority): (&PoolKey, &Holder, i64),
+        root: &str,
+        item: Option<ItemId>,
+        resume: &RunResume,
+        now: DateTime<Utc>,
+        report: &mut PollReport,
+    ) -> Result<Next, QueueError> {
+        let pools = &self.stores.pools;
+        let Some(place) = pools
             .acquire(pool, holder, priority, self.config.place_lease, now)
             .map_err(pool_err)?
         else {
             return Ok(Next::StopPool);
         };
-        let reason = ResumeReason::Granted { pool: pool.clone() };
-        let resume = RunResume::new(
-            reason.clone(),
-            priority,
-            agent_pool,
-            item.and_then(StoredItem::gate_place),
-        );
-        self.mark_started(&root, now);
-        if let Err(e) = self.host.resume_run(&root, &resume) {
-            tracing::warn!("runner: could not resume run {root} for pool {pool}: {e}");
-            // Back in line. Should the join fail, `rejoin_orphans` does it next poll.
+        self.mark_started(root, now);
+        if let Err(e) = self.host.resume_run(root, resume) {
+            tracing::warn!(
+                "runner: could not resume run {root} for pool {pool}: {}",
+                with_causes(&e)
+            );
+            // Back in line. Should the join fail, `rejoin_orphans` (for a run's place) or
+            // `line_up_answered` (for an item's) does it next poll.
             self.release_place(Some(&place))?;
-            self.stores
-                .pools
+            pools
                 .join(pool, holder, priority, now)
                 .map_err(pool_err)?;
             return Ok(Next::Continue);
         }
-        report.resumed.push(root.clone());
-        let item = item.map(|i| i.id);
+        report.resumed.push(root.to_string());
         self.notify(vec![
             QueueEvent::PoolGranted {
                 pool: pool.clone(),
@@ -627,8 +685,8 @@ where
                 item,
             },
             QueueEvent::RunResumed {
-                run_id: root,
-                reason,
+                run_id: root.to_string(),
+                reason: resume.reason.clone(),
                 item,
             },
         ]);
@@ -926,6 +984,26 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reread_reads_again_only_for_a_run_that_lined_up_since() {
+        let run = |id: &str| Holder::run(id, "step");
+        let mut reads = 0;
+        let mut list = || {
+            reads += 1;
+            Ok(Vec::new())
+        };
+        let mut reread = Reread::default();
+        reread.saw([run("a"), run("b")].iter());
+        for id in ["a", "b", "a"] {
+            reread.items_for(id, &mut list).expect("read");
+        }
+        reread.saw([run("c")].iter());
+        for id in ["c", "a", "c"] {
+            reread.items_for(id, &mut list).expect("read");
+        }
+        assert_eq!(reads, 2);
+    }
 
     #[test]
     fn waiter_roots_looks_up_only_unknown_runs_and_drops_the_rest() {

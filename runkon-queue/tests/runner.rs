@@ -77,7 +77,11 @@ struct FakeHost {
     cause: Mutex<Option<&'static str>>,
     /// The items that keep their place at gates.
     exempt: Mutex<HashSet<ItemId>>,
+    /// What the engine of the next run started does at once, given the run's id.
+    on_start: Mutex<Option<OnStart>>,
 }
+
+type OnStart = Box<dyn FnOnce(&str) + Send>;
 
 /// The next of `answers`, the last one repeated.
 fn next_answer<T: Clone>(answers: &mut VecDeque<T>) -> Option<T> {
@@ -177,6 +181,10 @@ impl QueueHost<Value> for FakeHost {
             .lock()
             .unwrap()
             .push((run_id.to_string(), start.clone()));
+        let on_start = self.on_start.lock().unwrap().take();
+        if let Some(on_start) = on_start {
+            on_start(run_id);
+        }
         Ok(())
     }
 
@@ -413,6 +421,7 @@ fn world_with(agent_capacity: u32, phases: Phases) -> World {
         transient: Mutex::default(),
         cause: Mutex::default(),
         exempt: Mutex::default(),
+        on_start: Mutex::default(),
     });
     World {
         clock,
@@ -7248,4 +7257,156 @@ fn a_cancelled_or_parked_run_leaves_the_line_for_its_place() {
         assert!(w.poll(&runner).resumed.is_empty());
         assert!(w.merging().is_empty());
     }
+}
+
+impl World {
+    /// The holders the `queue.pool_waiting` events named for `pool`.
+    fn waiting_holders(&self, pool: &str) -> Vec<Holder> {
+        let events = self.host.events.lock().unwrap();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueueEvent::PoolWaiting {
+                    pool: waited,
+                    holder,
+                    ..
+                } if waited.as_str() == pool => Some(holder.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_suspension_for_the_items_place_names_the_item_as_waiting() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    w.suspended_behind(&runner, a, b);
+    w.clear_events();
+    w.poll(&runner);
+    let gate = w.item(a).gate_place().expect("a gate place");
+    assert_eq!(w.waiting_holders(MERGE), vec![gate.holder]);
+}
+
+#[test]
+fn a_run_granted_an_agent_place_is_resumed_with_its_gate_place() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run_a, engine) = w.start_phase(&runner, a);
+    let other = w.occupy("agent", "outside-run");
+    w.suspend(&run_a, &engine, "agent", "review");
+    w.clear_events();
+    w.poll(&runner);
+    assert_eq!(
+        w.waiting_holders("agent"),
+        vec![Holder::run(run_a.clone(), "review")]
+    );
+
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    assert_eq!(w.poll(&runner).resumed, vec![run_a]);
+    let (_, resume) = w.resumes().remove(0);
+    assert!(resume.gate_place.is_some());
+    assert_eq!(resume.gate_place, w.item(a).gate_place());
+}
+
+#[test]
+fn a_run_that_suspends_in_the_poll_that_started_it_is_resumed_with_its_gate_place() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    // A start interrupted before its run was recorded: the item has its place already, so
+    // the run starts after the poll has read the items and before it grants.
+    let holder = Holder::queue_item(a.to_string(), "finish");
+    let lease = Duration::seconds(RUN_TTL);
+    let taken = w
+        .pools
+        .acquire(&PoolKey::new(MERGE), &holder, 0, lease, w.clock.now());
+    assert!(taken.expect("acquire").is_some());
+
+    let other = w.occupy("agent", "outside-run");
+    let (pools, runs, clock) = (w.pools.clone(), w.runs.clone(), w.clock.clone());
+    *w.host.on_start.lock().unwrap() = Some(Box::new(move |run_id: &str| {
+        let now = clock.now();
+        let generation = runs
+            .acquire_lease(run_id, "engine", RUN_TTL, now)
+            .expect("acquire_lease")
+            .expect("the lease is free");
+        let pool = PoolKey::new("agent");
+        let holder = Holder::run(run_id, "review");
+        let taken = pools.acquire(&pool, &holder, 0, lease, now);
+        assert!(taken.expect("acquire").is_none(), "the pool is full");
+        let waiting = WaitingOn::Resource {
+            run_id: run_id.to_string(),
+            pool,
+            step: "review".into(),
+            since: now.to_rfc3339(),
+        };
+        assert!(runs
+            .set_run_waiting(run_id, "engine", generation, &waiting)
+            .expect("set_run_waiting"));
+        assert!(runs
+            .release_lease(run_id, "engine", generation)
+            .expect("release_lease"));
+        assert!(pools.release(&other).expect("release").is_applied());
+    }));
+
+    let runner = w.runner();
+    let report = w.poll(&runner);
+    let run_a = w.run_of(a);
+    assert_eq!(report.resumed, vec![run_a]);
+    let (_, resume) = w.resumes().remove(0);
+    assert!(resume.gate_place.is_some());
+    assert_eq!(resume.gate_place, w.item(a).gate_place());
+}
+
+#[test]
+fn a_retried_run_is_resumed_with_its_gate_place() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run_a, _) = w.start_phase(&runner, a);
+    w.fail(&run_a);
+    w.poll(&runner);
+    w.retry(
+        a,
+        RetryOption::ResumeFrom {
+            run_id: run_a.clone(),
+            step: None,
+        },
+    );
+    assert_eq!(w.poll(&runner).started, vec![run_a]);
+    let (_, resume) = w.resumes().remove(0);
+    assert_eq!(resume.reason, ResumeReason::Retried { step: None });
+    assert!(resume.gate_place.is_some());
+    assert_eq!(resume.gate_place, w.item(a).gate_place());
+}
+
+#[test]
+fn a_run_still_pending_is_started_again_with_its_gate_place() {
+    let w = yielding_world();
+    let a = w.enqueue_tries(&["finish"], 2);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run_a = w.run_of(a);
+    w.clock.advance(11);
+    w.poll(&runner);
+    assert_eq!(w.start_count(), 2);
+    let again = w.start_of(&run_a);
+    assert!(again.gate_place.is_some());
+    assert_eq!(again.gate_place, w.item(a).gate_place());
+}
+
+#[test]
+fn a_phase_that_runs_agents_keeps_its_place_at_gates() {
+    let run = PhaseDef::new("run", "ticket-to-pr", "agent")
+        .running_agents()
+        .yielding_at_gates();
+    let w = world_with(1, Phases::new(vec![run]).expect("valid phases"));
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    assert_eq!(w.start_of(&w.run_of(a)).gate_place, None);
+    assert_eq!(w.item(a).gate_place(), None);
 }

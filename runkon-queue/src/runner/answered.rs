@@ -205,8 +205,8 @@ where
         }
     }
 
-    /// Take the place for `item`, unless it has it already, and resume its suspended `run`
-    /// through the host. When that fails, the item goes back in line.
+    /// [`grant_and_resume`](Self::grant_and_resume) `item`'s suspended `run` with the place
+    /// it gave back at `gate`.
     fn resume_with_place(
         &self,
         item: &StoredItem,
@@ -215,46 +215,15 @@ where
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<Next, QueueError> {
-        let pools = &self.stores.pools;
-        let lease = self.config.place_lease;
-        let Some(place) = pools
-            .acquire(&gate.pool, &gate.holder, gate.priority, lease, now)
-            .map_err(pool_err)?
-        else {
-            return Ok(Next::StopPool);
-        };
-        let reason = ResumeReason::Granted {
-            pool: gate.pool.clone(),
-        };
-        let resume = RunResume::new(reason.clone(), item.position, None, Some(gate.clone()));
-        self.mark_started(&run.id, now);
-        if let Err(e) = self.host.resume_run(&run.id, &resume) {
-            tracing::warn!(
-                "runner: could not resume run {} for pool {}: {}",
-                run.id,
-                gate.pool,
-                with_causes(&e)
-            );
-            // Should the join fail, `line_up_answered` does it next poll.
-            self.release_place(Some(&place))?;
-            pools
-                .join(&gate.pool, &gate.holder, gate.priority, now)
-                .map_err(pool_err)?;
-            return Ok(Next::Continue);
-        }
-        report.resumed.push(run.id.clone());
-        self.notify(vec![
-            QueueEvent::PoolGranted {
+        let resume = RunResume::new(
+            ResumeReason::Granted {
                 pool: gate.pool.clone(),
-                holder: gate.holder.clone(),
-                item: Some(item.id),
             },
-            QueueEvent::RunResumed {
-                run_id: run.id.clone(),
-                reason,
-                item: Some(item.id),
-            },
-        ]);
-        Ok(Next::Continue)
+            item.position,
+            None,
+            Some(gate.clone()),
+        );
+        let waiter = (&gate.pool, &gate.holder, gate.priority);
+        self.grant_and_resume(waiter, &run.id, Some(item.id), &resume, now, report)
     }
 }
