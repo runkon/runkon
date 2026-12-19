@@ -93,10 +93,15 @@ where
                         .unwrap_or_else(|| format!("the run {}", run.status));
                     return self.phase_failed(&item, place, why, now, report);
                 }
-                RunVerdict::Default | RunVerdict::Advance => {
+                verdict @ (RunVerdict::Default | RunVerdict::Advance { .. }) => {
+                    let note = match verdict {
+                        RunVerdict::Advance { note } => note,
+                        _ => None,
+                    };
+                    let outcome = RememberedOutcome::Advance { note };
                     // Stored before the item moves: should either fail, the next poll asks
                     // the host again and stores the same ending over it.
-                    self.remember_ending(&item, &def, &run, RememberedOutcome::Advance, now)?;
+                    self.remember_ending(&item, &def, &run, outcome, now)?;
                     return self.phase_completed(&item, place, &run_id, now, report);
                 }
                 RunVerdict::Park { kind, reason } => {

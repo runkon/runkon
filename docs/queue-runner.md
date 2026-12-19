@@ -155,7 +155,7 @@ happens to the item:
 | Verdict | What the runner does |
 |---|---|
 | `Default` | Moves the item on when the run completed. When it failed or was cancelled, records a failed attempt and runs the phase again, up to the item's `max_attempts`. |
-| `Advance` | Moves the item to its next phase, or finishes it, whatever the run's status. |
+| `Advance { note }` | Moves the item to its next phase, or finishes it, whatever the run's status. The optional `note` is stored with a [remembered](#what-is-stored) result, and ignored otherwise. |
 | `Park { kind, reason }` | Parks the item as `ParkReason::NeedsPerson { kind, message: reason }`. Items waiting for it with `after` end as `OtherNeedsPerson`. |
 | `Fail { error }` | Parks the item as `ParkReason::Failed { error }`, with no retry. Items waiting for it with `after` end as `OtherFailed`. |
 | `Wait` | Keeps the item in its phase with its claim and place, starts no other run, and asks again at the next poll. |
@@ -268,13 +268,18 @@ run keeps the one its start saw. When the run ends:
 
 | The run and the verdict | Stored |
 |---|---|
-| completed, `Default` or `Advance` | advance |
+| completed, `Default` | advance, with no note |
+| completed, `Advance { note }` | advance, with the `note` if there is one |
 | completed, `Park { kind, reason }` | park, with the `kind` and `reason` |
 | `Fail`, `Wait` | nothing |
 | failed, cancelled or stopped, whatever the verdict | nothing |
 
 A new result replaces the earlier one for the same subject and phase. An input that changed
 during the run no longer matches the stored fingerprint, so it is checked again.
+
+An advance's `note` is text for people, such as a summary of what the check looked at or
+what it assumed. The queue never acts on it. Read it with `QueueStore::remembered(subject,
+phase)` to show it.
 
 ### Reuse
 
