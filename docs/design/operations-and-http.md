@@ -1,6 +1,6 @@
 # Design: shared operations and an HTTP layer
 
-Status: **draft for review** (2026-12-19). Covers #355. The owner agreed to the decisions below on 2026-12-19; the rest is proposed. Signatures are sketches: they fix what goes in and out, not the exact Rust.
+Status: **agreed** (owner review, 2026-12-19). Covers #355. Signatures are sketches: they fix what goes in and out, not the exact Rust.
 
 ## Problem
 
