@@ -48,6 +48,22 @@ pub enum QueueEvent {
         /// The phase.
         phase: PhaseName,
     },
+    /// An item went past a phase whose run could not be started, because the host said to
+    /// ([`StartVerdict::Skip`](crate::StartVerdict::Skip)). Comes instead of
+    /// [`PhaseDone`](Self::PhaseDone): the phase's work wasn't done.
+    #[serde(rename = "queue.phase_skipped")]
+    PhaseSkipped {
+        /// The item.
+        item: ItemId,
+        /// The phase.
+        phase: PhaseName,
+        /// The run that was created, never started and cancelled, if there was one.
+        run_id: Option<String>,
+        /// Why the run could not be started.
+        error: String,
+        /// The host's note for people, if it gave one.
+        note: Option<String>,
+    },
     /// A remembered phase's stored ending was reused, so no run started. Comes before the
     /// [`PhaseDone`](Self::PhaseDone) or [`ItemParked`](Self::ItemParked) it causes.
     #[serde(rename = "queue.phase_reused")]
@@ -232,6 +248,7 @@ impl QueueEvent {
             Self::ItemAdded { .. } => "queue.item_added",
             Self::PhaseStarted { .. } => "queue.phase_started",
             Self::PhaseDone { .. } => "queue.phase_done",
+            Self::PhaseSkipped { .. } => "queue.phase_skipped",
             Self::PhaseReused { .. } => "queue.phase_reused",
             Self::PhaseRechecked { .. } => "queue.phase_rechecked",
             Self::ItemGated { .. } => "queue.item_gated",
@@ -260,6 +277,7 @@ impl QueueEvent {
             Self::ItemAdded { item }
             | Self::PhaseStarted { item, .. }
             | Self::PhaseDone { item, .. }
+            | Self::PhaseSkipped { item, .. }
             | Self::PhaseReused { item, .. }
             | Self::PhaseRechecked { item, .. }
             | Self::ItemGated { item, .. }
@@ -300,6 +318,13 @@ mod tests {
             QueueEvent::PhaseDone {
                 item,
                 phase: phase.clone(),
+            },
+            QueueEvent::PhaseSkipped {
+                item,
+                phase: phase.clone(),
+                run_id: Some("r".into()),
+                error: "no such workflow".into(),
+                note: Some("going on without it".into()),
             },
             QueueEvent::PhaseReused {
                 item,

@@ -52,7 +52,7 @@ A runner stops at its next poll when:
 - another process calls `RunnerStore::request_stop` (a `queue stop` command); the runner
   sees the flag at its next heartbeat.
 
-Stopping gives the lease up and emits `queue.runner_stopped`. It never cancels a run and
+Stopping gives the lease up and emits `queue.runner_stopped`. Stopping never cancels a run and
 never releases a place a run holds: runs keep going, and the next runner picks them up.
 A stopped runner keeps no books, though: ended runs aren't recorded and items don't move
 until a runner starts again. To start nothing new but keep the books, pause the runner
@@ -122,11 +122,14 @@ The runner starts and resumes runs only through `QueueHost`:
 
 - `create_run(item, phase, launch)` creates the run record (`pending`, no process) and
   returns its id. The runner records the run on the item before it starts it, so a crash
-  in between leaves a pending run that is started again, never a second run.
+  in between leaves a pending run that is started again, never a second run. Return
+  `QueueError::Transient` from it only when no run was created: the next poll calls it again.
 - `start_run(item, phase, run_id, start)` starts the run in a new process or thread and
   returns at once. Call `start.apply(&mut exec_config)` on the run's `WorkflowExecConfig`.
   The runner calls it again for a run still pending and unleased after `start_grace`, so it
-  must be idempotent per run id.
+  must be idempotent per run id. Set `start_grace` above the time your slowest start takes to
+  lease its run: a run still pending after it counts as a
+  [failed start](#when-a-phases-run-cant-start).
 - `resume_run(run_id, resume)` resumes the run with `FlowEngine::resume`, in a new process
   or thread, and returns at once. Call `resume.apply(&mut exec_config)`. `resume.reason`
   says why: `Granted { pool }` (a suspended run's place was granted), `Died` (its engine
@@ -191,7 +194,8 @@ fn run_ended(
 `Park` and `Fail` keep the phase's run on the item and record no attempt. The park offers
 to resume the run only when it can be resumed, so after a failed or stopped run; after a
 completed or cancelled one it offers to run the phase again, start over or close as done.
-`max_attempts` still covers failures to start a run, whatever the host answers here.
+A run that can't be started at all is another question: see
+[When a phase's run can't start](#when-a-phases-run-cant-start).
 
 A workflow can stop itself on purpose: a merge that needs a sign-off, a check that found
 nothing to do. Answer `Park` with your own `kind` to tell these apart, or `Advance` to let
@@ -229,6 +233,86 @@ While an item waits:
   when it resumes.
 - `queue_busy` doesn't count its ended run, and `queue.empty` doesn't fire, since the item
   is neither done nor parked.
+
+## When a phase's run can't start
+
+When a start fails, the runner asks the host with `start_failed(item, phase, error)`. It asks
+when:
+
+- `prepare`, `launch` or `create_run` returned an error, so there is no run;
+- `start_run` returned an error;
+- a run it started is still `pending` with no engine after `start_grace`. The error is then
+  `QueueError::StartTimedOut { run_id }`.
+
+It doesn't ask about a [transient error](#transient-start-errors), nor about an error from
+`resume_run`. The `StartVerdict` decides what happens to the item:
+
+| Verdict | What the runner does |
+|---|---|
+| `Default` | Counts the failure and tries again, until the count reaches the item's `max_attempts`; then parks the item. |
+| `Fail { error }` | Parks the item as `ParkReason::Failed { error }` now. |
+| `Park { kind, reason }` | Parks the item as `ParkReason::NeedsPerson { kind, message: reason }` now. |
+| `Skip { note }` | Moves the item to its next phase, or finishes it, without the phase. |
+
+The default method returns `Default`. `Fail`, `Park` and `Skip` record no attempt, and give
+the item's claim and place back. Answer `Fail` or `Park` for a start that can never work, so a
+person hears about it at once, and `Skip` for a phase the item can do without:
+
+```rust
+fn start_failed(
+    &self,
+    _item: &QueueItem<MyPayload>,
+    phase: &PhaseDef,
+    error: &QueueError,
+) -> Result<StartVerdict, QueueError> {
+    Ok(match error {
+        _ if phase.optional => StartVerdict::Skip {
+            note: Some(format!("{} could not be started", phase.name)),
+        },
+        // The run was started but nothing took it: worth another try.
+        QueueError::StartTimedOut { .. } => StartVerdict::Default,
+        _ => StartVerdict::Fail {
+            error: error.to_string(),
+        },
+    })
+}
+```
+
+A skip emits `queue.phase_skipped`, with the error and the `note`, instead of
+`queue.phase_done`. The note is also logged, and stored nowhere. Nothing is stored for a
+[remembered](#remembering-a-phases-ending) phase either, so it runs the next time it comes up.
+
+Keep the method quick and repeatable: it runs on the runner's poll, and is asked again when
+the runner couldn't act on the answer. An error from it is logged and counts as `Default`.
+
+### What counts
+
+`Default` counts in one of two places:
+
+- With no run created, the failure is an ordinary attempt of the item, which carries over to
+  later phases.
+- Failed starts of a created run have their own count, stored with the item's phase
+  (`PhaseMemo::starts`). It isn't added to the item's attempts, and another runner goes on from
+  it. Below `max_attempts` the same run is started again after `start_grace`. At
+  `max_attempts` the item parks as `ParkReason::Failed`. The count is dropped once an engine
+  takes the run or the item leaves the phase.
+
+An error from `start_run` and the `start_grace` after it are one failed start, not two. A
+runner that died between recording a run and starting it leaves a pending run too, which
+counts as one. **`max_attempts` is 1 by default, so one failed start parks the item**: raise it
+for items whose starts are worth another try.
+
+A restart calls `prepare` and `launch` again. If one of them fails, the runner asks about that
+error as if there were no run, and the item leaves its pending run whatever the answer: on
+`Default`, an attempt is counted and the phase waits to start with a new run.
+
+### A run that never started is cancelled
+
+When the item parks, moves on or gives its run up, the runner first cancels a run that was
+created and never started, so it can't start later. The park doesn't offer to resume it. The
+runner takes the run's lease to cancel it. If an engine holds the run after all (`start_run`
+failed, but its process did start), the run is left alone, the verdict is dropped and the item
+stays with its run.
 
 ## Remembering a phase's ending
 
@@ -345,8 +429,9 @@ phase: the runner renews it each poll and releases it when the phase ends.
 
 Items line up in queue order. In each pool the runner grants in priority order and stops at
 the first holder it can't grant, so a later item never overtakes an earlier one, except an
-item the host holds or whose `prepare` failed transiently (see
-[Holding one item's start](#holding-one-items-start)).
+item the host holds or whose start failed (see
+[Holding one item's start](#holding-one-items-start) and
+[When a phase's run can't start](#when-a-phases-run-cant-start)).
 
 ### Choosing an item's pool
 
@@ -461,8 +546,9 @@ Choose by what the refusal concerns:
 |---|---|---|
 | `NotYet` from `may_start` | this item | none |
 | `Held` from `admit` | every start and resume in the pool, until the host's time | none |
-| `QueueError::Transient` from `prepare` | this item, until the next poll | none |
-| any other error from `prepare` | this item | a failed one |
+| `QueueError::Transient` from `prepare`, `launch` or `create_run` | this item, until the next poll | none |
+| `QueueError::Transient` from `start_run` | this item, with its run, until `start_grace` passes | none |
+| any other error from them | this item | as [`start_failed`](#when-a-phases-run-cant-start) says |
 
 The runner asks `may_start` at every poll, for every item that is otherwise ready, whether
 or not its pool has room, and again just before it claims the item, so a rule such as "one
@@ -480,15 +566,25 @@ process with no runner, ask the host's `may_start` itself. Either way, set the r
 `WaitFacts::host_hold`, and `wait_for` reports `Wait::Host { reason }`, after a pause and
 before a pool wait.
 
-### Transient `prepare` errors
+### Transient start errors
 
-When `prepare` fails for a reason that should pass on its own (a fetch that timed out),
-return `QueueError::transient` or `QueueError::transient_source`. The runner gives the claim
-and place back, counts no attempt, goes on to the next item in line, and tries the item
-again next poll. The variant means this only from `prepare`; from `launch`, `create_run` or
-`resume_run` it is an error like any other.
+When a start fails for a reason that should pass on its own (a fetch that timed out),
+return `QueueError::transient` or `QueueError::transient_source`. The runner never asks
+`start_failed` about it and counts nothing:
 
-There is no backoff: during an outage, every waiting item in the pool may try `prepare` once
+- From `prepare`, `launch` or `create_run`, it gives the claim and place back, goes on to the
+  next item in line, and tries the item again next poll. `create_run` may answer this only
+  when it created no run.
+- From `start_run`, the item stays with its run, which is started again after each
+  `start_grace`.
+
+From any other method it is an error like any other.
+
+**Nothing limits the tries.** A `start_run` that always answers `Transient` is called forever,
+on purpose: the host says what is transient. A host that wants a limit stops answering
+`Transient`.
+
+There is no backoff: during an outage, every waiting item in the pool may try to start once
 per poll, and each try emits its claim and pool events again (`pool.waiting`,
 `pool.granted`, and the claim's start and end). A host that wants to wait longer answers
 `NotYet` from `may_start`.
@@ -537,6 +633,7 @@ reports:
 | `Paused`, `Resumed` | `queue.paused`, `queue.resumed`, when the runner sees the pause set, changed or cleared |
 | `PoolWaiting`, `PoolGranted` | `pool.waiting`, `pool.granted` |
 | `RunSuspended`, `RunResumed` | `run.suspended`, `run.resumed` |
+| `PhaseSkipped` | `queue.phase_skipped`, when the host's `start_failed` lets an item go on without a phase that can't start, instead of `queue.phase_done` |
 | `PhaseReused` | `queue.phase_reused`, when a remembered result ends a phase with no run, before the `queue.phase_done` or `queue.item_parked` it causes |
 | `PhaseRechecked` | `queue.phase_rechecked`, when an item parked on a remembered answer goes back to its phase because its fingerprint changed |
 | the item's own events | `queue.phase_started`, `queue.item_gated`, `queue.item_parked`, … |

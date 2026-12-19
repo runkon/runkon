@@ -107,6 +107,46 @@ pub enum RunVerdict {
     Wait,
 }
 
+/// The host's answer to [`QueueHost::start_failed`]: what the runner does with an item whose
+/// phase's run could not be started.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StartVerdict {
+    /// What the runner does on its own: count the failure, try again, and park the item once
+    /// the count reaches its `max_attempts`.
+    ///
+    /// With no run created, the failure is an attempt of the item like any other. Failed
+    /// starts of a created run have a count of their own
+    /// ([`StartTries::failed`](crate::StartTries::failed)), apart from the item's attempts;
+    /// at the limit the item is parked as [`ParkReason::Failed`](crate::ParkReason::Failed).
+    Default,
+    /// Park the item as failed now, as [`ParkReason::Failed`](crate::ParkReason::Failed). No
+    /// attempt is recorded.
+    Fail {
+        /// What went wrong.
+        error: String,
+    },
+    /// Park the item for a person now, as
+    /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason` as its
+    /// `message`. No attempt is recorded.
+    Park {
+        /// The host's label for the request, so it can offer the right action without
+        /// parsing `reason`.
+        kind: String,
+        /// What the person is told.
+        reason: String,
+    },
+    /// Go on without the phase: move the item to its next phase, or finish it. Nothing is
+    /// stored for a [remembered](PhaseDef::remembered()) phase.
+    Skip {
+        /// Text for people about why the item goes on. Logged, and carried by
+        /// [`QueueEvent::PhaseSkipped`]; not stored.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+}
+
 /// How the runner starts a phase's run: what a host passes to the engine.
 ///
 /// [`apply`](Self::apply) sets the engine's fields on the run's
@@ -226,7 +266,8 @@ pub trait QueueHost<P>: Send + Sync {
     /// The workflow and inputs `item` runs in `phase`, called just before the queue starts
     /// the phase's run, after [`prepare`](Self::prepare).
     ///
-    /// The default runs the phase's workflow with no inputs.
+    /// An error stops the start, as one from [`prepare`](Self::prepare) does. The default runs
+    /// the phase's workflow with no inputs.
     fn launch(&self, item: &QueueItem<P>, phase: &PhaseDef) -> Result<PhaseLaunch, QueueError> {
         let _ = item;
         Ok(PhaseLaunch {
@@ -382,6 +423,10 @@ pub trait QueueHost<P>: Send + Sync {
     /// runner records the run on the item, then calls [`start_run`](Self::start_run). So a
     /// crash between the two leaves a pending run that the runner starts again, never a
     /// second run for one phase.
+    ///
+    /// An error stops the start, as one from [`prepare`](Self::prepare) does. **Return
+    /// [`QueueError::Transient`] only when no run was created:** the runner calls this method
+    /// again at the next poll, and knows nothing of a run whose id it wasn't given.
     fn create_run(
         &self,
         item: &QueueItem<P>,
@@ -397,6 +442,12 @@ pub trait QueueHost<P>: Send + Sync {
     /// The runner calls it again for a run still `pending` and unleased after its
     /// `start_grace`, so it must be idempotent per run id: starting a run that a process
     /// already runs must do nothing (the engine refuses a run another engine owns).
+    ///
+    /// An error, or a run still pending and unleased after `start_grace`, is one failed start
+    /// (an error and the grace after it are one, not two). The runner asks
+    /// [`start_failed`](Self::start_failed) about it. On [`QueueError::Transient`] it neither
+    /// asks nor counts, and starts the run again after each `start_grace`, for as long as this
+    /// answers so: a host that wants a limit stops answering `Transient`.
     fn start_run(
         &self,
         item: &QueueItem<P>,
@@ -476,6 +527,33 @@ pub trait QueueHost<P>: Send + Sync {
         Ok(RunVerdict::Default)
     }
 
+    /// What to do with `item` now that its run in `phase` could not be started because of
+    /// `error`.
+    ///
+    /// The runner asks when [`prepare`](Self::prepare), [`launch`](Self::launch) or
+    /// [`create_run`](Self::create_run) returned an error, when
+    /// [`start_run`](Self::start_run) did, and when a run it started is still `pending` with
+    /// no engine after its `start_grace` ([`QueueError::StartTimedOut`]). It never asks about
+    /// a [`QueueError::Transient`] error, which isn't counted either, nor about an error from
+    /// [`resume_run`](Self::resume_run).
+    ///
+    /// When the item leaves a run that was created, the runner cancels the run first, so it
+    /// can't start later. Should an engine have taken the run after all, the answer is
+    /// dropped and the item stays with its run.
+    ///
+    /// It runs on the runner's poll, so it must be quick, and repeatable, since the runner
+    /// asks again when it couldn't act on the answer. An error is logged and counts as
+    /// [`StartVerdict::Default`], which is also what the default returns.
+    fn start_failed(
+        &self,
+        item: &QueueItem<P>,
+        phase: &PhaseDef,
+        error: &QueueError,
+    ) -> Result<StartVerdict, QueueError> {
+        let _ = (item, phase, error);
+        Ok(StartVerdict::Default)
+    }
+
     /// Whether the run `run_id`, which belongs to no queue item, may resume in `pool`,
     /// which runs agents (a usage limit, a budget). A run that belongs to an item is asked
     /// about through [`admit`](Self::admit). The default admits everything.
@@ -497,11 +575,12 @@ pub trait QueueHost<P>: Send + Sync {
     /// for the same phase when the phase runs again, so it should be idempotent. The
     /// default does nothing.
     ///
-    /// An error stops the start and counts as a failed attempt, unless it is
-    /// [`QueueError::Transient`] (see [`QueueError::transient`]): then the runner gives the
-    /// claim and place back, counts no attempt, goes on to the next item in line, and tries
-    /// this one again next poll. There is no backoff; a host that wants one answers
-    /// [`StartGate::NotYet`] from [`may_start`](Self::may_start).
+    /// An error stops the start, and the runner asks [`start_failed`](Self::start_failed)
+    /// what to do; by default it counts a failed attempt. On [`QueueError::Transient`] (see
+    /// [`QueueError::transient`]) it doesn't ask: it gives the claim and place back, counts no
+    /// attempt, goes on to the next item in line, and tries this one again next poll. There
+    /// is no backoff and no limit; a host that wants to wait answers [`StartGate::NotYet`]
+    /// from [`may_start`](Self::may_start).
     fn prepare(
         &self,
         item: &QueueItem<P>,
@@ -614,6 +693,48 @@ mod tests {
             host.run_missing(&it, &def, "gone").unwrap(),
             RunVerdict::Default
         );
+        assert_eq!(
+            host.start_failed(&it, &def, &QueueError::host("no such workflow"))
+                .unwrap(),
+            StartVerdict::Default
+        );
+    }
+
+    #[test]
+    fn start_verdicts_round_trip_through_json() {
+        for (verdict, json) in [
+            (
+                StartVerdict::Default,
+                serde_json::json!({ "verdict": "default" }),
+            ),
+            (
+                StartVerdict::Fail { error: "e".into() },
+                serde_json::json!({ "verdict": "fail", "error": "e" }),
+            ),
+            (
+                StartVerdict::Park {
+                    kind: "k".into(),
+                    reason: "r".into(),
+                },
+                serde_json::json!({ "verdict": "park", "kind": "k", "reason": "r" }),
+            ),
+            (
+                StartVerdict::Skip { note: None },
+                serde_json::json!({ "verdict": "skip" }),
+            ),
+            (
+                StartVerdict::Skip {
+                    note: Some("n".into()),
+                },
+                serde_json::json!({ "verdict": "skip", "note": "n" }),
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(&verdict).unwrap(), json);
+            assert_eq!(
+                serde_json::from_value::<StartVerdict>(json).unwrap(),
+                verdict
+            );
+        }
     }
 
     #[test]

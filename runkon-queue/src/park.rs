@@ -31,11 +31,11 @@ pub struct Park {
 #[serde(tag = "reason", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ParkReason {
-    /// A phase's run failed.
+    /// A phase's run failed or could not be started.
     Failed {
         /// The phase, when the item was in one.
         phase: Option<PhaseName>,
-        /// The run that failed, when there was one.
+        /// The run that failed or never started, when there was one.
         run_id: Option<String>,
         /// What went wrong.
         error: String,
@@ -86,6 +86,30 @@ pub enum ParkReason {
 }
 
 impl ParkReason {
+    /// [`NeedsPerson`](Self::NeedsPerson) in `phase`.
+    pub(crate) fn needs_person(
+        phase: &PhaseName,
+        run_id: Option<String>,
+        kind: String,
+        message: String,
+    ) -> Self {
+        Self::NeedsPerson {
+            phase: Some(phase.clone()),
+            run_id,
+            kind,
+            message,
+        }
+    }
+
+    /// [`Failed`](Self::Failed) in `phase`.
+    pub(crate) fn failed(phase: &PhaseName, run_id: Option<String>, error: String) -> Self {
+        Self::Failed {
+            phase: Some(phase.clone()),
+            run_id,
+            error,
+        }
+    }
+
     /// The run the reason names, if any: the failed or asking run, or the last attempt's.
     pub fn run_id(&self) -> Option<&str> {
         match self {

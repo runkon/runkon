@@ -8,6 +8,7 @@ use runkon_flow::types::WaitingOn;
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
+use super::start::{AfterFailure, FailedStart};
 use super::{item_of_root, phase_run, pool_err, with_causes, Next, PollReport, Runner, StartHold};
 use crate::after::{after_status, AfterStatus};
 use crate::claim::{check_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
@@ -50,8 +51,15 @@ enum Launch {
 enum Launched {
     /// The phase's run, by id, is recorded and started.
     Started(String),
-    /// The host's `prepare` failed with this transient error: nothing was created.
+    /// The host's `prepare`, `launch` or `create_run` failed with this transient error:
+    /// nothing was created.
     NotYet(QueueError),
+    /// One of them failed with any other error: no run was created for the item, given as
+    /// last stored.
+    CannotStart(Box<StoredItem>, QueueError),
+    /// The phase's run, by id, is recorded on the item, given as stored with it, but the
+    /// host's `start_run` failed.
+    StartFailed(Box<StoredItem>, String, QueueError),
 }
 
 impl<P, H> Runner<P, H>
@@ -463,8 +471,8 @@ where
 
     /// Grant `status`'s free places to the holders next in line, in order, stopping at the
     /// first one that can't be granted so no later holder overtakes it. An item passed over
-    /// (the host holds it, or its `prepare` failed for now) leaves its place to the next in
-    /// line, so the line is read again; each holder is tried once per poll.
+    /// (the host holds it, its start failed for now, or it left the phase) leaves its place
+    /// to the next in line, so the line is read again; each holder is tried once per poll.
     fn grant_pool(
         &self,
         status: &PoolStatus,
@@ -714,7 +722,7 @@ where
             Ok(Launched::Started(run_id)) => report.started.push(run_id),
             Ok(Launched::NotYet(e)) => {
                 tracing::warn!(
-                    "runner: could not prepare item {}'s phase {} for now; trying again next \
+                    "runner: could not start item {}'s phase {} for now; trying again next \
                      poll: {}",
                     item.id,
                     def.name,
@@ -724,6 +732,30 @@ where
                 self.end_claim(Some(&claim), ClaimEnd::Succeeded, now)?;
                 self.release_place(Some(&place))?;
                 return Ok(Next::PassedOver);
+            }
+            Ok(Launched::CannotStart(stored, error)) => {
+                let start = FailedStart {
+                    item: &stored,
+                    def,
+                    place: Some(&place),
+                    created: None,
+                };
+                if let AfterFailure::Left = self.cannot_start(start, &error, now)? {
+                    return Ok(Next::PassedOver);
+                }
+            }
+            Ok(Launched::StartFailed(stored, run_id, error)) => {
+                let start = FailedStart {
+                    item: &stored,
+                    def,
+                    place: Some(&place),
+                    created: Some(&run_id),
+                };
+                match self.run_not_started(start, &run_id, &error, now, now)? {
+                    AfterFailure::Left => return Ok(Next::PassedOver),
+                    // The item stays with its run.
+                    _ => report.started.push(run_id),
+                }
             }
             Err(e) => {
                 tracing::warn!(
@@ -739,11 +771,10 @@ where
 
     /// Create (or, for a person's resume, pick) the phase's run, record it on the item,
     /// then start it through the host. `fingerprint`, taken just before the claim, is kept
-    /// with a new run; a resumed run keeps the one its start saw. An error before the item
-    /// records the run undoes the start, as does a failed resume (the caller releases the
-    /// place and fails the claim); a failed start of a recorded run is logged and the run
-    /// is started again after `start_grace`. A transient error from the host's `prepare`
-    /// isn't a failure: see [`Launched::NotYet`].
+    /// with a new run; a resumed run keeps the one its start saw. A host's failure to start is
+    /// returned as a [`Launched`], for the caller to act on. Any other error (a store's
+    /// before the item records the run, or a failed resume) undoes the start: the caller
+    /// releases the place and fails the claim.
     fn launch_phase(
         &self,
         claim: &Claim,
@@ -766,36 +797,41 @@ where
         let start_place = def.runs_agents.then(|| place.clone());
         let agent_pool = def.runs_agents.then(|| place.pool.clone());
 
-        let extra = match self.host.prepare(&item, def) {
-            Err(e @ QueueError::Transient { .. }) => return Ok(Launched::NotYet(e)),
-            prepared => prepared?,
-        };
-        let (run_id, start) = match resume_from {
-            Some(from) => (
-                from.run_id,
-                Launch::Resume(RunResume {
-                    start_place,
-                    ..RunResume::new(
-                        ResumeReason::Retried { step: from.step },
-                        stored.position,
-                        agent_pool,
-                    )
-                }),
-            ),
-            None => {
-                let mut launch = self.host.launch(&item, def)?;
-                launch.inputs.extend(extra);
-                let run_id = self.host.create_run(&item, def, &launch)?;
-                (
-                    run_id,
-                    Launch::Start(RunStart {
-                        launch,
+        // Only the host's errors end up in `planned`.
+        let planned = self
+            .host
+            .prepare(&item, def)
+            .and_then(|extra| match resume_from {
+                Some(from) => Ok((
+                    from.run_id,
+                    Launch::Resume(RunResume {
                         start_place,
-                        agent_pool,
-                        pool_priority: stored.position,
+                        ..RunResume::new(
+                            ResumeReason::Retried { step: from.step },
+                            stored.position,
+                            agent_pool,
+                        )
                     }),
-                )
-            }
+                )),
+                None => {
+                    let mut launch = self.host.launch(&item, def)?;
+                    launch.inputs.extend(extra);
+                    let run_id = self.host.create_run(&item, def, &launch)?;
+                    Ok((
+                        run_id,
+                        Launch::Start(RunStart {
+                            launch,
+                            start_place,
+                            agent_pool,
+                            pool_priority: stored.position,
+                        }),
+                    ))
+                }
+            });
+        let (run_id, start) = match planned {
+            Ok(planned) => planned,
+            Err(e @ QueueError::Transient { .. }) => return Ok(Launched::NotYet(e)),
+            Err(e) => return Ok(Launched::CannotStart(Box::new(stored), e)),
         };
 
         // Record the run before any process exists, so a crash from here on leaves a run
@@ -807,12 +843,12 @@ where
             }
             Ok(events)
         })?;
-        if recorded.is_none() {
+        let Some(recorded) = recorded else {
             return Err(QueueError::backend(format!(
                 "item {} changed while its phase {} started",
                 claim.item, def.name
             )));
-        }
+        };
         if self
             .stores
             .queue
@@ -829,10 +865,7 @@ where
         match start {
             Launch::Start(start) => {
                 if let Err(e) = self.host.start_run(&item, def, &run_id, &start) {
-                    tracing::warn!(
-                        "runner: starting run {run_id} failed: {e}; it is started again after \
-                         the start grace"
-                    );
+                    return Ok(Launched::StartFailed(Box::new(recorded), run_id, e));
                 }
             }
             Launch::Resume(resume) => {
