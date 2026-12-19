@@ -237,8 +237,7 @@ where
             .runs
             .list_active_runs(&LIVE_STATUSES)
             .map_err(flow_err)?;
-        let listed: HashMap<&str, &WorkflowRun> =
-            runs.iter().map(|r| (r.id.as_str(), r)).collect();
+        let listed: HashMap<&str, &WorkflowRun> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
         let statuses = self.stores.pools.status().map_err(pool_err)?;
         let why = format!("its parent run {} was cancelled", run.id);
         for nested in runs.iter().filter(|r| self.is_abandoned(r, now)) {

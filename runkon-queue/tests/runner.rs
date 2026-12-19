@@ -6561,7 +6561,13 @@ impl World {
     fn ask_cancel(&self, run: &str, error: Option<&str>) {
         let _ = self
             .runs
-            .update_run_status(run, WorkflowRunStatus::Cancelling, None, error, self.clock.now())
+            .update_run_status(
+                run,
+                WorkflowRunStatus::Cancelling,
+                None,
+                error,
+                self.clock.now(),
+            )
             .expect("update_run_status");
     }
 
