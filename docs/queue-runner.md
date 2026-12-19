@@ -619,6 +619,21 @@ The runs of one tree renew their own leases, which run out at different times. T
 resumes a tree that waits for a person once all of them have run out, or at most one lease
 after it found the first one dead. Other trees are resumed at the first dead run.
 
+A dead run whose root has ended is never resumed. When the root is `completed`, `failed`,
+`cancelled` or `stopped`, the runner ends the dead runs under it, with an error that says their
+parent run had ended, and gives their places back. Once no engine holds any run of the tree, its
+suspended and pending runs end with them. This counts no resume and doesn't touch the item. Under
+a `failed` or `stopped` root the runs become `failed`, so a later retry of the root can still
+resume them; under a `completed` or `cancelled` one, which is final, they become `cancelled`. A
+root that a retry is just resuming, or whose engine still has its lease, is left for a later poll.
+
+A `cancelling` run that no engine holds, because its engine died or it was suspended, is finished
+as `cancelled`, after the runs under it that no engine holds. Their places and waiter rows go too.
+Its item then goes on as for any cancelled run: the host's `run_ended` is asked, and by default it
+is a failed attempt. This holds for runs outside the queue as well. A `cancelling` run whose engine
+is alive is left to finish by itself. Before it ends a run, the runner takes the run's lease, so it
+never ends one an engine holds.
+
 A host that ran its own watchdog for dead runs, or resumed `NeedsResume` runs itself at
 startup, drops that code: two of them would resume a run twice.
 

@@ -22,7 +22,12 @@
 //!    item parked with [`ParkReason::RunDied`](crate::ParkReason::RunDied). A death while
 //!    the run tree waited at a gate for a person isn't counted, as long as the resume
 //!    brings the tree back to a gate. Such a tree is resumed once the leases of all its
-//!    runs have run out, or at most one lease after the first did.
+//!    runs have run out, or at most one lease after the first did. When the root has ended
+//!    (completed, failed, cancelled or stopped), nothing is resumed or counted: the dead runs
+//!    under it are ended, their places given back, and the item is left as it is. A
+//!    `cancelling` run that no engine holds is finished as `cancelled`, with the runs under it
+//!    that no engine holds, and its item goes on as for any cancelled run; one with a live
+//!    engine is left to finish by itself.
 //! 2. **Grant:** put items parked on a remembered answer whose
 //!    [`fingerprint`](QueueHost::fingerprint) changed back in their phase, then put ready
 //!    items in the line ([`PoolStore::join`]) of the pool the host chooses for them
@@ -71,7 +76,8 @@
 //! when the run starts, so two runs never hold more places in the pool than it has. Any other phase (`merge:*`) keeps
 //! its item's place for the whole phase. The runner never holds a place itself, and stopping
 //! it leaves runs going. The only runs it cancels are those that were created and never
-//! started, once their item is parked or moves on.
+//! started, once their item is parked or moves on, and those no engine is left to finish:
+//! `cancelling` runs, and runs whose root has ended.
 //!
 //! `docs/queue-runner.md` is the guide for a host adopting the runner.
 

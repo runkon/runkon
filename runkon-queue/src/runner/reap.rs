@@ -1,11 +1,15 @@
 //! Step 1 of a poll: reap expired places, expired claims and dead runs.
+//!
+//! A dead run is resumed through the root of its run tree, unless that root has ended: then
+//! the dead run is ended too. A `cancelling` run that no engine holds is finished as
+//! `cancelled`.
 
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::types::{WaitingOn, WorkflowRun};
-use runkon_pool::{Holder, PoolKey};
+use runkon_pool::{Holder, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::renew::Reapable;
@@ -22,7 +26,8 @@ use crate::park::ParkReason;
 use crate::phase::PhaseDef;
 use crate::runner_store::GateDeath;
 
-/// The statuses a run whose engine died may be found in.
+/// The statuses a run whose engine died may be resumed from. `Cancelling` isn't one: such a
+/// run is finished instead ([`finish_cancelling`](Runner::finish_cancelling)).
 const LIVE_STATUSES: [WorkflowRunStatus; 4] = [
     WorkflowRunStatus::Pending,
     WorkflowRunStatus::Running,
@@ -63,6 +68,21 @@ impl RunTree {
     }
 }
 
+/// What the root of a dead run tree allows.
+enum DeadRoot {
+    /// It goes on, or is missing: the tree is resumed through it.
+    Resume,
+    /// Its tree is left alone at this poll.
+    Leave,
+    /// It ended, so nothing under it goes on.
+    Ended(Box<WorkflowRun>),
+}
+
+/// Whether an engine holds `run`. One whose lease can't be read counts as held.
+fn is_held(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
+    run.owner_token.is_some() && !lease_ran_out(run, now)
+}
+
 /// Whether `run` shows a wait for a person, its own or a descendant's.
 fn shows_person_wait(run: &WorkflowRun) -> bool {
     run.waiting_on.as_ref().is_some_and(WaitingOn::is_person)
@@ -85,6 +105,10 @@ where
         }
         if reapable.claims {
             self.reap_claims(now, report);
+        }
+        // First, so a tree whose root is being cancelled isn't looked at as a dead one.
+        if let Err(e) = self.finish_cancelling(now) {
+            tracing::warn!("runner: could not look for runs being cancelled: {e}");
         }
         if let Err(e) = self.reap_dead_runs(now, report) {
             tracing::warn!("runner: could not look for dead runs: {e}");
@@ -189,8 +213,139 @@ where
         Ok(())
     }
 
+    /// Finish every `cancelling` run that no engine holds: its engine died, or it had none.
+    /// One with a live engine is left to finish by itself. A failure on one run is logged.
+    fn finish_cancelling(&self, now: DateTime<Utc>) -> Result<(), QueueError> {
+        let cancelling = self
+            .stores
+            .runs
+            .list_active_runs(&[WorkflowRunStatus::Cancelling])
+            .map_err(flow_err)?;
+        for run in cancelling.iter().filter(|run| !is_held(run, now)) {
+            if let Err(e) = self.finish_cancelled(run, now) {
+                tracing::warn!("runner: could not finish cancelling run {}: {e}", run.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Cancel the runs under `run` that no engine holds, then `run` itself. In that order: a
+    /// runner that stops or fails half way finds `run` still `cancelling` at its next poll.
+    fn finish_cancelled(&self, run: &WorkflowRun, now: DateTime<Utc>) -> Result<(), QueueError> {
+        let runs = self
+            .stores
+            .runs
+            .list_active_runs(&LIVE_STATUSES)
+            .map_err(flow_err)?;
+        let listed: HashMap<&str, &WorkflowRun> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
+        let statuses = self.stores.pools.status().map_err(pool_err)?;
+        let why = format!("its parent run {} was cancelled", run.id);
+        for nested in runs.iter().filter(|r| self.is_abandoned(r, now)) {
+            if self.is_under(nested, &run.id, &listed)? {
+                self.end_run(
+                    &nested.id,
+                    WorkflowRunStatus::Cancelled,
+                    &why,
+                    &LIVE_STATUSES,
+                    &statuses,
+                    now,
+                )?;
+            }
+        }
+        let why = run
+            .error
+            .as_deref()
+            .unwrap_or("the run was cancelled, and no engine was left to finish it");
+        self.end_run(
+            &run.id,
+            WorkflowRunStatus::Cancelled,
+            why,
+            &[WorkflowRunStatus::Cancelling],
+            &statuses,
+            now,
+        )
+    }
+
+    /// Whether nothing goes on with `run`, one that hasn't ended, unless its root is resumed:
+    /// its engine died, or it has none (suspended, or not started yet).
+    fn is_abandoned(&self, run: &WorkflowRun, now: DateTime<Utc>) -> bool {
+        match run.status {
+            WorkflowRunStatus::NeedsResume => self.is_dead(run, now),
+            _ => !is_held(run, now),
+        }
+    }
+
+    /// Whether `run` is nested in `ancestor`, at any depth, reading only the runs between
+    /// them that aren't in `listed`.
+    fn is_under(
+        &self,
+        run: &WorkflowRun,
+        ancestor: &str,
+        listed: &HashMap<&str, &WorkflowRun>,
+    ) -> Result<bool, QueueError> {
+        let mut parent = parent_of(run).map(str::to_string);
+        // A bound, in case a store holds a cycle.
+        for _ in 0..64 {
+            let Some(id) = parent else {
+                break;
+            };
+            if id == ancestor {
+                return Ok(true);
+            }
+            parent = match listed.get(id.as_str()) {
+                Some(run) => parent_of(run).map(str::to_string),
+                None => self
+                    .get_run(&id)?
+                    .and_then(|run| parent_of(&run).map(str::to_string)),
+            };
+        }
+        Ok(false)
+    }
+
+    /// End `run_id` with `status` and the error `why`, if no engine holds it and it is still
+    /// in one of the statuses `from`. Then give back the places it holds and take it out of
+    /// every line, as `statuses` shows them; a failure there is logged.
+    fn end_run(
+        &self,
+        run_id: &str,
+        status: WorkflowRunStatus,
+        why: &str,
+        from: &[WorkflowRunStatus],
+        statuses: &[PoolStatus],
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let may_end = |run: &WorkflowRun| from.contains(&run.status);
+        if !self.end_unheld(run_id, status.clone(), why, may_end, now)? {
+            tracing::debug!("runner: run {run_id} was taken or ended meanwhile; left alone");
+            return Ok(());
+        }
+        tracing::warn!("runner: ended run {run_id} as {status}: {why}");
+        let is_run =
+            |holder: &Holder| matches!(holder, Holder::Run { run_id: id, .. } if id == run_id);
+        for pool in statuses {
+            for place in pool.places.iter().filter(|p| is_run(&p.holder)) {
+                if let Err(e) = self.release_place(Some(place)) {
+                    tracing::warn!(
+                        "runner: could not give back run {run_id}'s place in pool {}: {e}",
+                        pool.pool
+                    );
+                }
+            }
+            for waiter in pool.waiters.iter().filter(|w| is_run(&w.holder)) {
+                if let Err(e) = self.stores.pools.cancel_wait(&pool.pool, &waiter.holder) {
+                    tracing::warn!(
+                        "runner: could not take run {run_id} out of line for pool {}: {e}",
+                        pool.pool
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Find the runs whose engine died, mark them `needs_resume`, and resume each run
-    /// tree's root, up to `max_resumes` times.
+    /// tree's root, up to `max_resumes` times. When the root has ended, its dead runs are
+    /// ended instead.
     fn reap_dead_runs(
         &self,
         now: DateTime<Utc>,
@@ -216,12 +371,81 @@ where
         }
         let items = self.stores.queue.list_open()?;
         for (root, tree) in dead {
+            match self.dead_root(&root, now) {
+                Ok(DeadRoot::Resume) => {}
+                Ok(DeadRoot::Leave) => continue,
+                Ok(DeadRoot::Ended(run)) => {
+                    if let Err(e) = self.end_dead_tree(&run, &tree, now) {
+                        tracing::warn!("runner: could not end the dead runs under {root}: {e}");
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!("runner: could not read the root {root} of a dead run: {e}");
+                    continue;
+                }
+            }
             if self.waits_for_leases(&root, &tree, now) {
                 continue;
             }
             let item = item_of_root(&items, &root);
             if let Err(e) = self.handle_dead_tree(&root, &tree, item, now, report) {
                 tracing::warn!("runner: could not resume dead run {root}: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// What to do with a dead run tree, by the status of its root now.
+    fn dead_root(&self, root: &str, now: DateTime<Utc>) -> Result<DeadRoot, QueueError> {
+        let Some(run) = self.get_run(root)? else {
+            return Ok(DeadRoot::Resume);
+        };
+        Ok(if run.status == WorkflowRunStatus::Cancelling {
+            // Its engine finishes it, or `finish_cancelling` does at a later poll.
+            DeadRoot::Leave
+        } else if !run.status.is_terminal() {
+            DeadRoot::Resume
+        } else if self.reopening(root, now) || is_held(&run, now) {
+            // A person's retry is bringing it back, or its engine is just letting go.
+            DeadRoot::Leave
+        } else {
+            DeadRoot::Ended(Box::new(run))
+        })
+    }
+
+    /// End the dead runs of a tree whose `root` has ended, and, once no engine holds any run
+    /// of the tree, its suspended and pending ones, which only the root could bring back. No
+    /// resume is counted and the item isn't touched. A failure on one run is logged.
+    fn end_dead_tree(
+        &self,
+        root: &WorkflowRun,
+        tree: &RunTree,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        // Under a root a person may still resume, a run stays resumable with it.
+        let status = if root.status.is_resumable() {
+            WorkflowRunStatus::Failed
+        } else {
+            WorkflowRunStatus::Cancelled
+        };
+        let why = format!("its parent run {} had ended ({})", root.id, root.status);
+        let statuses = self.stores.pools.status().map_err(pool_err)?;
+        let held = tree.live.iter().any(|run| is_held(run, now));
+        let others = tree
+            .live
+            .iter()
+            .filter(|run| !held && self.is_abandoned(run, now));
+        for run in tree.dead.iter().chain(others) {
+            if let Err(e) = self.end_run(
+                &run.id,
+                status.clone(),
+                &why,
+                &LIVE_STATUSES,
+                &statuses,
+                now,
+            ) {
+                tracing::warn!("runner: could not end run {}: {e}", run.id);
             }
         }
         Ok(())
@@ -272,8 +496,7 @@ where
             // engine holds it, unless this runner just resumed it and its new engine
             // hasn't taken it yet.
             WorkflowRunStatus::NeedsResume => {
-                (run.owner_token.is_none() || lease_ran_out(run, now))
-                    && !self.recently_started(&run.id, now)
+                !is_held(run, now) && !self.recently_started(&run.id, now)
             }
             // A run with an owner whose lease ran out: its engine died. (A suspended
             // run, or one not started yet, has no owner.)
