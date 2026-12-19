@@ -9,7 +9,7 @@ use crate::claim::{self, holds_claim, Claim, ClaimEnd, ClaimEnded, Claimant, Cla
 use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
 use crate::phase::PhaseName;
-use crate::placement::{reposition_moves, EnqueueBatch, Placement};
+use crate::placement::{first_unstarted, reposition_moves, EnqueueBatch, Placement};
 use crate::remember::RememberedResult;
 use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
@@ -261,6 +261,15 @@ fn in_list_order<'a>(items: impl Iterator<Item = &'a StoredItem>) -> Vec<StoredI
     list
 }
 
+/// The first of `items` in list order that hasn't started, given the `preparatory` phases.
+fn find_first_unstarted(
+    items: &BTreeMap<ItemId, StoredItem>,
+    preparatory: &[PhaseName],
+    now: DateTime<Utc>,
+) -> Option<ItemId> {
+    first_unstarted(&in_list_order(items.values()), preparatory, now)
+}
+
 /// Every item's id and position.
 fn positions(items: &BTreeMap<ItemId, StoredItem>) -> Vec<(ItemId, i64)> {
     items.values().map(|i| (i.id, i.position)).collect()
@@ -333,7 +342,13 @@ impl QueueStore for InMemoryQueueStore {
             return Ok(Vec::new());
         };
         let mut stored = self.lock()?;
-        let plan = batch.plan(&positions(&stored), open_keys(&stored), &place, now)?;
+        let plan = batch.plan(
+            &positions(&stored),
+            open_keys(&stored),
+            &place,
+            now,
+            |preparatory| Ok(find_first_unstarted(&stored, preparatory, now)),
+        )?;
         move_items(&mut stored, &plan.moved, now);
         stored.extend(plan.new.into_iter().map(|item| (item.id, item)));
         plan.ids
@@ -349,7 +364,9 @@ impl QueueStore for InMemoryQueueStore {
         now: DateTime<Utc>,
     ) -> Result<Vec<StoredItem>, QueueError> {
         let mut stored = self.lock()?;
-        let moves = reposition_moves(&positions(&stored), items, &place)?;
+        let moves = reposition_moves(&positions(&stored), items, &place, |preparatory| {
+            Ok(find_first_unstarted(&stored, preparatory, now))
+        })?;
         move_items(&mut stored, &moves, now);
         Ok(in_list_order(stored.values()))
     }

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::QueueError;
 use crate::item::{ItemId, NewItem, StoredItem};
+use crate::phase::PhaseName;
 
 /// Where a block of items goes in the queue.
 ///
@@ -16,28 +17,100 @@ use crate::item::{ItemId, NewItem, StoredItem};
 /// order. Order only decides which unclaimed item is lined up and granted next: moving a
 /// block ahead of a claimed or running item changes nothing for that item, which keeps its
 /// claim, its run and any pool place it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
     /// Directly before this item.
     Before(ItemId),
     /// Directly after this item.
     After(ItemId),
-    /// Ahead of every other item.
+    /// Ahead of every other item, started ones too. Position is also the priority for pool
+    /// places, so the block takes the next free place ahead of an item that is halfway.
     First,
     /// Behind every other item (where [`QueueStore::enqueue`](crate::QueueStore::enqueue)
     /// puts an item with no position).
     Last,
+    /// Directly ahead of the first item in the queue that hasn't started
+    /// ([`QueueItem::has_started`](crate::QueueItem::has_started)), so ahead of every item
+    /// that hasn't; [`Last`](Self::Last) when there is none. Build it with
+    /// [`Phases::before_unstarted`](crate::Phases::before_unstarted).
+    ///
+    /// The store finds that item in the same atomic step as the write, so an item the runner
+    /// claims meanwhile is seen either before its claim or after it. Started items ahead of
+    /// that point stay ahead of the block. One that stands behind an unstarted item ends up
+    /// behind the block.
+    ///
+    /// The item is found before the block is taken out: when it is one of the items placed,
+    /// the block goes where it stood. A started item among the items placed moves with them.
+    BeforeUnstarted {
+        /// The phases that don't count as a start.
+        preparatory: Vec<PhaseName>,
+    },
 }
 
 impl Placement {
-    /// The item the block goes before or after, if any.
+    /// The item the caller named to put the block before or after, if any.
     pub fn anchor(&self) -> Option<ItemId> {
         match self {
             Placement::Before(id) | Placement::After(id) => Some(*id),
-            Placement::First | Placement::Last => None,
+            Placement::First | Placement::Last | Placement::BeforeUnstarted { .. } => None,
         }
     }
+}
+
+/// A [`Placement`] worked out against the stored items: where the block goes among the items
+/// that aren't in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spot {
+    /// Directly before this item.
+    Before(ItemId),
+    /// Directly after this item.
+    After(ItemId),
+    /// Ahead of every other item.
+    First,
+    /// Behind every other item.
+    Last,
+}
+
+/// Where `place` puts `block`, given every stored item in list order, the block's own
+/// included.
+///
+/// `first_unstarted` finds the first stored item that hasn't started, given the preparatory
+/// phases. It is called only for [`Placement::BeforeUnstarted`], whose block goes before the
+/// first item outside it that stands at or after that one.
+fn spot(
+    place: &Placement,
+    order: &[(ItemId, i64)],
+    block: &HashSet<ItemId>,
+    first_unstarted: impl FnOnce(&[PhaseName]) -> Result<Option<ItemId>, QueueError>,
+) -> Result<Spot, QueueError> {
+    Ok(match place {
+        Placement::Before(id) => Spot::Before(*id),
+        Placement::After(id) => Spot::After(*id),
+        Placement::First => Spot::First,
+        Placement::Last => Spot::Last,
+        Placement::BeforeUnstarted { preparatory } => match first_unstarted(preparatory)? {
+            None => Spot::Last,
+            Some(first) => order
+                .iter()
+                .map(|(id, _)| *id)
+                .skip_while(|id| *id != first)
+                .find(|id| !block.contains(id))
+                .map_or(Spot::Last, Spot::Before),
+        },
+    })
+}
+
+/// The first item in `list`, which is in list order, that
+/// [hasn't started](crate::QueueItem::has_started).
+pub(crate) fn first_unstarted(
+    list: &[StoredItem],
+    preparatory: &[PhaseName],
+    now: DateTime<Utc>,
+) -> Option<ItemId> {
+    list.iter()
+        .find(|item| !item.has_started(preparatory, now))
+        .map(|item| item.id)
 }
 
 /// Check the block's shape, which needs no store read: not empty (unless `allow_empty`),
@@ -70,7 +143,7 @@ pub(crate) fn check_block(
     Ok(())
 }
 
-/// The new position of every item once `block` is placed at `place`.
+/// The new position of every item once `block` is placed at `spot`.
 ///
 /// `rest` is every other item, as `(id, position)` in list order (position, then id).
 /// `block` is the items placed, in the order wanted, each with its current position (`None`
@@ -86,17 +159,17 @@ pub(crate) fn check_block(
 pub(crate) fn place_block(
     rest: &[(ItemId, i64)],
     block: &[(ItemId, Option<i64>)],
-    place: &Placement,
+    spot: &Spot,
 ) -> Result<Vec<(ItemId, i64)>, QueueError> {
-    let slot = match place {
-        Placement::First => 0,
-        Placement::Last => rest.len(),
-        Placement::Before(anchor) | Placement::After(anchor) => {
+    let slot = match spot {
+        Spot::First => 0,
+        Spot::Last => rest.len(),
+        Spot::Before(anchor) | Spot::After(anchor) => {
             let index = rest
                 .iter()
                 .position(|(id, _)| id == anchor)
                 .ok_or(QueueError::NotFound(*anchor))?;
-            if matches!(place, Placement::After(_)) {
+            if matches!(spot, Spot::After(_)) {
                 index + 1
             } else {
                 index
@@ -140,14 +213,16 @@ fn in_list_order(stored: &[(ItemId, i64)]) -> Vec<(ItemId, i64)> {
 
 /// The writes a [`reposition`](crate::QueueStore::reposition) of `items` to `place` makes,
 /// given every stored item as `(id, position)` in any order: each item whose position
-/// changes, with its new position, in the new order.
+/// changes, with its new position, in the new order. See [`spot`] for `first_unstarted`.
 ///
 /// Errors: [`QueueError::InvalidPlacement`] for the block's shape (see [`check_block`]),
-/// then [`QueueError::NotFound`] for an item or the anchor not stored.
+/// then [`QueueError::NotFound`] for an item or the anchor not stored, and those of
+/// `first_unstarted`.
 pub(crate) fn reposition_moves(
     stored: &[(ItemId, i64)],
     items: &[ItemId],
     place: &Placement,
+    first_unstarted: impl FnOnce(&[PhaseName]) -> Result<Option<ItemId>, QueueError>,
 ) -> Result<Vec<(ItemId, i64)>, QueueError> {
     check_block(items, place, false)?;
     let order = in_list_order(stored);
@@ -162,11 +237,12 @@ pub(crate) fn reposition_moves(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let moved: HashSet<ItemId> = items.iter().copied().collect();
+    let spot = spot(place, &order, &moved, first_unstarted)?;
     let rest: Vec<(ItemId, i64)> = order
         .into_iter()
         .filter(|(id, _)| !moved.contains(id))
         .collect();
-    Ok(place_block(&rest, &block, place)?
+    Ok(place_block(&rest, &block, &spot)?
         .into_iter()
         .filter(|(id, position)| current.get(id) != Some(position))
         .collect())
@@ -174,19 +250,24 @@ pub(crate) fn reposition_moves(
 
 /// The writes an [`enqueue_at`](crate::QueueStore::enqueue_at) of the new items `new` at
 /// `place` makes, given every stored item as `(id, position)`: the stored items whose
-/// position changes, and the position of each new item. None of `new` is stored.
+/// position changes, and the position of each new item. None of `new` is stored. See
+/// [`spot`] for `first_unstarted`.
 ///
-/// Errors: [`QueueError::NotFound`] for an anchor not stored.
+/// Errors: [`QueueError::NotFound`] for an anchor not stored, and those of
+/// `first_unstarted`.
 fn enqueue_moves(
     stored: &[(ItemId, i64)],
     new: &[ItemId],
     place: &Placement,
+    first_unstarted: impl FnOnce(&[PhaseName]) -> Result<Option<ItemId>, QueueError>,
 ) -> Result<EnqueueMoves, QueueError> {
     let rest = in_list_order(stored);
+    // None of the block is stored, so there is nothing to pass over.
+    let spot = spot(place, &rest, &HashSet::new(), first_unstarted)?;
     let current: HashMap<ItemId, i64> = rest.iter().copied().collect();
     let block: Vec<(ItemId, Option<i64>)> = new.iter().map(|id| (*id, None)).collect();
     let mut moves = EnqueueMoves::default();
-    for (id, position) in place_block(&rest, &block, place)? {
+    for (id, position) in place_block(&rest, &block, &spot)? {
         match current.get(&id) {
             None => {
                 moves.new.insert(id, position);
@@ -244,17 +325,22 @@ impl EnqueueBatch {
     /// `(id, position)` and, for each of the batch's [`keys`](Self::keys) that a stored item
     /// which isn't done has, that item: the stored items that move, and the new items to insert.
     ///
+    /// `first_unstarted` finds the first stored item that hasn't started, given the
+    /// preparatory phases; it is called only for [`Placement::BeforeUnstarted`].
+    ///
     /// Each item given is, in this order: the stored item with its id, the item that has
     /// its key (stored, or new earlier in the batch), or new. Only new items are placed.
     ///
     /// Errors: [`QueueError::InvalidPlacement`] for an id given twice or the anchor among
-    /// the ids given, then [`QueueError::NotFound`] for an anchor not stored.
+    /// the ids given, then [`QueueError::NotFound`] for an anchor not stored, and those of
+    /// `first_unstarted`.
     pub(crate) fn plan(
         self,
         stored: &[(ItemId, i64)],
         mut open_keys: HashMap<String, ItemId>,
         place: &Placement,
         now: DateTime<Utc>,
+        first_unstarted: impl FnOnce(&[PhaseName]) -> Result<Option<ItemId>, QueueError>,
     ) -> Result<EnqueuePlan, QueueError> {
         let given: Vec<ItemId> = self.items.iter().map(|i| i.id).collect();
         check_block(&given, place, true)?;
@@ -278,7 +364,7 @@ impl EnqueueBatch {
         }
 
         let new_ids: Vec<ItemId> = new.iter().map(|i| i.id).collect();
-        let moves = enqueue_moves(stored, &new_ids, place)?;
+        let moves = enqueue_moves(stored, &new_ids, place, first_unstarted)?;
         let new = new
             .into_iter()
             .filter_map(|item| {
@@ -381,7 +467,7 @@ mod tests {
     fn a_block_that_fits_in_a_gap_moves_alone() {
         let v = ids(4);
         let rest = [(v[0], 0), (v[1], 10)];
-        let placed = place_block(&rest, &new(&[v[3], v[2]]), &Placement::After(v[0])).unwrap();
+        let placed = place_block(&rest, &new(&[v[3], v[2]]), &Spot::After(v[0])).unwrap();
         assert_eq!(placed, vec![(v[0], 0), (v[3], 1), (v[2], 2), (v[1], 10)]);
     }
 
@@ -389,7 +475,7 @@ mod tests {
     fn no_gap_renumbers_the_whole_queue() {
         let v = ids(4);
         let rest = [(v[0], 0), (v[1], 1)];
-        let placed = place_block(&rest, &new(&[v[2], v[3]]), &Placement::Before(v[1])).unwrap();
+        let placed = place_block(&rest, &new(&[v[2], v[3]]), &Spot::Before(v[1])).unwrap();
         assert_eq!(placed, vec![(v[0], 0), (v[2], 1), (v[3], 2), (v[1], 3)]);
     }
 
@@ -397,12 +483,12 @@ mod tests {
     fn first_and_last_go_to_the_ends() {
         let v = ids(3);
         let rest = [(v[0], 0), (v[1], 1)];
-        let first = place_block(&rest, &[(v[2], Some(5))], &Placement::First).unwrap();
+        let first = place_block(&rest, &[(v[2], Some(5))], &Spot::First).unwrap();
         assert_eq!(first, vec![(v[2], 0), (v[0], 1), (v[1], 2)]);
-        let last = place_block(&rest, &[(v[2], Some(-3))], &Placement::Last).unwrap();
+        let last = place_block(&rest, &[(v[2], Some(-3))], &Spot::Last).unwrap();
         assert_eq!(last, vec![(v[0], 0), (v[1], 1), (v[2], 2)]);
         let rest = [(v[0], 4), (v[1], 5)];
-        let first = place_block(&rest, &new(&[v[2]]), &Placement::First).unwrap();
+        let first = place_block(&rest, &new(&[v[2]]), &Spot::First).unwrap();
         assert_eq!(first, vec![(v[2], 3), (v[0], 4), (v[1], 5)]);
     }
 
@@ -411,11 +497,11 @@ mod tests {
         let v = ids(3);
         let rest = [(v[2], 9)];
         let block = [(v[0], Some(0)), (v[1], Some(4))];
-        let placed = place_block(&rest, &block, &Placement::First).unwrap();
+        let placed = place_block(&rest, &block, &Spot::First).unwrap();
         assert_eq!(placed, vec![(v[0], 0), (v[1], 4), (v[2], 9)]);
         // In the other order it isn't in place, and is moved.
         let block = [(v[1], Some(4)), (v[0], Some(0))];
-        let placed = place_block(&rest, &block, &Placement::First).unwrap();
+        let placed = place_block(&rest, &block, &Spot::First).unwrap();
         assert_eq!(placed, vec![(v[1], 7), (v[0], 8), (v[2], 9)]);
     }
 
@@ -423,7 +509,7 @@ mod tests {
     fn tied_neighbours_force_a_renumber() {
         let v = ids(3);
         let rest = [(v[0], 2), (v[1], 2)];
-        let placed = place_block(&rest, &new(&[v[2]]), &Placement::After(v[0])).unwrap();
+        let placed = place_block(&rest, &new(&[v[2]]), &Spot::After(v[0])).unwrap();
         assert_eq!(placed, vec![(v[0], 0), (v[2], 1), (v[1], 2)]);
     }
 
@@ -431,13 +517,13 @@ mod tests {
     fn overflow_and_negative_positions_force_a_renumber() {
         let v = ids(3);
         let rest = [(v[0], i64::MAX)];
-        let placed = place_block(&rest, &new(&[v[1]]), &Placement::Last).unwrap();
+        let placed = place_block(&rest, &new(&[v[1]]), &Spot::Last).unwrap();
         assert_eq!(placed, vec![(v[0], 0), (v[1], 1)]);
         let rest = [(v[0], 0), (v[1], 5)];
-        let placed = place_block(&rest, &new(&[v[2]]), &Placement::First).unwrap();
+        let placed = place_block(&rest, &new(&[v[2]]), &Spot::First).unwrap();
         assert_eq!(placed, vec![(v[2], 0), (v[0], 1), (v[1], 2)]);
         let rest = [(v[0], -5)];
-        let placed = place_block(&rest, &new(&[v[1]]), &Placement::Before(v[0])).unwrap();
+        let placed = place_block(&rest, &new(&[v[1]]), &Spot::Before(v[0])).unwrap();
         assert!(placed.iter().all(|(_, p)| *p >= 0), "{placed:?}");
         assert_eq!(placed, vec![(v[1], 0), (v[0], 1)]);
     }
@@ -445,7 +531,7 @@ mod tests {
     #[test]
     fn an_empty_queue_places_from_zero() {
         let v = ids(2);
-        for place in [Placement::First, Placement::Last] {
+        for place in [Spot::First, Spot::Last] {
             let placed = place_block(&[], &new(&v), &place).unwrap();
             assert_eq!(placed, vec![(v[0], 0), (v[1], 1)]);
         }
@@ -454,11 +540,7 @@ mod tests {
     #[test]
     fn an_unknown_anchor_is_not_found() {
         let v = ids(2);
-        let err = place_block(
-            &[(v[0], 0)],
-            &new(&[v[1]]),
-            &Placement::Before(ItemId::new()),
-        );
+        let err = place_block(&[(v[0], 0)], &new(&[v[1]]), &Spot::Before(ItemId::new()));
         assert!(matches!(err, Err(QueueError::NotFound(_))));
     }
 
@@ -490,6 +572,7 @@ mod tests {
                 keys,
                 &Placement::After(v[0]),
                 crate::test_util::t0(),
+                not_asked,
             )
             .unwrap();
         assert_eq!(plan.ids, vec![v[1], v[0], v[3], v[3], v[5]]);
@@ -502,7 +585,110 @@ mod tests {
     fn an_empty_block_changes_nothing() {
         let v = ids(2);
         let rest = [(v[0], 3), (v[1], 3)];
-        let placed = place_block(&rest, &[], &Placement::After(v[0])).unwrap();
+        let placed = place_block(&rest, &[], &Spot::After(v[0])).unwrap();
         assert_eq!(placed, rest.to_vec());
+    }
+
+    /// The lookup for a placement that must not ask for the first unstarted item.
+    fn not_asked(_: &[PhaseName]) -> Result<Option<ItemId>, QueueError> {
+        panic!("only `BeforeUnstarted` looks for the first unstarted item")
+    }
+
+    fn before_unstarted() -> Placement {
+        Placement::BeforeUnstarted {
+            preparatory: vec!["check".into()],
+        }
+    }
+
+    /// The order after moving `block` in a queue of `v` at positions 0, 10, 20, …, whose
+    /// first unstarted item is `first`, and how many items changed position.
+    fn moved(v: &[ItemId], block: &[ItemId], first: Option<ItemId>) -> (Vec<ItemId>, usize) {
+        let stored: Vec<(ItemId, i64)> = v.iter().copied().zip((0_i64..).step_by(10)).collect();
+        let moves = reposition_moves(&stored, block, &before_unstarted(), |preparatory| {
+            assert_eq!(preparatory, [PhaseName::new("check")]);
+            Ok(first)
+        })
+        .unwrap();
+        let mut after: HashMap<ItemId, i64> = stored.into_iter().collect();
+        after.extend(moves.iter().copied());
+        let after: Vec<(ItemId, i64)> = after.into_iter().collect();
+        let order = in_list_order(&after).into_iter().map(|(id, _)| id);
+        (order.collect(), moves.len())
+    }
+
+    #[test]
+    fn before_unstarted_goes_ahead_of_the_first_unstarted_item() {
+        let v = ids(4);
+        let (a, b, c, d) = (v[0], v[1], v[2], v[3]);
+        assert_eq!(moved(&v, &[d, c], Some(b)), (vec![a, d, c, b], 2));
+        // No unstarted item: last.
+        assert_eq!(moved(&v, &[b], None).0, vec![a, c, d, b]);
+    }
+
+    #[test]
+    fn before_unstarted_keeps_the_slot_of_an_item_in_the_block() {
+        let v = ids(3);
+        let (a, b, c) = (v[0], v[1], v[2]);
+        // `a` is the first unstarted item and stays where it is, ahead of `b`.
+        assert_eq!(moved(&v, &[a], Some(a)), (vec![a, b, c], 0));
+        assert_eq!(moved(&v, &[c, a], Some(a)).0, vec![c, a, b]);
+        // The last item, with none behind it.
+        assert_eq!(moved(&v, &[c], Some(c)), (vec![a, b, c], 0));
+    }
+
+    #[test]
+    fn only_before_unstarted_looks_for_the_first_unstarted_item() {
+        let v = ids(3);
+        let stored = [(v[0], 0), (v[1], 1), (v[2], 2)];
+        for place in [
+            Placement::First,
+            Placement::Last,
+            Placement::Before(v[0]),
+            Placement::After(v[0]),
+        ] {
+            assert!(reposition_moves(&stored, &[v[2]], &place, not_asked).is_ok());
+        }
+        // A refused block is refused before the look-up.
+        let place = before_unstarted();
+        assert!(matches!(
+            reposition_moves(&stored, &[], &place, not_asked),
+            Err(QueueError::InvalidPlacement(_))
+        ));
+        assert!(matches!(
+            reposition_moves(&stored, &[ItemId::new()], &place, not_asked),
+            Err(QueueError::NotFound(_))
+        ));
+        // Its error is passed on.
+        assert!(matches!(
+            reposition_moves(&stored, &[v[2]], &place, |_| Err(QueueError::backend(
+                "down"
+            ))),
+            Err(QueueError::Backend { .. })
+        ));
+    }
+
+    #[test]
+    fn first_unstarted_is_the_first_in_the_list() {
+        let now = crate::test_util::t0();
+        let mut list: Vec<StoredItem> = (0..3)
+            .map(|n| NewItem::new(serde_json::Value::Null, vec!["run".into()]).into_item(n, now))
+            .collect();
+        assert_eq!(first_unstarted(&list, &[], now), Some(list[0].id));
+        list[0].close_as_done(now).unwrap();
+        assert_eq!(first_unstarted(&list, &[], now), Some(list[1].id));
+        assert_eq!(first_unstarted(&list[..1], &[], now), None);
+    }
+
+    #[test]
+    fn placements_round_trip() {
+        for place in [
+            Placement::First,
+            Placement::After(ItemId::new()),
+            before_unstarted(),
+        ] {
+            let json = serde_json::to_string(&place).unwrap();
+            assert_eq!(serde_json::from_str::<Placement>(&json).unwrap(), place);
+        }
+        assert_eq!(before_unstarted().anchor(), None);
     }
 }

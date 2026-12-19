@@ -7,6 +7,7 @@
 //!   [`Claim`] and [`Attempt`]s. [`QueueStore::reposition`] moves a block of items
 //!   before or after another, or to the front or the end, in one atomic step, and
 //!   [`QueueStore::enqueue_at`] places a batch of new items the same way ([`Placement`]).
+//!   [`Placement::BeforeUnstarted`] puts them ahead of every item that hasn't started.
 //! - **Unique keys.** An item may carry a key for the work it stands for
 //!   ([`NewItem::with_unique_key`]). At most one item that isn't done has a given key:
 //!   enqueuing another returns the one that has it.

@@ -575,6 +575,39 @@ unclaimed item is granted next. A move bumps the revision of each item whose pos
 changed, so a runner write from an older copy is stale and is made again from a fresh read
 next poll, as after any `update`.
 
+Position is also the priority for pool places, so a block put `First` takes the next place
+from an item that is halfway. To go ahead of the items that haven't started and leave the
+others where they are, use `Placement::BeforeUnstarted`. It puts the block directly ahead of
+the first item in the queue that hasn't started, or last when there is none. The store finds
+that item in the same atomic step as the move. Don't look it up yourself and place `Before`
+it: the runner may start it in between.
+
+Every phase counts as a start, unless you mark it as preparatory, such as a phase that only
+checks a ticket before work begins. `Phases::before_unstarted()` builds the placement from the
+marks:
+
+```rust
+let phases = Phases::new(vec![
+    PhaseDef::new("check", "check-ticket", "check").preparatory(),
+    PhaseDef::new("run", "ticket-to-pr", "agent").running_agents(),
+])?;
+store.enqueue_at(items, phases.before_unstarted(), now)?;
+```
+
+The runner treats a preparatory phase as any other. Whether an item has started
+(`QueueItem::has_started`) depends on what is stored at that moment, not on its history:
+
+- Not started: a pending item, one in a preparatory phase at any step, and one that waits in
+  its first phase that counts with no run and nothing to resume. So an item a person started
+  over hasn't started, nor has one put back to waiting after a failed start.
+- Started: an item with a live claim for a phase that counts, a run or a gate in such a phase,
+  a chosen resume, any later phase, and a done item. For a moment after its last preparatory
+  phase ends, an item still has that phase's claim and counts as started.
+- A parked item follows the phase state it keeps.
+
+A started item that stands behind an unstarted one ends up behind the block too. Started items
+you don't move keep their order among themselves.
+
 A waiter keeps the priority it joined with, so each poll, before granting, the runner sets
 the priority of every pool waiter that belongs to a queue item (the item's own waiter, or a
 suspended run of its phase) to the item's current position with `PoolStore::set_priority`.
