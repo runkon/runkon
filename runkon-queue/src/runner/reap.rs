@@ -1,10 +1,12 @@
 //! Step 1 of a poll: reap expired places, expired claims and dead runs.
 //!
 //! A dead run is resumed through the root of its run tree, unless that root has ended: then
-//! the dead run is ended too. The tree is resumed once the leases of all its runs have run
-//! out, or at most one lease after its first dead run was found. A `cancelling` run that no
-//! engine holds is finished as `cancelled`.
+//! the dead run is ended too, and so are the suspended and pending runs under such a root,
+//! also when no run of the tree is dead. The tree is resumed once the leases of all its runs
+//! have run out, or at most one lease after its first dead run was found. A `cancelling` run
+//! that no engine holds is finished as `cancelled`.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Utc};
@@ -41,8 +43,13 @@ const LIVE_STATUSES: [WorkflowRunStatus; 4] = [
 struct RunTree {
     /// The runs whose engine died.
     dead: Vec<WorkflowRun>,
-    /// The others.
+    /// The others, without those being cancelled.
     live: Vec<WorkflowRun>,
+    /// Whether an engine still holds a `cancelling` run of the tree.
+    cancelling_held: bool,
+    /// The root, as read while the runs were grouped. `None` when it was among the listed
+    /// runs, so hasn't ended, or is missing.
+    root: Option<WorkflowRun>,
 }
 
 impl RunTree {
@@ -67,9 +74,14 @@ impl RunTree {
             .filter_map(|run| WorkflowRun::parse_stored_time(run.lease_until.as_deref()?))
             .max()
     }
+
+    /// Whether an engine holds any run of the tree that isn't dead.
+    fn is_held(&self, now: DateTime<Utc>) -> bool {
+        self.cancelling_held || self.live.iter().any(|run| is_held(run, now))
+    }
 }
 
-/// What the root of a dead run tree allows.
+/// What the root of a run tree allows for the runs under it that no engine holds.
 enum DeadRoot {
     /// It goes on, or is missing: the tree is resumed through it.
     Resume,
@@ -87,6 +99,54 @@ pub(super) fn is_held(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
 /// Whether `run` shows a wait for a person, its own or a descendant's.
 fn shows_person_wait(run: &WorkflowRun) -> bool {
     run.waiting_on.as_ref().is_some_and(WaitingOn::is_person)
+}
+
+/// The root of `run`'s run tree: an ancestor that is missing is the root. Ancestors are read
+/// as [`walk_up`] reads them.
+pub(super) fn root_among(
+    run: &WorkflowRun,
+    listed: &HashMap<&str, &WorkflowRun>,
+    read: &mut HashMap<String, Option<WorkflowRun>>,
+    lookup: impl FnMut(&str) -> Result<Option<WorkflowRun>, QueueError>,
+) -> Result<String, QueueError> {
+    walk_up(run, listed, read, lookup, |_| false)
+}
+
+/// Go up from `run` through its ancestors, nearest first, until `stop` accepts one or there
+/// are no more, and return the last one reached (`run` itself when it has no parent). An
+/// ancestor that isn't in `listed` is read with `lookup` and kept in `read`, so it is read
+/// once for all the walks that share `read`. The one `stop` accepts isn't read.
+fn walk_up(
+    run: &WorkflowRun,
+    listed: &HashMap<&str, &WorkflowRun>,
+    read: &mut HashMap<String, Option<WorkflowRun>>,
+    mut lookup: impl FnMut(&str) -> Result<Option<WorkflowRun>, QueueError>,
+    mut stop: impl FnMut(&str) -> bool,
+) -> Result<String, QueueError> {
+    let mut top = run.id.clone();
+    let mut parent = parent_of(run).map(str::to_string);
+    // A bound, in case a store holds a cycle.
+    for _ in 0..64 {
+        let Some(id) = parent else {
+            break;
+        };
+        if stop(&id) {
+            return Ok(id);
+        }
+        let found = match listed.get(id.as_str()) {
+            Some(run) => Some(*run),
+            None => match read.entry(id.clone()) {
+                Entry::Occupied(known) => known.into_mut().as_ref(),
+                Entry::Vacant(unknown) => {
+                    let run = lookup(&id)?;
+                    unknown.insert(run).as_ref()
+                }
+            },
+        };
+        parent = found.and_then(parent_of).map(str::to_string);
+        top = id;
+    }
+    Ok(top)
 }
 
 impl<P, H> Runner<P, H>
@@ -280,6 +340,21 @@ where
         }
     }
 
+    /// Whether `run` is a nested run that nothing goes on with once its root has ended. A
+    /// `pending` one younger than `start_grace` isn't: its engine may be about to take it.
+    /// One whose age can't be read counts as old.
+    fn is_left_over(&self, run: &WorkflowRun, now: DateTime<Utc>) -> bool {
+        if parent_of(run).is_none() || !self.is_abandoned(run, now) {
+            return false;
+        }
+        if run.status != WorkflowRunStatus::Pending {
+            return true;
+        }
+        let young = WorkflowRun::parse_stored_time(&run.started_at)
+            .is_some_and(|t| now - t < self.config.start_grace);
+        !young && !self.recently_started(&run.id, now)
+    }
+
     /// Whether `run` is nested in `ancestor`, at any depth, reading only the runs between
     /// them that aren't in `listed`.
     fn is_under(
@@ -288,23 +363,18 @@ where
         ancestor: &str,
         listed: &HashMap<&str, &WorkflowRun>,
     ) -> Result<bool, QueueError> {
-        let mut parent = parent_of(run).map(str::to_string);
-        // A bound, in case a store holds a cycle.
-        for _ in 0..64 {
-            let Some(id) = parent else {
-                break;
-            };
-            if id == ancestor {
-                return Ok(true);
-            }
-            parent = match listed.get(id.as_str()) {
-                Some(run) => parent_of(run).map(str::to_string),
-                None => self
-                    .get_run(&id)?
-                    .and_then(|run| parent_of(&run).map(str::to_string)),
-            };
-        }
-        Ok(false)
+        let mut under = false;
+        walk_up(
+            run,
+            listed,
+            &mut HashMap::new(),
+            |id| self.get_run(id),
+            |id| {
+                under = id == ancestor;
+                under
+            },
+        )?;
+        Ok(under)
     }
 
     /// End `run_id` with `status` and the error `why`, if no engine holds it and it is still
@@ -349,8 +419,8 @@ where
     }
 
     /// Find the runs whose engine died, mark them `needs_resume`, and resume each run
-    /// tree's root, up to `max_resumes` times. When the root has ended, its dead runs are
-    /// ended instead.
+    /// tree's root, up to `max_resumes` times. When the root has ended, the runs under it
+    /// that no engine holds are ended instead, also in a tree with no dead run.
     fn reap_dead_runs(
         &self,
         now: DateTime<Utc>,
@@ -364,9 +434,20 @@ where
         self.memory()
             .lease_waits
             .retain(|root, _| dead.contains_key(root));
-        for (root, tree) in &live {
+        for (root, mut tree) in live {
+            if self.lease_lost() {
+                return Ok(());
+            }
+            match self.end_left_over(&mut tree, now) {
+                Ok(false) => {}
+                Ok(true) => continue,
+                Err(e) => {
+                    tracing::warn!("runner: could not end the runs left under {root}: {e}");
+                    continue;
+                }
+            }
             if tree.waits_for_person() {
-                if let Err(e) = self.back_at_gate(root, now) {
+                if let Err(e) = self.back_at_gate(&root, now) {
                     tracing::warn!("runner: could not note that run {root} is at its gate: {e}");
                 }
             }
@@ -406,31 +487,78 @@ where
 
     /// What to do with a dead run tree, by the status of its root now.
     fn dead_root(&self, root: &str, now: DateTime<Utc>) -> Result<DeadRoot, QueueError> {
-        let Some(run) = self.get_run(root)? else {
-            return Ok(DeadRoot::Resume);
-        };
-        Ok(if run.status == WorkflowRunStatus::Cancelling {
+        Ok(match self.get_run(root)? {
+            Some(run) => self.judge_root(run, now),
+            None => DeadRoot::Resume,
+        })
+    }
+
+    /// What the root `run`, as just read, allows for the runs under it.
+    fn judge_root(&self, run: WorkflowRun, now: DateTime<Utc>) -> DeadRoot {
+        if run.status == WorkflowRunStatus::Cancelling {
             // Its engine finishes it, or `finish_cancelling` does at a later poll.
             DeadRoot::Leave
         } else if !run.status.is_terminal() {
             DeadRoot::Resume
-        } else if self.reopening(root, now) || is_held(&run, now) {
+        } else if self.reopening(&run.id, now) || is_held(&run, now) {
             // A person's retry is bringing it back, or its engine is just letting go.
             DeadRoot::Leave
         } else {
             DeadRoot::Ended(Box::new(run))
-        })
+        }
     }
 
     /// End the dead runs of a tree whose `root` has ended, and, once no engine holds any run
-    /// of the tree, its suspended and pending ones, which only the root could bring back. No
-    /// resume is counted and the item isn't touched. A failure on one run is logged.
+    /// of the tree, its suspended and pending ones, which only the root could bring back.
     fn end_dead_tree(
         &self,
         root: &WorkflowRun,
         tree: &RunTree,
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
+        let held = tree.is_held(now);
+        let others = tree
+            .live
+            .iter()
+            .filter(|run| !held && self.is_abandoned(run, now));
+        let runs: Vec<&WorkflowRun> = tree.dead.iter().chain(others).collect();
+        self.end_under(root, &runs, now)
+    }
+
+    /// End the suspended and pending runs of a tree with no dead run, when its root has ended
+    /// and no engine holds any run of the tree. Returns whether there were any to end. Judged
+    /// by the root as read when the runs were grouped, so it costs no other read.
+    fn end_left_over(&self, tree: &mut RunTree, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        if tree.is_held(now) {
+            return Ok(false);
+        }
+        let Some(root) = tree.root.take() else {
+            return Ok(false);
+        };
+        let DeadRoot::Ended(root) = self.judge_root(root, now) else {
+            return Ok(false);
+        };
+        let runs: Vec<&WorkflowRun> = tree
+            .live
+            .iter()
+            .filter(|run| self.is_left_over(run, now))
+            .collect();
+        self.end_under(&root, &runs, now)?;
+        Ok(!runs.is_empty())
+    }
+
+    /// End `runs`, nested in `root`, which has ended, and give back their places and places
+    /// in line. No resume is counted and the item isn't touched. A failure on one run is
+    /// logged.
+    fn end_under(
+        &self,
+        root: &WorkflowRun,
+        runs: &[&WorkflowRun],
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        if runs.is_empty() {
+            return Ok(());
+        }
         // Under a root a person may still resume, a run stays resumable with it.
         let status = if root.status.is_resumable() {
             WorkflowRunStatus::Failed
@@ -439,12 +567,7 @@ where
         };
         let why = format!("its parent run {} had ended ({})", root.id, root.status);
         let statuses = self.stores.pools.status().map_err(pool_err)?;
-        let held = tree.live.iter().any(|run| is_held(run, now));
-        let others = tree
-            .live
-            .iter()
-            .filter(|run| !held && self.is_abandoned(run, now));
-        for run in tree.dead.iter().chain(others) {
+        for run in runs {
             if let Err(e) = self.end_run(
                 &run.id,
                 status.clone(),
@@ -460,13 +583,21 @@ where
     }
 
     /// The runs that haven't ended, by the root of their run tree. Empty, without looking
-    /// for roots, when no run is dead or waits for a person: there is nothing to do then.
+    /// for roots, when no run is dead, waits for a person or would be left over under an
+    /// ended root: there is nothing to do then. An ancestor that isn't among the listed runs
+    /// is read once.
     fn run_trees(&self, now: DateTime<Utc>) -> Result<BTreeMap<String, RunTree>, QueueError> {
-        let runs: Vec<(WorkflowRun, bool)> = self
+        let mut statuses = LIVE_STATUSES.to_vec();
+        // Only to see which trees an engine still holds, and to find roots through them.
+        statuses.push(WorkflowRunStatus::Cancelling);
+        let (cancelling, runs): (Vec<WorkflowRun>, Vec<WorkflowRun>) = self
             .stores
             .runs
-            .list_active_runs(&LIVE_STATUSES)
+            .list_active_runs(&statuses)
             .map_err(flow_err)?
+            .into_iter()
+            .partition(|run| run.status == WorkflowRunStatus::Cancelling);
+        let runs: Vec<(WorkflowRun, bool)> = runs
             .into_iter()
             .map(|run| {
                 let dead = self.is_dead(&run, now);
@@ -476,15 +607,27 @@ where
         let mut trees: BTreeMap<String, RunTree> = BTreeMap::new();
         if !runs
             .iter()
-            .any(|(run, dead)| *dead || shows_person_wait(run))
+            .any(|(run, dead)| *dead || shows_person_wait(run) || self.is_left_over(run, now))
         {
             return Ok(trees);
         }
-        let listed: HashMap<&str, &WorkflowRun> =
-            runs.iter().map(|(run, _)| (run.id.as_str(), run)).collect();
+        let listed: HashMap<&str, &WorkflowRun> = runs
+            .iter()
+            .map(|(run, _)| run)
+            .chain(&cancelling)
+            .map(|run| (run.id.as_str(), run))
+            .collect();
+        let mut read = HashMap::new();
+        let mut root_of =
+            |run: &WorkflowRun| root_among(run, &listed, &mut read, |id| self.get_run(id));
         let roots = runs
             .iter()
-            .map(|(run, _)| self.root_among(run, &listed))
+            .map(|(run, _)| root_of(run))
+            .collect::<Result<Vec<_>, _>>()?;
+        let cancelling_held = cancelling
+            .iter()
+            .filter(|run| is_held(run, now))
+            .map(root_of)
             .collect::<Result<Vec<_>, _>>()?;
         for ((run, dead), root) in runs.into_iter().zip(roots) {
             let tree = trees.entry(root).or_default();
@@ -493,6 +636,12 @@ where
             } else {
                 tree.live.push(run);
             }
+        }
+        for root in cancelling_held {
+            trees.entry(root).or_default().cancelling_held = true;
+        }
+        for (root, tree) in &mut trees {
+            tree.root = read.remove(root).flatten();
         }
         Ok(trees)
     }
@@ -510,26 +659,6 @@ where
             // run, or one not started yet, has no owner.)
             _ => run.owner_token.is_some() && lease_ran_out(run, now),
         }
-    }
-
-    /// [`root_of`](Self::root_of) `run`, reading only the ancestors that aren't in `listed`.
-    fn root_among(
-        &self,
-        run: &WorkflowRun,
-        listed: &HashMap<&str, &WorkflowRun>,
-    ) -> Result<String, QueueError> {
-        let mut run = run;
-        // A bound, in case a store holds a cycle.
-        for _ in 0..64 {
-            let Some(parent) = parent_of(run) else {
-                break;
-            };
-            match listed.get(parent) {
-                Some(parent) => run = parent,
-                None => return self.root_of(parent),
-            }
-        }
-        Ok(run.id.clone())
     }
 
     /// A live tree waits at a gate for a person: if it was resumed after a death at one,
@@ -757,5 +886,80 @@ where
         }
         report.failed_dead.push(root.to_string());
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+    use runkon_flow::traits::persistence::{NewRun, RunStore};
+
+    use super::*;
+
+    fn run_under(parent: Option<&str>) -> WorkflowRun {
+        InMemoryWorkflowPersistence::new()
+            .create_run(
+                NewRun {
+                    workflow_name: "w".into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "cli".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: parent.map(str::to_string),
+                },
+                Utc::now(),
+            )
+            .expect("create")
+    }
+
+    /// The root of each of `listed`, and the ids read to find them, from `stored`.
+    fn roots(listed: &[&WorkflowRun], stored: &[&WorkflowRun]) -> (Vec<String>, Vec<String>) {
+        let by_id: HashMap<&str, &WorkflowRun> =
+            listed.iter().map(|run| (run.id.as_str(), *run)).collect();
+        let mut read = HashMap::new();
+        let mut looked_up = Vec::new();
+        let roots = listed
+            .iter()
+            .map(|run| {
+                root_among(run, &by_id, &mut read, |id| {
+                    looked_up.push(id.to_string());
+                    let run = stored.iter().find(|run| run.id == id);
+                    Ok(run.map(|run| (*run).clone()))
+                })
+                .expect("a root")
+            })
+            .collect();
+        (roots, looked_up)
+    }
+
+    #[test]
+    fn a_listed_root_is_not_looked_up() {
+        let root = run_under(None);
+        let child = run_under(Some(&root.id));
+        let grandchild = run_under(Some(&child.id));
+        let (found, looked_up) = roots(&[&root, &child, &grandchild], &[]);
+        assert_eq!(found, vec![root.id.clone(); 3]);
+        assert!(looked_up.is_empty());
+    }
+
+    #[test]
+    fn an_unlisted_ancestor_is_looked_up_once_for_all_runs_under_it() {
+        let root = run_under(None);
+        let ended = run_under(Some(&root.id));
+        let a = run_under(Some(&root.id));
+        let b = run_under(Some(&ended.id));
+        let c = run_under(Some(&ended.id));
+        let (found, looked_up) = roots(&[&a, &b, &c], &[&root, &ended]);
+        assert_eq!(found, vec![root.id.clone(); 3]);
+        assert_eq!(looked_up, [root.id.clone(), ended.id.clone()]);
+    }
+
+    #[test]
+    fn a_missing_parent_is_the_root_and_is_looked_up_once() {
+        let a = run_under(Some("gone"));
+        let b = run_under(Some("gone"));
+        let (found, looked_up) = roots(&[&a, &b], &[]);
+        assert_eq!(found, ["gone", "gone"]);
+        assert_eq!(looked_up, ["gone"]);
     }
 }
