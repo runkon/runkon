@@ -1415,7 +1415,8 @@ fn a_suspending_root_gives_back_its_childs_place_when_the_host_cleared_its_wait(
     assert!(place.is_none(), "the child holds y");
 
     // A host may mark the run running before it resumes it, which clears its wait.
-    tree.h
+    let marked = tree
+        .h
         .persistence
         .update_run_status(
             &tree.run_id,
@@ -1425,6 +1426,10 @@ fn a_suspending_root_gives_back_its_childs_place_when_the_host_cleared_its_wait(
             chrono::Utc::now(),
         )
         .expect("mark running");
+    assert_eq!(
+        marked,
+        runkon_flow::traits::persistence::RunStatusWrite::Applied
+    );
     assert!(tree.h.run(&tree.run_id).waiting_on.is_none());
 
     tree.resume_gives_the_childs_place_back();
