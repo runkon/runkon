@@ -26,10 +26,11 @@
 //!    engine died (it has an owner and its lease ran out) is marked `needs_resume` and its
 //!    root resumed through [`QueueHost::resume_run`], at most
 //!    [`max_resumes`](RunnerConfig::max_resumes) times; after that it is failed and its
-//!    item parked with [`ParkReason::RunDied`](crate::ParkReason::RunDied). A death while
-//!    the run tree waited at a gate for a person isn't counted, as long as the resume
-//!    brings the tree back to a gate. Such a tree is resumed once the leases of all its
-//!    runs have run out, or at most one lease after the first did. When the root has ended
+//!    item parked with [`ParkReason::RunDied`](crate::ParkReason::RunDied). A dead run tree
+//!    is resumed once the leases of all its runs have run out, or at most one lease after
+//!    its first dead run was found, so one death is one resume; other trees don't wait for
+//!    it. A death while the run tree waited at a gate for a person isn't counted, as long as
+//!    the resume brings the tree back to a gate. When the root has ended
 //!    (completed, failed, cancelled or stopped), nothing is resumed or counted: the dead runs
 //!    under it are ended, their places given back, and the item is left as it is. A
 //!    `cancelling` run that no engine holds is finished as `cancelled`, with the runs under it
@@ -314,8 +315,9 @@ struct Memory {
     reopening: HashMap<String, DateTime<Utc>>,
     /// The root of each run that waits for a pool place, kept between polls.
     waiter_roots: HashMap<String, String>,
-    /// Dead run trees that wait for a person and are left alone while another of their runs
-    /// still has a live lease, by root, until when at the latest.
+    /// Dead run trees that are left alone while another of their runs still has a live
+    /// lease, by root, until when at the latest. Kept until the tree is resumed or no longer
+    /// dead, so a tree waits once per death.
     lease_waits: HashMap<String, DateTime<Utc>>,
     /// The pools [`QueueHost::pool`] answered for phases that run agents, beyond the ones
     /// known at the start.
