@@ -149,13 +149,13 @@ is given.
 
 ## When a phase's run ends
 
-Before the runner acts on a phase's run that is `completed`, `failed` or `cancelled`, it
-asks the host with `run_ended(item, phase, run)`. The `RunVerdict` it returns decides what
-happens to the item:
+Before the runner acts on a phase's run that is `completed`, `failed`, `cancelled` or
+`stopped`, it asks the host with `run_ended(item, phase, run)`. The `RunVerdict` it returns
+decides what happens to the item:
 
 | Verdict | What the runner does |
 |---|---|
-| `Default` | Moves the item on when the run completed. When it failed or was cancelled, records a failed attempt and runs the phase again, up to the item's `max_attempts`. |
+| `Default` | Moves the item on when the run completed. When it failed or was cancelled, records a failed attempt and runs the phase again, up to the item's `max_attempts`. When it stopped, parks the item as `ParkReason::NeedsPerson` with the kind `stopped`. |
 | `Advance { note }` | Moves the item to its next phase, or finishes it, whatever the run's status. The optional `note` is stored with a [remembered](#what-is-stored) result, and ignored otherwise. |
 | `Park { kind, reason }` | Parks the item as `ParkReason::NeedsPerson { kind, message: reason }`. Items waiting for it with `after` end as `OtherNeedsPerson`. |
 | `Fail { error }` | Parks the item as `ParkReason::Failed { error }`, with no retry. Items waiting for it with `after` end as `OtherFailed`. |
@@ -189,17 +189,26 @@ fn run_ended(
 ```
 
 `Park` and `Fail` keep the phase's run on the item and record no attempt. The park offers
-to resume the run only when it can be resumed, so after a failed run; after a completed or
-cancelled one it offers to run the phase again, start over or close as done.
+to resume the run only when it can be resumed, so after a failed or stopped run; after a
+completed or cancelled one it offers to run the phase again, start over or close as done.
 `max_attempts` still covers failures to start a run, whatever the host answers here.
 
-The runner doesn't ask about a `stopped` run (its item is parked for a person), a missing
-run (a failed attempt), or a run it gave up resuming (`ParkReason::RunDied`). After a
-person's retry resumes a failed run, it doesn't ask for `start_grace`, while the run still
-shows its old ending. It does ask, and acts on the answer, while it is paused.
+A workflow can stop itself on purpose: a merge that needs a sign-off, a check that found
+nothing to do. Answer `Park` with your own `kind` to tell these apart, or `Advance` to let
+the item go on. An answer that doesn't look at `run.status` applies to stopped runs too.
 
-The method runs on the runner's poll, so keep it quick: a slow answer delays every item.
-It must also be repeatable, since the runner asks at every poll while the answer is `Wait`,
+When the store no longer has the phase's run, there is no run to pass, so the runner asks
+`run_missing(item, phase, run_id)` instead. Its default, `Default`, records a failed attempt
+and runs the phase again, up to `max_attempts`. Answer `Park` or `Fail` for a phase whose
+side effects make that unsafe: the item parks at once, with no attempt recorded and no offer
+to resume the run. `Advance` and `Wait` act as in the table.
+
+The runner doesn't ask about a run it gave up resuming (`ParkReason::RunDied`). After a
+person's retry resumes a failed or stopped run, it doesn't ask for `start_grace`, while the
+run still shows its old ending. It does ask, and acts on the answer, while it is paused.
+
+Both methods run on the runner's poll, so keep them quick: a slow answer delays every item.
+They must also be repeatable, since the runner asks at every poll while the answer is `Wait`,
 and again when it couldn't store the outcome.
 
 An error is logged and counts as `Wait`, so a host bug never retries a run or moves an item
@@ -207,10 +216,10 @@ the host didn't approve. An item payload that can't be decoded counts as an erro
 
 ### Waiting for a run to come back
 
-`Wait` is for a failed run the host will resume itself with `FlowEngine::resume` (one that
+`Wait` is for a failed or stopped run the host will resume itself with `FlowEngine::resume` (one that
 hit a usage limit, say). Once the run is running again the runner follows it as before, and
-asks again when it next ends. Only a failed run can come back: `Wait` on a completed or
-cancelled run just holds the item until the host answers otherwise.
+asks again when it next ends. Only a failed or stopped run can come back: `Wait` on a
+completed, cancelled or missing run just holds the item until the host answers otherwise.
 
 While an item waits:
 
@@ -273,7 +282,7 @@ run keeps the one its start saw. When the run ends:
 | completed, `Advance { note }` | advance, with the `note` if there is one |
 | completed, `Park { kind, reason }` | park, with the `kind` and `reason` |
 | `Fail`, `Wait` | nothing |
-| failed, cancelled or stopped, whatever the verdict | nothing |
+| failed, cancelled, stopped or missing, whatever the verdict | nothing |
 
 A new result replaces the earlier one for the same subject and phase. An input that changed
 during the run no longer matches the stored fingerprint, so it is checked again.
@@ -305,7 +314,7 @@ For each item parked on a remembered answer, whether its own run gave it or it w
 the runner asks for the fingerprint at every poll, also while paused. When it differs, the
 item goes back to the phase with no attempt counted, and the runner emits
 `queue.phase_rechecked`. On `None` or an error the item stays parked. Every other park is
-left alone: a stopped run, a `Fail`, a `Park` on a failed or cancelled run.
+left alone: a `Fail`, and any park on a failed, cancelled, stopped or missing run.
 
 So `fingerprint` is asked often. Keep it quick and repeatable, like `may_start`.
 

@@ -30,9 +30,10 @@
 //!    claim or attempt.
 //! 3. **Advance:** items whose phase run ended move to the next phase, done,
 //!    another attempt, or parked, or wait for the run to come back, as the host's
-//!    [`run_ended`](QueueHost::run_ended) verdict says (a remembered phase's ending is
-//!    stored first); suspensions are reported; claims and item-held places are renewed;
-//!    `queue.empty` fires when nothing is left.
+//!    [`run_ended`](QueueHost::run_ended) verdict says, or its
+//!    [`run_missing`](QueueHost::run_missing) verdict for a run the store no longer has (a
+//!    remembered phase's ending is stored first); suspensions are reported; claims and
+//!    item-held places are renewed; `queue.empty` fires when nothing is left.
 //!
 //! # Pausing vs stopping
 //!
