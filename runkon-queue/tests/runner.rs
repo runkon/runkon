@@ -79,9 +79,36 @@ struct FakeHost {
     exempt: Mutex<HashSet<ItemId>>,
     /// What the engine of the next run started does at once, given the run's id.
     on_start: Mutex<Option<OnStart>>,
+    /// What happens during the next `prepare`, before it answers.
+    on_prepare: Mutex<Option<Hook>>,
+    /// What happens during the next `create_run`, once the run exists or before it fails.
+    on_create_run: Mutex<Option<Hook>>,
+    /// What happens during the next `admit` or `admit_run`.
+    on_admit: Mutex<Option<Hook>>,
+    /// What happens during the next `start_run`, before it answers.
+    on_start_run: Mutex<Option<Hook>>,
+    /// What happens during the next `start_failed`, before it answers.
+    on_start_failed: Mutex<Option<Hook>>,
+    /// What happens during the next `resume_run`, before it answers.
+    on_resume: Mutex<Option<Hook>>,
+    /// Whether `create_run` answers the run it already made, to every runner.
+    one_run: AtomicBool,
+    /// The items `prepare` was called for.
+    prepared: Mutex<Vec<ItemId>>,
+    /// The runs `create_run` made.
+    created: Mutex<Vec<String>>,
 }
 
 type OnStart = Box<dyn FnOnce(&str) + Send>;
+type Hook = Box<dyn FnOnce() + Send>;
+
+/// Run `hook` once, if it is set, with no lock held.
+fn run_hook(hook: &Mutex<Option<Hook>>) {
+    let hook = hook.lock().unwrap().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
 
 /// The next of `answers`, the last one repeated.
 fn next_answer<T: Clone>(answers: &mut VecDeque<T>) -> Option<T> {
@@ -146,8 +173,17 @@ impl QueueHost<Value> for FakeHost {
         _phase: &PhaseDef,
         launch: &PhaseLaunch,
     ) -> Result<String, QueueError> {
-        self.check_item("create_run", item.id)?;
-        self.runs
+        if let Err(e) = self.check_item("create_run", item.id) {
+            run_hook(&self.on_create_run);
+            return Err(e);
+        }
+        if self.one_run.load(Ordering::SeqCst) {
+            if let Some(run_id) = self.created.lock().unwrap().last() {
+                return Ok(run_id.clone());
+            }
+        }
+        let run = self
+            .runs
             .create_run(
                 NewRun {
                     workflow_name: launch.workflow.clone(),
@@ -159,8 +195,10 @@ impl QueueHost<Value> for FakeHost {
                 },
                 self.clock.now(),
             )
-            .map(|run| run.id)
-            .map_err(|e| QueueError::host(e.to_string()))
+            .map_err(|e| QueueError::host(e.to_string()))?;
+        self.created.lock().unwrap().push(run.id.clone());
+        run_hook(&self.on_create_run);
+        Ok(run.id)
     }
 
     fn start_run(
@@ -176,6 +214,7 @@ impl QueueHost<Value> for FakeHost {
                 .acquire_lease(run_id, "engine", RUN_TTL, self.clock.now());
             assert!(taken.expect("acquire_lease").is_some());
         }
+        run_hook(&self.on_start_run);
         self.check_item("start_run", item.id)?;
         self.starts
             .lock()
@@ -189,6 +228,7 @@ impl QueueHost<Value> for FakeHost {
     }
 
     fn resume_run(&self, run_id: &str, resume: &RunResume) -> Result<(), QueueError> {
+        run_hook(&self.on_resume);
         self.check("resume_run")?;
         self.resumes
             .lock()
@@ -232,6 +272,7 @@ impl QueueHost<Value> for FakeHost {
         error: &QueueError,
     ) -> Result<StartVerdict, QueueError> {
         self.start_errors.lock().unwrap().push(error.to_string());
+        run_hook(&self.on_start_failed);
         self.check("start_failed")?;
         let verdict = self.start_verdict.lock().unwrap().clone();
         Ok(verdict.unwrap_or(StartVerdict::Default))
@@ -242,6 +283,8 @@ impl QueueHost<Value> for FakeHost {
         item: &QueueItem<Value>,
         _phase: &PhaseDef,
     ) -> Result<HashMap<String, String>, QueueError> {
+        self.prepared.lock().unwrap().push(item.id);
+        run_hook(&self.on_prepare);
         self.check_item("prepare", item.id)?;
         Ok(HashMap::new())
     }
@@ -285,6 +328,7 @@ impl QueueHost<Value> for FakeHost {
         pool: &PoolKey,
         _now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Admission, QueueError> {
+        run_hook(&self.on_admit);
         Ok(self
             .admission
             .lock()
@@ -300,6 +344,7 @@ impl QueueHost<Value> for FakeHost {
         pool: &PoolKey,
         _now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Admission, QueueError> {
+        run_hook(&self.on_admit);
         Ok(self
             .admission
             .lock()
@@ -368,6 +413,7 @@ fn phases() -> Phases {
     .expect("valid phases")
 }
 
+#[derive(Clone)]
 struct World {
     clock: Arc<FakeClock>,
     queue: Arc<InMemoryQueueStore>,
@@ -422,6 +468,15 @@ fn world_with(agent_capacity: u32, phases: Phases) -> World {
         cause: Mutex::default(),
         exempt: Mutex::default(),
         on_start: Mutex::default(),
+        on_prepare: Mutex::default(),
+        on_create_run: Mutex::default(),
+        on_admit: Mutex::default(),
+        on_start_run: Mutex::default(),
+        on_start_failed: Mutex::default(),
+        on_resume: Mutex::default(),
+        one_run: AtomicBool::new(false),
+        prepared: Mutex::default(),
+        created: Mutex::default(),
     });
     World {
         clock,
@@ -2435,6 +2490,505 @@ fn a_runner_whose_lease_was_taken_over_schedules_nothing() {
     let record = w.queue.runner().unwrap().expect("record");
     assert_eq!(record.runner_id, second.info().id);
     assert!(record.is_live(w.clock.now()));
+}
+
+// ---------------------------------------------------------------------------
+// The runner lease during slow host calls (#333)
+// ---------------------------------------------------------------------------
+
+type TestRunner = Runner<Value, FakeHost>;
+
+/// A hook of the fake host, to set.
+type HookOf = fn(&FakeHost) -> &Mutex<Option<Hook>>;
+
+/// A runner lease short enough to outlast in a test.
+fn short_lease() -> Duration {
+    Duration::milliseconds(200)
+}
+
+impl World {
+    fn runner_with_short_lease(&self) -> TestRunner {
+        self.runner_with(RunnerConfig {
+            runner_lease: short_lease(),
+            ..config()
+        })
+    }
+
+    /// Make the next call behind `hook` take longer than [`short_lease`]: it returns once the
+    /// runner's lease was renewed well past the one its poll started with, and a second runner
+    /// was refused.
+    fn slow_down(&self, hook: HookOf) {
+        let w = self.clone();
+        let t0 = w.clock.now();
+        *hook(&self.host).lock().unwrap() = Some(Box::new(move || {
+            let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let until = || w.queue.runner().unwrap().expect("record").lease_until;
+            while until() <= t0 + short_lease() * 2 {
+                assert!(std::time::Instant::now() < limit, "the lease isn't renewed");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let second = Runner::<Value, FakeHost>::start(
+                w.stores(),
+                Arc::clone(&w.host),
+                RunnerInfo::new("another host"),
+                config(),
+                t0 + short_lease() + Duration::milliseconds(1),
+            );
+            assert!(matches!(second, Err(QueueError::RunnerHeld { .. })));
+        }));
+    }
+
+    /// Let the first runner's lease run out during the next call behind `hook`, and start a
+    /// second runner there, which also polls there when `polls`.
+    fn lose_lease_in(&self, hook: HookOf, polls: bool) -> Arc<Mutex<Option<TestRunner>>> {
+        let second = Arc::new(Mutex::new(None));
+        let (w, slot) = (self.clone(), Arc::clone(&second));
+        *hook(&self.host).lock().unwrap() = Some(Box::new(move || {
+            // Past the runner's lease, within the place's.
+            w.clock.advance(90);
+            let runner = w.runner();
+            if polls {
+                w.poll(&runner);
+            }
+            *slot.lock().unwrap() = Some(runner);
+        }));
+        second
+    }
+
+    /// Poll `first`, which loses its lease to the runner that `lose_lease_in` starts, and
+    /// return that one.
+    fn poll_and_lose(&self, first: &TestRunner, second: &Mutex<Option<TestRunner>>) -> TestRunner {
+        let polled = first.poll_once(self.clock.now());
+        let second = second.lock().unwrap().take().expect("the hook ran");
+        match polled {
+            Err(QueueError::RunnerHeld { runner }) => {
+                assert_eq!(runner.runner_id, second.info().id);
+            }
+            other => panic!("expected RunnerHeld, got {other:?}"),
+        }
+        assert!(first.poll_once(self.clock.now()).expect("poll").stop);
+        second
+    }
+
+    /// The item still has the claim and the place in `pool` its start took, no run, and no
+    /// attempt.
+    fn assert_start_left(&self, id: ItemId, pool: &str) {
+        let item = self.item(id);
+        assert_eq!(self.step_of(id), Some(PhaseStep::Waiting));
+        assert!(item.claim.is_some());
+        assert!(item.attempts.is_empty(), "{:?}", item.attempts);
+        assert!(!item.is_parked());
+        assert!(is_item(&self.holders(pool)[0], id));
+    }
+
+    fn created(&self) -> Vec<String> {
+        self.host.created.lock().unwrap().clone()
+    }
+
+    /// An item in `run` whose run failed, with a person's retry that resumes the run.
+    fn retried_item(&self, runner: &TestRunner) -> (ItemId, String) {
+        let id = self.enqueue(&["run"]);
+        self.poll(runner);
+        let run = self.run_of(id);
+        self.engine_takes(&run);
+        self.fail(&run);
+        self.poll(runner);
+        let mut retried = self.item(id);
+        retried
+            .retry(
+                RetryOption::ResumeFrom {
+                    run_id: run.clone(),
+                    step: None,
+                },
+                self.clock.now(),
+            )
+            .expect("retry");
+        self.update(&retried);
+        (id, run)
+    }
+
+    /// The run of an item in `run`, whose engine died.
+    fn dead_run(&self, runner: &TestRunner) -> String {
+        let id = self.enqueue(&["run"]);
+        self.poll(runner);
+        let run = self.run_of(id);
+        self.engine_takes(&run);
+        run_dies(self);
+        run
+    }
+}
+
+#[test]
+fn a_prepare_longer_than_the_runner_lease_keeps_the_lease() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner_with_short_lease();
+    w.slow_down(|host| &host.on_prepare);
+
+    let report = w.poll(&runner);
+    assert_eq!(report.started, vec![w.run_of(a)]);
+    assert_eq!(w.created().len(), 1);
+    assert_eq!(w.start_count(), 1);
+}
+
+#[test]
+fn a_host_call_longer_than_the_runner_lease_keeps_it_for_a_resume() {
+    let w = world(1);
+    let runner = w.runner_with_short_lease();
+    let (_, run) = w.retried_item(&runner);
+    w.slow_down(|host| &host.on_prepare);
+    assert_eq!(w.poll(&runner).started, vec![run]);
+    assert_eq!(w.resumes().len(), 1);
+
+    let w = world(1);
+    let runner = w.runner_with_short_lease();
+    let run = w.dead_run(&runner);
+    w.slow_down(|host| &host.on_admit);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run]);
+    assert_eq!(w.resumes().len(), 1);
+}
+
+#[test]
+fn a_runner_that_loses_its_lease_in_prepare_starts_nothing() {
+    for second_polls_meanwhile in [false, true] {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let first = w.runner();
+        let second = w.lose_lease_in(|host| &host.on_prepare, second_polls_meanwhile);
+
+        let second = w.poll_and_lose(&first, &second);
+        if !second_polls_meanwhile {
+            assert!(w.created().is_empty());
+            assert_eq!(w.start_count(), 0);
+            w.assert_start_left(a, "agent");
+            w.poll(&second);
+        }
+        assert_eq!(w.created(), vec![w.run_of(a)]);
+        assert_eq!(w.start_count(), 1);
+        assert!(w.item(a).attempts.is_empty());
+        assert!(w.item(a).claim.is_some());
+    }
+}
+
+// One test for every host call that can fail as the lease is lost: the warning is logged only
+// under its subscriber, so no parallel test can register the log call as disabled first.
+#[test]
+fn a_start_that_fails_after_the_lease_is_lost_counts_nothing_and_logs_why() {
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        let logged = |id: ItemId, error: &str| {
+            let logged = std::mem::take(&mut *warnings.0.lock().unwrap());
+            let id = id.to_string();
+            assert!(
+                logged.iter().any(|m| m.contains(&id) && m.contains(error)),
+                "{logged:?}"
+            );
+        };
+        let cases: [(&str, HookOf, bool); 3] = [
+            ("prepare", |host| &host.on_prepare, false),
+            ("prepare", |host| &host.on_prepare, true),
+            ("create_run", |host| &host.on_create_run, false),
+        ];
+        for (method, hook, transient) in cases {
+            let w = world(1);
+            let a = w.enqueue(&["run"]);
+            let first = w.runner();
+            let second = w.lose_lease_in(hook, false);
+            let error = match transient {
+                true => {
+                    w.fail_transiently(method, a);
+                    format!("{method} timed out")
+                }
+                false => {
+                    w.fail_host(method);
+                    format!("{method} refused")
+                }
+            };
+
+            let second = w.poll_and_lose(&first, &second);
+            logged(a, &error);
+            w.assert_start_left(a, "agent");
+            assert!(w.start_errors().is_empty(), "the host isn't asked");
+
+            w.heal_host();
+            w.poll(&second);
+            assert_eq!(w.created(), vec![w.run_of(a)]);
+            assert_eq!(w.start_count(), 1);
+        }
+
+        // A run that never started, about to be started again.
+        let w = world(1);
+        let a = w.enqueue_tries(&["run"], 2);
+        let first = w.runner();
+        w.poll(&first);
+        w.clock.advance(11);
+        let second = w.lose_lease_in(|host| &host.on_prepare, false);
+        w.fail_host("prepare");
+        w.poll_and_lose(&first, &second);
+        logged(a, "prepare refused");
+        assert!(!w.item(a).is_parked());
+    });
+}
+
+/// The item still has its run, claim and place in `agent`, and nothing was counted.
+fn assert_run_left(w: &World, id: ItemId) {
+    let item = w.item(id);
+    assert!(item.claim.is_some());
+    assert!(item.attempts.is_empty(), "{:?}", item.attempts);
+    assert!(!item.is_parked());
+    let starts = w.failed_starts(id);
+    assert!(matches!(starts, None | Some((0, false))), "{starts:?}");
+    assert!(is_item(&w.holders("agent")[0], id));
+    assert_eq!(w.status(&w.run_of(id)), WorkflowRunStatus::Pending);
+}
+
+#[test]
+fn a_runner_that_loses_its_lease_in_start_failed_does_not_act_on_it() {
+    for method in ["create_run", "start_run"] {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let first = w.runner();
+        let second = w.lose_lease_in(|host| &host.on_start_failed, false);
+        w.fail_host(method);
+
+        w.poll_and_lose(&first, &second);
+        assert_eq!(w.start_errors().len(), 1);
+        match method {
+            "create_run" => w.assert_start_left(a, "agent"),
+            _ => assert_run_left(&w, a),
+        }
+    }
+}
+
+#[test]
+fn a_transient_start_as_the_lease_is_lost_is_not_noted() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let first = w.runner();
+    let second = w.lose_lease_in(|host| &host.on_start_run, false);
+    w.fail_transiently("start_run", a);
+
+    w.poll_and_lose(&first, &second);
+    assert_run_left(&w, a);
+}
+
+#[test]
+fn a_resume_that_fails_after_the_lease_is_lost_changes_nothing() {
+    // A person's retry that resumes the run.
+    let w = world(1);
+    let first = w.runner();
+    let (a, run) = w.retried_item(&first);
+    let attempts = w.item(a).attempts.len();
+    let second = w.lose_lease_in(|host| &host.on_resume, false);
+    w.fail_host("resume_run");
+    w.poll_and_lose(&first, &second);
+    assert!(w.item(a).claim.is_some());
+    assert!(!w.item(a).is_parked());
+    assert_eq!(w.item(a).attempts.len(), attempts);
+    assert_eq!(w.run_of(a), run);
+    assert!(is_item(&w.holders("agent")[0], a));
+
+    // A run granted its place again: it isn't given back.
+    let w = world(1);
+    let first = w.runner();
+    let (run, other) = w.suspended_item(&first);
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    let second = w.lose_lease_in(|host| &host.on_resume, false);
+    w.fail_host("resume_run");
+    w.poll_and_lose(&first, &second);
+    assert!(is_run(&w.holders("agent")[0], &run));
+    assert!(w.waiters("agent").is_empty());
+
+    // A dead run: the failure isn't recorded on it.
+    let w = world(1);
+    let first = w.runner();
+    let run = w.dead_run(&first);
+    let second = w.lose_lease_in(|host| &host.on_resume, false);
+    w.fail_host("resume_run");
+    w.poll_and_lose(&first, &second);
+    let dead = w.runs.get_run(&run).expect("get_run").expect("run");
+    assert_eq!(dead.status, WorkflowRunStatus::NeedsResume);
+    assert_eq!(dead.error, None);
+}
+
+#[test]
+fn a_run_the_new_runner_shares_is_not_cancelled() {
+    let w = world(1);
+    w.host.one_run.store(true, Ordering::SeqCst);
+    let a = w.enqueue(&["run"]);
+    let first = w.runner();
+    let second = w.lose_lease_in(|host| &host.on_create_run, true);
+
+    w.poll_and_lose(&first, &second);
+    let created = w.created();
+    assert_eq!(created, vec![w.run_of(a)]);
+    assert_eq!(w.status(&created[0]), WorkflowRunStatus::Pending);
+    assert_eq!(w.start_count(), 1);
+}
+
+#[test]
+fn a_run_created_as_the_lease_is_lost_is_cancelled_and_not_recorded() {
+    for second_polls_meanwhile in [false, true] {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let first = w.runner();
+        let second = w.lose_lease_in(|host| &host.on_create_run, second_polls_meanwhile);
+
+        let second = w.poll_and_lose(&first, &second);
+        if !second_polls_meanwhile {
+            assert_eq!(w.start_count(), 0);
+            w.assert_start_left(a, "agent");
+            w.poll(&second);
+        }
+        let created = w.created();
+        assert_eq!(created.len(), 2);
+        assert_eq!(w.status(&created[0]), WorkflowRunStatus::Cancelled);
+        assert_eq!(w.status(&created[1]), WorkflowRunStatus::Pending);
+        assert_eq!(w.run_of(a), created[1]);
+        assert_eq!(w.start_count(), 1);
+    }
+}
+
+#[test]
+fn a_runner_that_loses_its_lease_resumes_no_retried_run() {
+    for second_polls_meanwhile in [false, true] {
+        let w = world(1);
+        let first = w.runner();
+        let (a, run) = w.retried_item(&first);
+        let attempts = w.item(a).attempts.len();
+        let second = w.lose_lease_in(|host| &host.on_prepare, second_polls_meanwhile);
+
+        let second = w.poll_and_lose(&first, &second);
+        if !second_polls_meanwhile {
+            assert!(w.resumes().is_empty());
+            assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+            assert!(is_item(&w.holders("agent")[0], a));
+            w.poll(&second);
+        }
+        assert_eq!(w.resumes().len(), 1);
+        assert_eq!(w.run_of(a), run);
+        assert_eq!(w.status(&run), WorkflowRunStatus::Failed, "not cancelled");
+        assert_eq!(w.item(a).attempts.len(), attempts);
+    }
+}
+
+#[test]
+fn a_runner_that_loses_its_lease_resumes_no_granted_run() {
+    for second_polls_meanwhile in [false, true] {
+        let w = world(1);
+        let first = w.runner();
+        let (run, other) = w.suspended_item(&first);
+        assert!(w.pools.release(&other).expect("release").is_applied());
+        let second = w.lose_lease_in(|host| &host.on_admit, second_polls_meanwhile);
+
+        let second = w.poll_and_lose(&first, &second);
+        if !second_polls_meanwhile {
+            assert!(w.resumes().is_empty());
+            assert!(w.places("agent").is_empty());
+            assert!(is_run(&w.waiters("agent")[0], &run));
+            assert_eq!(w.poll(&second).resumed, vec![run.clone()]);
+        }
+        assert_eq!(w.resumes().len(), 1);
+        assert!(is_run(&w.holders("agent")[0], &run));
+    }
+}
+
+#[test]
+fn a_runner_that_loses_its_lease_resumes_no_dead_run() {
+    for second_polls_meanwhile in [false, true] {
+        let w = world(1);
+        let first = w.runner();
+        let run = w.dead_run(&first);
+        let second = w.lose_lease_in(|host| &host.on_admit, second_polls_meanwhile);
+
+        let second = w.poll_and_lose(&first, &second);
+        if !second_polls_meanwhile {
+            assert!(w.resumes().is_empty());
+            assert_eq!(w.queue.run_resumes(&run).unwrap(), 0);
+            assert_eq!(w.poll(&second).resumed_dead, vec![run.clone()]);
+        }
+        assert_eq!(w.resumes().len(), 1);
+        assert_eq!(w.queue.run_resumes(&run).unwrap(), 1);
+    }
+}
+
+#[test]
+fn a_runner_that_loses_its_lease_starts_no_stuck_run_again() {
+    let w = world(1);
+    let a = w.enqueue_tries(&["run"], 2);
+    let first = w.runner();
+    w.poll(&first);
+    let run = w.run_of(a);
+    assert_eq!(w.start_count(), 1);
+    w.clock.advance(11);
+    let second = w.lose_lease_in(|host| &host.on_prepare, false);
+
+    let second = w.poll_and_lose(&first, &second);
+    assert_eq!(w.start_count(), 1);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Pending);
+
+    w.poll(&second);
+    assert_eq!(w.start_count(), 2);
+    assert_eq!(w.run_of(a), run);
+    assert_eq!(w.created(), vec![run]);
+}
+
+#[test]
+fn a_poll_stops_at_the_item_whose_start_finds_the_lease_lost() {
+    let w = world(2);
+    let a = w.enqueue(&["run"]);
+    let b = w.enqueue(&["run"]);
+    let first = w.runner();
+    let second = w.lose_lease_in(|host| &host.on_prepare, false);
+
+    let second = w.poll_and_lose(&first, &second);
+    assert_eq!(*w.host.prepared.lock().unwrap(), vec![a]);
+
+    w.poll(&second);
+    assert_eq!(w.created(), vec![w.run_of(a), w.run_of(b)]);
+}
+
+#[test]
+fn a_shutdown_during_a_poll_ends_it_as_a_stop() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = Arc::new(w.runner());
+    let (stopping, now) = (Arc::clone(&runner), w.clock.now());
+    *w.host.on_prepare.lock().unwrap() = Some(Box::new(move || {
+        stopping.shutdown(now).expect("shutdown");
+    }));
+
+    assert!(w.poll(&runner).stop);
+    assert!(w.created().is_empty());
+    w.assert_start_left(a, "agent");
+
+    let next = w.runner();
+    assert_eq!(w.poll(&next).started, vec![w.run_of(a)]);
+}
+
+#[test]
+fn holds_dropped_during_a_slow_call_are_gone_at_the_next_poll() {
+    let w = world(1);
+    w.refuse_admission("agent", 3600);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    assert_eq!(runner.holds().len(), 1);
+
+    // The beats of this poll are told of the request, and no later one is.
+    let b = w.enqueue(&["finish"]);
+    let hooked = w.clone();
+    *w.host.on_prepare.lock().unwrap() = Some(Box::new(move || {
+        hooked.host.admission.lock().unwrap().clear();
+        let asked = hooked.queue.drop_holds(hooked.clock.now());
+        assert!(asked.expect("drop_holds"));
+    }));
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    let record = w.queue.runner().unwrap().expect("record");
+    assert!(record.holds.is_empty() && !record.drop_holds_requested);
+
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert!(runner.holds().is_empty());
 }
 
 // ---------------------------------------------------------------------------

@@ -82,7 +82,8 @@ impl Reread {
 /// How a phase's run gets going: a new run, or a person's resume of an earlier one.
 enum Launch {
     Start(RunStart),
-    Resume(RunResume),
+    /// With the run's id.
+    Resume(String, RunResume),
 }
 
 /// How [`Runner::launch_phase`] ended, short of a failure.
@@ -98,6 +99,9 @@ enum Launched {
     /// The phase's run, by id, is recorded on the item, given as stored with it, but the
     /// host's `start_run` failed.
     StartFailed(Box<StoredItem>, String, QueueError),
+    /// The runner lost its lease, or couldn't confirm it: nothing was recorded or started,
+    /// and the item's claim and place are left to the runner that has the lease.
+    NotRunner(QueueError),
 }
 
 impl<P, H> Runner<P, H>
@@ -121,6 +125,9 @@ where
         let mut held_starts: Vec<(StoredItem, PhaseDef, Place)> = Vec::new();
         let mut holds = HashMap::new();
         for item in &items {
+            if self.lease_lost() {
+                return;
+            }
             match self.line_up(item.clone(), &by_id, &statuses, &mut holds, now) {
                 Ok(Some(start)) => held_starts.push(start),
                 Ok(None) => {}
@@ -136,6 +143,9 @@ where
         // Before any grant, so an item that hasn't started never slips in ahead of a run whose
         // gate was answered.
         for item in &items {
+            if self.lease_lost() {
+                return;
+            }
             if let Err(e) = self.line_up_answered(item, &statuses, now, report) {
                 tracing::warn!(
                     "runner: could not see to the place item {} gives back at gates: {}",
@@ -145,6 +155,9 @@ where
             }
         }
         for (item, def, place) in held_starts {
+            if self.lease_lost() {
+                return;
+            }
             let pool = place.pool.clone();
             if let Err(e) = self.start_phase(&item, &def, &pool, Some(place), now, report) {
                 tracing::warn!(
@@ -155,6 +168,9 @@ where
             }
         }
 
+        if self.lease_lost() {
+            return;
+        }
         // While paused, the suspended runs the pause holds leave their pools' lines, so they
         // block neither finishing work nor runs already going that take a free place. A pause
         // that lets started runs go on holds none.
@@ -182,6 +198,9 @@ where
         let mut reread = Reread::default();
         reread.saw(statuses.iter().flat_map(|s| &s.waiters).map(|w| &w.holder));
         for status in statuses {
+            if self.lease_lost() {
+                return;
+            }
             let taken = u32::try_from(status.places.len()).unwrap_or(u32::MAX);
             if status.capacity <= taken || status.waiters.is_empty() {
                 continue;
@@ -554,6 +573,9 @@ where
             reread.saw(holders.iter());
             let mut passed_over = false;
             for holder in holders {
+                if self.lease_lost() {
+                    return Ok(());
+                }
                 if tried.iter().any(|t| t.same_as(&holder)) {
                     continue;
                 }
@@ -651,7 +673,8 @@ where
     }
 
     /// Take `holder`'s place in `pool`, unless it has it already, and resume the run `root`
-    /// with it through the host. When that fails, the holder goes back in line.
+    /// with it through the host. When that fails, the holder goes back in line. A runner that
+    /// lost its lease does neither: the error says so.
     pub(super) fn grant_and_resume(
         &self,
         (pool, holder, priority): (&PoolKey, &Holder, i64),
@@ -661,6 +684,7 @@ where
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<Next, QueueError> {
+        self.check_lease()?;
         let pools = &self.stores.pools;
         let Some(place) = pools
             .acquire(pool, holder, priority, self.config.place_lease, now)
@@ -674,6 +698,7 @@ where
                 "runner: could not resume run {root} for pool {pool}: {}",
                 with_causes(&e)
             );
+            self.check_lease()?;
             // Back in line. Should the join fail, `rejoin_orphans` (for a run's place) or
             // `line_up_answered` (for an item's) does it next poll.
             self.release_place(Some(&place))?;
@@ -845,12 +870,15 @@ where
                     _ => report.started.push(run_id),
                 }
             }
+            // Nothing is given back: the claim and place are the new runner's now.
+            Ok(Launched::NotRunner(e)) => return Err(e),
             Err(e) => {
                 tracing::warn!(
                     "runner: could not start item {}'s phase {}: {e}",
                     item.id,
                     def.name
                 );
+                self.check_lease()?;
                 self.fail_phase(&item.id, Some(&claim), Some(&place), e.to_string(), now)?;
             }
         }
@@ -864,6 +892,9 @@ where
     /// returned as a [`Launched`], for the caller to act on. Any other error (a store's
     /// before the item records the run, or a failed resume) undoes the start: the caller
     /// releases the place and fails the claim.
+    ///
+    /// The host's calls may be slow, so the runner's lease is checked after `prepare` and
+    /// `launch`, and again right before the run is recorded, whether they failed or not.
     fn launch_phase(
         &self,
         claim: &Claim,
@@ -882,18 +913,17 @@ where
             PhaseState::InPhase { resume, .. } => resume.clone(),
             _ => None,
         };
-        let new_run = resume_from.is_none();
         let start_place = def.runs_agents.then(|| place.clone());
         let agent_pool = def.runs_agents.then(|| place.pool.clone());
 
-        // Only the host's errors end up in `planned`.
-        let planned = self
+        // Only the host's errors end up in `prepared` and `planned`.
+        let prepared = self
             .host
             .prepare(&item, def)
             .and_then(|extra| match resume_from {
-                Some(from) => Ok((
+                Some(from) => Ok(Launch::Resume(
                     from.run_id,
-                    Launch::Resume(RunResume {
+                    RunResume {
                         start_place,
                         ..RunResume::new(
                             ResumeReason::Retried { step: from.step },
@@ -901,31 +931,44 @@ where
                             agent_pool,
                             None,
                         )
-                    }),
+                    },
                 )),
                 None => {
                     let mut launch = self.host.launch(&item, def)?;
                     launch.inputs.extend(extra);
-                    let run_id = self.host.create_run(&item, def, &launch)?;
-                    Ok((
-                        run_id,
-                        Launch::Start(RunStart {
-                            launch,
-                            start_place,
-                            agent_pool,
-                            pool_priority: stored.position,
-                            gate_place: None,
-                        }),
-                    ))
+                    Ok(Launch::Start(RunStart {
+                        launch,
+                        start_place,
+                        agent_pool,
+                        pool_priority: stored.position,
+                        gate_place: None,
+                    }))
                 }
             });
+        if let Err(e) = self.check_lease_after(claim.item, &def.name, &prepared) {
+            return Ok(Launched::NotRunner(e));
+        }
+        let planned = prepared.and_then(|start| {
+            let run_id = match &start {
+                Launch::Start(start) => self.host.create_run(&item, def, &start.launch)?,
+                Launch::Resume(run_id, _) => run_id.clone(),
+            };
+            Ok((run_id, start))
+        });
+        let yields = planned.is_ok() && self.yields_place(&item, def);
+        let gate_pool = yields.then(|| place.pool.clone());
+        if let Err(e) = self.check_lease_after(claim.item, &def.name, &planned) {
+            if let Ok((run_id, Launch::Start(_))) = &planned {
+                self.cancel_unrecorded(&claim.item, run_id, now);
+            }
+            return Ok(Launched::NotRunner(e));
+        }
         let (run_id, mut start) = match planned {
             Ok(planned) => planned,
             Err(e @ QueueError::Transient { .. }) => return Ok(Launched::NotYet(e)),
             Err(e) => return Ok(Launched::CannotStart(Box::new(stored), e)),
         };
-
-        let gate_pool = self.yields_place(&item, def).then(|| place.pool.clone());
+        let new_run = matches!(start, Launch::Start(_));
 
         // Record the run before any process exists, so a crash from here on leaves a run
         // the runner finds again, never a second run for the phase.
@@ -958,7 +1001,7 @@ where
         let gate_place = recorded.gate_place();
         match &mut start {
             Launch::Start(start) => start.gate_place = gate_place,
-            Launch::Resume(resume) => resume.gate_place = gate_place,
+            Launch::Resume(_, resume) => resume.gate_place = gate_place,
         }
 
         self.mark_started(&run_id, now);
@@ -968,7 +1011,7 @@ where
                     return Ok(Launched::StartFailed(Box::new(recorded), run_id, e));
                 }
             }
-            Launch::Resume(resume) => {
+            Launch::Resume(_, resume) => {
                 self.host
                     .resume_run(&run_id, &resume)
                     .map_err(|e| QueueError::host(format!("resuming run {run_id} failed: {e}")))?;
