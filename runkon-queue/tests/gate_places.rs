@@ -21,6 +21,7 @@ use runkon_flow::engine::{
 use runkon_flow::engine_error::{EngineError, Result as EngineResult};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::test_helpers::{call_node, make_def, make_test_execution_state};
+use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::action_executor::{ActionExecutor, ActionOutput, ActionParams, StepInfo};
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::persistence::prelude::*;
@@ -350,6 +351,20 @@ impl ChildWorkflowRunner for ItemRuns {
         parent_run_id: &str,
         workflow_name: &str,
     ) -> EngineResult<Option<WorkflowRun>> {
+        // A child still going when its engine died isn't named by its parent's step yet.
+        let live = [
+            WorkflowRunStatus::Running,
+            WorkflowRunStatus::Waiting,
+            WorkflowRunStatus::NeedsResume,
+        ];
+        let unfinished = self.shared.runs.list_active_runs(&live)?;
+        let child = unfinished.into_iter().find(|run| {
+            run.parent_workflow_run_id.as_deref() == Some(parent_run_id)
+                && run.workflow_name == workflow_name
+        });
+        if child.is_some() {
+            return Ok(child);
+        }
         let step = format!("workflow:{workflow_name}");
         let steps = self.shared.runs.get_steps(parent_run_id)?;
         let mut children = steps
@@ -685,12 +700,12 @@ impl World {
             self.shared.crash.crashed.load(Ordering::SeqCst)
         });
         // A dead engine stops renewing its lease; here the lease runs out at once.
-        let root = self.run_of(id).expect("the item has a run");
-        let steps = self.shared.runs.get_steps(&root.id).expect("get_steps");
-        let children = steps.into_iter().filter_map(|s| s.child_run_id);
-        let children: Vec<WorkflowRun> = children.map(|id| self.shared.run(&id)).collect();
+        // The item's run and any nested run; no other item has started. A parent's step
+        // doesn't name its child until the child ends, so ask the store for the runs.
+        let live = [WorkflowRunStatus::Running, WorkflowRunStatus::Waiting];
+        let tree = self.shared.runs.list_active_runs(&live).expect("list runs");
         let long_ago = Utc::now() - chrono::Duration::hours(1);
-        for run in children.into_iter().chain([root]) {
+        for run in tree {
             let token = run.owner_token.expect("the dead engine's lease");
             let lease = self
                 .shared
