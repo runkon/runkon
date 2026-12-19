@@ -163,6 +163,7 @@ macro_rules! flow_store_conformance {
             fn person_wait(run_id: &str, since: Time) -> WaitingOn {
                 WaitingOn::Person(GateWait {
                     run_id: run_id.to_string(),
+                    step_id: None,
                     gate_name: "approve".to_string(),
                     kind: ::runkon_flow::dsl::GateKind::HumanApproval,
                     prompt: None,

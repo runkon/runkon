@@ -144,12 +144,13 @@ fn wait_for_waiting_gate(p: &InMemoryWorkflowPersistence, run_id: &str) -> Strin
     panic!("gate never reached Waiting");
 }
 
-fn assert_waiting_on_gate(p: &InMemoryWorkflowPersistence, run_id: &str) {
+fn assert_waiting_on_gate(p: &InMemoryWorkflowPersistence, run_id: &str, gate_id: &str) {
     let run = p.get_run(run_id).unwrap().unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Waiting);
     match run.waiting_on {
         Some(WaitingOn::Person(GateWait {
             run_id: wait_run,
+            step_id,
             gate_name,
             kind: GateKind::HumanReview,
             prompt,
@@ -157,6 +158,7 @@ fn assert_waiting_on_gate(p: &InMemoryWorkflowPersistence, run_id: &str) {
             ..
         })) => {
             assert_eq!(wait_run, run_id);
+            assert_eq!(step_id.as_deref(), Some(gate_id));
             assert_eq!(gate_name, GATE);
             assert_eq!(prompt.as_deref(), Some("looks good?"));
             assert!(!since.is_empty());
@@ -172,7 +174,7 @@ fn approved_gate_waits_then_completes() {
     let (run_id, handle) = spawn_run(&p, &first, &second, 60, OnTimeout::Fail);
 
     let gate_id = wait_for_waiting_gate(&p, &run_id);
-    assert_waiting_on_gate(&p, &run_id);
+    assert_waiting_on_gate(&p, &run_id, &gate_id);
     assert_eq!(
         p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
@@ -193,7 +195,7 @@ fn rejected_gate_fails_the_run_and_clears_waiting_on() {
     let (run_id, handle) = spawn_run(&p, &first, &second, 60, OnTimeout::Fail);
 
     let gate_id = wait_for_waiting_gate(&p, &run_id);
-    assert_waiting_on_gate(&p, &run_id);
+    assert_waiting_on_gate(&p, &run_id, &gate_id);
     assert_eq!(
         p.reject_gate(&gate_id, "tester", Some("no"), chrono::Utc::now())
             .unwrap(),

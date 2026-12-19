@@ -42,9 +42,11 @@ fn advance_gate_clock(by: Duration) {
 }
 
 /// The wait recorded on the run while this gate waits: `Person` or `Automatic` by the
-/// gate's kind. `since` is when the gate began waiting (the reused row's start on resume).
+/// gate's kind. `step_id` is the gate's step row, and `since` is when the gate began
+/// waiting (the reused row's start on resume).
 fn waiting_on_for(
     run_id: &str,
+    step_id: &str,
     node: &GateNode,
     prompt: Option<String>,
     options: &[GateOption],
@@ -52,6 +54,7 @@ fn waiting_on_for(
 ) -> WaitingOn {
     WaitingOn::for_gate(GateWait {
         run_id: run_id.to_string(),
+        step_id: Some(step_id.to_string()),
         gate_name: node.name.clone(),
         kind: node.gate_type.clone(),
         prompt,
@@ -532,18 +535,11 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
         .as_ref()
         .and_then(|(_, started_at)| started_at.clone())
         .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
-    let waiting_on = waiting_on_for(
-        &state.workflow_run_id,
-        node,
-        prompt.clone(),
-        &options,
-        since,
-    );
     let gate_info = GateStepInfo {
         gate_type: node.gate_type.clone(),
         prompt: prompt.clone(),
         timeout_secs: node.timeout_secs,
-        options,
+        options: options.clone(),
     };
 
     // Reuse the waiting row of a resumed gate, or insert the step (with gate metadata)
@@ -569,6 +565,14 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
         )?,
     };
 
+    let waiting_on = waiting_on_for(
+        &state.workflow_run_id,
+        &step_id,
+        node,
+        prompt.clone(),
+        &options,
+        since,
+    );
     // Report the wait on the run before the event, so a host reacting to the event already
     // sees `Waiting`. Best effort: the gate works without it.
     let set_waiting = state.lease_fence().and_then(|(token, generation)| {
@@ -1002,13 +1006,14 @@ mod tests {
         node.min_approvals = 2;
         let p = || Some("ship it?".to_string());
         let t = "2026-01-01T00:00:00+00:00";
-        let wait = |node: &GateNode| waiting_on_for("run-1", node, p(), &opts, t.to_string());
+        let wait =
+            |node: &GateNode| waiting_on_for("run-1", "step-1", node, p(), &opts, t.to_string());
 
         node.gate_type = GateKind::HumanApproval;
         assert!(matches!(
             wait(&node),
-            WaitingOn::Person(GateWait { run_id, gate_name, kind: GateKind::HumanApproval, prompt, options, approvals_needed: None, since })
-                if run_id == "run-1" && gate_name == "approve" && prompt.as_deref() == Some("ship it?")
+            WaitingOn::Person(GateWait { run_id, step_id, gate_name, kind: GateKind::HumanApproval, prompt, options, approvals_needed: None, since })
+                if run_id == "run-1" && step_id.as_deref() == Some("step-1") && gate_name == "approve" && prompt.as_deref() == Some("ship it?")
                     && options == ["a"] && since == t
         ));
         node.gate_type = GateKind::HumanReview;

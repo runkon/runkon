@@ -26,7 +26,7 @@ use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::traits::persistence::{GateAnswer, NewRun, RunStatusWrite};
 use runkon_flow::traits::run_context::RunContext;
-use runkon_flow::types::{WorkflowExecConfig, WorkflowResult, WorkflowRunStep};
+use runkon_flow::types::{WaitingOn, WorkflowExecConfig, WorkflowResult, WorkflowRunStep};
 use runkon_flow::{FlowEngine, FlowEngineBuilder};
 
 use common::{call_node, gate_node, make_def};
@@ -886,6 +886,11 @@ fn a_takeover_at_a_gate_leaves_one_gate_row(b: Backend) {
     assert_eq!(gate.len(), 1, "B reuses the waiting row: {gate:?}");
     assert_eq!(gate[0].id, gate_id);
     assert_eq!(gate[0].status, WorkflowStepStatus::Waiting);
+    let wait = b.p.get_run(&run_id).unwrap().unwrap().waiting_on;
+    assert!(
+        matches!(&wait, Some(WaitingOn::Person(w)) if w.step_id.as_ref() == Some(&gate_id)),
+        "the wait names the same row: {wait:?}"
+    );
 
     assert_eq!(
         b.p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
