@@ -178,7 +178,8 @@ engine compares the pool the step needs with the one place the run holds:
 
 A `parallel` or `foreach` step's place is taken before the block and kept until the next
 step's check, so it is held for the whole block. The calls in a `parallel` block take no
-place of their own.
+place of their own. A `parallel` block with no call left to run, because each one completed
+before a resume or is skipped by its `if`, takes no place.
 
 Places are renewed by the run's lease-refresh thread and released when the run ends,
 whatever the outcome (completed, failed, stopped, cancelled), and when it suspends. A run
@@ -235,7 +236,9 @@ after the resume. When several children suspend, the first one is reported.
 
 A run never waits while holding a place. If the resumed root must take a pool of its own
 again (its `call workflow` step's `resource`, say) and that pool is full, it gives back
-the place granted to its descendant and suspends on its own pool. Fairness across such
+the place granted to its descendant and suspends on its own pool. The engine finds that
+place in the pool store and the run store, so it is given back also when the host set the
+root to `running` before the resume, which clears its `waiting_on`. Fairness across such
 bounces is not handled yet.
 
 ## `always` never suspends

@@ -123,6 +123,21 @@ fn save_branch_result(
     Ok(())
 }
 
+/// The `if` condition of call `i` as `(step, marker)` when it isn't met, so the call is
+/// skipped. `None` for a call that runs: it has no `if`, or the step emitted the marker.
+fn unmet_condition<'n>(
+    state: &ExecutionState,
+    node: &'n ParallelNode,
+    i: usize,
+) -> Option<(&'n str, &'n str)> {
+    let (step, marker) = node.call_if.get(&i.to_string())?;
+    let has_marker = state
+        .step_results
+        .get(step)
+        .is_some_and(|r| r.markers.iter().any(|m| m == marker));
+    (!has_marker).then_some((step.as_str(), marker.as_str()))
+}
+
 pub fn execute_parallel(
     state: &mut ExecutionState,
     node: &ParallelNode,
@@ -227,9 +242,17 @@ pub fn execute_parallel(
             .collect::<Vec<_>>()
             .join(", ")
     );
-    // The step boundary, once a call will run: the block holds one place for all its
-    // calls, in its declared pool or the host's agent pool.
-    if !call_inputs.is_empty() {
+    // Decide each remaining call's `if`, now that the first pass has restored the results of
+    // every completed call. The skipped rows are written after the step boundary: a run that
+    // suspends there would write them again on its resume.
+    let unmet_conditions: Vec<_> = call_inputs
+        .iter()
+        .map(|call| unmet_condition(state, node, call.idx))
+        .collect();
+    // The step boundary, only when a call will run: the block holds one place for all its
+    // calls, in its declared pool or the host's agent pool. With every call completed or
+    // skipped by its `if`, it takes none.
+    if unmet_conditions.iter().any(Option::is_none) {
         crate::pools::enter_step(
             state,
             &block_name,
@@ -238,7 +261,7 @@ pub fn execute_parallel(
     }
     super::emit_step_lifecycle(state, &block_name, WorkflowStepStatus::Running, true);
 
-    // Pre-dispatch pass: evaluate per-call `if` conditions, create step records, and build
+    // Pre-dispatch pass: record the calls their `if` skips, create step records, and build
     // the dispatch queue. All records are created before any thread is spawned so the DB
     // reflects the full parallel block immediately (important for UI and resume).
     let mut dispatch_queue: Vec<DispatchInput> = Vec::new();
@@ -252,7 +275,7 @@ pub fn execute_parallel(
     // instead, so the scope's own reason never masks it.
     let scope_token = state.cancellation.child();
 
-    for call_input in call_inputs {
+    for (call_input, unmet) in call_inputs.into_iter().zip(unmet_conditions) {
         let CallInput {
             idx: i,
             agent_step_key,
@@ -266,38 +289,28 @@ pub fn execute_parallel(
         let agent_ref = &node.calls[i];
         let agent_label = agent_ref.label();
 
-        // Check per-call `if` condition
-        if let Some((cond_step, cond_marker)) = node.call_if.get(&i.to_string()) {
-            let has_marker = state
-                .step_results
-                .get(cond_step)
-                .map(|r| r.markers.iter().any(|m| m == cond_marker))
-                .unwrap_or(false);
-            if !has_marker {
-                tracing::info!(
-                    "parallel: skipping '{}' (if={}.{} not satisfied)",
-                    agent_label,
-                    cond_step,
-                    cond_marker
-                );
-                super::insert_step_with_status(
-                    state,
-                    super::StepSpec {
-                        step_name: agent_label,
-                        role: "actor",
-                        pos,
-                        iteration,
-                        retry_count: None,
-                        status: WorkflowStepStatus::Skipped,
-                        result_text: Some(format!(
-                            "skipped: {cond_step}.{cond_marker} not emitted"
-                        )),
-                        gate: None,
-                    },
-                )?;
-                skipped_count += 1;
-                continue;
-            }
+        if let Some((cond_step, cond_marker)) = unmet {
+            tracing::info!(
+                "parallel: skipping '{}' (if={}.{} not satisfied)",
+                agent_label,
+                cond_step,
+                cond_marker
+            );
+            super::insert_step_with_status(
+                state,
+                super::StepSpec {
+                    step_name: agent_label,
+                    role: "actor",
+                    pos,
+                    iteration,
+                    retry_count: None,
+                    status: WorkflowStepStatus::Skipped,
+                    result_text: Some(format!("skipped: {cond_step}.{cond_marker} not emitted")),
+                    gate: None,
+                },
+            )?;
+            skipped_count += 1;
+            continue;
         }
 
         let step_id =
