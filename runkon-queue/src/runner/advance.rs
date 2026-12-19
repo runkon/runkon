@@ -20,6 +20,14 @@ use crate::phase::PhaseDef;
 use crate::remember::RememberedOutcome;
 use crate::state::{PhaseState, PhaseStep};
 
+/// A phase's run that ended, or that the store no longer has.
+#[derive(Clone, Copy)]
+struct Ended<'a> {
+    run_id: &'a str,
+    /// `None` when the run is missing.
+    run: Option<&'a WorkflowRun>,
+}
+
 impl<P, H> Runner<P, H>
 where
     P: DeserializeOwned,
@@ -67,80 +75,41 @@ where
         let gated = matches!(step, PhaseStep::Gated { .. });
         let run_id = run_id.clone();
         let def = self.phase_def(name)?;
-        // A phase that runs agents handed its place to its run; any other keeps it.
-        let place = if def.runs_agents {
+        let run = self.get_run(&run_id)?;
+        // A phase that runs agents handed its place to its run; any other keeps it. A run
+        // that is missing may have gone before it took the place over.
+        let place = if def.runs_agents && run.is_some() {
             None
         } else {
             self.held_place(&item, &def, statuses)
         };
 
-        let Some(run) = self.get_run(&run_id)? else {
-            let why = format!("run {run_id} is missing");
-            return self.phase_failed(&item, place, why, now, report);
-        };
-        match run.status {
+        match run.as_ref().map(|run| (run, &run.status)) {
             // A run a person's retry resumes is failed or stopped until its new engine
             // reopens it.
-            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+            Some((_, WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped))
                 if self.reopening(&run_id, now) => {}
-            WorkflowRunStatus::Completed
-            | WorkflowRunStatus::Failed
-            | WorkflowRunStatus::Cancelled => match self.run_verdict(&item, &def, &run) {
-                RunVerdict::Default if run.status != WorkflowRunStatus::Completed => {
-                    let why = run
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| format!("the run {}", run.status));
-                    return self.phase_failed(&item, place, why, now, report);
-                }
-                verdict @ (RunVerdict::Default | RunVerdict::Advance { .. }) => {
-                    let note = match verdict {
-                        RunVerdict::Advance { note } => note,
-                        _ => None,
-                    };
-                    let outcome = RememberedOutcome::Advance { note };
-                    // Stored before the item moves: should either fail, the next poll asks
-                    // the host again and stores the same ending over it.
-                    self.remember_ending(&item, &def, &run, outcome, now)?;
-                    return self.phase_completed(&item, place, &run_id, now, report);
-                }
-                RunVerdict::Park { kind, reason } => {
-                    let outcome = RememberedOutcome::Park {
-                        kind: kind.clone(),
-                        reason: reason.clone(),
-                    };
-                    let remembered = self.remember_ending(&item, &def, &run, outcome, now)?;
-                    let reason = ParkReason::NeedsPerson {
-                        phase: Some(def.name.clone()),
-                        run_id: Some(run_id),
-                        kind,
-                        message: reason,
-                    };
-                    self.park_ended(&item, place, &run, reason, remembered, now)?;
-                    report.advanced += 1;
+            None
+            | Some((
+                _,
+                WorkflowRunStatus::Completed
+                | WorkflowRunStatus::Failed
+                | WorkflowRunStatus::Cancelled
+                | WorkflowRunStatus::Stopped,
+            )) => {
+                let ended = Ended {
+                    run_id: &run_id,
+                    run: run.as_ref(),
+                };
+                if self.end_phase(&item, &def, place.as_ref(), ended, now, report)? {
                     return Ok(());
                 }
-                RunVerdict::Fail { error } => {
-                    let reason = ParkReason::Failed {
-                        phase: Some(def.name.clone()),
-                        run_id: Some(run_id),
-                        error,
-                    };
-                    self.park_ended(&item, place, &run, reason, false, now)?;
-                    report.advanced += 1;
-                    return Ok(());
+                // The item waits for the run. Its gate, if it was at one, ended with it.
+                if gated {
+                    self.update_item(&item, now, |it| it.phase_resumed(now))?;
                 }
-                // The run will come back. Its gate, if it was at one, ended with it.
-                RunVerdict::Wait => {
-                    if gated {
-                        self.update_item(&item, now, |it| it.phase_resumed(now))?;
-                    }
-                }
-            },
-            WorkflowRunStatus::Stopped => {
-                return self.phase_stopped(&item, &def, place, &run, now);
             }
-            WorkflowRunStatus::Waiting => match &run.waiting_on {
+            Some((run, WorkflowRunStatus::Waiting)) => match &run.waiting_on {
                 Some(WaitingOn::Person(gate) | WaitingOn::Automatic(gate)) if !gated => {
                     let gate = gate.clone();
                     self.update_item(&item, now, |it| it.phase_gated(Some(gate.clone()), now))?;
@@ -148,16 +117,19 @@ where
                 // Suspensions are reported for every run, in `report_suspensions`.
                 _ => {}
             },
-            WorkflowRunStatus::Running
-            | WorkflowRunStatus::NeedsResume
-            | WorkflowRunStatus::Cancelling => {
+            Some((
+                _,
+                WorkflowRunStatus::Running
+                | WorkflowRunStatus::NeedsResume
+                | WorkflowRunStatus::Cancelling,
+            )) => {
                 if gated {
                     self.update_item(&item, now, |it| it.phase_resumed(now))?;
                 }
             }
-            WorkflowRunStatus::Pending => {
+            Some((run, WorkflowRunStatus::Pending)) => {
                 // A failure must not skip the renewals below.
-                if let Err(e) = self.restart_if_stuck(&item, &def, &run, statuses, now) {
+                if let Err(e) = self.restart_if_stuck(&item, &def, run, statuses, now) {
                     tracing::warn!(
                         "runner: could not start item {}'s run {} (phase {}) again: {e}",
                         item.id,
@@ -197,18 +169,104 @@ where
         Ok(())
     }
 
-    /// Ask the host what to do about the phase's ended `run`. An error (the host's, or a
-    /// payload the host can't be shown) is logged and counts as [`RunVerdict::Wait`]; it
-    /// isn't returned, so the caller still renews the item's claim and place.
-    fn run_verdict(&self, item: &StoredItem, def: &PhaseDef, run: &WorkflowRun) -> RunVerdict {
+    /// Act on the host's verdict about the phase's run, which ended or is missing. False on
+    /// [`RunVerdict::Wait`]: the item stays in its phase, and the caller keeps its claim and
+    /// place alive.
+    fn end_phase(
+        &self,
+        item: &StoredItem,
+        def: &PhaseDef,
+        place: Option<&Place>,
+        ended: Ended<'_>,
+        now: DateTime<Utc>,
+        report: &mut PollReport,
+    ) -> Result<bool, QueueError> {
+        let Ended { run_id, run } = ended;
+        // Stored before the item moves: should either fail, the next poll asks the host
+        // again and stores the same ending over it. A missing run's ending isn't stored.
+        let remember = |outcome| match run {
+            Some(run) => self.remember_ending(item, def, run, outcome, now),
+            None => Ok(false),
+        };
+        let resumable = run.is_some_and(|run| run.status.is_resumable());
+        let verdict = match self.run_verdict(item, def, ended) {
+            RunVerdict::Default
+                if run.is_some_and(|run| run.status == WorkflowRunStatus::Completed) =>
+            {
+                RunVerdict::Advance { note: None }
+            }
+            verdict => verdict,
+        };
+        match verdict {
+            RunVerdict::Default => match run {
+                Some(run) if run.status == WorkflowRunStatus::Stopped => {
+                    self.phase_stopped(item, def, place, run, now)?;
+                }
+                Some(run) => {
+                    let why = run
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| format!("the run {}", run.status));
+                    self.phase_failed(item, place, why, now, report)?;
+                }
+                None => {
+                    let why = format!("run {run_id} is missing");
+                    self.phase_failed(item, place, why, now, report)?;
+                }
+            },
+            RunVerdict::Advance { note } => {
+                remember(RememberedOutcome::Advance { note })?;
+                self.phase_completed(item, place, run_id, now, report)?;
+            }
+            RunVerdict::Park { kind, reason } => {
+                let remembered = remember(RememberedOutcome::Park {
+                    kind: kind.clone(),
+                    reason: reason.clone(),
+                })?;
+                let reason = ParkReason::NeedsPerson {
+                    phase: Some(def.name.clone()),
+                    run_id: Some(run_id.to_string()),
+                    kind,
+                    message: reason,
+                };
+                self.park_ended(item, place, resumable, reason, remembered, now)?;
+                report.advanced += 1;
+            }
+            RunVerdict::Fail { error } => {
+                let reason = ParkReason::Failed {
+                    phase: Some(def.name.clone()),
+                    run_id: Some(run_id.to_string()),
+                    error,
+                };
+                self.park_ended(item, place, resumable, reason, false, now)?;
+                report.advanced += 1;
+            }
+            RunVerdict::Wait => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    /// Ask the host what to do about the phase's run, which ended or is missing. An error
+    /// (the host's, or a payload the host can't be shown) is logged and counts as
+    /// [`RunVerdict::Wait`]; it isn't returned, so the caller still renews the item's claim
+    /// and place.
+    fn run_verdict(&self, item: &StoredItem, def: &PhaseDef, ended: Ended<'_>) -> RunVerdict {
         self.decode(item)
-            .and_then(|decoded| self.host.run_ended(&decoded, def, run))
+            .and_then(|decoded| match ended.run {
+                Some(run) => self.host.run_ended(&decoded, def, run),
+                None => self.host.run_missing(&decoded, def, ended.run_id),
+            })
             .unwrap_or_else(|e| {
                 tracing::warn!(
-                    "runner: could not ask the host about item {}'s ended run {} (phase {}); \
+                    "runner: could not ask the host about item {}'s {} run {} (phase {}); \
                      asking again next poll: {e}",
                     item.id,
-                    run.id,
+                    if ended.run.is_some() {
+                        "ended"
+                    } else {
+                        "missing"
+                    },
+                    ended.run_id,
                     def.name
                 );
                 RunVerdict::Wait
@@ -220,7 +278,7 @@ where
     fn phase_completed(
         &self,
         item: &StoredItem,
-        place: Option<Place>,
+        place: Option<&Place>,
         run_id: &str,
         now: DateTime<Utc>,
         report: &mut PollReport,
@@ -230,25 +288,25 @@ where
             events.extend(it.advance(now)?);
             Ok(events)
         })?;
-        self.release_place(place.as_ref())?;
+        self.release_place(place)?;
         self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)?;
         self.stores.runner.clear_resumes(run_id)?;
         report.advanced += 1;
         Ok(())
     }
 
-    /// The phase's run failed or was cancelled: an attempt. At the item's cap the store
-    /// parks it; below, the phase waits to run again.
+    /// The phase's run failed, was cancelled or is missing: an attempt. At the item's
+    /// cap the store parks it; below, the phase waits to run again.
     fn phase_failed(
         &self,
         item: &StoredItem,
-        place: Option<Place>,
+        place: Option<&Place>,
         why: String,
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<(), QueueError> {
         tracing::info!("runner: item {}'s phase run failed: {why}", item.id);
-        self.fail_phase(&item.id, item.claim.as_ref(), place.as_ref(), why, now)?;
+        self.fail_phase(&item.id, item.claim.as_ref(), place, why, now)?;
         report.advanced += 1;
         Ok(())
     }
@@ -280,12 +338,13 @@ where
         Ok(())
     }
 
-    /// A step stopped the phase's run on purpose: a person decides what next.
+    /// A step stopped the phase's run on purpose, and the host left it to the runner: a
+    /// person decides what next.
     fn phase_stopped(
         &self,
         item: &StoredItem,
         def: &PhaseDef,
-        place: Option<Place>,
+        place: Option<&Place>,
         run: &WorkflowRun,
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
@@ -298,24 +357,24 @@ where
                 .clone()
                 .unwrap_or_else(|| "the run stopped".to_string()),
         };
-        self.park_ended(item, place, run, reason, false, now)
+        self.park_ended(item, place, true, reason, false, now)
     }
 
-    /// Park the item for `reason` because its phase's `run` ended, giving back its place
-    /// and claim without recording an attempt. The phase keeps its run, and resuming it is
-    /// offered only when the run can be resumed. `remembered` says the ending was stored, so
-    /// the park is checked again when the phase's fingerprint changes.
+    /// Park the item for `reason` because its phase's run ended or is missing, giving back
+    /// its place and claim without recording an attempt. The phase keeps its run, and
+    /// resuming it is offered only when it is `resumable`. `remembered` says the ending was
+    /// stored, so the park is checked again when the phase's fingerprint changes.
     fn park_ended(
         &self,
         item: &StoredItem,
-        place: Option<Place>,
-        run: &WorkflowRun,
+        place: Option<&Place>,
+        resumable: bool,
         reason: ParkReason,
         remembered: bool,
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
         self.update_item(item, now, |it| {
-            let options = match run.status.is_resumable() {
+            let options = match resumable {
                 true => recommended_options(&reason, &it.phase),
                 false => options_without_resume(&reason, &it.phase),
             };
@@ -325,7 +384,7 @@ where
             }
             Ok(events)
         })?;
-        self.release_place(place.as_ref())?;
+        self.release_place(place)?;
         // Parked on purpose, not a failed claim: no attempt.
         self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)
     }

@@ -64,15 +64,17 @@ pub enum StartGate {
     },
 }
 
-/// The host's answer to [`QueueHost::run_ended`]: what the runner does with an item whose
-/// phase's run ended.
+/// The host's answer to [`QueueHost::run_ended`] and [`QueueHost::run_missing`]: what the
+/// runner does with an item whose phase's run ended or is missing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RunVerdict {
     /// What the runner does on its own: move the item on when the run completed, fail the
-    /// phase (and run it again up to the item's `max_attempts`) when it failed or was
-    /// cancelled.
+    /// phase (and run it again up to the item's `max_attempts`) when it failed, was
+    /// cancelled or is missing, and park the item as
+    /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with the kind `stopped`
+    /// when it stopped.
     Default,
     /// Move the item to its next phase, or finish it, whatever the run's status.
     Advance {
@@ -414,13 +416,14 @@ pub trait QueueHost<P>: Send + Sync {
     fn resume_run(&self, run_id: &str, resume: &RunResume) -> Result<(), QueueError>;
 
     /// What to do with `item` now that `run`, its run in `phase`, has ended. The runner
-    /// asks before it acts on a run that is `completed`, `failed` or `cancelled`.
+    /// asks before it acts on a run that is `completed`, `failed`, `cancelled` or `stopped`,
+    /// so check the run's status before answering anything but [`RunVerdict::Default`].
     ///
-    /// It doesn't ask about a `stopped` run (its item is parked for a person), a missing
-    /// run (a failed attempt), or a run it gave up resuming
+    /// For a run the store no longer has, it asks [`run_missing`](Self::run_missing)
+    /// instead. It doesn't ask about a run it gave up resuming
     /// ([`ParkReason::RunDied`](crate::ParkReason::RunDied)). Nor does it ask during its
-    /// `start_grace` after a person's retry resumed a failed run, while the run still
-    /// shows its old ending.
+    /// `start_grace` after a person's retry resumed a failed or stopped run, while the run
+    /// still shows its old ending.
     ///
     /// It asks at every poll while the answer is [`RunVerdict::Wait`], and again when
     /// storing the outcome failed, so the method must be repeatable. It runs on the
@@ -429,8 +432,8 @@ pub trait QueueHost<P>: Send + Sync {
     /// In a [remembered](PhaseDef::remembered()) phase, the runner stores the ending of a
     /// `completed` run when the answer moves the item on or parks it
     /// ([`RunVerdict::Default`], [`RunVerdict::Advance`] or [`RunVerdict::Park`]). On a
-    /// failed or cancelled run those answers still act on the item, but nothing is stored,
-    /// and the park isn't checked again when the fingerprint changes.
+    /// failed, cancelled or stopped run the answer still acts on the item, but nothing is
+    /// stored, and the park isn't checked again when the fingerprint changes.
     ///
     /// An error is logged and counts as [`RunVerdict::Wait`]: the runner neither retries
     /// nor advances the item, and asks again at the next poll. The default returns
@@ -442,6 +445,34 @@ pub trait QueueHost<P>: Send + Sync {
         run: &WorkflowRun,
     ) -> Result<RunVerdict, QueueError> {
         let _ = (item, phase, run);
+        Ok(RunVerdict::Default)
+    }
+
+    /// What to do with `item` now that the store no longer has `run_id`, its run in
+    /// `phase`. There is no run to look at, so the runner asks this instead of
+    /// [`run_ended`](Self::run_ended).
+    ///
+    /// [`RunVerdict::Default`] counts a failed attempt and runs the phase again, up to the
+    /// item's `max_attempts`. A host whose phase has side effects may answer
+    /// [`RunVerdict::Park`] or [`RunVerdict::Fail`] instead: both park the item at once,
+    /// record no attempt, and never offer to resume the run. [`RunVerdict::Advance`] moves
+    /// the item on. Nothing is stored for a [remembered](PhaseDef::remembered()) phase, so
+    /// an advance's `note` is ignored.
+    ///
+    /// On [`RunVerdict::Wait`] the item keeps its claim, and any place it holds, until the
+    /// host answers otherwise: nothing times it out. The runner asks at every poll while
+    /// the run is missing and the item stays in its phase, so the method must be quick and
+    /// repeatable.
+    ///
+    /// An error is logged and counts as [`RunVerdict::Wait`]. The default returns
+    /// [`RunVerdict::Default`].
+    fn run_missing(
+        &self,
+        item: &QueueItem<P>,
+        phase: &PhaseDef,
+        run_id: &str,
+    ) -> Result<RunVerdict, QueueError> {
+        let _ = (item, phase, run_id);
         Ok(RunVerdict::Default)
     }
 
@@ -577,6 +608,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             host.run_ended(&it, &def, &run).unwrap(),
+            RunVerdict::Default
+        );
+        assert_eq!(
+            host.run_missing(&it, &def, "gone").unwrap(),
             RunVerdict::Default
         );
     }
