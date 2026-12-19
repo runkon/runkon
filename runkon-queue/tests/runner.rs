@@ -1526,7 +1526,7 @@ fn an_after_hold_on_an_item_already_done_is_released_and_on_a_removed_one_ends()
     assert_eq!(w.step_of(released), Some(PhaseStep::Running));
     assert!(matches!(
         w.item(ended).park.expect("parked").reason,
-        ParkReason::AfterEnded { item, end: AfterEnd::OtherLeft, .. } if item == removed
+        ParkReason::AfterEnded { item, end: AfterEnd::OtherLeft, reason: None } if item == removed
     ));
 }
 
@@ -3590,6 +3590,35 @@ impl World {
         Engine { token, generation }
     }
 
+    /// Make `waiting` wait until `other` is done.
+    fn hold_after(&self, waiting: ItemId, other: ItemId) {
+        let mut held = self.item(waiting);
+        held.set_after(
+            other,
+            |id| Ok(self.queue.get(id)?.map(|i| AfterTarget::of(&i))),
+            self.clock.now(),
+        )
+        .expect("set_after");
+        self.update(&held);
+    }
+
+    /// Why the item is parked.
+    fn park_reason(&self, id: ItemId) -> ParkReason {
+        self.item(id).park.expect("parked").reason
+    }
+
+    /// The reasons of the item's `ItemParked` events, in order.
+    fn parked_events(&self, id: ItemId) -> Vec<ParkReason> {
+        let events = self.host.events.lock().unwrap();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueueEvent::ItemParked { item, reason, .. } if *item == id => Some(reason.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The item is parked in its phase with its run kept, no attempt recorded, and its
     /// claim given back; returns why and the options offered.
     fn parked_with_run(&self, id: ItemId, run_id: &str) -> (ParkReason, Vec<RetryOption>) {
@@ -3754,35 +3783,93 @@ fn a_fail_verdict_on_a_cancelled_run_offers_no_resume() {
 
 #[test]
 fn an_after_hold_ends_by_the_verdict_on_the_other_item() {
-    for (verdict, expected) in [
-        (park_verdict(), AfterEnd::OtherNeedsPerson),
-        (fail_verdict(), AfterEnd::OtherFailed),
-    ] {
+    let ends = [AfterEnd::OtherNeedsPerson, AfterEnd::OtherFailed];
+    for ((verdict, other_reason), end) in parking_verdicts().into_iter().zip(ends) {
         let w = world(1);
         let other = w.enqueue(&["finish"]);
         let waiting = w.enqueue(&["run"]);
-        let mut held = w.item(waiting);
-        held.set_after(
-            other,
-            |id| Ok(w.queue.get(id)?.map(|i| AfterTarget::of(&i))),
-            w.clock.now(),
-        )
-        .expect("set_after");
-        w.update(&held);
+        w.hold_after(waiting, other);
         let runner = w.runner();
         let (run, _) = w.start_phase(&runner, other);
         w.answer(verdict);
         w.fail(&run);
         w.poll(&runner);
         w.poll(&runner);
-        assert_eq!(
-            w.item(waiting).park.expect("parked").reason,
-            ParkReason::AfterEnded {
-                item: other,
-                end: expected,
-            }
-        );
+        let expected = ParkReason::AfterEnded {
+            item: other,
+            end,
+            reason: Some(Box::new(other_reason(&run))),
+        };
+        assert_eq!(w.park_reason(waiting), expected);
+        assert_eq!(w.parked_events(waiting), vec![expected]);
     }
+}
+
+#[test]
+fn an_ended_after_hold_keeps_its_reason_when_the_other_item_changes() {
+    let w = world(1);
+    let other = w.enqueue(&["finish"]);
+    let waiting = w.enqueue(&["run"]);
+    w.hold_after(waiting, other);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, other);
+    w.answer(fail_verdict());
+    w.fail(&run);
+    w.poll(&runner);
+    w.poll(&runner);
+    let expected = ParkReason::AfterEnded {
+        item: other,
+        end: AfterEnd::OtherFailed,
+        reason: Some(Box::new(w.park_reason(other))),
+    };
+    assert_eq!(w.park_reason(waiting), expected);
+
+    let mut retried = w.item(other);
+    retried
+        .retry(RetryOption::RunPhaseAgain, w.clock.now())
+        .expect("retry");
+    w.update(&retried);
+    w.poll(&runner);
+    assert!(!w.item(other).is_parked());
+    assert_eq!(w.park_reason(waiting), expected);
+
+    assert!(w.queue.remove(&other).expect("remove"));
+    w.poll(&runner);
+    assert_eq!(w.park_reason(waiting), expected);
+    assert_eq!(w.parked_events(waiting), vec![expected]);
+}
+
+#[test]
+fn a_chain_of_ended_after_holds_nests_the_reasons() {
+    let w = world(1);
+    let first = w.enqueue(&["finish"]);
+    let second = w.enqueue(&["run"]);
+    let third = w.enqueue(&["run"]);
+    w.hold_after(second, first);
+    w.hold_after(third, second);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, first);
+    w.answer(fail_verdict());
+    w.fail(&run);
+    for _ in 0..3 {
+        w.poll(&runner);
+    }
+    let failed = ParkReason::Failed {
+        phase: Some("finish".into()),
+        run_id: Some(run),
+        error: "the tests don't pass".into(),
+    };
+    let expected = ParkReason::AfterEnded {
+        item: second,
+        end: AfterEnd::OtherNeedsPerson,
+        reason: Some(Box::new(ParkReason::AfterEnded {
+            item: first,
+            end: AfterEnd::OtherFailed,
+            reason: Some(Box::new(failed)),
+        })),
+    };
+    assert_eq!(w.park_reason(third), expected);
+    assert_eq!(w.parked_events(third), vec![expected]);
 }
 
 #[test]
