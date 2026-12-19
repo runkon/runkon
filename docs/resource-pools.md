@@ -35,6 +35,10 @@ foreach tickets { over = tickets  max_parallel = 3  workflow = fix  resource = "
   | `script`, `call workflow`, `foreach` | nothing |
   | gates | nothing: a waiting gate never sits on a place |
 
+  The agent pool is the run's `agent_pool`, or the engine's when the run sets none. A run
+  with [`NO_AGENT_POOL`](#starting-a-run-with-a-place) has none: its `call` and `parallel`
+  steps then need nothing.
+
   `if`, `unless`, `while`, `do`, `always` and `stop` take no place themselves; the steps
   inside them do.
 
@@ -126,7 +130,14 @@ runkon-queue's runner sets both (see `docs/queue-runner.md`).
 - **`agent_pool: Option<PoolKey>`.** Overrides the engine's agent pool for this run and
   its children: a `call` or `parallel` with no `resource` takes its place there. A
   queue's `check` phase sets it to `check`, so a check's agent steps never wait for the
-  `agent` pool.
+  `agent` pool. Two values don't name a pool for the run:
+  - `None`, the default, means the engine's agent pool, **not** "no pool". That holds for a
+    run with a `gate_place` too.
+  - `Some(PoolKey::new(NO_AGENT_POOL))` (`runkon_flow::types::NO_AGENT_POOL`, the empty key)
+    means no pool: the run's agent steps take no place. runkon-queue passes it for a phase
+    that doesn't run agents, whose item already holds the phase's place.
+
+  A step's own `resource` takes a place in the pool it names in every case.
 
 ## A place held for the whole run tree
 
@@ -144,6 +155,8 @@ run works, such as the queue item whose phase it is: the `pool`, the `holder` an
   died at a gate gets back to the gate without a place. A `foreach` step asks for the place
   first, also when it resumes its children.
 - A step whose `resource` is the same pool uses this place and takes none of its own.
+- It says nothing about the agent pool: a `call` or `parallel` with no `resource` still takes a
+  place there as well, unless the run's `agent_pool` is `NO_AGENT_POOL` or this same pool.
 
 The engine doesn't renew the place, nor release it when the run ends or suspends: its owner
 does. Set the field on every start **and resume** of the root run; without it the run goes on

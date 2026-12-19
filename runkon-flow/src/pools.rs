@@ -47,7 +47,7 @@ use runkon_pool::{Fenced, Holder, Place, PoolError, PoolStore};
 
 use crate::engine::ExecutionState;
 use crate::engine_error::{EngineError, Result};
-use crate::types::{GatePlace, PoolKey, RunSuspension, WaitingOn};
+use crate::types::{GatePlace, PoolKey, RunSuspension, WaitingOn, NO_AGENT_POOL};
 
 /// The agent pool's key when the host doesn't name one.
 pub const DEFAULT_AGENT_POOL: &str = "agent";
@@ -401,7 +401,7 @@ pub(crate) enum StepPool<'a> {
     /// The step's `resource`, or no place when it declares none.
     Declared(Option<&'a str>),
     /// The step's `resource`, or the host's agent pool when it declares none (`call`,
-    /// `parallel`).
+    /// `parallel`). No place when that pool is [`NO_AGENT_POOL`].
     DeclaredOrAgent(Option<&'a str>),
 }
 
@@ -438,13 +438,11 @@ pub(crate) fn enter_own_pool(
         StepPool::Declared(Some(raw)) | StepPool::DeclaredOrAgent(Some(raw)) => {
             Some(resolve_key(state, step_name, raw)?)
         }
-        StepPool::DeclaredOrAgent(None) => Some(
-            state
-                .exec_config
-                .agent_pool
-                .clone()
-                .unwrap_or_else(|| config.agent_pool.clone()),
-        ),
+        StepPool::DeclaredOrAgent(None) => {
+            let agent_pool = state.exec_config.agent_pool.as_ref();
+            let agent_pool = agent_pool.unwrap_or(&config.agent_pool);
+            (agent_pool.as_str() != NO_AGENT_POOL).then(|| agent_pool.clone())
+        }
     };
     let held = state.pools.current_place().map(|place| place.pool);
     match pool {
@@ -853,6 +851,35 @@ mod tests {
         enter_step(&mut state, "c", StepPool::None).expect("released");
         assert!(state.pools.current_place().is_none());
         assert!(places(&store, "agent").is_empty());
+    }
+
+    #[test]
+    fn no_agent_pool_releases_the_place_and_takes_none() {
+        let store = store(&[("agent", 1), ("x", 1)]);
+        let mut state = state_with(&store);
+        state.exec_config.agent_pool = Some(PoolKey::new(NO_AGENT_POOL));
+        enter_step(&mut state, "a", StepPool::DeclaredOrAgent(Some("x"))).expect("granted");
+        assert_eq!(places(&store, "x").len(), 1);
+        enter_step(&mut state, "b", StepPool::DeclaredOrAgent(None)).expect("no place");
+        assert!(state.pools.current_place().is_none());
+        assert!(places(&store, "x").is_empty());
+        assert!(places(&store, "agent").is_empty());
+    }
+
+    #[test]
+    fn an_engine_may_have_no_agent_pool() {
+        let store = store(&[("agent", 1)]);
+        let mut state = bare_state();
+        let dyn_store: Arc<dyn PoolStore> = Arc::clone(&store) as Arc<dyn PoolStore>;
+        state
+            .pools
+            .set_config(Arc::new(PoolConfig::new(dyn_store, NO_AGENT_POOL)));
+        enter_step(&mut state, "a", StepPool::DeclaredOrAgent(None)).expect("no place");
+        assert!(state.pools.current_place().is_none());
+        // A run may still name a pool of its own.
+        state.exec_config.agent_pool = Some(PoolKey::new("agent"));
+        enter_step(&mut state, "b", StepPool::DeclaredOrAgent(None)).expect("granted");
+        assert_eq!(places(&store, "agent").len(), 1);
     }
 
     #[test]

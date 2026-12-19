@@ -33,7 +33,7 @@ use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::traits::persistence::{GateAnswer, GateStepInfo, NewRun, NewStep, StepUpdate};
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::traits::script_env_provider::NoOpScriptEnvProvider;
-use runkon_flow::types::{GatePlace, WaitingOn, WorkflowResult, WorkflowRun};
+use runkon_flow::types::{GatePlace, WaitingOn, WorkflowResult, WorkflowRun, NO_AGENT_POOL};
 use runkon_flow::{
     CancellationReason, ChildRunInput, FlowEngine, FlowEngineBuilder, ItemProviderRegistry,
 };
@@ -87,6 +87,7 @@ against_both_backends!(
     a_resuming_root_gives_back_its_childs_place_when_its_own_pool_is_full,
     a_run_whose_gate_place_is_gone_suspends_at_the_step_after_the_gate,
     a_tree_resumed_at_an_open_gate_waits_there_and_not_for_the_gate_place,
+    a_run_without_an_agent_pool_resumed_for_a_resource_goes_on_past_the_full_agent_pool,
 );
 
 // ---------------------------------------------------------------------------
@@ -1670,6 +1671,120 @@ fn a_check_run_started_with_a_check_place_keeps_it() {
     let (run_id, result) = h.start(&make_def("wf", vec![call("a", None)]));
     assert!(result.all_succeeded && result.suspended.is_none());
     assert_eq!(holders_of(&h.probe.seen("a")[0], "check"), vec![run_id]);
+}
+
+// ---------------------------------------------------------------------------
+// No agent pool (#361)
+// ---------------------------------------------------------------------------
+
+/// A harness whose runs have no agent pool, with the engine's (capacity 1) taken.
+fn without_agent_pool(
+    p: Arc<dyn WorkflowPersistence>,
+    store: &Arc<InMemoryPoolStore>,
+    defs: &[WorkflowDef],
+) -> Harness {
+    occupy(store, "agent", "a-ticket-run");
+    let mut h = Harness::new(p, store, defs);
+    h.exec.agent_pool = Some(PoolKey::new(NO_AGENT_POOL));
+    h
+}
+
+/// `step` ran once, while only the ticket run had an agent place.
+fn assert_took_no_agent_place(h: &Harness, step: &str) {
+    let seen = h.probe.seen(step);
+    assert_eq!(seen.len(), 1, "{step}");
+    assert_eq!(
+        holders_of(&seen[0], "agent"),
+        vec!["a-ticket-run".to_string()],
+        "{step}"
+    );
+}
+
+#[test]
+fn a_run_without_an_agent_pool_and_its_children_take_no_place_for_agent_steps() {
+    let store = pool_store(&[("agent", 1)]);
+    let body = vec![call("c", None), parallel(&["d", "e"], None)];
+    let child = make_def("child", body);
+    let h = without_agent_pool(memory(), &store, &[child]);
+    let body = vec![
+        call("a", None),
+        parallel(&["p", "q"], None),
+        call_wf("child", None),
+    ];
+    let (_, result) = h.start(&make_def("wf", body));
+    assert!(result.all_succeeded && result.suspended.is_none());
+    for step in ["a", "p", "q", "c", "d", "e"] {
+        assert_took_no_agent_place(&h, step);
+        assert_eq!(h.probe.seen(step)[0].places.len(), 1, "{step}");
+    }
+    assert!(waiters(&store, "agent").is_empty());
+    assert!(h.suspended_events().is_empty());
+}
+
+#[test]
+fn a_run_without_an_agent_pool_still_gives_its_gate_place_back_at_a_persons_gate() {
+    let store = pool_store(&[("agent", 1), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let mut h = without_agent_pool(memory(), &store, &[]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let body = vec![
+        call("a", None),
+        review(),
+        call("b", None),
+        parallel(&["p", "q"], None),
+    ];
+    let (run_id, engine) = h.start_on_thread(&make_def("wf", body));
+    eventually("the place is free at the gate", || {
+        (h.review_row(&run_id).is_some() && holding(&store, "merge").is_empty()).then_some(())
+    });
+    h.approve_review(&run_id);
+    let result = engine.join().expect("the engine's thread");
+    assert!(result.all_succeeded && result.suspended.is_none());
+    for step in ["a", "b", "p", "q"] {
+        assert_took_no_agent_place(&h, step);
+        assert_eq!(
+            holders_of(&h.probe.seen(step)[0], "merge"),
+            vec!["item-1".to_string()],
+            "{step}"
+        );
+    }
+    assert!(waiters(&store, "agent").is_empty());
+}
+
+#[test]
+fn a_step_with_a_resource_takes_its_place_in_a_run_without_an_agent_pool() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    let h = without_agent_pool(memory(), &store, &[]);
+    let def = make_def("wf", vec![call("a", Some("x")), call("b", None)]);
+    let (run_id, result) = h.start(&def);
+    assert!(result.all_succeeded && result.suspended.is_none());
+    assert_eq!(holders_of(&h.probe.seen("a")[0], "x"), vec![run_id]);
+    assert!(
+        holders_of(&h.probe.seen("b")[0], "x").is_empty(),
+        "given back before the next step"
+    );
+    assert_took_no_agent_place(&h, "a");
+    assert_took_no_agent_place(&h, "b");
+}
+
+fn a_run_without_an_agent_pool_resumed_for_a_resource_goes_on_past_the_full_agent_pool(
+    p: Arc<dyn WorkflowPersistence>,
+) {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    let h = without_agent_pool(p, &store, &[]);
+    let other = occupy(&store, "x", "another-run");
+    let def = make_def("wf", vec![call("a", Some("x")), call("b", None)]);
+    let (run_id, result) = h.start(&def);
+    assert_eq!(result.suspended.expect("suspended").pool.as_str(), "x");
+
+    assert!(store.release(&other).unwrap().is_applied());
+    assert_eq!(grant(&store, "x").len(), 1);
+    let resumed = h.resume(&def, &run_id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(holders_of(&h.probe.seen("a")[0], "x"), vec![run_id]);
+    assert_took_no_agent_place(&h, "a");
+    assert_took_no_agent_place(&h, "b");
+    assert!(waiters(&store, "agent").is_empty());
 }
 
 // ---------------------------------------------------------------------------
