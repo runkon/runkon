@@ -32,12 +32,13 @@
 //!   item's start ([`QueueHost::may_start`]) without holding the pool.
 //! - **The runner.** [`Runner`] is the one scheduler per database: each poll it reaps
 //!   expired places, claims and dead runs (resuming a dead run up to
-//!   [`RunnerConfig::max_resumes`] times), grants free pool places in queue order (starting
-//!   an item's phase, or resuming a suspended run, through the host and its admission
-//!   check), and moves items whose run ended to their next phase, done or parked. Its
-//!   lease, stop flag, [`Pause`] and resume counts live in a [`RunnerStore`]. A paused
-//!   runner keeps the queue's books but starts nothing new; [`queue_busy`] says when a
-//!   paused queue is idle. `docs/queue-runner.md` is the guide for a host adopting it.
+//!   [`RunnerConfig::max_resumes`] times, not counting the deaths of a run that waits at a
+//!   gate for a person), grants free pool places in queue order (starting an item's phase,
+//!   or resuming a suspended run, through the host and its admission check), and moves items
+//!   whose run ended to their next phase, done or parked. Its lease, stop flag, [`Pause`],
+//!   resume counts and gate deaths live in a [`RunnerStore`]. A paused runner keeps the
+//!   queue's books but starts nothing new; [`queue_busy`] says when a paused queue is idle.
+//!   `docs/queue-runner.md` is the guide for a host adopting it.
 //!
 //! # Storage boundary
 //!
@@ -133,8 +134,8 @@ pub use runner::{
     RUNNER_CLAIMANT,
 };
 pub use runner_store::{
-    Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
-    RunnerStore,
+    GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease,
+    RunnerRecord, RunnerStore,
 };
 pub use schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 #[cfg(feature = "sqlite")]
