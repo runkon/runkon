@@ -583,6 +583,27 @@ queue is followed by the next poll. A suspended run's `pool_priority` stays what
 the run was started or last resumed, so a later suspension may join with an old priority;
 the next poll corrects it.
 
+## Removing items and unique keys
+
+To remove items that may be about to start, or to clear the queue, read them and call
+`QueueStore::remove_unchanged(items, now)` with the revision read for each
+(`ItemRevision::of(&item)`). In one atomic step it removes them all, or none when any of them
+changed, is gone or has a live claim, and `RemoveOutcome::Blocked` names each item in the way
+and why. The runner claims an item before it creates its run, so an item removed this way
+can't be started any more. `QueueStore::remove` removes one item whatever its state: a run it
+has goes on with no item. Only a live claim blocks `remove_unchanged`. When the runner was
+stopped or the machine slept, an item's claim may have run out while its run goes on, so a
+host that must not remove such an item also checks the `phase` in the copy it read.
+
+To keep the same piece of work from being queued twice, give each item a key with
+`NewItem::with_unique_key`, such as the ticket's id. At most one item that isn't done has a
+given key. A second `enqueue` or `enqueue_at` with the key stores nothing and returns the item
+that has it, so compare the returned id with your own to see whether yours was added. The key
+is free again once the item is done or removed. To give a key to an item stored before, set
+its `unique_key` and call `update`. When two open items already stand for the same work, the
+second `update` returns `QueueError::KeyTaken` with the item that has the key, and the host
+decides which one to keep.
+
 ## Admission and holds
 
 Before a phase that runs agents starts, and before a run resumes in such a pool, the

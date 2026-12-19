@@ -11,6 +11,7 @@ use crate::item::{truncate, ItemId, NewItem, StoredItem};
 use crate::phase::PhaseName;
 use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::remember::RememberedResult;
+use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
     acquire_runner_on, GateDeath, Pause, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
     RunnerLease, RunnerRecord, RunnerStore,
@@ -265,6 +266,19 @@ fn positions(items: &BTreeMap<ItemId, StoredItem>) -> Vec<(ItemId, i64)> {
     items.values().map(|i| (i.id, i.position)).collect()
 }
 
+/// The item that isn't done and has the unique key `key`.
+fn key_holder<'a>(items: &'a BTreeMap<ItemId, StoredItem>, key: &str) -> Option<&'a StoredItem> {
+    items.values().find(|i| i.open_key() == Some(key))
+}
+
+/// The unique key of every item that isn't done, with its item.
+fn open_keys(items: &BTreeMap<ItemId, StoredItem>) -> HashMap<String, ItemId> {
+    items
+        .values()
+        .filter_map(|i| Some((i.open_key()?.to_string(), i.id)))
+        .collect()
+}
+
 /// Give each item in `moves` its new position, bumping its revision and `updated_at`.
 fn move_items(
     items: &mut BTreeMap<ItemId, StoredItem>,
@@ -291,6 +305,11 @@ impl QueueStore for InMemoryQueueStore {
         if let Some(existing) = items.get(&item.id) {
             return Ok(existing.clone());
         }
+        if let Some(key) = &item.unique_key {
+            if let Some(holder) = key_holder(&items, key) {
+                return Ok(holder.clone());
+            }
+        }
         let position = match item.position {
             Some(position) => position,
             None => items
@@ -313,12 +332,12 @@ impl QueueStore for InMemoryQueueStore {
         let Some(batch) = EnqueueBatch::new(items)? else {
             return Ok(Vec::new());
         };
-        let ids = batch.ids.clone();
         let mut stored = self.lock()?;
-        let plan = batch.plan(&positions(&stored), &place, now)?;
+        let plan = batch.plan(&positions(&stored), open_keys(&stored), &place, now)?;
         move_items(&mut stored, &plan.moved, now);
         stored.extend(plan.new.into_iter().map(|item| (item.id, item)));
-        ids.iter()
+        plan.ids
+            .iter()
             .map(|id| stored.get(id).cloned().ok_or(QueueError::NotFound(*id)))
             .collect()
     }
@@ -355,12 +374,24 @@ impl QueueStore for InMemoryQueueStore {
     ) -> Result<Fenced<StoredItem>, QueueError> {
         item.validate()?;
         let mut items = self.lock()?;
+        let revision = items
+            .get(&item.id)
+            .ok_or(QueueError::NotFound(item.id))?
+            .revision;
+        if revision != item.revision {
+            return Ok(Fenced::Stale);
+        }
+        if let Some(key) = item.open_key() {
+            if let Some(holder) = key_holder(&items, key).filter(|h| h.id != item.id) {
+                return Err(QueueError::KeyTaken {
+                    key: key.to_string(),
+                    holder: holder.id,
+                });
+            }
+        }
         let stored = items
             .get_mut(&item.id)
             .ok_or(QueueError::NotFound(item.id))?;
-        if stored.revision != item.revision {
-            return Ok(Fenced::Stale);
-        }
         let mut next = item.clone();
         next.claim = stored.claim.take();
         next.claim_generation = stored.claim_generation;
@@ -373,6 +404,25 @@ impl QueueStore for InMemoryQueueStore {
 
     fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
         Ok(self.lock()?.remove(id).is_some())
+    }
+
+    fn remove_unchanged(
+        &self,
+        items: &[ItemRevision],
+        now: DateTime<Utc>,
+    ) -> Result<RemoveOutcome, QueueError> {
+        let mut stored = self.lock()?;
+        let blocks = remove_blocks(items, now, |id| {
+            let item = stored.get(id)?;
+            Some((item.revision, item.claim.as_ref()))
+        });
+        if !blocks.is_empty() {
+            return Ok(RemoveOutcome::Blocked(blocks));
+        }
+        for given in items {
+            stored.remove(&given.id);
+        }
+        Ok(RemoveOutcome::Removed)
     }
 
     fn claim(

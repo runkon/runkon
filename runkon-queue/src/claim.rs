@@ -84,6 +84,13 @@ pub struct Claim {
     pub run_id: Option<String>,
 }
 
+impl Claim {
+    /// Whether the lease still holds at `now`: it holds up to and including `lease_until`.
+    pub(crate) fn is_live(&self, now: DateTime<Utc>) -> bool {
+        self.lease_until >= now
+    }
+}
+
 /// Why a claim was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "refusal", rename_all = "snake_case")]
@@ -377,7 +384,7 @@ pub fn end_claim_on<P>(
 /// when there is no claim or its lease still holds.
 pub fn expire_claim_on<P>(item: &mut QueueItem<P>, now: DateTime<Utc>) -> Option<ClaimEnded> {
     let now = truncate(now);
-    if item.claim.as_ref()?.lease_until >= now {
+    if item.claim.as_ref()?.is_live(now) {
         return None;
     }
     finish_claim(item, Some(AttemptEnd::Expired), now)

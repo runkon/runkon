@@ -40,6 +40,14 @@
 //! - **Idempotency.** Enqueuing an id already stored (with `enqueue` or `enqueue_at`)
 //!   returns the stored item unchanged and doesn't move it; a second `remove` returns `false`; a second `end_claim` is `Stale`; a second
 //!   `reap_expired_claims` at the same `now` returns nothing.
+//! - **Unique keys.** At most one item that isn't done has a given
+//!   [`unique_key`](crate::QueueItem::unique_key), across threads and processes. `enqueue`
+//!   and `enqueue_at` return the item that has the key and store nothing for the duplicate;
+//!   `update` returns [`QueueError::KeyTaken`] and changes nothing. A done item keeps its
+//!   key but no longer counts. Items with no key are never compared.
+//! - **Conditional removal.** [`remove_unchanged`](QueueStore::remove_unchanged) removes
+//!   every item given or none, in one atomic step: a claim racing it either is granted, and
+//!   then blocks the removal, or finds the item gone.
 //! - **Remembered results.** [`remember`](QueueStore::remember),
 //!   [`remembered`](QueueStore::remembered) and [`forget`](QueueStore::forget) keep at most
 //!   one [`RememberedResult`] per subject and phase, replaced whole by a later `remember`.
@@ -65,6 +73,7 @@ use crate::item::{ItemId, NewItem, StoredItem};
 use crate::phase::PhaseName;
 use crate::placement::Placement;
 use crate::remember::RememberedResult;
+use crate::remove::{ItemRevision, RemoveOutcome};
 use crate::Fenced;
 
 /// A store of queue items. See the module's [backend contract](crate::store) for what every
@@ -81,8 +90,13 @@ pub trait QueueStore: Send + Sync {
     /// writes nothing. A `position` of `None` puts the item after every stored item (the
     /// highest position plus one, or 0 in an empty store).
     ///
-    /// Errors: [`QueueError::InvalidItem`] for an empty phase plan or a `max_attempts` of 0,
-    /// changing nothing.
+    /// Unique by key: when the id isn't stored but an item that isn't done has the same
+    /// [`unique_key`](NewItem::unique_key), returns that item unchanged and writes nothing.
+    /// The returned id then differs from the one given. The key is free again once that
+    /// item is done or removed. An item with no key is never a duplicate.
+    ///
+    /// Errors: [`QueueError::InvalidItem`] for an empty phase plan, a `max_attempts` of 0
+    /// or an empty unique key, changing nothing.
     fn enqueue(
         &self,
         item: NewItem<serde_json::Value>,
@@ -102,9 +116,15 @@ pub trait QueueStore: Send + Sync {
     /// others still form the block. Returns the items in the order given, each as stored
     /// after the step. An empty batch returns an empty list and writes nothing.
     ///
-    /// Errors, changing nothing: [`QueueError::InvalidItem`] for an empty phase plan or a
-    /// `max_attempts` of 0; [`QueueError::InvalidPlacement`] for an id given twice or an
-    /// anchor among the items; [`QueueError::NotFound`] for an anchor not stored.
+    /// Unique by key, as `enqueue`: an item whose key an item that isn't done has, stored
+    /// or earlier in the batch, isn't stored, and the item that has the key is returned in
+    /// its place. So the list has one entry per item given, and may name an item twice. The
+    /// anchor may be an item that has one of the keys.
+    ///
+    /// Errors, changing nothing: [`QueueError::InvalidItem`] for an empty phase plan, a
+    /// `max_attempts` of 0 or an empty unique key; [`QueueError::InvalidPlacement`] for an
+    /// id given twice or an anchor among the items; [`QueueError::NotFound`] for an anchor
+    /// not stored.
     fn enqueue_at(
         &self,
         items: Vec<NewItem<serde_json::Value>>,
@@ -154,16 +174,21 @@ pub trait QueueStore: Send + Sync {
     fn list_open(&self) -> Result<Vec<StoredItem>, QueueError>;
 
     /// Write the caller's changes to `item` (its position, payload, plan, phase,
-    /// dependencies, `after`, park, attempts and `max_attempts`).
+    /// dependencies, `after`, park, attempts, `max_attempts` and `unique_key`).
     ///
     /// Fenced and atomic: it applies only when `item.revision` is the stored revision, then
     /// stores the item with `revision + 1` and `updated_at = now`, keeping the stored
     /// `claim`, `claim_generation` and `created_at`, and returns [`Fenced::Applied`] with
     /// the stored item. A stale revision returns [`Fenced::Stale`] and changes nothing.
     ///
-    /// Errors: [`QueueError::NotFound`] when no item has `item.id`, and
-    /// [`QueueError::InvalidItem`] for an empty phase plan or a `max_attempts` of 0;
-    /// neither changes anything.
+    /// A host sets a [`unique_key`](crate::QueueItem::unique_key) on an item it stored
+    /// before by writing it here, and clears it with `None`.
+    ///
+    /// Errors, changing nothing: [`QueueError::NotFound`] when no item has `item.id`;
+    /// [`QueueError::InvalidItem`] for an empty phase plan, a `max_attempts` of 0 or an
+    /// empty unique key; and, at the stored revision, [`QueueError::KeyTaken`] when the
+    /// item as written isn't done and another item that isn't done has its key. That goes
+    /// for setting a key and for reopening a done item alike.
     fn update(
         &self,
         item: &StoredItem,
@@ -172,8 +197,33 @@ pub trait QueueStore: Send + Sync {
 
     /// Remove the item with `id`, whatever its state and claim. Returns whether it was
     /// stored; a second call returns `false`. Items holding on it with `after` see it as
-    /// gone ([`AfterEnd::OtherLeft`](crate::AfterEnd::OtherLeft)).
+    /// gone ([`AfterEnd::OtherLeft`](crate::AfterEnd::OtherLeft)). To leave an item in
+    /// flight alone, use [`remove_unchanged`](Self::remove_unchanged).
     fn remove(&self, id: &ItemId) -> Result<bool, QueueError>;
+
+    /// Remove every item in `items`, or none of them, in one atomic step.
+    ///
+    /// They all go, and the outcome is [`RemoveOutcome::Removed`], when each is stored at
+    /// the revision given and has no live claim at `now` (a lease holds up to and including
+    /// `lease_until`). Otherwise nothing changes, and [`RemoveOutcome::Blocked`] names every
+    /// item in the way, in the order given, and why
+    /// ([`RemoveBlocked`](crate::RemoveBlocked)). Claiming an item or renewing its lease
+    /// doesn't bump its revision, so the claim is checked by itself. An empty list is
+    /// `Removed`, and an item given twice is checked twice and removed once.
+    ///
+    /// A claim racing the removal either is granted, and the item is then still there, or
+    /// returns [`QueueError::NotFound`]. Items holding on a removed one with `after` see it
+    /// as gone, as with [`remove`](Self::remove).
+    ///
+    /// Only a live claim counts. An expired one that hasn't been reaped doesn't block the
+    /// removal, though the item's run may still be going, for example after the machine
+    /// slept; a host that minds also checks the item's [`phase`](crate::QueueItem::phase)
+    /// in the copy it read, which the revision then vouches for.
+    fn remove_unchanged(
+        &self,
+        items: &[ItemRevision],
+        now: DateTime<Utc>,
+    ) -> Result<RemoveOutcome, QueueError>;
 
     /// Claim the item with `id` for `claimant`, with a lease of `lease` from `now`.
     ///

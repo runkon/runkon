@@ -20,6 +20,10 @@ A store doesn't reimplement the queue's rules in its query language. Each method
 
 `reposition` and `enqueue_at` are each one transaction too. They read every item's `id` and `position` (in `position`, then `id` order), compute the new positions with the crate's one placement function, then update `position`, `revision` and `updated_at` of only the rows whose position changed (and insert the new items, for `enqueue_at`). A reader on another connection sees the whole move or none of it. They never touch the child tables, so a claim, a park or an `after` hold is kept.
 
+`remove_unchanged` is one transaction: it loads each item given, checks every revision and claim with the crate's one function, and then deletes the rows of all of them, or of none. The transaction must also exclude a concurrent `claim` of one of the items, so that a claim is either seen by the check or finds its item gone.
+
+`enqueue`, `enqueue_at` and `update` look for a `unique_key` among the items whose `phase_state` isn't `done`, in the same transaction as their write. The unique index on it backs that check; a backend whose transactions let two writers pass the check at once must turn the index's refusal into the same answer (the item that has the key, or `KeyTaken`).
+
 ## Logical types
 
 | Type | Meaning |
@@ -52,8 +56,11 @@ One row per item.
 | `revision` | integer | Fences `update`. 1 at `enqueue`, one more at every `update` and every recorded attempt. |
 | `created_at` | timestamp | The `now` of the `enqueue`. |
 | `updated_at` | timestamp | The `now` of the item's last write. |
+| `unique_key` | text, nullable | The host's key for the work the item stands for. Missing when the host gave none; never empty. A done item keeps its key. Came with version 7. |
 
 Primary key: `id`.
+
+Unique: `unique_key`, over the rows where it is present and `phase_state` isn't `done` (a partial unique index on SQLite). So at most one item that isn't done has a given key, and a key is free again once its item is done or removed.
 
 Index: `(position, id)`, for `list`, which orders items by `position` and then by id. `list_open`, which the runner polls with, uses the same order and reads only the items whose `phase_state` isn't `done`, and only their child rows: filter in the query, so finished items kept in the queue add no decoding to a poll.
 
@@ -63,7 +70,7 @@ Checks (optional for a backend): `max_attempts` is at least 1; `phase_name` is p
 
 Each child row belongs to one item, through `item_id`. `runkon_queue_parks`, `runkon_queue_after` and `runkon_queue_claims` hold zero or one row per item; `runkon_queue_attempts` holds zero or more, ordered by `ordinal`.
 
-`item_id` references `runkon_queue_items.id`, and the SQLite DDL declares `ON DELETE CASCADE`. The store doesn't rely on it: `remove` deletes an item's child rows itself before the item's row, because a host's shared connection may run with foreign keys off. A backend may enforce the reference or not.
+`item_id` references `runkon_queue_items.id`, and the SQLite DDL declares `ON DELETE CASCADE`. The store doesn't rely on it: `remove` and `remove_unchanged` delete an item's child rows themselves before the item's row, because a host's shared connection may run with foreign keys off. A backend may enforce the reference or not.
 
 ### `runkon_queue_parks`
 
@@ -152,7 +159,7 @@ How a remembered phase last ended for a subject, reused while the input's finger
 
 Primary key: `(subject, phase)`. `forget` deletes by `subject` alone.
 
-The table refers to no item, on purpose: a result outlives the item it came from, so `remove` never touches it.
+The table refers to no item, on purpose: a result outlives the item it came from, so `remove` and `remove_unchanged` never touch it.
 
 ## JSON shapes
 
@@ -234,6 +241,6 @@ One row per schema migration applied to the store.
 | `description` | text | |
 | `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
 
-The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, version 5 adds `runkon_queue_gate_deaths`, and version 6 adds the columns `stop_delivered` and `drop_holds_requested` to `runkon_queue_runner` and `allow_started_runs` to `runkon_queue_runner_pause`; `migrate` on an older database adds each table and column without losing a row, and the columns' defaults leave a stored runner and pause with their meaning. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, version 5 adds `runkon_queue_gate_deaths`, version 6 adds the columns `stop_delivered` and `drop_holds_requested` to `runkon_queue_runner` and `allow_started_runs` to `runkon_queue_runner_pause`, and version 7 adds the column `unique_key` to `runkon_queue_items`, with its unique index; `migrate` on an older database adds each table, column and index without losing a row. The defaults of version 6's columns leave a stored runner and pause with their meaning, and items stored before version 7 have no key until the host sets one with `update`. The index needs its column, so a migration adds the column first. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
 These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.
