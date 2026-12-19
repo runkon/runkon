@@ -101,22 +101,38 @@ fn shows_person_wait(run: &WorkflowRun) -> bool {
     run.waiting_on.as_ref().is_some_and(WaitingOn::is_person)
 }
 
-/// The root of `run`'s run tree, the same as [`Runner::root_of`] finds: an ancestor that is
-/// missing is the root. An ancestor that isn't in `listed` is read with `lookup` and kept in
-/// `read`, so it is read once for all the runs under it.
-fn root_among(
+/// The root of `run`'s run tree: an ancestor that is missing is the root. Ancestors are read
+/// as [`walk_up`] reads them.
+pub(super) fn root_among(
+    run: &WorkflowRun,
+    listed: &HashMap<&str, &WorkflowRun>,
+    read: &mut HashMap<String, Option<WorkflowRun>>,
+    lookup: impl FnMut(&str) -> Result<Option<WorkflowRun>, QueueError>,
+) -> Result<String, QueueError> {
+    walk_up(run, listed, read, lookup, |_| false)
+}
+
+/// Go up from `run` through its ancestors, nearest first, until `stop` accepts one or there
+/// are no more, and return the last one reached (`run` itself when it has no parent). An
+/// ancestor that isn't in `listed` is read with `lookup` and kept in `read`, so it is read
+/// once for all the walks that share `read`. The one `stop` accepts isn't read.
+fn walk_up(
     run: &WorkflowRun,
     listed: &HashMap<&str, &WorkflowRun>,
     read: &mut HashMap<String, Option<WorkflowRun>>,
     mut lookup: impl FnMut(&str) -> Result<Option<WorkflowRun>, QueueError>,
+    mut stop: impl FnMut(&str) -> bool,
 ) -> Result<String, QueueError> {
-    let mut root = run.id.clone();
+    let mut top = run.id.clone();
     let mut parent = parent_of(run).map(str::to_string);
     // A bound, in case a store holds a cycle.
     for _ in 0..64 {
         let Some(id) = parent else {
             break;
         };
+        if stop(&id) {
+            return Ok(id);
+        }
         let found = match listed.get(id.as_str()) {
             Some(run) => Some(*run),
             None => match read.entry(id.clone()) {
@@ -128,9 +144,9 @@ fn root_among(
             },
         };
         parent = found.and_then(parent_of).map(str::to_string);
-        root = id;
+        top = id;
     }
-    Ok(root)
+    Ok(top)
 }
 
 impl<P, H> Runner<P, H>
@@ -347,23 +363,18 @@ where
         ancestor: &str,
         listed: &HashMap<&str, &WorkflowRun>,
     ) -> Result<bool, QueueError> {
-        let mut parent = parent_of(run).map(str::to_string);
-        // A bound, in case a store holds a cycle.
-        for _ in 0..64 {
-            let Some(id) = parent else {
-                break;
-            };
-            if id == ancestor {
-                return Ok(true);
-            }
-            parent = match listed.get(id.as_str()) {
-                Some(run) => parent_of(run).map(str::to_string),
-                None => self
-                    .get_run(&id)?
-                    .and_then(|run| parent_of(&run).map(str::to_string)),
-            };
-        }
-        Ok(false)
+        let mut under = false;
+        walk_up(
+            run,
+            listed,
+            &mut HashMap::new(),
+            |id| self.get_run(id),
+            |id| {
+                under = id == ancestor;
+                under
+            },
+        )?;
+        Ok(under)
     }
 
     /// End `run_id` with `status` and the error `why`, if no engine holds it and it is still

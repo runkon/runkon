@@ -940,18 +940,12 @@ where
 
     /// The root of `run_id`'s run tree, through `parent_workflow_run_id`.
     fn root_of(&self, run_id: &str) -> Result<String, QueueError> {
-        let mut id = run_id.to_string();
-        // A bound, in case a store holds a cycle.
-        for _ in 0..64 {
-            let Some(run) = self.get_run(&id)? else {
-                break;
-            };
-            match parent_of(&run) {
-                Some(parent) => id = parent.to_string(),
-                None => break,
-            }
-        }
-        Ok(id)
+        let Some(run) = self.get_run(run_id)? else {
+            return Ok(run_id.to_string());
+        };
+        reap::root_among(&run, &HashMap::new(), &mut HashMap::new(), |id| {
+            self.get_run(id)
+        })
     }
 
     /// The definition of the phase `item` is in, if it is in one.
