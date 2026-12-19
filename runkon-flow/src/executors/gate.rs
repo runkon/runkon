@@ -13,7 +13,11 @@ use crate::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use crate::traits::persistence::{
     GateAnswer, GateApprovalState, GateOption, GateStepInfo, StepUpdate,
 };
-use crate::types::{GateWait, WaitingOn};
+use crate::types::{GateWait, WaitingOn, WorkflowRun};
+
+/// How many approval reads in a row must fail, on a gate past its time limit, before the
+/// gate gives up with the read's error.
+const MAX_FAILED_APPROVAL_READS: u32 = 5;
 
 /// The gate poll loop's clock. Tests add a thread-local offset (see
 /// [`advance_gate_clock`]) so a gate can wait past its limit, or past 24 hours with no
@@ -451,11 +455,31 @@ fn resolver_decision_recorded(node: &GateNode, recorded: Result<GateAnswer>, wha
     }
 }
 
+/// How long a reused gate row had already waited, from its stored `started_at`. Zero when
+/// that is missing, unreadable or in the future, so the gate's limit then counts from now.
+fn waited_before_resume(gate_name: &str, started_at: Option<&str>) -> Duration {
+    let Some(started_at) = started_at else {
+        return Duration::ZERO;
+    };
+    let Some(started) = WorkflowRun::parse_stored_time(started_at) else {
+        tracing::warn!(
+            "Gate '{gate_name}': unreadable started_at '{started_at}' on its waiting row; \
+             its time limit counts from now"
+        );
+        return Duration::ZERO;
+    };
+    (chrono::Utc::now() - started)
+        .to_std()
+        .unwrap_or(Duration::ZERO)
+}
+
 /// Execute a gate node, blocking until it is approved, rejected, cancelled or timed out.
 ///
 /// While waiting, the registered `GateResolver` is polled synchronously on this thread.
 /// A gate with `timeout_secs: None` (`timeout = none`) has no time limit: it waits until
 /// it is answered, the run is cancelled, or its lease is lost.
+/// The limit counts from when the gate began to wait, also across resumes: a gate resumed
+/// after its limit times out at once, unless a decision was recorded before then.
 /// `timeout_secs` and run cancellation are checked only between polls, so a resolver call
 /// that blocks overshoots both by however long it runs. The engine does not bound the call;
 /// resolvers must bound their own I/O (see `GateResolver::poll`).
@@ -467,8 +491,9 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
     state.position += 1;
 
     // A run resumed at this gate (its previous engine stopped or lost the lease while the
-    // gate waited) still has the gate's waiting row. Peek it before the skip check claims
-    // the occurrence, so the gate reuses that row instead of inserting a second one.
+    // gate waited) still has the gate's waiting row, or its rejected row when the gate was
+    // rejected while no engine ran. Peek it before the skip check claims the occurrence, so
+    // the gate reuses that row instead of inserting a second one.
     let reusable_row = state
         .resume_ctx
         .as_ref()
@@ -537,7 +562,12 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
         crate::prompt_builder::substitute_variables_keep_literal(p, &vars)
     });
     // A resumed gate keeps the time it began waiting, so the oldest-wait order survives a
-    // takeover.
+    // takeover. Its time limit counts from then too, including time with no engine running.
+    let waited_before = reusable_row
+        .as_ref()
+        .map_or(Duration::ZERO, |(_, started)| {
+            waited_before_resume(&node.name, started.as_deref())
+        });
     let since = reusable_row
         .as_ref()
         .and_then(|(_, started_at)| started_at.clone())
@@ -549,12 +579,12 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
         options: options.clone(),
     };
 
-    // Reuse the waiting row of a resumed gate, or insert the step (with gate metadata)
-    // and mark it waiting. The reused row is written nothing: it is already waiting with
-    // its gate metadata, and a decision recorded on it since must not be overwritten.
+    // Reuse the row of a resumed gate, or insert the step (with gate metadata) and mark it
+    // waiting. The reused row is written nothing: it already has its gate metadata, and a
+    // decision recorded on it must not be overwritten.
     let step_id = match reusable_row {
         Some((id, _)) => {
-            tracing::info!("Gate '{}': resuming on its waiting row {id}", node.name);
+            tracing::info!("Gate '{}': resuming on its row {id}", node.name);
             id
         }
         None => super::insert_step_with_status(
@@ -630,30 +660,44 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
     let mut last_resolver_poll: Option<Instant> = None;
 
     // Poll/timeout loop. A recorded manual decision (persistence.get_gate_approval()) always
-    // wins; otherwise the node's resolver is polled, throttled by its poll interval.
+    // wins, also over a limit that has passed; then the limit is checked; then the node's
+    // resolver is polled, throttled by its poll interval. A limit is only applied after a
+    // successful read: a failed one can't show that no decision is recorded.
     let start = gate_now();
+    let mut failed_reads: u32 = 0;
     loop {
         // The refresh thread flags a lost lease on the token; stop polling rather than
         // act on a decision for a run another engine now owns. This and the cancel checks
         // below also end a wait that has no time limit.
         state.cancellation.error_if_cancelled()?;
 
-        if let Some(limit) = node.timeout_secs {
-            if gate_now().duration_since(start) > Duration::from_secs(limit) {
-                return handle_gate_timeout(state, &step_id, node);
+        let read = state.persistence.get_gate_approval(&step_id);
+        let over_limit = node.timeout_secs.is_some_and(|limit| {
+            waited_before.saturating_add(gate_now().duration_since(start))
+                > Duration::from_secs(limit)
+        });
+        let mut approval = match read {
+            Ok(s) => {
+                failed_reads = 0;
+                s
             }
-        }
-
-        let mut approval = match state.persistence.get_gate_approval(&step_id) {
-            Ok(s) => s,
             Err(e) => {
                 tracing::warn!("Gate '{}': error checking approval state: {e}", node.name);
+                failed_reads = failed_reads.saturating_add(1);
+                if over_limit && failed_reads >= MAX_FAILED_APPROVAL_READS {
+                    return Err(e);
+                }
                 GateApprovalState::Pending
             }
         };
 
         if matches!(approval, GateApprovalState::Pending) {
-            if let Some(ref resolver) = resolver {
+            // Past the limit the resolver is no longer polled; a failed read is retried.
+            if over_limit {
+                if failed_reads == 0 {
+                    return handle_gate_timeout(state, &step_id, node);
+                }
+            } else if let Some(ref resolver) = resolver {
                 let interval = resolver
                     .poll_interval()
                     .unwrap_or(state.exec_config.poll_interval);
@@ -921,7 +965,7 @@ mod tests {
         make_test_execution_state, CountingPersistence, ForwardSink, VecSink,
     };
     use crate::traits::persistence::prelude::*;
-    use crate::traits::persistence::NewRun;
+    use crate::traits::persistence::{NewRun, NewStep};
     use crate::types::StepResult;
 
     fn gate_node(options: Option<GateOptions>, timeout_secs: u64) -> GateNode {
@@ -1727,6 +1771,210 @@ mod tests {
         assert_eq!(steps[0].id, first);
         assert_eq!(steps[0].status, WorkflowStepStatus::Completed);
         assert_eq!(steps[0].gate_timeout, None);
+    }
+
+    // ---- time limit of a resumed gate (#334) ----
+
+    /// Seeds the waiting row an earlier engine left at `node` `ago` before now, and builds
+    /// the resume context from it. Returns the row's id.
+    fn seed_waiting_row(
+        state: &mut ExecutionState,
+        cp: &CountingPersistence,
+        run_id: &str,
+        node: &GateNode,
+        ago: Duration,
+    ) -> String {
+        let began = chrono::Utc::now() - chrono::Duration::from_std(ago).unwrap();
+        let generation = state.expect_lease_generation();
+        let id = cp
+            .insert_step(
+                NewStep {
+                    generation,
+                    workflow_run_id: run_id.to_string(),
+                    step_name: node.name.clone(),
+                    role: "gate".to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: None,
+                    gate: Some(GateStepInfo {
+                        gate_type: node.gate_type.clone(),
+                        prompt: node.prompt.clone(),
+                        timeout_secs: node.timeout_secs,
+                        options: vec![],
+                    }),
+                },
+                began,
+            )
+            .unwrap();
+        cp.update_step(
+            &id,
+            StepUpdate {
+                generation,
+                status: WorkflowStepStatus::Waiting,
+                child_run_id: None,
+                result_text: None,
+                context_out: None,
+                markers_out: None,
+                retry_count: None,
+                structured_output: None,
+                step_error: None,
+                output_file: None,
+            },
+            began,
+        )
+        .unwrap();
+        state.resume_ctx = Some(crate::engine::ResumeContext::from_steps(
+            cp.get_steps(run_id).unwrap(),
+        ));
+        id
+    }
+
+    #[test]
+    fn a_gate_resumed_after_part_of_its_limit_times_out_when_the_rest_has_passed() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        // Each poll moves the gate clock forward an hour.
+        let polls = resolver_deciding_after(
+            &mut state,
+            GateKind::HumanApproval,
+            usize::MAX,
+            GatePoll::Pending,
+        );
+        let mut node = gate_node(None, 72 * 3600);
+        node.on_timeout = OnTimeout::Continue;
+        let id = seed_waiting_row(&mut state, &cp, &run_id, &node, 62 * HOUR);
+        execute_gate(&mut state, &node, 0).unwrap();
+        let n = polls.load(Ordering::SeqCst);
+        assert!(
+            (9..=11).contains(&n),
+            "10 hours were left; waited {n} fake hours"
+        );
+        let steps = cp.get_steps(&run_id).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].id, id);
+        assert_eq!(steps[0].status, WorkflowStepStatus::TimedOut);
+    }
+
+    #[test]
+    fn a_gate_resumed_after_its_limit_times_out_without_polling() {
+        for (on_timeout, status) in [
+            (OnTimeout::Fail, WorkflowStepStatus::Failed),
+            (OnTimeout::Continue, WorkflowStepStatus::TimedOut),
+        ] {
+            let (mut state, cp, run_id) = make_state(VecSink::new());
+            let (polls, _seen) = install_resolver(&mut state, |_, _| GatePoll::Approved(None));
+            let mut node = pr_checks_node();
+            node.on_timeout = on_timeout;
+            seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
+            let result = execute_gate(&mut state, &node, 0);
+            if status == WorkflowStepStatus::Failed {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("timed out"), "{err}");
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+            let step = gate_step(&cp, &run_id);
+            assert_eq!(step.status, status);
+            assert_eq!(step.gate_approved_by, None);
+        }
+    }
+
+    /// The decision lands after the resume read the steps, before the gate's first check.
+    #[test]
+    fn a_recorded_decision_wins_over_a_limit_that_passed_before_the_resume() {
+        let node = pr_checks_node();
+
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let id = seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
+        assert_eq!(
+            cp.approve_gate(&id, "alice", None, None, chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
+        execute_gate(&mut state, &node, 0).expect("the approval is used");
+        assert_eq!(
+            gate_step(&cp, &run_id).status,
+            WorkflowStepStatus::Completed
+        );
+
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let id = seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
+        assert_eq!(
+            cp.reject_gate(&id, "alice", Some("not yet"), chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
+        let err = execute_gate(&mut state, &node, 0).unwrap_err().to_string();
+        assert!(err.contains("not yet"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_read_on_an_expired_gate_does_not_hide_a_recorded_rejection() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let mut node = pr_checks_node();
+        node.on_timeout = OnTimeout::Continue;
+        let id = seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
+        assert_eq!(
+            cp.reject_gate(&id, "alice", Some("not yet"), chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
+        cp.fail_next_gate_reads(1);
+        let err = execute_gate(&mut state, &node, 0).unwrap_err().to_string();
+        assert!(err.contains("not yet"), "{err}");
+        assert_eq!(gate_step(&cp, &run_id).status, WorkflowStepStatus::Failed);
+    }
+
+    #[test]
+    fn an_expired_gate_that_cannot_be_read_fails_without_applying_on_timeout() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let (polls, _seen) = install_resolver(&mut state, |_, _| GatePoll::Approved(None));
+        let mut node = pr_checks_node();
+        node.on_timeout = OnTimeout::Continue;
+        seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
+        cp.set_gate_reads_failing(true);
+        let err = execute_gate(&mut state, &node, 0).unwrap_err().to_string();
+        assert!(err.contains("injected gate read failure"), "{err}");
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(gate_step(&cp, &run_id).status, WorkflowStepStatus::Waiting);
+    }
+
+    #[test]
+    fn an_unusable_started_at_counts_the_limit_from_now() {
+        let waited = |started_at: Option<&str>| waited_before_resume("approve", started_at);
+        assert_eq!(waited(None), Duration::ZERO);
+        assert_eq!(waited(Some("yesterday")), Duration::ZERO);
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        assert_eq!(waited(Some(&future)), Duration::ZERO);
+
+        let past = chrono::Utc::now() - chrono::Duration::hours(1);
+        for stored in [
+            past.to_rfc3339(),
+            past.format("%Y-%m-%d %H:%M:%S%.f").to_string(),
+        ] {
+            let w = waited(Some(&stored));
+            assert!(w >= HOUR && w < 2 * HOUR, "{stored}: {w:?}");
+        }
+    }
+
+    #[test]
+    fn an_old_waiting_row_with_no_limit_keeps_waiting() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let polls = resolver_deciding_after(
+            &mut state,
+            GateKind::HumanApproval,
+            3,
+            GatePoll::Approved(None),
+        );
+        let node = no_limit_node(GateKind::HumanApproval);
+        seed_waiting_row(&mut state, &cp, &run_id, &node, 1000 * HOUR);
+        execute_gate(&mut state, &node, 0).unwrap();
+        assert_eq!(polls.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            gate_step(&cp, &run_id).status,
+            WorkflowStepStatus::Completed
+        );
     }
 
     /// The node of a gate with no limit survives the definition snapshot a resume reads.

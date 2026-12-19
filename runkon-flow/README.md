@@ -109,6 +109,13 @@ gate human_approval {
   is stuck, so the parser refuses `none` there. It also refuses `none` together with
   `on_timeout`, which could never apply.
 - **`timeout = "0s"`** is a zero limit, not "no limit": the gate times out at once.
+- **Across resumes**, the limit still counts from when the gate began to wait, so time with
+  no engine running counts too. A gate whose limit passed meanwhile times out right after
+  the resume, by its `on_timeout` rule. An approval or rejection recorded before then is
+  used instead.
+- **A limit is applied only after the gate's decision was read.** If reading it keeps
+  failing once the limit has passed, the gate returns that error instead of applying
+  `on_timeout`.
 
 A gate with no limit has `timeout_secs: None` on `GateNode`, `GateParams` and
 `GateStepInfo`, and its step row's `gate_timeout` column is `NULL`.

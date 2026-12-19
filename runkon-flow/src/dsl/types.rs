@@ -775,6 +775,9 @@ pub struct GateNode {
     /// or its lease is lost. Only `human_approval` and `human_review` gates have
     /// `None`. `Some(0)` is not "no limit".
     ///
+    /// The limit counts from when the gate began to wait, also when its run is resumed, so
+    /// time with no engine running counts.
+    ///
     /// In a definition snapshot, `None` is `null`. The key itself is required: a
     /// snapshot without it fails to load rather than meaning "no limit".
     #[serde(deserialize_with = "deserialize_timeout_secs")]
