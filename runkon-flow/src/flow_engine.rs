@@ -4220,6 +4220,7 @@ mod tests {
                 generation,
                 &WaitingOn::Automatic(GateWait {
                     run_id: run.id.clone(),
+                    step_id: None,
                     gate_name: "g".to_string(),
                     kind: GateKind::PrChecks,
                     prompt: None,

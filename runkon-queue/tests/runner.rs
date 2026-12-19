@@ -21,11 +21,11 @@ use runkon_pool::{
 use runkon_queue::{
     Admission, AfterEnd, AfterTarget, BlockerStatus, Claim, ClaimEnd, ClaimEnded, Claimant,
     Claimed, GateDeath, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, Pause,
-    PauseAllow, PhaseDef, PhaseLaunch, PhaseName, PhaseState, PhaseStep, Phases, Placement,
-    PollReport, QueueError, QueueEvent, QueueHost, QueueItem, QueueStore, RememberedOutcome,
-    RememberedResult, ResumeReason, RetryOption, RunResume, RunStart, RunVerdict, Runner,
-    RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate, StartHold, StoredItem, Wait,
-    WaitFacts, RUNNER_CLAIMANT,
+    PauseAllow, PersonRequest, PhaseDef, PhaseLaunch, PhaseName, PhaseState, PhaseStep, Phases,
+    Placement, PollReport, QueueError, QueueEvent, QueueHost, QueueItem, QueueStore,
+    RememberedOutcome, RememberedResult, ResumeReason, RetryOption, RunResume, RunStart,
+    RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate, StartHold,
+    StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -1757,6 +1757,7 @@ fn a_gate_moves_the_item_to_gated_and_back() {
     let engine = w.engine_takes(&run);
     let gate = GateWait {
         run_id: run.clone(),
+        step_id: None,
         gate_name: "approve".into(),
         kind: GateKind::HumanApproval,
         prompt: None,
@@ -2591,6 +2592,7 @@ fn busy_counts_working_and_dead_runs_but_not_gated_or_suspended_ones() {
 
     let gate = GateWait {
         run_id: run.clone(),
+        step_id: None,
         gate_name: "approve".into(),
         kind: GateKind::HumanApproval,
         prompt: None,
@@ -2999,6 +3001,7 @@ fn a_wait_verdict_takes_a_gated_item_back_to_running() {
     let (run, engine) = w.start_phase(&runner, a);
     let gate = GateWait {
         run_id: run.clone(),
+        step_id: None,
         gate_name: "approve".into(),
         kind: GateKind::HumanApproval,
         prompt: None,
@@ -4250,6 +4253,7 @@ impl World {
     fn wait_at_gate(&self, run: &str, engine: &Engine) {
         let gate = GateWait {
             run_id: run.to_string(),
+            step_id: None,
             gate_name: "approve".into(),
             kind: GateKind::HumanApproval,
             prompt: None,
@@ -4638,6 +4642,7 @@ impl World {
     fn stay_at_gate(&self, run: &str, engine: &Engine, kind: GateKind) {
         let gate = GateWait {
             run_id: run.to_string(),
+            step_id: None,
             gate_name: "approve".into(),
             kind,
             prompt: None,
@@ -4662,6 +4667,11 @@ impl World {
 
     /// A waiting step row for the run's gate, for a person to answer; returns its id.
     fn gate_row(&self, run: &str, engine: &Engine) -> String {
+        self.gate_row_of(run, engine, "approve", 0)
+    }
+
+    /// A waiting gate row for the step `name` in its round `iteration`; returns its id.
+    fn gate_row_of(&self, run: &str, engine: &Engine, name: &str, iteration: i64) -> String {
         let now = self.clock.now();
         let step = self
             .runs
@@ -4669,11 +4679,11 @@ impl World {
                 NewStep {
                     generation: engine.generation,
                     workflow_run_id: run.to_string(),
-                    step_name: "approve".into(),
+                    step_name: name.into(),
                     role: "gate".into(),
                     can_commit: false,
                     position: 0,
-                    iteration: 0,
+                    iteration,
                     retry_count: None,
                     gate: Some(GateStepInfo {
                         gate_type: GateKind::HumanApproval,
@@ -5028,4 +5038,246 @@ fn a_new_runner_knows_a_dead_run_waited_for_a_person() {
     assert_eq!(w.poll(&second).resumed_dead, vec![run.clone()]);
     assert_eq!(w.counted(&run), 0);
     assert_eq!(w.gate_death(&run), Some(GateDeath::Resumed));
+}
+
+// ---------------------------------------------------------------------------
+// A gated item follows the gate its run waits at
+// ---------------------------------------------------------------------------
+
+impl World {
+    /// The run opens a gate at the step `name` in its round `iteration`, and its engine
+    /// keeps polling there; returns the wait.
+    fn open_gate(&self, run: &str, engine: &Engine, name: &str, iteration: i64) -> GateWait {
+        let gate = GateWait {
+            run_id: run.to_string(),
+            step_id: Some(self.gate_row_of(run, engine, name, iteration)),
+            gate_name: name.into(),
+            kind: GateKind::HumanApproval,
+            prompt: None,
+            options: vec![],
+            approvals_needed: None,
+            since: self.clock.now().to_rfc3339(),
+        };
+        self.wait_at(&gate, engine);
+        gate
+    }
+
+    /// The engine of the gate's run waits at `gate`.
+    fn wait_at(&self, gate: &GateWait, engine: &Engine) {
+        assert!(self
+            .runs
+            .set_run_waiting(
+                &gate.run_id,
+                &engine.token,
+                engine.generation,
+                &WaitingOn::Person(gate.clone())
+            )
+            .expect("set_run_waiting"));
+    }
+
+    /// A person approves `gate`, and its engine goes on.
+    fn approve(&self, gate: &GateWait, engine: &Engine) {
+        let step = gate.step_id.as_deref().expect("a step id");
+        self.answer_gate(step, &gate.run_id, engine);
+    }
+
+    /// The gates of the item's `queue.item_gated` events, in order.
+    fn gates_announced(&self, id: ItemId) -> Vec<GateWait> {
+        self.host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                QueueEvent::ItemGated { item, gate, .. } if *item == id => gate.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The item is gated at `gate`, keeps its claim, and asks a person for that gate.
+    fn assert_gated_at(&self, id: ItemId, gate: &GateWait) {
+        let item = self.item(id);
+        assert!(item.claim.is_some(), "the claim is kept");
+        assert_eq!(
+            self.step_of(id),
+            Some(PhaseStep::Gated {
+                gate: Some(Box::new(gate.clone()))
+            })
+        );
+        let asked = runkon_queue::wait_for(&item, &WaitFacts::default(), self.clock.now());
+        assert_eq!(
+            asked,
+            Some(Wait::Person(PersonRequest::Gate {
+                phase: item.current_phase().expect("in a phase").clone(),
+                gate: Some(gate.clone()),
+            }))
+        );
+    }
+}
+
+#[test]
+fn a_second_gate_opened_between_two_polls_replaces_the_first() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let first = w.open_gate(&run, &engine, "plan", 0);
+    w.poll(&runner);
+    w.assert_gated_at(a, &first);
+
+    w.approve(&first, &engine);
+    w.clock.advance(1);
+    let second = w.open_gate(&run, &engine, "ship", 0);
+    w.poll(&runner);
+    w.assert_gated_at(a, &second);
+    assert_eq!(w.gates_announced(a), vec![first, second]);
+    assert!(is_item(&w.holders("merge:main")[0], a), "the place is kept");
+}
+
+#[test]
+fn a_second_gate_in_a_nested_run_replaces_the_first() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (root, engine) = w.start_phase(&runner, a);
+    let first = w.open_gate(&root, &engine, "approve", 0);
+    w.poll(&runner);
+
+    w.approve(&first, &engine);
+    let child = w.child_of(&root);
+    let child_engine = w.engine_takes(&child);
+    let second = w.open_gate(&child, &child_engine, "approve", 0);
+    assert_eq!(w.status(&root), WorkflowRunStatus::Waiting);
+    w.poll(&runner);
+    w.assert_gated_at(a, &second);
+    assert_eq!(w.gates_announced(a), vec![first, second]);
+}
+
+#[test]
+fn a_later_round_of_the_same_gate_step_is_another_gate() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let first = w.open_gate(&run, &engine, "approve", 0);
+    w.poll(&runner);
+
+    w.approve(&first, &engine);
+    let second = w.open_gate(&run, &engine, "approve", 1);
+    assert_eq!(first.since, second.since, "only the step row differs");
+    w.poll(&runner);
+    w.assert_gated_at(a, &second);
+    assert_eq!(w.gates_announced(a), vec![first, second]);
+}
+
+#[test]
+fn polls_at_the_same_gate_write_and_announce_nothing() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let gate = w.open_gate(&run, &engine, "approve", 0);
+    w.poll(&runner);
+
+    // Renewing the claim leaves the revision; `QueueStore::update` raises it.
+    let revision = w.item(a).revision;
+    for _ in 0..3 {
+        w.poll(&runner);
+    }
+    assert_eq!(w.item(a).revision, revision);
+    assert_eq!(w.gates_announced(a), vec![gate]);
+}
+
+#[test]
+fn a_gate_stored_without_a_step_id_is_the_same_gate_by_run_name_and_since() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let gate = w.open_gate(&run, &engine, "approve", 0);
+    // As an earlier version stored it.
+    let old = GateWait {
+        step_id: None,
+        ..gate.clone()
+    };
+    w.wait_at(&old, &engine);
+    w.poll(&runner);
+    w.assert_gated_at(a, &old);
+
+    w.wait_at(&gate, &engine);
+    let revision = w.item(a).revision;
+    w.poll(&runner);
+    assert_eq!(w.item(a).revision, revision);
+    assert_eq!(w.gates_announced(a), vec![old]);
+}
+
+#[test]
+fn a_gated_item_whose_run_then_waits_for_a_pool_goes_back_to_running() {
+    let w = world(1);
+    let other = w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let gate = w.open_gate(&run, &engine, "approve", 0);
+    w.poll(&runner);
+    w.assert_gated_at(a, &gate);
+
+    w.approve(&gate, &engine);
+    w.suspend(&run, &engine, "agent", "review");
+    assert!(w.poll(&runner).resumed.is_empty(), "the pool is full");
+    assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+    assert_eq!(w.count("run.suspended"), 1);
+
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    assert_eq!(w.poll(&runner).resumed, vec![run.clone()]);
+    assert!(is_run(&w.holders("agent")[0], &run));
+    assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+    assert_eq!(w.gates_announced(a), vec![gate]);
+}
+
+#[test]
+fn an_engine_that_dies_at_a_gate_leaves_the_item_gated() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let gate = w.open_gate(&run, &engine, "approve", 0);
+    w.poll(&runner);
+
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
+    assert_eq!(w.status(&run), WorkflowRunStatus::NeedsResume);
+    w.assert_gated_at(a, &gate);
+
+    // The new engine runs, and isn't back at the gate yet.
+    let engine = w.engine_takes(&run);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Running);
+    w.poll(&runner);
+    w.assert_gated_at(a, &gate);
+
+    w.wait_at(&gate, &engine);
+    w.poll(&runner);
+    w.assert_gated_at(a, &gate);
+    assert_eq!(w.gates_announced(a), vec![gate.clone()], "announced once");
+
+    w.approve(&gate, &engine);
+    w.poll(&runner);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+}
+
+#[test]
+fn an_engine_that_dies_after_its_gate_was_answered_takes_the_item_out_of_gated() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let gate = w.open_gate(&run, &engine, "approve", 0);
+    w.poll(&runner);
+
+    w.approve(&gate, &engine);
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
+    assert_eq!(w.status(&run), WorkflowRunStatus::NeedsResume);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Running));
 }

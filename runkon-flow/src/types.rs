@@ -20,15 +20,21 @@ pub use runkon_pool::PoolKey;
 /// A gate a run is waiting at.
 ///
 /// `run_id` is the run that owns the gate, which is a descendant when the wait was
-/// inherited from a child run. `gate_name` is the gate step's `step_name`. Hosts find the
-/// step row by `run_id` plus `step_name` with status `waiting`: a run has at most one
-/// waiting row per gate, because a gate resumed after a takeover reuses its waiting row,
-/// and a cancelled run settles its waiting rows as `failed`.
+/// inherited from a child run. `gate_name` is the gate step's `step_name`, and `step_id`
+/// the id of its step row, which identifies the gate ([`is_same_gate`](Self::is_same_gate)).
+/// For a wait stored without a `step_id`, hosts find the row by `run_id` plus `step_name`
+/// with status `waiting`: a run has at most one waiting row per gate, because a gate
+/// resumed after a takeover reuses its waiting row, and a cancelled run settles its waiting
+/// rows as `failed`.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GateWait {
     /// The run that owns the gate.
     pub run_id: String,
+    /// The id of the gate's step row, in the run `run_id`. `None` only in a value stored
+    /// before this field existed.
+    #[serde(default)]
+    pub step_id: Option<String>,
     pub gate_name: String,
     pub kind: GateKind,
     pub prompt: Option<String>,
@@ -43,6 +49,21 @@ pub struct GateWait {
 }
 
 impl GateWait {
+    /// Whether both are waits at the same gate, by the id of its step row. A later round of
+    /// a step has its own row, so it is another gate; an engine that takes the run over
+    /// reuses the row, so it waits at the same gate. When either has no `step_id`, the run,
+    /// the gate's name and `since` are compared instead.
+    pub fn is_same_gate(&self, other: &Self) -> bool {
+        match (&self.step_id, &other.step_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => {
+                self.run_id == other.run_id
+                    && self.gate_name == other.gate_name
+                    && self.since == other.since
+            }
+        }
+    }
+
     /// The wait of a gate from its `waiting` step row, as a run's own gate wait is rebuilt
     /// when a child's wait no longer hides it. `None` for a row without a `gate_type`.
     /// A `pr_approval` row does not store its approvals, so `approvals_needed` is `None`.
@@ -60,6 +81,7 @@ impl GateWait {
             .unwrap_or_default();
         Some(Self {
             run_id: step.workflow_run_id.clone(),
+            step_id: Some(step.id.clone()),
             gate_name: step.step_name.clone(),
             kind,
             prompt: step.gate_prompt.clone(),
@@ -242,6 +264,7 @@ impl From<LegacyBlockedOn> for WaitingOn {
     fn from(b: LegacyBlockedOn) -> Self {
         let wait = |gate_name, kind, prompt, options, approvals_needed| GateWait {
             run_id: String::new(),
+            step_id: None,
             gate_name,
             kind,
             prompt,
@@ -799,6 +822,7 @@ mod tests {
     fn gate_wait(run_id: &str, kind: GateKind, since: &str) -> GateWait {
         GateWait {
             run_id: run_id.to_string(),
+            step_id: None,
             gate_name: "g".to_string(),
             kind,
             prompt: Some("ok?".to_string()),
@@ -822,6 +846,7 @@ mod tests {
                 "2026-01-01T00:00:00+00:00",
             )),
             WaitingOn::Automatic(GateWait {
+                step_id: Some("step-1".to_string()),
                 approvals_needed: Some(2),
                 ..gate_wait("r2", GateKind::PrApproval, "2026-01-01T00:00:00+00:00")
             }),
@@ -846,6 +871,43 @@ mod tests {
         .unwrap();
         assert_eq!(json["type"], "resource");
         assert_eq!(json["pool"], "p");
+    }
+
+    #[test]
+    fn a_gate_wait_stored_without_a_step_id_reads_as_none() {
+        let json = r#"{"type":"person","run_id":"r","gate_name":"g","kind":"human_approval",
+            "prompt":null,"options":[],"approvals_needed":null,"since":"t"}"#;
+        let w = WaitingOn::from_stored_json(json).unwrap();
+        assert!(
+            matches!(&w, WaitingOn::Person(g) if g.step_id.is_none() && g.run_id == "r"),
+            "{w:?}"
+        );
+    }
+
+    #[test]
+    fn is_same_gate_compares_step_ids_and_falls_back_without_one() {
+        let (t1, t2) = ("2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00");
+        let wait = |run: &str, step: Option<&str>, since: &str| GateWait {
+            step_id: step.map(String::from),
+            ..gate_wait(run, GateKind::HumanApproval, since)
+        };
+        let a = wait("r", Some("s1"), t1);
+        assert!(a.is_same_gate(&wait("r", Some("s1"), t2)), "a takeover");
+        assert!(!a.is_same_gate(&wait("r", Some("s2"), t1)), "a later round");
+
+        let old = wait("r", None, t1);
+        for other in [&a, &old] {
+            assert!(old.is_same_gate(other) && other.is_same_gate(&old));
+        }
+        for step in [None, Some("s1")] {
+            assert!(!old.is_same_gate(&wait("r", step, t2)), "another start");
+            assert!(!old.is_same_gate(&wait("r2", step, t1)), "another run");
+            let renamed = GateWait {
+                gate_name: "h".to_string(),
+                ..wait("r", step, t1)
+            };
+            assert!(!old.is_same_gate(&renamed), "another gate");
+        }
     }
 
     #[test]
@@ -885,6 +947,7 @@ mod tests {
     #[test]
     fn gate_wait_from_row_logs_bad_options_and_falls_back_on_since() {
         let row = |options: Option<&str>, started_at: Option<&str>| WorkflowRunStep {
+            id: "step-1".to_string(),
             workflow_run_id: "r".to_string(),
             step_name: "g".to_string(),
             gate_type: Some("human_approval".to_string()),
@@ -898,6 +961,7 @@ mod tests {
         let w = GateWait::from_waiting_gate_row(&row(Some("not json"), None), run_start).unwrap();
         assert!(w.options.is_empty());
         assert_eq!(w.since, run_start);
+        assert_eq!(w.step_id.as_deref(), Some("step-1"));
 
         // An option without a string value is skipped; the others stay. The row's own
         // start wins over the fallback.

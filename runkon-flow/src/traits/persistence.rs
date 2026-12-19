@@ -600,8 +600,9 @@ pub trait RunStore: Send + Sync {
     /// **Ancestors.** In the same write (lock or transaction), the backend recomputes
     /// every ancestor reached through `parent_workflow_run_id`, from the direct parent up.
     /// An ancestor's candidates are the waits of its direct children in `waiting` status
-    /// plus its own gate wait (one whose `run_id` is the ancestor's id); it shows the most
-    /// pressing one ([`WaitingOn::most_pressing`]: `Person` first, then the oldest
+    /// plus its own gate wait (one whose `run_id` is the ancestor's id; rebuilt from its
+    /// waiting step row, it carries that row's id as `step_id`); it shows the most pressing
+    /// one ([`WaitingOn::most_pressing`]: `Person` first, then the oldest
     /// `since`) with status `waiting`. An ancestor left with no candidate that waited on an
     /// inherited wait goes back to `running`. Only `running` and `waiting` ancestors are
     /// changed: a `pending`, `cancelling` or terminal ancestor is left alone. Ancestor

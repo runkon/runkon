@@ -46,7 +46,7 @@ One row per workflow run, child runs included.
 | `inputs` | json | yes | | An object of string inputs. Written by hosts. |
 | `parent_workflow_run_id` | id | yes | | The parent workflow run of a child run, in the same store. Waits propagate to ancestors along it. |
 | `iteration` | integer | no | 0 | |
-| `blocked_on` | json | yes | | What a `waiting` run waits on: the serialized `WaitingOn` (`Person` or `Automatic` gate wait, or `Resource` pool wait, each with its `run_id` and `since`). Empty unless the run is `waiting`. |
+| `blocked_on` | json | yes | | What a `waiting` run waits on: the serialized `WaitingOn` (`Person` or `Automatic` gate wait, or `Resource` pool wait, each with its `run_id` and `since`, and a gate wait with the `step_id` of the gate's step row). Empty unless the run is `waiting`. |
 | `total_duration_ms` | integer | yes | | Written by hosts. |
 | `error` | text | yes | | |
 | `dismissed` | boolean | no | false | Written by hosts. |

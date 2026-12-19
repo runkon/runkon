@@ -542,5 +542,10 @@ reports:
 | the item's own events | `queue.phase_started`, `queue.item_gated`, `queue.item_parked`, … |
 | `Empty` | `queue.empty`, once each time every item is done or parked |
 
+`queue.item_gated` is sent once for each gate the item's run waits at, also when a second
+gate opens before the runner saw the first one answered. A gate is its step row
+(`GateWait::step_id`), so a later round of the same step is another gate, and a run resumed
+at its gate after its engine died is still at the same one.
+
 `run.suspended` is reported at most once per suspension per runner. A run's own process
 still emits runkon-flow's `EngineEvent::RunSuspended`.

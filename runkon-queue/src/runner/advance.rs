@@ -4,8 +4,8 @@
 use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
-use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::types::{WaitingOn, WorkflowRun};
+use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
+use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun};
 use runkon_pool::{Holder, Place, PoolStatus};
 use serde::de::DeserializeOwned;
 
@@ -73,6 +73,10 @@ where
             return Ok(());
         };
         let gated = matches!(step, PhaseStep::Gated { .. });
+        let stored_gate = match step {
+            PhaseStep::Gated { gate } => gate.as_deref(),
+            _ => None,
+        };
         let run_id = run_id.clone();
         let def = self.phase_def(name)?;
         let run = self.get_run(&run_id)?;
@@ -110,19 +114,38 @@ where
                 }
             }
             Some((run, WorkflowRunStatus::Waiting)) => match &run.waiting_on {
-                Some(WaitingOn::Person(gate) | WaitingOn::Automatic(gate)) if !gated => {
-                    let gate = gate.clone();
-                    self.update_item(&item, now, |it| it.phase_gated(Some(gate.clone()), now))?;
+                // A gate answered since the last poll may have led straight to another.
+                // `update_item` always writes, so the same gate is left out here.
+                Some(WaitingOn::Person(gate) | WaitingOn::Automatic(gate)) => {
+                    if !stored_gate.is_some_and(|stored| stored.is_same_gate(gate)) {
+                        self.update_item(&item, now, |it| it.phase_gated(Some(gate.clone()), now))?;
+                    }
                 }
-                // Suspensions are reported for every run, in `report_suspensions`.
-                _ => {}
+                // The run went on from its gate and suspended. Suspensions are reported for
+                // every run, in `report_suspensions`.
+                Some(WaitingOn::Resource { .. }) if gated => {
+                    self.update_item(&item, now, |it| it.phase_resumed(now))?;
+                }
+                Some(WaitingOn::Resource { .. }) | None => {}
             },
-            Some((
-                _,
-                WorkflowRunStatus::Running
-                | WorkflowRunStatus::NeedsResume
-                | WorkflowRunStatus::Cancelling,
-            )) => {
+            Some((_, status @ (WorkflowRunStatus::Running | WorkflowRunStatus::NeedsResume))) => {
+                // A run whose engine died at its gate comes back to the same gate.
+                let still_open = stored_gate.is_some_and(|gate| {
+                    self.gate_open(gate).unwrap_or_else(|e| {
+                        // A failure must not skip the renewals below.
+                        tracing::warn!(
+                            "runner: could not read the gate of item {}'s {status} run \
+                             {run_id}; looking again next poll: {e}",
+                            item.id
+                        );
+                        true
+                    })
+                });
+                if gated && !still_open {
+                    self.update_item(&item, now, |it| it.phase_resumed(now))?;
+                }
+            }
+            Some((_, WorkflowRunStatus::Cancelling)) => {
                 if gated {
                     self.update_item(&item, now, |it| it.phase_resumed(now))?;
                 }
@@ -167,6 +190,18 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Whether the gate's step row still waits, so it has no answer yet. False for a gate
+    /// stored without its row's id.
+    fn gate_open(&self, gate: &GateWait) -> Result<bool, QueueError> {
+        let Some(step_id) = &gate.step_id else {
+            return Ok(false);
+        };
+        let steps = self.stores.runs.get_steps(&gate.run_id).map_err(flow_err)?;
+        Ok(steps
+            .iter()
+            .any(|step| step.id == *step_id && step.status == WorkflowStepStatus::Waiting))
     }
 
     /// Act on the host's verdict about the phase's run, which ended or is missing. False on
