@@ -62,6 +62,20 @@ pub enum ParkReason {
         item: ItemId,
         /// How its wait ended.
         end: AfterEnd,
+        /// Why the other item was parked when the hold ended. A copy: retrying or removing
+        /// that item later doesn't change it. It nests when the other item was itself
+        /// parked with `AfterEnded`, keeping at most
+        /// [`MAX_AFTER_REASONS`](Self::MAX_AFTER_REASONS) reasons below this one; the
+        /// deepest ones in a longer chain are dropped. `None` when the other item left the
+        /// queue, for a park stored before this field existed, and at that limit.
+        ///
+        /// Serialized as `other_reason`, because `reason` is this enum's tag.
+        #[serde(
+            rename = "other_reason",
+            default,
+            skip_serializing_if = "Option::is_none"
+        )]
+        reason: Option<Box<ParkReason>>,
     },
     /// A person held the item.
     Held {
@@ -86,6 +100,22 @@ pub enum ParkReason {
 }
 
 impl ParkReason {
+    /// How many nested reasons [`end_after`](QueueItem::end_after) keeps in an
+    /// [`AfterEnded`](Self::AfterEnded). Each one is a level of JSON, and `serde_json`
+    /// refuses to read more than 128, so an unbounded chain could be stored and never
+    /// read again.
+    pub const MAX_AFTER_REASONS: usize = 32;
+
+    /// Drop the reasons nested more than `keep` deep below this one.
+    pub(crate) fn keep_after_reasons(&mut self, keep: usize) {
+        if let Self::AfterEnded { reason, .. } = self {
+            match reason {
+                Some(inner) if keep > 0 => inner.keep_after_reasons(keep - 1),
+                _ => *reason = None,
+            }
+        }
+    }
+
     /// [`NeedsPerson`](Self::NeedsPerson) in `phase`.
     pub(crate) fn needs_person(
         phase: &PhaseName,
@@ -111,6 +141,7 @@ impl ParkReason {
     }
 
     /// The run the reason names, if any: the failed or asking run, or the last attempt's.
+    /// `None` for [`AfterEnded`](Self::AfterEnded): the other item's run isn't this item's.
     pub fn run_id(&self) -> Option<&str> {
         match self {
             Self::Failed { run_id, .. } | Self::NeedsPerson { run_id, .. } => run_id.as_deref(),
@@ -755,6 +786,15 @@ mod tests {
         assert!(!it.clear_being_fixed());
     }
 
+    /// The park of an item that waited for one parked with `reason`.
+    fn after_ended(end: AfterEnd, reason: Option<ParkReason>) -> ParkReason {
+        ParkReason::AfterEnded {
+            item: ItemId::new(),
+            end,
+            reason: reason.map(Box::new),
+        }
+    }
+
     #[test]
     fn park_reasons_round_trip() {
         for reason in [
@@ -766,14 +806,38 @@ mod tests {
                 message: "please sign".into(),
             },
             ParkReason::AttemptsExhausted { attempts: vec![] },
-            ParkReason::AfterEnded {
-                item: ItemId::new(),
-                end: AfterEnd::OtherLeft,
-            },
+            after_ended(AfterEnd::OtherLeft, None),
+            after_ended(AfterEnd::OtherFailed, Some(failed(Some("r")))),
+            after_ended(
+                AfterEnd::OtherNeedsPerson,
+                Some(after_ended(AfterEnd::OtherFailed, Some(failed(None)))),
+            ),
             ParkReason::Held { note: "n".into() },
         ] {
             let json = serde_json::to_string(&reason).unwrap();
             assert_eq!(serde_json::from_str::<ParkReason>(&json).unwrap(), reason);
         }
+    }
+
+    #[test]
+    fn an_ended_hold_stores_the_other_reason_only_when_there_is_one() {
+        let none = after_ended(AfterEnd::OtherFailed, None);
+        let json = serde_json::to_value(&none).unwrap();
+        assert!(json.get("other_reason").is_none(), "{json}");
+        // What a build without the field stored.
+        assert_eq!(serde_json::from_value::<ParkReason>(json).unwrap(), none);
+
+        let some = after_ended(AfterEnd::OtherFailed, Some(failed(Some("r"))));
+        let json = serde_json::to_value(&some).unwrap();
+        assert_eq!(json["reason"], "after_ended");
+        assert_eq!(json["other_reason"]["reason"], "failed");
+    }
+
+    #[test]
+    fn an_ended_hold_names_no_run_of_its_own() {
+        let other = failed(Some("r"));
+        assert_eq!(other.run_id(), Some("r"));
+        let reason = after_ended(AfterEnd::OtherFailed, Some(other));
+        assert_eq!(reason.run_id(), None);
     }
 }

@@ -27,7 +27,8 @@
 //!   and [`fingerprint`](QueueHost::fingerprint) ([`RememberedResult`]), and reused with no
 //!   run until the fingerprint changes.
 //! - **`after` holds.** An item waits until another is done; the hold ends with an
-//!   [`AfterEnd`] when the other item fails, leaves or needs a person.
+//!   [`AfterEnd`] when the other item fails, leaves or needs a person, and the waiting
+//!   item's [`ParkReason::AfterEnded`] keeps a copy of the other item's park reason.
 //! - **Claims.** One claimant per item, with a lease and fencing; a failed or expired claim
 //!   is an attempt, and at the item's cap (default 1) the item goes to a person with the
 //!   attempts listed. An agent's claim goes through the host's admission check
