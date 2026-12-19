@@ -8,7 +8,9 @@
 //! - **Atomicity.** Each method is one atomic step. `acquire` counts the pool's places,
 //!   ranks the holder and inserts its place (or its waiter row) without another call
 //!   coming between, across threads and, for a database backend, across processes. So
-//!   concurrent `acquire`s on a full pool take exactly `capacity` places.
+//!   concurrent `acquire`s on a full pool take exactly `capacity` places. A method that
+//!   only reads (`grantable`, `status`) sees one committed state of everything it reads,
+//!   and needn't keep writers out.
 //! - **Capacity.** Capacity is stored per key or pattern as a *default* and an optional
 //!   *override*. Each open records the [`PoolSpec`](crate::PoolSpec)s it is given as
 //!   defaults (an upsert: the last open wins) and never touches an override;
