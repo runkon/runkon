@@ -375,6 +375,9 @@ where
         }
         let items = self.stores.queue.list_open()?;
         for (root, tree) in dead {
+            if self.lease_lost() {
+                return Ok(());
+            }
             match self.dead_root(&root, now) {
                 Ok(DeadRoot::Resume) => {}
                 Ok(DeadRoot::Leave) => continue,
@@ -560,6 +563,8 @@ where
     ///
     /// A death at a gate for a person isn't counted when the tree is resumed, but at the
     /// next death that finds it never got back to one ([`GateDeath`]).
+    ///
+    /// A runner that lost its lease counts and resumes nothing: the error says so.
     fn handle_dead_tree(
         &self,
         root: &str,
@@ -624,6 +629,9 @@ where
             }
         }
 
+        // The host's answers may have taken long.
+        self.check_lease()?;
+
         // Before the resume, so a runner that stops in between can't resume for free again
         // and again.
         if at_gate {
@@ -652,8 +660,12 @@ where
             self.mark_started(&run.id, now);
         }
         if let Err(e) = self.host.resume_run(root, &resume) {
-            // Kept on the dead runs, so the park reason can say why resuming gave up.
             let why = format!("resuming run {root} failed: {e}");
+            if let Err(lost) = self.check_lease() {
+                tracing::warn!("runner: {why}");
+                return Err(lost);
+            }
+            // Kept on the dead runs, so the park reason can say why resuming gave up.
             for run in dead {
                 let _ = self
                     .stores

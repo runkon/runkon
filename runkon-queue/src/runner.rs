@@ -7,6 +7,13 @@
 //!    [`QueueError::RunnerHeld`]; a stop asked for ([`RunnerStore::request_stop`] or
 //!    [`RunnerStop::stop`]) ends it.
 //!
+//!    The lease is renewed again every third of [`runner_lease`](RunnerConfig::runner_lease)
+//!    until the poll ends, so a slow host call, such as a long
+//!    [`prepare`](QueueHost::prepare), doesn't outlive it. Right before the runner records,
+//!    starts or resumes a run, it checks that it still holds the lease. When it doesn't, it
+//!    starts nothing, leaves the item's claim, place and attempts to the new runner, and the
+//!    poll ends with [`QueueError::RunnerHeld`].
+//!
 //!    Then, before anything is reaped, **renew** the runner's claim on every item whose phase
 //!    is running or gated, and the place the item holds, or take them again when they are
 //!    gone, so a gap in polling (the machine slept, the runner was restarted) costs a live
@@ -111,6 +118,7 @@ mod advance;
 mod answered;
 mod busy;
 mod grant;
+mod lease;
 mod reap;
 mod remember;
 mod renew;
@@ -141,6 +149,7 @@ use crate::runner_store::{Pause, PoolHold, RunnerClaim, RunnerInfo, RunnerLease,
 use crate::state::{PhaseState, PhaseStep};
 use crate::store::QueueStore;
 use crate::Fenced;
+use lease::PollClock;
 
 /// The claimant id the runner claims items as. One runner runs per database, so every
 /// runner uses the same id, and a runner started after another one crashed carries on
@@ -152,8 +161,14 @@ pub const RUNNER_CLAIMANT: &str = "runkon-queue-runner";
 pub struct RunnerConfig {
     /// How long [`Runner::run`] sleeps between polls. Default 5 seconds.
     pub poll_interval: std::time::Duration,
-    /// The runner's own lease, renewed every poll. A runner that stops polling for longer
-    /// lets another one start. Default 60 seconds.
+    /// The runner's own lease, renewed at the start of every poll and every third of it
+    /// while the poll goes on, so a host call may take longer than this. A runner that stops
+    /// polling for longer lets another one start. Default 60 seconds.
+    ///
+    /// A runner that lost its lease anyway (the machine slept, or the store couldn't be
+    /// written) starts and resumes no run: it checks the lease right before each. A host call
+    /// that hangs keeps the lease for as long as it hangs, so give such a call a timeout of
+    /// its own.
     pub runner_lease: Duration,
     /// The lease of the claim the runner takes on an item for a phase, renewed every poll
     /// while the phase runs or is gated, before expired claims are reaped. So a runner that
@@ -263,7 +278,8 @@ pub struct PollReport {
     pub resumed: Vec<String>,
     /// Items moved on because their phase run ended, or was created and never started.
     pub advanced: usize,
-    /// Whether the runner stops: a stop was asked for. Nothing else ran.
+    /// Whether the runner stops: a stop was asked for, and nothing else ran, or
+    /// [`Runner::shutdown`] was called during the poll, which then ended early.
     pub stop: bool,
 }
 
@@ -308,7 +324,15 @@ struct Memory {
     /// `queue.paused`.
     pause: Option<Pause>,
     empty_fired: bool,
+    /// The runner has no lease any more: it released it, or another runner took it over.
     released: bool,
+    /// Another runner took the lease over.
+    lost: bool,
+    /// A beat during the last poll reported a request to drop the holds, which the next poll
+    /// carries out.
+    drop_holds: bool,
+    /// The time during the current poll.
+    clock: PollClock,
 }
 
 /// The one scheduler per database: it starts items' phases and resumes suspended and dead
@@ -403,6 +427,9 @@ where
                 pause: None,
                 empty_fired: false,
                 released: false,
+                lost: false,
+                drop_holds: false,
+                clock: PollClock::start(now),
             }),
             stop: RunnerStop::default(),
             info,
@@ -475,8 +502,11 @@ where
     /// with it and a fixed clock; [`run`](Self::run) calls it in a loop.
     ///
     /// A failure on one item, run or pool is logged and the poll goes on. Errors:
-    /// [`QueueError::RunnerHeld`] when another runner took the lease over (the runner must
-    /// stop), and the runner store's errors on the heartbeat.
+    /// [`QueueError::RunnerHeld`] when another runner took the lease over, before the poll or
+    /// during it (the runner must stop), and the runner store's errors on the heartbeat.
+    ///
+    /// The lease is renewed from a second thread until the poll returns, at `now` plus the
+    /// time passed since the call.
     pub fn poll_once(&self, now: DateTime<Utc>) -> Result<PollReport, QueueError> {
         let mut report = PollReport::default();
         if self.stop.is_stopped() || self.memory().released {
@@ -484,24 +514,19 @@ where
             return Ok(report);
         }
 
-        let (lease, holds) = {
+        {
             let mut memory = self.memory();
+            memory.clock = PollClock::start(now);
             memory
                 .holds
                 .retain(|_, hold| hold.until.is_some_and(|until| until > now));
-            let holds: Vec<PoolHold> = memory.holds.values().cloned().collect();
-            (memory.lease.clone(), holds)
-        };
-        match self
-            .stores
-            .runner
-            .heartbeat(&lease, self.config.runner_lease, &holds, now)?
-        {
+        }
+        match self.beat(now)? {
             Fenced::Applied(beat) => {
                 {
+                    // Asked for since the last poll, or during it.
                     let mut memory = self.memory();
-                    memory.lease = beat.lease;
-                    if beat.drop_holds {
+                    if std::mem::take(&mut memory.drop_holds) {
                         tracing::info!(
                             "runner {}: asked to drop its admission holds ({})",
                             self.info.id,
@@ -517,22 +542,31 @@ where
                 }
                 self.see_pause(beat.paused);
             }
-            Fenced::Stale => {
-                self.memory().released = true;
-                return Err(match self.stores.runner.runner()? {
-                    Some(record) => QueueError::RunnerHeld {
-                        runner: Box::new(record),
-                    },
-                    None => QueueError::backend("the runner record vanished"),
-                });
-            }
+            Fenced::Stale => return self.end_without_lease(report),
         }
 
-        let reapable = self.renew_live(now);
-        self.reap(now, reapable, &mut report);
-        self.grant(now, &mut report);
-        self.advance(now, &mut report);
+        self.keeping_lease(|| self.work(now, &mut report));
+        if self.lease_lost() {
+            return self.end_without_lease(report);
+        }
         Ok(report)
+    }
+
+    /// The steps of a poll after its heartbeat, up to the one that finds the lease gone.
+    fn work(&self, now: DateTime<Utc>, report: &mut PollReport) {
+        let reapable = self.renew_live(now);
+        if self.lease_lost() {
+            return;
+        }
+        self.reap(now, reapable, report);
+        if self.lease_lost() {
+            return;
+        }
+        self.grant(now, report);
+        if self.lease_lost() {
+            return;
+        }
+        self.advance(now, report);
     }
 
     /// Poll every [`poll_interval`](RunnerConfig::poll_interval) until stopped (by

@@ -41,10 +41,16 @@ where
             return;
         };
         for item in &items {
+            if self.lease_lost() {
+                return;
+            }
             let id = item.id;
             if let Err(e) = self.advance_item(item.clone(), &statuses, now, report) {
                 tracing::warn!("runner: could not move item {id} on: {e}");
             }
+        }
+        if self.lease_lost() {
+            return;
         }
         if let Err(e) = self.report_suspensions(&items) {
             tracing::warn!("runner: could not read the runs that wait for pools: {e}");
@@ -487,6 +493,8 @@ where
             launch.inputs.extend(extra);
             Ok(launch)
         });
+        // Whatever the host answered: another runner may be starting the run by now.
+        self.check_lease_after(item.id, &def.name, &planned)?;
         let launch = match planned {
             Ok(launch) => launch,
             Err(e @ QueueError::Transient { .. }) => {

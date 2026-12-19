@@ -281,8 +281,9 @@ pub trait QueueHost<P>: Send + Sync {
     /// The workflow and inputs `item` runs in `phase`, called just before the queue starts
     /// the phase's run, after [`prepare`](Self::prepare).
     ///
-    /// An error stops the start, as one from [`prepare`](Self::prepare) does. The default runs
-    /// the phase's workflow with no inputs.
+    /// An error stops the start, as one from [`prepare`](Self::prepare) does. What `prepare`
+    /// says about a slow call and a lost runner lease holds here too. The default runs the
+    /// phase's workflow with no inputs.
     fn launch(&self, item: &QueueItem<P>, phase: &PhaseDef) -> Result<PhaseLaunch, QueueError> {
         let _ = item;
         Ok(PhaseLaunch {
@@ -456,6 +457,9 @@ pub trait QueueHost<P>: Send + Sync {
     /// crash between the two leaves a pending run that the runner starts again, never a
     /// second run for one phase.
     ///
+    /// When the runner lost its lease by the time this returns, it doesn't record the run and
+    /// cancels it, if it is still `pending` and unleased; the new runner creates its own.
+    ///
     /// An error stops the start, as one from [`prepare`](Self::prepare) does. **Return
     /// [`QueueError::Transient`] only when no run was created:** the runner calls this method
     /// again at the next poll, and knows nothing of a run whose id it wasn't given.
@@ -495,7 +499,8 @@ pub trait QueueHost<P>: Send + Sync {
     /// The runner calls it for a run that suspended on a full pool once it has granted the
     /// place ([`ResumeReason::Granted`]), for a run whose engine died
     /// ([`ResumeReason::Died`]), including runs started outside the queue, and for a
-    /// person's retry that resumes a run ([`ResumeReason::Retried`]).
+    /// person's retry that resumes a run ([`ResumeReason::Retried`]). Right before each, it
+    /// checks that it still holds its own lease, and calls nothing when it doesn't.
     fn resume_run(&self, run_id: &str, resume: &RunResume) -> Result<(), QueueError>;
 
     /// What to do with `item` now that `run`, its run in `phase`, has ended. The runner
@@ -606,6 +611,16 @@ pub trait QueueHost<P>: Send + Sync {
     /// Called once per run start, while the item's claim is held. It may be called again
     /// for the same phase when the phase runs again, so it should be idempotent. The
     /// default does nothing.
+    ///
+    /// It may take longer than the runner's
+    /// [`runner_lease`](crate::RunnerConfig::runner_lease): the runner renews its lease while
+    /// the call runs. But it runs on the runner's poll, so it delays every other item, and a
+    /// stop waits for it. A call that hangs keeps the lease, and so every other runner out,
+    /// for as long as it hangs: give whatever can hang, such as a fetch, a timeout.
+    ///
+    /// Should the runner lose its lease anyway (the machine slept, say), it starts no run
+    /// when this returns, whatever the answer, and the new runner calls this again for the
+    /// same item, possibly while the first call still runs. So it must cope with that too.
     ///
     /// An error stops the start, and the runner asks [`start_failed`](Self::start_failed)
     /// what to do; by default it counts a failed attempt. On [`QueueError::Transient`] (see
