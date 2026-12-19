@@ -23,9 +23,9 @@ use runkon_queue::{
     Claimant, Claimed, GateDeath, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem,
     ParkReason, Pause, PauseAllow, PersonRequest, PhaseDef, PhaseLaunch, PhaseName, PhaseState,
     PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost, QueueItem,
-    QueueStore, RememberedOutcome, RememberedResult, ResumeReason, RetryOption, RunResume, RunStart,
-    RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate, StartHold,
-    StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
+    QueueStore, RememberedOutcome, RememberedResult, ResumeReason, RetryOption, RunResume,
+    RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate,
+    StartHold, StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -6085,7 +6085,10 @@ fn a_place_taken_again_may_put_the_pool_over_its_capacity() {
     assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
 
     assert!(w.pools.release(&outside).expect("release").is_applied());
-    assert!(w.poll(&runner).started.is_empty(), "a still holds its place");
+    assert!(
+        w.poll(&runner).started.is_empty(),
+        "a still holds its place"
+    );
     w.complete(&run);
     w.poll(&runner);
     assert!(w.item(a).is_done());
