@@ -22,11 +22,13 @@
 /// too), naming it; taking over a lease that ran out or was released, with the next
 /// generation; concurrent acquires granting exactly one; heartbeats fenced by token and
 /// generation, storing holds and reporting the stop flag; `request_stop` with and without
-/// a live runner; a second release being stale; resume counts kept per run until
+/// a live runner; `cancel_stop` withdrawing a stop only before a heartbeat delivered it, also
+/// when the two race; `drop_holds` clearing the stored holds at the next heartbeat, which
+/// reports it once; neither outliving its runner; a second release being stale; resume counts kept per run until
 /// cleared; gate deaths kept per run across a runner restart, cleared by `record_resume`
 /// and `clear_resumes`, and apart from the count otherwise; and the pause: set and cleared with no runner, kept across acquire, release,
 /// takeover and `request_stop`, carried by the record and (while active) the heartbeat,
-/// checked, and truncated to whole microseconds.
+/// checked, truncated to whole microseconds, and kept with each `PauseAllow` value.
 #[macro_export]
 macro_rules! runner_store_conformance {
     ($make_store:expr $(,)?) => {
@@ -35,8 +37,8 @@ macro_rules! runner_store_conformance {
             use super::*;
 
             use ::runkon_queue::{
-                Fenced, GateDeath, Pause, PauseAllow, PoolHold, RunnerClaim, RunnerInfo,
-                RunnerLease, RunnerStore,
+                Fenced, GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim,
+                RunnerInfo, RunnerLease, RunnerStore,
             };
             use $crate::FakeClock;
 
@@ -244,6 +246,180 @@ macro_rules! runner_store_conformance {
                 assert!(record.is_live(now));
                 assert!(!record.stop_requested);
                 assert_eq!(record.stopped_at, None);
+            }
+
+            /// Heartbeat `lease0` at `now` with `holds`, expecting it to apply.
+            fn beat(
+                s: &dyn RunnerStore,
+                lease0: &RunnerLease,
+                holds: &[PoolHold],
+                now: ::chrono::DateTime<::chrono::Utc>,
+            ) -> RunnerBeat {
+                s.heartbeat(lease0, lease(), holds, now)
+                    .expect("heartbeat")
+                    .applied()
+                    .expect("the lease is current")
+            }
+
+            fn a_hold(clock: &FakeClock) -> PoolHold {
+                PoolHold {
+                    pool: ::runkon_pool::PoolKey::new("agent"),
+                    until: Some(clock.now() + ::chrono::Duration::hours(5)),
+                    reason: "usage limit".to_string(),
+                }
+            }
+
+            /// A stop is withdrawn once, and the next heartbeat reports none.
+            #[test]
+            fn a_pending_stop_is_withdrawn() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let now = clock.now();
+                assert!(!s.cancel_stop(now).expect("cancel_stop"), "no runner");
+                assert_eq!(s.runner().expect("runner"), None);
+
+                let first = granted(s.acquire_runner(&info("a"), lease(), now).expect("acquire"));
+                let before = s.runner().expect("runner");
+                assert!(!s.cancel_stop(now).expect("cancel_stop"), "no stop");
+                assert_eq!(s.runner().expect("runner"), before);
+
+                assert!(s.request_stop(now).expect("request_stop"));
+                assert!(s.cancel_stop(now).expect("cancel_stop"));
+                assert_eq!(s.runner().expect("runner"), before, "as if never asked");
+                assert!(!s.cancel_stop(now).expect("cancel_stop"), "withdrawn once");
+                assert!(!beat(s, &first, &[], now).stop_requested);
+
+                // With the lease run out, no runner is live: nothing changes.
+                assert!(s.request_stop(now).expect("request_stop"));
+                let later = first.lease_until + ::chrono::Duration::microseconds(1);
+                assert!(!s.cancel_stop(later).expect("cancel_stop"), "not live");
+                let record = s.runner().expect("runner").expect("record");
+                assert!(record.stop_requested && !record.stop_delivered);
+            }
+
+            /// A stop a heartbeat reported can't be withdrawn, and the next runner starts
+            /// without it.
+            #[test]
+            fn a_delivered_stop_is_not_withdrawn() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let now = clock.now();
+                let first = granted(s.acquire_runner(&info("a"), lease(), now).expect("acquire"));
+                assert!(s.request_stop(now).expect("request_stop"));
+                assert!(beat(s, &first, &[], now).stop_requested);
+                let record = s.runner().expect("runner").expect("record");
+                assert!(record.stop_requested && record.stop_delivered);
+
+                assert!(!s.cancel_stop(now).expect("cancel_stop"));
+                assert_eq!(s.runner().expect("runner"), Some(record));
+                assert!(beat(s, &first, &[], now).stop_requested, "still reported");
+
+                assert!(s.release_runner(&first, now).expect("release").is_applied());
+                let record = s.runner().expect("runner").expect("record");
+                assert!(!record.stop_requested && !record.stop_delivered);
+                assert!(!s.cancel_stop(now).expect("cancel_stop"), "released");
+
+                let second = granted(s.acquire_runner(&info("b"), lease(), now).expect("acquire"));
+                assert!(!beat(s, &second, &[], now).stop_requested);
+
+                // A takeover of a stopping runner that never released clears it as well.
+                assert!(s.request_stop(now).expect("request_stop"));
+                assert!(beat(s, &second, &[], now).stop_requested);
+                let later = now + lease() + ::chrono::Duration::microseconds(1);
+                granted(
+                    s.acquire_runner(&info("c"), lease(), later)
+                        .expect("acquire"),
+                );
+                let record = s.runner().expect("runner").expect("record");
+                assert!(!record.stop_requested && !record.stop_delivered);
+            }
+
+            /// Of a concurrent cancel and heartbeat, one wins: the stop is withdrawn, or the
+            /// runner hears of it.
+            #[test]
+            fn a_stop_is_withdrawn_or_delivered_never_both() {
+                let store = ::std::sync::Arc::new(($make_store)());
+                let now = FakeClock::new().now();
+                let first = granted(
+                    store
+                        .acquire_runner(&info("a"), lease(), now)
+                        .expect("acquire"),
+                );
+                for _ in 0..20 {
+                    assert!(store.request_stop(now).expect("request_stop"));
+                    let canceller = {
+                        let store = ::std::sync::Arc::clone(&store);
+                        ::std::thread::spawn(move || store.cancel_stop(now).expect("cancel_stop"))
+                    };
+                    let stop = beat(store.as_ref(), &first, &[], now).stop_requested;
+                    let cancelled = canceller.join().expect("thread");
+                    assert_ne!(cancelled, stop);
+                    if stop {
+                        // Delivered for good: there is nothing left to race for.
+                        break;
+                    }
+                }
+            }
+
+            /// Dropped holds are gone from the record at the next heartbeat, whatever it
+            /// passes, and it alone reports the request.
+            #[test]
+            fn dropped_holds_are_cleared_at_the_next_heartbeat() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let now = clock.now();
+                assert!(!s.drop_holds(now).expect("drop_holds"), "no runner");
+                assert_eq!(s.runner().expect("runner"), None);
+
+                let first = granted(s.acquire_runner(&info("a"), lease(), now).expect("acquire"));
+                let holds = vec![a_hold(&clock)];
+                assert!(!beat(s, &first, &holds, now).drop_holds);
+                let later = now + lease() + ::chrono::Duration::microseconds(1);
+                assert!(!s.drop_holds(later).expect("drop_holds"), "not live");
+                let record = s.runner().expect("runner").expect("record");
+                assert!(!record.drop_holds_requested);
+
+                assert!(s.drop_holds(now).expect("drop_holds"));
+                assert!(s.drop_holds(now).expect("drop_holds"), "asked twice is one");
+                let record = s.runner().expect("runner").expect("record");
+                assert!(record.drop_holds_requested);
+                assert_eq!(record.holds, holds, "kept until the heartbeat");
+
+                assert!(beat(s, &first, &holds, now).drop_holds);
+                let record = s.runner().expect("runner").expect("record");
+                assert!(record.holds.is_empty() && !record.drop_holds_requested);
+
+                assert!(!beat(s, &first, &holds, now).drop_holds, "reported once");
+                let record = s.runner().expect("runner").expect("record");
+                assert_eq!(record.holds, holds);
+            }
+
+            /// A request to drop the holds ends with the runner it was made to.
+            #[test]
+            fn a_request_to_drop_holds_does_not_outlive_its_runner() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let now = clock.now();
+                let first = granted(s.acquire_runner(&info("a"), lease(), now).expect("acquire"));
+                assert!(s.drop_holds(now).expect("drop_holds"));
+                assert!(s.release_runner(&first, now).expect("release").is_applied());
+                let record = s.runner().expect("runner").expect("record");
+                assert!(!record.drop_holds_requested);
+                assert!(!s.drop_holds(now).expect("drop_holds"), "released");
+
+                let second = granted(s.acquire_runner(&info("b"), lease(), now).expect("acquire"));
+                assert!(!beat(s, &second, &[], now).drop_holds);
+                assert!(s.drop_holds(now).expect("drop_holds"));
+                let later = now + lease() + ::chrono::Duration::microseconds(1);
+                let third = granted(
+                    s.acquire_runner(&info("c"), lease(), later)
+                        .expect("acquire"),
+                );
+                assert!(!beat(s, &third, &[], later).drop_holds, "taken over");
             }
 
             /// Resume counts are kept per run until cleared.
@@ -485,6 +661,30 @@ macro_rules! runner_store_conformance {
                 let record = s.runner().expect("runner").expect("record");
                 assert_eq!(record.paused, Some(pause));
                 assert_eq!(record.pause_at(clock.now()), None);
+            }
+
+            /// Each `PauseAllow` value reads back as it was set, from the pause, the record
+            /// and the heartbeat.
+            #[test]
+            fn the_pause_keeps_what_it_allows() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let now = clock.now();
+                let first = granted(s.acquire_runner(&info("a"), lease(), now).expect("acquire"));
+                for allow in [
+                    PauseAllow::StartedRunsAndFinishPhases,
+                    PauseAllow::StartedRuns,
+                    PauseAllow::FinishPhases,
+                    PauseAllow::Nothing,
+                ] {
+                    let pause = Pause::new("release", now).allowing(allow);
+                    s.set_paused(Some(pause.clone()), now).expect("set_paused");
+                    assert_eq!(s.pause().expect("pause"), Some(pause.clone()));
+                    let record = s.runner().expect("runner").expect("record");
+                    assert_eq!(record.paused, Some(pause.clone()));
+                    assert_eq!(beat(s, &first, &[], now).paused, Some(pause));
+                }
             }
 
             /// An empty reason or an `until` not after now is refused, changing nothing.

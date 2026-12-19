@@ -18,6 +18,14 @@
 //!   record, and return [`Fenced::Stale`] otherwise, changing nothing.
 //! - **Atomicity.** Each method is one atomic step, across processes for a database
 //!   backend, so of two concurrent `acquire_runner`s exactly one is granted.
+//! - **A stop is delivered once seen.** The first heartbeat that reports a stop records it as
+//!   delivered ([`RunnerRecord::stop_delivered`]), in the same atomic step.
+//!   [`cancel_stop`](RunnerStore::cancel_stop) withdraws a stop only before that, so a
+//!   caller is never told it withdrew a stop the runner acts on.
+//! - **Dropped holds.** After [`drop_holds`](RunnerStore::drop_holds), the runner's next
+//!   heartbeat stores no holds, whatever it was passed, and reports the request
+//!   ([`RunnerBeat::drop_holds`]) once. Neither a stop nor this request outlives the runner
+//!   it was made to.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds. A backend never reads its own clock.
 //! - **Resume counts** are kept per run id until cleared, and survive a runner restart.
@@ -83,16 +91,42 @@ impl PoolHold {
     }
 }
 
-/// What may still start while the runner is paused.
+/// What may still go on while the runner is paused. Two separate permissions: whether
+/// suspended runs that already started go on ([`started_runs`](Self::started_runs)), and
+/// whether finishing phases may start ([`finish_phases`](Self::finish_phases)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseAllow {
-    /// Nothing new starts.
+    /// Nothing new starts, and no suspended run is granted a place.
     #[default]
     Nothing,
     /// Phases marked [`finishing`](PhaseDef::finishing()) (a host's merge) may still start,
     /// and their suspended runs may still be granted a place, so approved work drains.
     FinishPhases,
+    /// Suspended runs that already started, in the queue or outside it, may still be granted
+    /// places and resume, so what is running goes on to its end. No phase starts, finishing
+    /// ones included.
+    StartedRuns,
+    /// Both: started runs go on, and [`finishing`](PhaseDef::finishing()) phases may start.
+    StartedRunsAndFinishPhases,
+}
+
+impl PauseAllow {
+    /// Whether suspended runs that already started may be granted places and resume.
+    pub fn started_runs(self) -> bool {
+        match self {
+            Self::StartedRuns | Self::StartedRunsAndFinishPhases => true,
+            Self::Nothing | Self::FinishPhases => false,
+        }
+    }
+
+    /// Whether [`finishing`](PhaseDef::finishing()) phases may start.
+    pub fn finish_phases(self) -> bool {
+        match self {
+            Self::FinishPhases | Self::StartedRunsAndFinishPhases => true,
+            Self::Nothing | Self::StartedRuns => false,
+        }
+    }
 }
 
 /// A pause of the runner: it keeps the queue's books (records ended runs, moves items on,
@@ -107,7 +141,7 @@ pub struct Pause {
     /// When it lifts by itself; `None` holds until cleared.
     #[serde(default)]
     pub until: Option<DateTime<Utc>>,
-    /// What may still start.
+    /// What may still go on.
     #[serde(default)]
     pub allow: PauseAllow,
 }
@@ -142,9 +176,19 @@ impl Pause {
     }
 
     /// Whether the pause holds back a start of the phase `def`: always, except a
-    /// [finishing](PhaseDef::finishing()) phase under [`PauseAllow::FinishPhases`].
+    /// [finishing](PhaseDef::finishing()) phase when [`allow`](Self::allow) permits
+    /// [finishing phases](PauseAllow::finish_phases). For a run that already started, ask
+    /// [`holds_run`](Self::holds_run).
     pub fn holds(&self, def: &PhaseDef) -> bool {
-        !(self.allow == PauseAllow::FinishPhases && def.finishing)
+        !(self.allow.finish_phases() && def.finishing)
+    }
+
+    /// Whether the pause holds back a place for, and the resume of, a suspended run of the
+    /// phase `def`, or of no queue item (`None`). Never when [`allow`](Self::allow) permits
+    /// [started runs](PauseAllow::started_runs); otherwise as [`holds`](Self::holds), and
+    /// always for a run outside the queue.
+    pub fn holds_run(&self, def: Option<&PhaseDef>) -> bool {
+        !self.allow.started_runs() && def.is_none_or(|def| self.holds(def))
     }
 
     /// What [`set_paused`](RunnerStore::set_paused) stores when asked for `paused` at
@@ -216,8 +260,16 @@ pub struct RunnerRecord {
     pub stopped_at: Option<DateTime<Utc>>,
     /// Whether a stop was asked for and not yet seen through.
     pub stop_requested: bool,
+    /// Whether a heartbeat told the runner of that stop, so it acts on it and
+    /// [`RunnerStore::cancel_stop`] can't withdraw it.
+    #[serde(default)]
+    pub stop_delivered: bool,
     /// The admission holds it reported at its last heartbeat.
     pub holds: Vec<PoolHold>,
+    /// Whether the runner was asked to drop its holds ([`RunnerStore::drop_holds`]) and
+    /// hasn't beaten since.
+    #[serde(default)]
+    pub drop_holds_requested: bool,
     /// The pause stored ([`RunnerStore::set_paused`]), kept apart from the lease: it
     /// survives a restart. It may have run out; [`pause_at`](Self::pause_at) says whether
     /// it holds.
@@ -254,7 +306,9 @@ impl RunnerRecord {
         token == lease.token && self.generation == lease.generation && self.stopped_at.is_none()
     }
 
-    /// Apply a heartbeat of `lease` at `now`, renewing it to `until`.
+    /// Apply a heartbeat of `lease` at `now`, renewing it to `until`. Delivers a stop asked
+    /// for, and a request to drop the holds: `holds` are then the ones to drop, so none are
+    /// stored.
     pub(crate) fn beat(
         &mut self,
         lease: &RunnerLease,
@@ -265,7 +319,13 @@ impl RunnerRecord {
     ) -> RunnerBeat {
         self.lease_until = until;
         self.heartbeat_at = now;
-        self.holds = holds.to_vec();
+        let drop_holds = std::mem::take(&mut self.drop_holds_requested);
+        self.holds = if drop_holds {
+            Vec::new()
+        } else {
+            holds.to_vec()
+        };
+        self.stop_delivered = self.stop_requested;
         self.paused = pause.cloned();
         RunnerBeat {
             lease: RunnerLease {
@@ -273,6 +333,7 @@ impl RunnerRecord {
                 ..lease.clone()
             },
             stop_requested: self.stop_requested,
+            drop_holds,
             paused: pause.filter(|p| p.is_active(now)).cloned(),
         }
     }
@@ -284,11 +345,30 @@ impl RunnerRecord {
         live
     }
 
+    /// Withdraw a stop asked for, when the runner is live at `now` and no heartbeat
+    /// delivered it yet. Returns whether it did.
+    pub(crate) fn cancel_stop(&mut self, now: DateTime<Utc>) -> bool {
+        let pending = self.is_live(now) && self.stop_requested && !self.stop_delivered;
+        if pending {
+            self.stop_requested = false;
+        }
+        pending
+    }
+
+    /// Ask the runner to drop its holds, when it is live at `now`. Returns whether it was.
+    pub(crate) fn ask_drop_holds(&mut self, now: DateTime<Utc>) -> bool {
+        let live = self.is_live(now);
+        self.drop_holds_requested |= live;
+        live
+    }
+
     /// Give the lease up at `now`.
     pub(crate) fn release(&mut self, now: DateTime<Utc>) {
         self.stopped_at = Some(now);
         self.stop_requested = false;
+        self.stop_delivered = false;
         self.holds.clear();
+        self.drop_holds_requested = false;
     }
 }
 
@@ -302,13 +382,16 @@ pub enum RunnerClaim {
     Held(RunnerRecord),
 }
 
-/// A heartbeat applied: the renewed lease and whether a stop was asked for.
+/// A heartbeat applied: the renewed lease and what was asked of the runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunnerBeat {
     /// The lease, renewed.
     pub lease: RunnerLease,
     /// Whether someone asked the runner to stop ([`request_stop`](RunnerStore::request_stop)).
     pub stop_requested: bool,
+    /// Whether someone asked the runner to drop its admission holds
+    /// ([`drop_holds`](RunnerStore::drop_holds)) since its last heartbeat. Reported once.
+    pub drop_holds: bool,
     /// The pause, when one holds at the heartbeat's `now` ([`RunnerStore::set_paused`]).
     pub paused: Option<Pause>,
 }
@@ -336,7 +419,7 @@ pub trait RunnerStore: Send + Sync {
     /// [`RunnerClaim::Held`] with it and changes nothing, whoever asks. Otherwise it
     /// replaces the record: `info`'s id and label, a fresh ULID token, the next
     /// generation, `started_at = heartbeat_at = now`, `lease_until = now + lease`, no stop
-    /// asked for and no holds. The pause is kept, and the record carries it.
+    /// asked for, no holds and no request to drop them. The pause is kept, and the record carries it.
     ///
     /// Errors: [`QueueError::InvalidLease`], changing nothing.
     fn acquire_runner(
@@ -346,7 +429,11 @@ pub trait RunnerStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<RunnerClaim, QueueError>;
 
-    /// Renew `lease` to `now + ttl`, set `heartbeat_at = now` and store `holds`.
+    /// Renew `lease` to `now + ttl`, set `heartbeat_at = now` and store `holds`, or none
+    /// when [`drop_holds`](Self::drop_holds) was called since the last heartbeat: the beat
+    /// then says so, and the request is done. A stop asked for is reported by this and every
+    /// later heartbeat, and is marked delivered, so [`cancel_stop`](Self::cancel_stop) no
+    /// longer withdraws it.
     ///
     /// Fenced and atomic: applies only while `lease`'s token and generation are the
     /// record's and it isn't released (a lease that ran out but wasn't taken over can still
@@ -366,9 +453,33 @@ pub trait RunnerStore: Send + Sync {
     /// runner was live at `now` to ask; with none, nothing changes.
     fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError>;
 
+    /// Withdraw a stop asked for with [`request_stop`](Self::request_stop), from any
+    /// process, before the runner saw it: the runner goes on as if it was never asked.
+    /// Returns whether one was withdrawn.
+    ///
+    /// `false` changes nothing, and means that no runner was live at `now`, that no stop was
+    /// pending, or that a heartbeat already delivered the stop, so the runner is stopping.
+    /// [`runner`](Self::runner) tells them apart ([`RunnerRecord::is_live`],
+    /// [`RunnerRecord::stop_delivered`]). A command that wants a runner going calls this,
+    /// and, when the record is live with its stop delivered, waits for the release and
+    /// starts a new one.
+    ///
+    /// A stop made in the runner's own process with
+    /// [`RunnerStop::stop`](crate::RunnerStop::stop) isn't stored, and isn't withdrawn.
+    fn cancel_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError>;
+
+    /// Ask the live runner, from any process, to drop the admission holds it keeps on pools
+    /// and ask the host again: at its next poll, before it grants anything. Returns whether a
+    /// runner was live at `now` to ask; with none, nothing changes (a new runner starts
+    /// without holds).
+    ///
+    /// The record's [`holds`](RunnerRecord::holds) stay until that poll's heartbeat. A pool
+    /// the host refuses again is held again.
+    fn drop_holds(&self, now: DateTime<Utc>) -> Result<bool, QueueError>;
+
     /// Give the lease up at `now`: the record is kept, marked stopped (`stopped_at`), with
-    /// its stop flag and holds cleared (the pause is kept), so another runner may start at
-    /// once.
+    /// its stop flag, its holds and any request to drop them cleared (the pause is kept), so
+    /// another runner may start at once.
     ///
     /// Fenced as [`heartbeat`](Self::heartbeat); a second call is [`Fenced::Stale`].
     fn release_runner(
@@ -455,7 +566,9 @@ pub(crate) fn acquire_runner_on(
         lease_until: until,
         stopped_at: None,
         stop_requested: false,
+        stop_delivered: false,
         holds: Vec::new(),
+        drop_holds_requested: false,
         paused: pause.cloned(),
     };
     Ok(Ok((record, ulid::Ulid::new().to_string())))
@@ -566,6 +679,64 @@ mod tests {
         let finish = nothing.allowing(PauseAllow::FinishPhases);
         assert!(finish.holds(&run));
         assert!(!finish.holds(&merge));
+    }
+
+    #[test]
+    fn started_runs_go_on_apart_from_finishing_phases() {
+        let run = PhaseDef::new("run", "w", "agent");
+        let merge = PhaseDef::new("merge", "w", "merge").finishing();
+        // Whether a start of `run`, a start of `merge`, a run of `run`, a run of `merge` and a
+        // run outside the queue are held.
+        let cases = [
+            (PauseAllow::Nothing, [true, true, true, true, true]),
+            (PauseAllow::FinishPhases, [true, false, true, false, true]),
+            (PauseAllow::StartedRuns, [true, true, false, false, false]),
+            (
+                PauseAllow::StartedRunsAndFinishPhases,
+                [true, false, false, false, false],
+            ),
+        ];
+        for (allow, expected) in cases {
+            let pause = Pause::new("r", t0()).allowing(allow);
+            let held = [
+                pause.holds(&run),
+                pause.holds(&merge),
+                pause.holds_run(Some(&run)),
+                pause.holds_run(Some(&merge)),
+                pause.holds_run(None),
+            ];
+            assert_eq!(held, expected, "{allow:?}");
+        }
+    }
+
+    #[test]
+    fn pause_allow_keeps_its_stored_names() {
+        for (allow, name) in [
+            (PauseAllow::Nothing, "nothing"),
+            (PauseAllow::FinishPhases, "finish_phases"),
+            (PauseAllow::StartedRuns, "started_runs"),
+            (
+                PauseAllow::StartedRunsAndFinishPhases,
+                "started_runs_and_finish_phases",
+            ),
+        ] {
+            assert_eq!(serde_json::to_value(allow).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn a_record_stored_without_the_new_flags_still_deserializes() {
+        let (record, _) = acquire_runner_on(None, &info("a"), Duration::seconds(60), t0(), None)
+            .unwrap()
+            .unwrap();
+        let mut json = serde_json::to_value(&record).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        assert!(fields.remove("stop_delivered").is_some());
+        assert!(fields.remove("drop_holds_requested").is_some());
+        assert_eq!(
+            serde_json::from_value::<RunnerRecord>(json).unwrap(),
+            record
+        );
     }
 
     #[test]

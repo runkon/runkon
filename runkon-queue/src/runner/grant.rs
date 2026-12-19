@@ -156,8 +156,12 @@ where
         }
 
         // While paused, the suspended runs the pause holds leave their pools' lines, so they
-        // block neither finishing work nor runs already going that take a free place.
-        if self.active_pause(now).is_some() {
+        // block neither finishing work nor runs already going that take a free place. A pause
+        // that lets started runs go on holds none.
+        if self
+            .active_pause(now)
+            .is_some_and(|pause| !pause.allow.started_runs())
+        {
             if let Err(e) = self.drop_held_runs(&items, &statuses, now) {
                 tracing::warn!("runner: could not take paused runs out of line: {e}");
             }

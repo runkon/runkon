@@ -17,10 +17,13 @@ use crate::store::QueueStore;
 /// (`needs_resume`, or an engine whose lease ran out).
 ///
 /// A run waiting at a gate or suspended for a pool place doesn't count: it waits, it
-/// doesn't work, so a host waiting for "idle" can go on while it waits. A run that can't
-/// be found doesn't count either. It needs no live runner, so a process with no runner
-/// in it (a release script) can ask; [`Runner::busy`](crate::Runner::busy) asks it of
-/// the runner's stores.
+/// doesn't work, so a host waiting for "idle" can go on while it waits. Under a pause that
+/// lets started runs go on ([`PauseAllow::started_runs`](crate::PauseAllow::started_runs)),
+/// the runner may resume a suspended run later, so "not busy" doesn't mean the queue stays
+/// idle: to rely on that, pause with [`PauseAllow::Nothing`](crate::PauseAllow::Nothing). A run
+/// that can't be found doesn't count either. It needs no live runner, so a process with no
+/// runner in it (a release script) can ask; [`Runner::busy`](crate::Runner::busy) asks it
+/// of the runner's stores.
 pub fn queue_busy(
     queue: &dyn QueueStore,
     runs: &dyn WorkflowPersistence,
