@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use runkon_flow::dsl::{
-    ApprovalMode, CallWorkflowNode, GateKind, GateNode, OnChildStop, OnTimeout, WorkflowDef,
-    WorkflowNode,
+    AgentRef, ApprovalMode, CallWorkflowNode, GateKind, GateNode, OnChildStop, OnTimeout,
+    ParallelNode, WorkflowDef, WorkflowNode,
 };
 use runkon_flow::engine::{
     ChildWorkflowContext, ChildWorkflowInput, ChildWorkflowRunner, ExecutionState,
@@ -31,7 +31,7 @@ use runkon_flow::{
     ActionRegistry, ChildRunInput, EngineEvent, EngineEventData, EventSink, FlowEngine,
     FlowEngineBuilder, ItemProviderRegistry, NoOpScriptEnvProvider,
 };
-use runkon_pool::{Holder, InMemoryPoolStore, PoolSpec, PoolStore};
+use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore};
 use runkon_queue::{
     InMemoryQueueStore, ItemId, ItemLabel, NewItem, PhaseDef, PhaseLaunch, PhaseState, Phases,
     QueueError, QueueHost, QueueItem, QueueStore, RunResume, RunStart, Runner, RunnerConfig,
@@ -40,6 +40,7 @@ use runkon_queue::{
 use serde_json::Value;
 
 const MERGE: &str = "merge";
+const AGENT: &str = "agent";
 
 // ---------------------------------------------------------------------------
 // Workflows
@@ -61,7 +62,27 @@ fn gate(kind: GateKind) -> WorkflowNode {
     })
 }
 
+fn parallel(calls: &[&str]) -> WorkflowNode {
+    WorkflowNode::Parallel(ParallelNode {
+        fail_fast: true,
+        min_success: None,
+        calls: calls
+            .iter()
+            .map(|c| AgentRef::Name(c.to_string()))
+            .collect(),
+        output: None,
+        call_outputs: HashMap::new(),
+        with: vec![],
+        call_with: HashMap::new(),
+        call_if: HashMap::new(),
+        call_retries: HashMap::new(),
+        call_require_output: HashMap::new(),
+        resource: None,
+    })
+}
+
 /// - `work`: one step;
+/// - `agents`: the step `before`, then `left` and `right` in parallel;
 /// - `flat`: a person's gate between the steps `before` and `after`;
 /// - `nested`: `flat` as a child run;
 /// - `checks`: an automatic gate between `before` and `after`.
@@ -69,6 +90,7 @@ fn workflow(name: &str) -> WorkflowDef {
     let around = |gate| vec![call_node("before"), gate, call_node("after")];
     let body = match name {
         "work" => vec![call_node("work")],
+        "agents" => vec![call_node("before"), parallel(&["left", "right"])],
         "flat" => around(gate(GateKind::HumanReview)),
         "checks" => around(gate(GateKind::PrChecks)),
         "nested" => vec![WorkflowNode::CallWorkflow(CallWorkflowNode {
@@ -439,13 +461,22 @@ struct World {
     queue: Arc<InMemoryQueueStore>,
 }
 
-/// A phase in the merge pool, which has one place, marked as giving it back at gates.
+/// A phase in the merge pool, marked as giving its place back at gates.
+fn marked_phase() -> PhaseDef {
+    PhaseDef::new("finish", "work", MERGE).yielding_at_gates()
+}
+
+/// [`marked_phase`], with one place in the merge pool.
 fn world() -> World {
-    world_with(PhaseDef::new("finish", "work", MERGE).yielding_at_gates())
+    world_with(marked_phase())
 }
 
 fn world_with(phase: PhaseDef) -> World {
-    let specs = vec![PoolSpec::new(MERGE, 1), PoolSpec::new("agent", 8)];
+    world_of(vec![phase], 8)
+}
+
+fn world_of(phases: Vec<PhaseDef>, agents: u32) -> World {
+    let specs = vec![PoolSpec::new(MERGE, 1), PoolSpec::new(AGENT, agents)];
     let pools = Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"));
     let (crash, checks_pass) = (Arc::<Crash>::default(), Arc::<AtomicBool>::default());
     let engine = FlowEngineBuilder::new()
@@ -459,7 +490,7 @@ fn world_with(phase: PhaseDef) -> World {
         runs: Arc::new(InMemoryWorkflowPersistence::new()),
         pools,
         engine,
-        phases: Phases::new(vec![phase]).expect("valid phases"),
+        phases: Phases::new(phases).expect("valid phases"),
         items: Mutex::default(),
         log: Mutex::default(),
         busy: Mutex::default(),
@@ -503,7 +534,12 @@ impl World {
     }
 
     fn enqueue(&self, workflow: &str, position: i64) -> ItemId {
-        let item = NewItem::new(Value::from(workflow), vec!["finish".into()]);
+        self.enqueue_in("finish", workflow, position)
+    }
+
+    /// An item of the one phase `phase`.
+    fn enqueue_in(&self, phase: &str, workflow: &str, position: i64) -> ItemId {
+        let item = NewItem::new(Value::from(workflow), vec![phase.into()]);
         let item = item.at_position(position);
         self.queue.enqueue(item, Utc::now()).expect("enqueue").id
     }
@@ -614,6 +650,33 @@ impl World {
         assert_eq!(self.log(), expected);
     }
 
+    /// Take the one place of the agent pool for a run outside the queue, for good.
+    fn occupy_agent(&self) {
+        let taken = self.shared.pools.acquire(
+            &PoolKey::new(AGENT),
+            &Holder::run("outside-run", "elsewhere"),
+            0,
+            chrono::Duration::hours(1),
+            Utc::now(),
+        );
+        assert!(taken.expect("acquire").is_some(), "the pool has room");
+    }
+
+    /// The holders of the agent pool's places, and of its line.
+    fn agent_pool(&self) -> (Vec<String>, Vec<String>) {
+        let pools = self.shared.pools.status().expect("status");
+        let agent = pools.into_iter().find(|p| p.pool.as_str() == AGENT);
+        let agent = agent.expect("the agent pool");
+        let places = agent.places.iter().map(|p| p.holder.id().to_string());
+        let line = agent.waiters.iter().map(|w| w.holder.id().to_string());
+        (places.collect(), line.collect())
+    }
+
+    /// The run outside the queue still has the one agent place, and nobody waits for it.
+    fn assert_agent_untouched(&self) {
+        assert_eq!(self.agent_pool(), (vec!["outside-run".into()], vec![]));
+    }
+
     /// Let the engine of `id`'s run die once its gate is answered, then answer it.
     fn approve_and_crash(&self, runner: &TestRunner, id: ItemId) {
         self.shared.crash.armed.store(true, Ordering::SeqCst);
@@ -622,15 +685,20 @@ impl World {
             self.shared.crash.crashed.load(Ordering::SeqCst)
         });
         // A dead engine stops renewing its lease; here the lease runs out at once.
-        let run = self.run_of(id).expect("the item has a run");
-        let token = run.owner_token.expect("the dead engine's lease");
+        let root = self.run_of(id).expect("the item has a run");
+        let steps = self.shared.runs.get_steps(&root.id).expect("get_steps");
+        let children = steps.into_iter().filter_map(|s| s.child_run_id);
+        let children: Vec<WorkflowRun> = children.map(|id| self.shared.run(&id)).collect();
         let long_ago = Utc::now() - chrono::Duration::hours(1);
-        let lease = self
-            .shared
-            .runs
-            .acquire_lease(&run.id, &token, 1, long_ago)
-            .expect("acquire_lease");
-        assert!(lease.is_some());
+        for run in children.into_iter().chain([root]) {
+            let token = run.owner_token.expect("the dead engine's lease");
+            let lease = self
+                .shared
+                .runs
+                .acquire_lease(&run.id, &token, 1, long_ago)
+                .expect("acquire_lease");
+            assert!(lease.is_some());
+        }
     }
 }
 
@@ -763,4 +831,109 @@ fn an_unmarked_phase_and_an_exempt_item_keep_the_place_at_a_persons_gate() {
         w.until(&runner, "both finish", || w.is_done(a) && w.is_done(b));
         w.assert_ran(&[(a, "before"), (a, "after"), (b, "work")]);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The agent pool (#361)
+// ---------------------------------------------------------------------------
+
+/// [`world`] with one agent place, which a run outside the queue has.
+fn world_with_agent_taken(phase: PhaseDef) -> World {
+    let w = world_of(vec![phase], 1);
+    w.occupy_agent();
+    w
+}
+
+#[test]
+fn agent_steps_of_a_phase_without_agents_take_no_agent_place() {
+    for (marked, exempt) in [(true, false), (true, true), (false, false)] {
+        let w = world_with_agent_taken(match marked {
+            true => marked_phase(),
+            false => PhaseDef::new("finish", "work", MERGE),
+        });
+        let a = w.enqueue("agents", 0);
+        if exempt {
+            w.shared.exempt.lock().unwrap().insert(a);
+        }
+        let runner = w.runner();
+        w.until(&runner, "a finishes", || w.is_done(a));
+
+        let mut steps: Vec<String> = w.log().into_iter().map(|r| r.step).collect();
+        steps.sort();
+        assert_eq!(steps, ["before", "left", "right"]);
+        assert!(w.log().iter().all(|r| r.merging == [a.to_string()]));
+        w.assert_agent_untouched();
+    }
+}
+
+#[test]
+fn a_run_takes_no_agent_place_after_an_answered_gate() {
+    for workflow in ["flat", "nested"] {
+        let w = world_with_agent_taken(marked_phase());
+        let a = w.enqueue(workflow, 0);
+        let runner = w.runner();
+        w.until(&runner, "a gives its place back at its gate", || {
+            w.gate_row(a).is_some() && w.shared.merging().is_empty()
+        });
+        w.approve(a);
+        w.until(&runner, "a finishes", || w.is_done(a));
+        w.assert_ran(&[(a, "before"), (a, "after")]);
+        w.assert_agent_untouched();
+    }
+}
+
+#[test]
+fn a_run_resumed_with_its_gate_place_takes_no_agent_place() {
+    for workflow in ["flat", "nested"] {
+        let w = world_with_agent_taken(marked_phase());
+        let a = w.enqueue(workflow, 0);
+        let b = w.enqueue_busy(1);
+        let runner = w.runner();
+        w.until(&runner, "b works", || w.has_run(b, "work"));
+        w.approve(a);
+        w.until(&runner, "a waits for the place", || w.is_suspended(a));
+        w.finish(b);
+        w.until(&runner, "both finish", || w.is_done(a) && w.is_done(b));
+        w.assert_ran(&[(a, "before"), (b, "work"), (a, "after")]);
+        w.assert_agent_untouched();
+    }
+}
+
+#[test]
+fn a_run_resumed_after_its_engine_died_takes_no_agent_place() {
+    for workflow in ["flat", "nested"] {
+        let w = world_with_agent_taken(marked_phase());
+        let a = w.enqueue(workflow, 0);
+        let runner = w.runner();
+        w.until(&runner, "a waits at its gate", || w.gate_row(a).is_some());
+        w.approve_and_crash(&runner, a);
+        w.until(&runner, "a finishes", || w.is_done(a));
+        w.assert_ran(&[(a, "before"), (a, "after")]);
+        w.assert_agent_untouched();
+    }
+}
+
+#[test]
+fn another_items_run_takes_the_agent_place_while_a_merge_is_in_its_agent_step() {
+    let phases = vec![
+        PhaseDef::new("run", "work", AGENT).running_agents(),
+        marked_phase(),
+    ];
+    let w = world_of(phases, 1);
+    let a = w.enqueue_busy(0);
+    let runner = w.runner();
+    w.until(&runner, "a works", || w.has_run(a, "work"));
+    assert_eq!(w.agent_pool(), (vec![], vec![]));
+
+    let b = w.enqueue_in("run", "work", 1);
+    w.shared.busy.lock().unwrap().insert(b);
+    w.until(&runner, "b works beside a", || w.has_run(b, "work"));
+    assert!(!w.is_done(a));
+    assert_eq!(w.shared.merging(), [a.to_string()]);
+    let run_b = w.run_of(b).expect("b has a run").id;
+    assert_eq!(w.agent_pool(), (vec![run_b], vec![]));
+
+    w.finish(a);
+    w.finish(b);
+    w.until(&runner, "both finish", || w.is_done(a) && w.is_done(b));
 }

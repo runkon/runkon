@@ -138,7 +138,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::WorkflowPersistence;
-use runkon_flow::types::{WaitingOn, WorkflowRun};
+use runkon_flow::types::{WaitingOn, WorkflowRun, NO_AGENT_POOL};
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -746,6 +746,18 @@ where
         match self.phase_def_of(item)? {
             Some(def) => self.item_agent_pool(item, &def),
             None => Ok(None),
+        }
+    }
+
+    /// The agent pool to pass when starting or resuming a run of the phase `def` (`None` for a
+    /// run of no item, or of an item in no phase), given the one the runner knows for it. A
+    /// phase that runs no agents passes [`NO_AGENT_POOL`]: `None` would mean the engine's own
+    /// agent pool. Only for a [`RunStart`](crate::RunStart) or [`RunResume`](crate::RunResume):
+    /// admission and the pool store need the real pool.
+    fn passed_agent_pool(def: Option<&PhaseDef>, agent_pool: Option<PoolKey>) -> Option<PoolKey> {
+        match def {
+            Some(def) if !def.runs_agents => Some(PoolKey::new(NO_AGENT_POOL)),
+            _ => agent_pool,
         }
     }
 

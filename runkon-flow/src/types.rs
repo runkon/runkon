@@ -17,6 +17,21 @@ pub(crate) type StepKey = (String, u32);
 /// host passes to a [`runkon_pool::PoolStore`] are one type. Serialized as a plain string.
 pub use runkon_pool::PoolKey;
 
+/// The key that says "no agent pool" in [`WorkflowExecConfig::agent_pool`]: agent `call`
+/// steps and `parallel` blocks with no `resource` then take no place. It is the empty key,
+/// which no pool can have.
+///
+/// ```
+/// use runkon_flow::types::{PoolKey, WorkflowExecConfig, NO_AGENT_POOL};
+///
+/// let config = WorkflowExecConfig {
+///     agent_pool: Some(PoolKey::new(NO_AGENT_POOL)),
+///     ..WorkflowExecConfig::default()
+/// };
+/// # let _ = config;
+/// ```
+pub const NO_AGENT_POOL: &str = "";
+
 /// A gate a run is waiting at.
 ///
 /// `run_id` is the run that owns the gate, which is a descendant when the wait was
@@ -513,8 +528,12 @@ pub struct WorkflowExecConfig {
     pub start_place: Option<runkon_pool::Place>,
     /// The pool agent `call` steps and `parallel` blocks with no `resource` take a place
     /// in, overriding the engine's agent pool (`FlowEngineBuilder::agent_pool`) for this
-    /// run and its children. Defaults to `None` (the engine's agent pool). A queue sets it
-    /// to `check` for a check run, so the check's agent steps use the `check` pool.
+    /// run and its children. A queue sets it to `check` for a check run, so the check's agent
+    /// steps use the `check` pool.
+    ///
+    /// Defaults to `None`, which means the engine's agent pool and not "no pool", also for a
+    /// run with a [`gate_place`](Self::gate_place). Set it to [`NO_AGENT_POOL`] for a run whose
+    /// agent steps take no place. A step's own `resource` counts either way.
     pub agent_pool: Option<PoolKey>,
     /// A place someone else holds for this run and its children, which the engine gives back
     /// while the run tree waits at a gate for a person and takes again before the next step

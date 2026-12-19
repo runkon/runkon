@@ -519,7 +519,7 @@ where
             launch,
             // A phase that runs no agents keeps its place on the item.
             start_place: place.clone().filter(|_| def.runs_agents),
-            agent_pool,
+            agent_pool: Self::passed_agent_pool(Some(def), agent_pool),
             pool_priority: current.position,
             gate_place: current.gate_place(),
         };

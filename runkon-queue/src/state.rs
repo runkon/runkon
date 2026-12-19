@@ -390,8 +390,13 @@ impl<P> QueueItem<P> {
     /// [`RunStart::apply`](crate::RunStart::apply) and
     /// [`RunResume::apply`](crate::RunResume::apply) set it. A host that resumes the run on its
     /// own, after [`RunVerdict::Wait`](crate::RunVerdict::Wait), must set it too: without it
-    /// the run goes on after a gate while another item holds the place.
+    /// the run goes on after a gate while another item holds the place. It must also set
+    /// [`WorkflowExecConfig::agent_pool`] to what
+    /// [`RunResume::agent_pool`](crate::RunResume::agent_pool) documents, which is
+    /// [`NO_AGENT_POOL`](runkon_flow::types::NO_AGENT_POOL) for a phase that runs no agents.
+    /// Left `None`, the run's agent steps take places in the engine's agent pool.
     ///
+    /// [`WorkflowExecConfig::agent_pool`]: runkon_flow::types::WorkflowExecConfig::agent_pool
     /// [`WorkflowExecConfig::gate_place`]: runkon_flow::types::WorkflowExecConfig::gate_place
     pub fn gate_place(&self) -> Option<GatePlace> {
         Some(GatePlace {

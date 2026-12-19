@@ -782,7 +782,7 @@ where
         let resume = RunResume::new(
             ResumeReason::Died,
             item.map_or(0, |i| i.position),
-            agent_pool,
+            Self::passed_agent_pool(def.as_ref(), agent_pool),
             item.and_then(StoredItem::gate_place),
         );
         self.mark_started(root, now);

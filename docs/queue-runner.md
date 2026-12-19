@@ -177,9 +177,17 @@ The runner starts and resumes runs only through `QueueHost`:
   belongs to an item is asked about with `admit(item, pool, now)`.
 
 `RunStart::apply` and `RunResume::apply` set the run's `pool_priority` (the item's
-position), its `agent_pool` (the item's pool, for a phase that runs agents) and its
-`start_place`. With a `start_place`, the engine takes the item's place over before the
-run's first step, so the run never finds its pool full of its own item's place.
+position), its `agent_pool` and its `start_place`. With a `start_place`, the engine takes the
+item's place over before the run's first step, so the run never finds its pool full of its own
+item's place.
+
+The `agent_pool` is the item's pool for a phase that runs agents. For any other phase it is
+`NO_AGENT_POOL` (`runkon_flow::types::NO_AGENT_POOL`, an empty key that names no pool): agent
+steps in such a run take no place beyond the one the item holds, so a merge and another item's
+agent run go on side by side. A step with its own `resource` still takes a place in that pool.
+Only a resumed run that belongs to no item gets `None`, which means the engine's agent pool.
+A host that resumes a run itself, after `RunVerdict::Wait`, sets `exec_config.agent_pool` the
+same way.
 
 ### Resume the root
 
@@ -580,7 +588,9 @@ What the host must do:
   either, the place is never given back, as in an unmarked phase.
 - When it resumes a run itself, after `RunVerdict::Wait`, set
   `exec_config.gate_place = item.gate_place()`. Without it the run goes on after a gate while
-  another item has the place.
+  another item has the place. Set `exec_config.agent_pool` to
+  `Some(PoolKey::new(NO_AGENT_POOL))` as well. Without it the run's agent steps take places in
+  the engine's agent pool.
 - Resume child runs with `FlowEngine::resume_child`, not `resume` (see
   `docs/resource-pools.md`).
 

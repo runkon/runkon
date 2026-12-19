@@ -211,8 +211,10 @@ pub struct RunStart {
     /// [runs agents](PhaseDef::runs_agents), so the run holds the item's place.
     pub start_place: Option<Place>,
     /// The pool the run's agent steps use ([`WorkflowExecConfig::agent_pool`]): the
-    /// item's [pool](QueueHost::pool) for a phase that runs agents (`check` for a check),
-    /// else `None`.
+    /// item's [pool](QueueHost::pool) for a phase that runs agents (`check` for a check).
+    /// For any other phase it is [`NO_AGENT_POOL`](runkon_flow::types::NO_AGENT_POOL), an
+    /// empty key that names no pool: the agent steps take no place beyond the one the item
+    /// holds. The runner never passes `None`, which means the engine's agent pool.
     pub agent_pool: Option<PoolKey>,
     /// The priority the run's pool waits rank by ([`WorkflowExecConfig::pool_priority`]):
     /// the item's position.
@@ -267,8 +269,10 @@ pub struct RunResume {
     /// The priority the run's pool waits rank by: its item's position, or the priority it
     /// waited with.
     pub pool_priority: i64,
-    /// The pool the run's agent steps use, as at its start: set for a run of a phase that
-    /// runs agents.
+    /// The pool the run's agent steps use, as in [`RunStart::agent_pool`]: the item's pool
+    /// for a phase that runs agents, and
+    /// [`NO_AGENT_POOL`](runkon_flow::types::NO_AGENT_POOL) for any other phase. `None` for a
+    /// run that belongs to no item: its agent steps use the engine's agent pool.
     pub agent_pool: Option<PoolKey>,
     /// A place the run takes over when it resumes: the item's place, when a person
     /// retried a phase that runs agents by resuming its run.
@@ -693,6 +697,7 @@ pub trait QueueHost<P>: Send + Sync {
 mod tests {
     use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
     use runkon_flow::traits::persistence::{NewRun, RunStore};
+    use runkon_flow::types::NO_AGENT_POOL;
 
     use super::*;
     use crate::test_util::item;
@@ -907,11 +912,21 @@ mod tests {
         assert_eq!(config.gate_place, None);
 
         let resume = RunResume {
+            agent_pool: Some(PoolKey::new(NO_AGENT_POOL)),
             gate_place: Some(gate_place.clone()),
             ..resume
         };
         resume.apply(&mut config);
+        assert_eq!(config.agent_pool, Some(PoolKey::new(NO_AGENT_POOL)));
         assert_eq!(config.gate_place, Some(gate_place));
+
+        let start = RunStart {
+            agent_pool: Some(PoolKey::new(NO_AGENT_POOL)),
+            ..start
+        };
+        let mut config = WorkflowExecConfig::default();
+        start.apply(&mut config);
+        assert_eq!(config.agent_pool, Some(PoolKey::new(NO_AGENT_POOL)));
     }
 
     #[test]
