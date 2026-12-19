@@ -435,6 +435,9 @@ pub trait RunnerStore: Send + Sync {
     /// later heartbeat, and is marked delivered, so [`cancel_stop`](Self::cancel_stop) no
     /// longer withdraws it.
     ///
+    /// The runner calls it at the start of every poll, again while the poll goes on, from
+    /// another thread, and right before it records, starts or resumes a run.
+    ///
     /// Fenced and atomic: applies only while `lease`'s token and generation are the
     /// record's and it isn't released (a lease that ran out but wasn't taken over can still
     /// beat), returning the renewed lease, the stop flag and the pause active at `now`;
@@ -473,7 +476,8 @@ pub trait RunnerStore: Send + Sync {
     /// runner was live at `now` to ask; with none, nothing changes (a new runner starts
     /// without holds).
     ///
-    /// The record's [`holds`](RunnerRecord::holds) stay until that poll's heartbeat. A pool
+    /// The record's [`holds`](RunnerRecord::holds) go at the runner's next heartbeat, which may
+    /// come during a poll, before the one that asks again. A pool
     /// the host refuses again is held again.
     fn drop_holds(&self, now: DateTime<Utc>) -> Result<bool, QueueError>;
 

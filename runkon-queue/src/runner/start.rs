@@ -75,7 +75,7 @@ where
             def.name,
             with_causes(error)
         );
-        if let Some(leave) = self.ask_start_failed(start, error) {
+        if let Some(leave) = self.ask_start_failed(start, error)? {
             return self.leave_phase(start, leave, error, now);
         }
         if !self.cancel_created(start, error, now)? {
@@ -110,9 +110,10 @@ where
             with_causes(error)
         );
         let outcome = if matches!(error, QueueError::Transient { .. }) {
+            self.check_lease()?;
             StartOutcome::Transient
         } else {
-            if let Some(leave) = self.ask_start_failed(start, error) {
+            if let Some(leave) = self.ask_start_failed(start, error)? {
                 return self.leave_phase(start, leave, error, now);
             }
             let failed = item.starts().map_or(0, |starts| starts.failed) + 1;
@@ -149,7 +150,14 @@ where
     /// Ask the host what to do about `start`, which failed with `error`: how the item leaves
     /// its phase, or `None` for [`StartVerdict::Default`]. An error (the host's, or a payload
     /// the host can't be shown) is logged and counts as `Default`.
-    fn ask_start_failed(&self, start: FailedStart<'_>, error: &QueueError) -> Option<Leave> {
+    ///
+    /// Errors: the runner's lease is gone, or can't be confirmed, once the host answered. The
+    /// item is then left as it is.
+    fn ask_start_failed(
+        &self,
+        start: FailedStart<'_>,
+        error: &QueueError,
+    ) -> Result<Option<Leave>, QueueError> {
         let FailedStart { item, def, .. } = start;
         let verdict = self.ask_host(
             item,
@@ -165,7 +173,8 @@ where
                 StartVerdict::Default
             },
         );
-        match verdict {
+        self.check_lease()?;
+        Ok(match verdict {
             StartVerdict::Default => None,
             StartVerdict::Fail { error } => Some(Leave::Park(ParkReason::failed(
                 &def.name,
@@ -179,7 +188,7 @@ where
                 reason,
             ))),
             StartVerdict::Skip { note } => Some(Leave::Skip(note)),
-        }
+        })
     }
 
     /// Cancel `start`'s created run, if there is one, then park the item or move it on and
@@ -257,7 +266,7 @@ where
 
     /// Cancel `run_id` if it is still `pending` and no engine holds it, and return whether it
     /// was: a failed start may have left an engine about to take the run.
-    fn cancel_unstarted(
+    pub(super) fn cancel_unstarted(
         &self,
         run_id: &str,
         why: &str,

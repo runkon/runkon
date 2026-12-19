@@ -43,8 +43,16 @@ reads the `PollReport` it returns, and calls `shutdown(now)` when it is done.
 
 `Runner::start` takes the runner lease. While another runner holds it, `start` fails with
 `QueueError::RunnerHeld`, which names that runner (its id, label and heartbeat), so a
-command can say "a runner is already running". Each poll renews the lease. A runner whose
-lease another runner took over (it stalled past `runner_lease`) stops with `RunnerHeld`.
+command can say "a runner is already running". Each poll renews the lease, at its start and
+then every third of `runner_lease` until it ends, so a slow host call doesn't outlive it.
+
+A runner can still lose its lease, for example because the machine slept past `runner_lease`
+and another runner took over. So right before it records, starts or resumes a run, the runner
+checks that it holds the lease. When it doesn't, it starts nothing, leaves the item's claim,
+place and attempts to the new runner, and stops with `RunnerHeld`.
+
+A host call that hangs keeps the lease for as long as it hangs, and no other runner can start.
+Give a call that can hang, such as a fetch in `prepare`, a timeout of its own.
 
 A runner stops at its next poll when:
 
@@ -144,10 +152,16 @@ restarted runner goes on with the claims the last one held.
 
 The runner starts and resumes runs only through `QueueHost`:
 
+- `prepare(item, phase)` sets up before a run starts (a branch, a worktree) and returns extra
+  inputs for it. It may take longer than `runner_lease`, but it runs on the runner's poll: every
+  other item waits for it, and so does a stop. It must be idempotent. If the runner lost its
+  lease meanwhile, no run starts, and the new runner calls `prepare` again for the same item,
+  possibly while the first call still runs.
 - `create_run(item, phase, launch)` creates the run record (`pending`, no process) and
   returns its id. The runner records the run on the item before it starts it, so a crash
   in between leaves a pending run that is started again, never a second run. Return
   `QueueError::Transient` from it only when no run was created: the next poll calls it again.
+  A run created by a runner that then lost its lease is cancelled, not recorded.
 - `start_run(item, phase, run_id, start)` starts the run in a new process or thread and
   returns at once. Call `start.apply(&mut exec_config)` on the run's `WorkflowExecConfig`.
   The runner calls it again for a run still pending and unleased after `start_grace`, so it
