@@ -13,8 +13,42 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # A change to `.md` files only runs no Rust job: no test reads one. The shell jobs always run;
+  # they take seconds, and the changelog check is about `.md` files.
+  #
+  # The Rust jobs test for `!= 'false'`, so they run when this job fails or is cancelled. A job
+  # skipped by its `if` counts as passed for the required checks; a `paths-ignore` on the workflow
+  # would leave those waiting for ever.
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # dorny/paths-filter lists a PR's files through the API.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+      crate_docs: ${{ steps.filter.outputs.crate_docs }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        id: filter
+        with:
+          # A file must match every pattern of a filter, which is what makes `!` work.
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '**'
+              - '!**/*.md'
+            # `cargo package` needs each crate's README.
+            crate_docs:
+              - 'runkon-*/*.md'
+
   fmt:
     name: Format
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -47,6 +81,8 @@ jobs:
 
   clippy:
     name: Clippy
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -56,6 +92,8 @@ jobs:
 
   test:
     name: Test
+    needs: [changes]
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
@@ -72,6 +110,8 @@ jobs:
   # exists on crates.io; in a dry run that's only a warning.
   publish-dry-run:
     name: Publish dry run
+    needs: [changes]
+    if: ${{ !cancelled() && (needs.changes.outputs.code != 'false' || needs.changes.outputs.crate_docs != 'false') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
