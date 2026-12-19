@@ -2708,7 +2708,7 @@ fn an_advance_verdict_moves_an_item_on_from_a_failed_run() {
     let a = w.enqueue(&["run", "finish"]);
     let runner = w.runner();
     let (run, _) = w.start_phase(&runner, a);
-    w.answer(RunVerdict::Advance);
+    w.answer(RunVerdict::Advance { note: None });
     w.fail(&run);
     assert_eq!(w.poll(&runner).advanced, 1);
     let item = w.item(a);
@@ -3022,7 +3022,7 @@ fn a_stopped_run_is_not_asked_about() {
     let a = w.enqueue(&["finish"]);
     let runner = w.runner();
     let (run, _) = w.start_phase(&runner, a);
-    w.answer(RunVerdict::Advance);
+    w.answer(RunVerdict::Advance { note: None });
     w.end_run(&run, WorkflowRunStatus::Stopped, Some("not ready"));
     w.poll(&runner);
     assert_eq!(w.verdicts_asked(), 0);
@@ -3387,11 +3387,27 @@ fn park_outcome() -> RememberedOutcome {
     }
 }
 
+const NOTE: &str = "read the body and 2 comments";
+
+/// An advance with `NOTE`.
+fn noted_verdict() -> RunVerdict {
+    RunVerdict::Advance {
+        note: Some(NOTE.into()),
+    }
+}
+
+/// What `noted_verdict` is remembered as.
+fn noted_outcome() -> RememberedOutcome {
+    RememberedOutcome::Advance {
+        note: Some(NOTE.into()),
+    }
+}
+
 #[test]
 fn a_matching_advance_completes_the_phase_with_no_run() {
     let w = world(1);
     let a = w.ticket(&["check", "run"]);
-    w.remember("check", "v1", RememberedOutcome::Advance);
+    w.remember("check", "v1", RememberedOutcome::Advance { note: None });
     let runner = w.runner();
     w.clear_events();
 
@@ -3441,7 +3457,7 @@ fn a_different_fingerprint_runs_the_phase_and_replaces_the_result() {
     let w = world(1);
     let a = w.ticket(&["check"]);
     w.input(a, &["v2"]);
-    w.remember("check", "v1", RememberedOutcome::Advance);
+    w.remember("check", "v1", RememberedOutcome::Advance { note: None });
     let runner = w.runner();
     let (run, _) = w.start_phase(&runner, a);
     assert_eq!(w.start_count(), 1);
@@ -3493,6 +3509,66 @@ fn a_subject_queued_again_reuses_its_result_with_a_new_runner() {
 }
 
 #[test]
+fn an_advance_verdicts_note_is_stored_and_a_reuse_leaves_it() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.answer(noted_verdict());
+    w.complete(&run);
+    w.poll(&runner);
+    assert!(w.item(a).is_done());
+    let read = || w.queue.remembered(TICKET, &"check".into());
+    let stored = read().expect("remembered").expect("stored");
+    assert_eq!(stored.outcome, noted_outcome());
+    assert_eq!(stored.run_id, Some(run));
+
+    assert!(w.queue.remove(&a).expect("remove"));
+    w.clock.advance(5);
+    let b = w.ticket(&["check"]);
+    w.clear_events();
+    assert!(w.poll(&runner).started.is_empty());
+    assert!(w.item(b).is_done());
+    assert_eq!(w.start_count(), 1);
+    let events = w.host.events.lock().unwrap();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        QueueEvent::PhaseReused { outcome, .. } if *outcome == noted_outcome()
+    )));
+    assert_eq!(read().expect("remembered"), Some(stored), "unchanged");
+}
+
+#[test]
+fn a_default_verdict_on_a_completed_run_stores_no_note() {
+    let w = world(1);
+    let a = w.ticket(&["check"]);
+    w.remember("check", "v0", noted_outcome());
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.answer(RunVerdict::Default);
+    w.complete(&run);
+    w.poll(&runner);
+    assert!(w.item(a).is_done());
+    let advance = RememberedOutcome::Advance { note: None };
+    assert_eq!(w.stored(), Some(("v1".into(), advance, Some(run))));
+}
+
+#[test]
+fn a_note_on_a_phase_that_is_not_remembered_is_ignored() {
+    let w = world(1);
+    let a = w.ticket(&["run", "finish"]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.answer(noted_verdict());
+    w.complete(&run);
+    w.poll(&runner);
+    let item = w.item(a);
+    assert_eq!(item.current_phase().map(|p| p.as_str()), Some("finish"));
+    let stored = w.queue.remembered(TICKET, &"run".into());
+    assert_eq!(stored.expect("remembered"), None);
+}
+
+#[test]
 fn a_parked_item_is_checked_again_only_when_its_fingerprint_changes() {
     let w = world(1);
     let a = w.ticket(&["check"]);
@@ -3528,7 +3604,7 @@ fn a_parked_item_is_checked_again_only_when_its_fingerprint_changes() {
     w.complete(&again);
     w.poll(&runner);
     assert!(w.item(a).is_done());
-    let advance = RememberedOutcome::Advance;
+    let advance = RememberedOutcome::Advance { note: None };
     assert_eq!(w.stored(), Some(("v2".into(), advance, Some(again))));
 }
 
@@ -3562,7 +3638,7 @@ fn a_persons_retry_runs_the_phase_even_when_the_result_matches() {
         w.complete(&run);
         w.poll(&runner);
         assert!(w.item(a).is_done());
-        let advance = RememberedOutcome::Advance;
+        let advance = RememberedOutcome::Advance { note: None };
         assert_eq!(w.stored(), Some(("v1".into(), advance, Some(run))));
     }
 }
@@ -3577,7 +3653,7 @@ fn a_retry_forces_only_the_phase_it_lands_on() {
     let w = world_with(1, phases);
     let a = w.ticket(&["check", "run"]);
     w.remember("check", "v1", park_outcome());
-    w.remember("run", "v1", RememberedOutcome::Advance);
+    w.remember("run", "v1", RememberedOutcome::Advance { note: None });
     let runner = w.runner();
     w.poll(&runner);
     w.retry(a, RetryOption::StartOver);
@@ -3615,7 +3691,7 @@ fn other_endings_store_nothing_and_their_parks_stay() {
         (RunVerdict::Default, WorkflowRunStatus::Failed),
         (RunVerdict::Default, WorkflowRunStatus::Cancelled),
         (RunVerdict::Default, WorkflowRunStatus::Stopped),
-        (RunVerdict::Advance, WorkflowRunStatus::Failed),
+        (noted_verdict(), WorkflowRunStatus::Failed),
         (park_verdict(), WorkflowRunStatus::Failed),
         (park_verdict(), WorkflowRunStatus::Cancelled),
     ] {
@@ -3698,7 +3774,7 @@ fn a_run_a_person_resumes_keeps_its_start_fingerprint() {
         w.complete(&run);
         w.poll(&runner);
         assert!(w.item(a).is_done());
-        let advance = RememberedOutcome::Advance;
+        let advance = RememberedOutcome::Advance { note: None };
         assert_eq!(w.stored(), Some(("v1".into(), advance, Some(run))));
     }
 }
@@ -3759,7 +3835,7 @@ fn a_result_found_just_before_the_claim_is_reused() {
     let a = w.ticket(&["check"]);
     // The input changes back between lining up and the claim.
     w.input(a, &["v1", "v2"]);
-    w.remember("check", "v2", RememberedOutcome::Advance);
+    w.remember("check", "v2", RememberedOutcome::Advance { note: None });
     let runner = w.runner();
     assert!(w.poll(&runner).started.is_empty());
     assert!(w.item(a).is_done());

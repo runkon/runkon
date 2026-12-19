@@ -162,7 +162,7 @@ The JSON columns hold the serde form of the crate's types, so their rustdoc (on 
 - `PhaseState` is an object tagged by `state`: `{"state": "pending"}`, `{"state": "in_phase", "name": …, "step": …, "run_id": …, "resume": …, "memo": …}` or `{"state": "done", "closed_by_person": …, "at": …}`. Its `step` is tagged by `kind`: `waiting`, `running`, `gated` (with an optional `gate`) or `done`. `memo` is there only for a remembered phase with something to keep: `{"fingerprint": …, "forced": …, "parked": …}`, the fingerprint its run saw at its start, whether a person's retry forced the phase, and whether the item's park is a remembered answer. Rows written before version 4 have no `memo`.
 - `ItemRef` is `{"item": "<id>"}` or `{"external": {"kind": …, "id": …}}`.
 - `ParkReason` is tagged by `reason`; `RetryOption` by `option` (`resume_from`, `run_phase_again`, `start_over`, `close_as_done`). An `attempts_exhausted` reason lists the attempts, each `{"claimant": {"kind": …, "id": …}, "run_id": …, "started": …, "ended": …, "end": {"end": "failed", "why": …}}` or with `"end": {"end": "expired"}`.
-- `RememberedOutcome` is tagged by `outcome`: `{"outcome": "advance"}` or `{"outcome": "park", "kind": …, "reason": …}`.
+- `RememberedOutcome` is tagged by `outcome`: `{"outcome": "advance", "note": …}`, with `note` left out when there is none, or `{"outcome": "park", "kind": …, "reason": …}`.
 - `BeingFixed` is `{"note": …, "by": …, "since": …, "until": …}`.
 
 A backend stores these documents as the crate gives them. It needn't understand them.

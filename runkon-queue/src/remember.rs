@@ -18,7 +18,12 @@ use crate::phase::PhaseName;
 #[non_exhaustive]
 pub enum RememberedOutcome {
     /// The item moved on.
-    Advance,
+    Advance {
+        /// Text for people about the ending, such as what a check looked at or assumed.
+        /// The queue stores it and returns it, and never acts on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     /// The item was parked for a person, as
     /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson).
     Park {
@@ -92,7 +97,13 @@ mod tests {
     #[test]
     fn results_round_trip_through_json() {
         for (outcome, tag) in [
-            (RememberedOutcome::Advance, "advance"),
+            (RememberedOutcome::Advance { note: None }, "advance"),
+            (
+                RememberedOutcome::Advance {
+                    note: Some("read the body\nand 2 comments".into()),
+                },
+                "advance",
+            ),
             (
                 RememberedOutcome::Park {
                     kind: "questions".into(),
@@ -117,6 +128,14 @@ mod tests {
                 result
             );
         }
+    }
+
+    #[test]
+    fn an_advance_without_a_note_leaves_the_field_out() {
+        let json = serde_json::json!({ "outcome": "advance" });
+        let outcome: RememberedOutcome = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(outcome, RememberedOutcome::Advance { note: None });
+        assert_eq!(serde_json::to_value(&outcome).unwrap(), json);
     }
 
     #[test]

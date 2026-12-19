@@ -75,7 +75,14 @@ pub enum RunVerdict {
     /// cancelled.
     Default,
     /// Move the item to its next phase, or finish it, whatever the run's status.
-    Advance,
+    Advance {
+        /// Text for people about the ending, such as what a check looked at or assumed.
+        /// Stored with the result when the phase is
+        /// [remembered](PhaseDef::remembered()) and the run completed, and ignored
+        /// otherwise. The queue never acts on it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
     /// Park the item for a person, as
     /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason` as its
     /// `message`. The phase keeps its run and no attempt is recorded.
@@ -540,6 +547,21 @@ mod tests {
             host.run_ended(&it, &def, &run).unwrap(),
             RunVerdict::Default
         );
+    }
+
+    #[test]
+    fn an_advance_verdict_reads_back_with_and_without_a_note() {
+        let json = serde_json::json!({ "verdict": "advance" });
+        let verdict: RunVerdict = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(verdict, RunVerdict::Advance { note: None });
+        assert_eq!(serde_json::to_value(&verdict).unwrap(), json);
+
+        let noted = RunVerdict::Advance {
+            note: Some("read the body".into()),
+        };
+        let json = serde_json::to_value(&noted).unwrap();
+        assert_eq!(json["note"], "read the body");
+        assert_eq!(serde_json::from_value::<RunVerdict>(json).unwrap(), noted);
     }
 
     #[test]

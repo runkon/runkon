@@ -51,8 +51,9 @@
 /// error changing nothing, a moved item's old copy stale while an untouched one still
 /// applies, and a moved item's claim, park and `after` kept; `enqueue_at` with each
 /// placement, idempotent for stored ids, and validated; remembered results replaced by
-/// `remember`, read by subject and phase, whole and with times truncated, removed for every
-/// phase of a subject by `forget`, and outliving the removal of their item.
+/// `remember`, read by subject and phase, whole (an advance with or without
+/// its note) and with times truncated, removed for every phase of a subject by `forget`,
+/// and outliving the removal of their item.
 #[macro_export]
 macro_rules! queue_store_conformance {
     (@module $make_store:expr; $($extra:item)*) => {
@@ -1136,7 +1137,7 @@ macro_rules! queue_store_conformance {
                 assert_eq!(p.list().expect("list"), before);
             }
 
-            /// An advance of `subject` in `phase` for `fingerprint`, with no run.
+            /// An advance of `subject` in `phase` for `fingerprint`, with no note and no run.
             fn result(
                 subject: &str,
                 phase: &str,
@@ -1147,7 +1148,7 @@ macro_rules! queue_store_conformance {
                     subject: subject.into(),
                     phase: phase.into(),
                     fingerprint: fingerprint.into(),
-                    outcome: RememberedOutcome::Advance,
+                    outcome: RememberedOutcome::Advance { note: None },
                     run_id: None,
                     recorded_at: trunc(now),
                 }
@@ -1185,6 +1186,30 @@ macro_rules! queue_store_conformance {
                     ..given
                 };
                 assert_eq!(remembered(p, "t", "check"), Some(stored));
+
+                let second = result("t", "check", "v2", clock.advance(5));
+                p.remember(&second).expect("remember again");
+                assert_eq!(remembered(p, "t", "check"), Some(second));
+            }
+
+            /// An advance reads back with its note, or with none, and one without a note
+            /// replaces one that had it.
+            #[test]
+            fn an_advance_keeps_its_note() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let noted = RememberedResult {
+                    outcome: RememberedOutcome::Advance {
+                        note: Some("read the body \u{1F4C4}\nand 2 comments".into()),
+                    },
+                    ..result("t", "check", "v1", clock.now())
+                };
+                let plain = result("t", "run", "v1", clock.now());
+                p.remember(&noted).expect("remember with a note");
+                p.remember(&plain).expect("remember without a note");
+                assert_eq!(remembered(p, "t", "check"), Some(noted));
+                assert_eq!(remembered(p, "t", "run"), Some(plain));
 
                 let second = result("t", "check", "v2", clock.advance(5));
                 p.remember(&second).expect("remember again");

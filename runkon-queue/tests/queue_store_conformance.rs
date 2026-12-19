@@ -88,7 +88,9 @@ mod sqlite {
             subject: "ticket-1".into(),
             phase: "check".into(),
             fingerprint: "v1".into(),
-            outcome: RememberedOutcome::Advance,
+            outcome: RememberedOutcome::Advance {
+                note: Some("read the body".into()),
+            },
             run_id: Some("run-1".into()),
             recorded_at: runkon_test_support::FakeClock::new().now(),
         };
