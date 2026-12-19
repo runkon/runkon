@@ -559,9 +559,11 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
     });
     // A resumed gate keeps the time it began waiting, so the oldest-wait order survives a
     // takeover. Its time limit counts from then too, including time with no engine running.
-    let waited_before = reusable_row.as_ref().map_or(Duration::ZERO, |(_, started)| {
-        waited_before_resume(&node.name, started.as_deref())
-    });
+    let waited_before = reusable_row
+        .as_ref()
+        .map_or(Duration::ZERO, |(_, started)| {
+            waited_before_resume(&node.name, started.as_deref())
+        });
     let since = reusable_row
         .as_ref()
         .and_then(|(_, started_at)| started_at.clone())
