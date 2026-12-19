@@ -34,6 +34,21 @@ pub enum PhaseStep {
     Done,
 }
 
+impl PhaseStep {
+    /// Whether the run is already waiting at `gate` ([`GateWait::is_same_gate`]); `None`
+    /// is a gate the run did not report.
+    pub(crate) fn is_gated_at(&self, gate: Option<&GateWait>) -> bool {
+        let Self::Gated { gate: stored } = self else {
+            return false;
+        };
+        match (stored.as_deref(), gate) {
+            (Some(stored), Some(gate)) => stored.is_same_gate(gate),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Where a retried phase resumes: the run to resume and, optionally, the step to resume
 /// from (else the step that stopped it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,15 +256,8 @@ impl<P> QueueItem<P> {
             ..
         } = &mut self.phase
         {
-            if let PhaseStep::Gated { gate: stored } = &*step {
-                let same = match (stored.as_deref(), &gate) {
-                    (Some(stored), Some(gate)) => stored.is_same_gate(gate),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if same {
-                    return Ok(Vec::new());
-                }
+            if step.is_gated_at(gate.as_ref()) {
+                return Ok(Vec::new());
             }
             *step = PhaseStep::Gated {
                 gate: gate.clone().map(Box::new),

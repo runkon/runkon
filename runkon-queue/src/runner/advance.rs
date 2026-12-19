@@ -117,7 +117,7 @@ where
                 // A gate answered since the last poll may have led straight to another.
                 // `update_item` always writes, so the same gate is left out here.
                 Some(WaitingOn::Person(gate) | WaitingOn::Automatic(gate)) => {
-                    if !stored_gate.is_some_and(|stored| stored.is_same_gate(gate)) {
+                    if !step.is_gated_at(Some(gate)) {
                         self.update_item(&item, now, |it| it.phase_gated(Some(gate.clone()), now))?;
                     }
                 }
