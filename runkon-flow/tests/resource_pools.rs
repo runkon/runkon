@@ -91,6 +91,7 @@ against_both_backends!(
     a_resume_past_a_block_with_a_skipped_call_takes_no_place_for_it,
     a_child_after_a_block_with_a_skipped_call_goes_on_at_its_first_grant,
     a_suspending_root_gives_back_its_childs_place_when_the_host_cleared_its_wait,
+    a_suspending_root_gives_back_its_grandchilds_place,
     a_suspending_root_gives_back_its_childs_place_when_it_last_waited_for_its_own,
     a_suspending_run_leaves_the_place_of_an_unrelated_waiting_run,
 );
@@ -1355,7 +1356,7 @@ fn a_resuming_root_gives_back_its_childs_place_when_its_own_pool_is_full(
     );
 }
 
-/// A run tree whose root needs `x` (full) to get to its child, which was granted `y`.
+/// A run tree whose root needs `x` (full) to get to a descendant, which was granted `y`.
 struct GrantedChild {
     store: Arc<InMemoryPoolStore>,
     h: Harness,
@@ -1365,12 +1366,18 @@ struct GrantedChild {
 }
 
 impl GrantedChild {
+    /// The descendant granted `y` is the root's child.
     fn new(p: Arc<dyn WorkflowPersistence>) -> Self {
+        Self::with_children(p, &[make_def("child", vec![call("a", Some("y"))])])
+    }
+
+    /// `children` are the workflows under the root: it calls `child`, and the one that
+    /// needs `y` is the descendant `child_id` names.
+    fn with_children(p: Arc<dyn WorkflowPersistence>, children: &[WorkflowDef]) -> Self {
         let store = pool_store(&[("agent", 1), ("x", 1), ("y", 1)]);
         let y_blocker = occupy(&store, "y", "other-y");
-        let child = make_def("child", vec![call("a", Some("y"))]);
         let parent = make_def("wf", vec![call_wf("child", Some("x"))]);
-        let h = Harness::new(p, &store, &[child]);
+        let h = Harness::new(p, &store, children);
         let (run_id, result) = h.start(&parent);
         let child_id = result
             .suspended
@@ -1405,14 +1412,40 @@ impl GrantedChild {
 fn a_suspending_root_gives_back_its_childs_place_when_the_host_cleared_its_wait(
     p: Arc<dyn WorkflowPersistence>,
 ) {
-    let tree = GrantedChild::new(p);
+    assert_cleared_root_gives_the_place_to_the_next_waiter(&GrantedChild::new(p));
+}
+
+fn a_suspending_root_gives_back_its_grandchilds_place(p: Arc<dyn WorkflowPersistence>) {
+    let tree = GrantedChild::with_children(
+        p,
+        &[
+            make_def("child", vec![call_wf("leaf", None)]),
+            make_def("leaf", vec![call("a", Some("y"))]),
+        ],
+    );
+    let middle = tree
+        .h
+        .run(&tree.child_id)
+        .parent_workflow_run_id
+        .expect("the granted run is nested");
+    assert_eq!(
+        tree.h.run(&middle).parent_workflow_run_id.as_deref(),
+        Some(tree.run_id.as_str()),
+        "the granted run is the root's grandchild"
+    );
+    assert_cleared_root_gives_the_place_to_the_next_waiter(&tree);
+}
+
+/// Queue another run for `y`, mark the root running, and check that its resume hands the
+/// descendant's place to that run.
+fn assert_cleared_root_gives_the_place_to_the_next_waiter(tree: &GrantedChild) {
     let next = Holder::run("next-run", "elsewhere");
     let lease = chrono::Duration::minutes(5);
     let place = tree
         .store
         .acquire(&PoolKey::new("y"), &next, 0, lease, chrono::Utc::now())
         .expect("acquire");
-    assert!(place.is_none(), "the child holds y");
+    assert!(place.is_none(), "the descendant holds y");
 
     // A host may mark the run running before it resumes it, which clears its wait.
     let marked = tree

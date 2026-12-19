@@ -40,6 +40,7 @@
 //! - A step whose own pool is the gate place's uses that place.
 
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -48,7 +49,7 @@ use runkon_pool::{Fenced, Holder, Place, PoolError, PoolStore};
 use crate::engine::ExecutionState;
 use crate::engine_error::{EngineError, Result};
 use crate::status::WorkflowRunStatus;
-use crate::traits::persistence::MAX_ANCESTOR_DEPTH;
+use crate::traits::persistence::walk_ancestors;
 use crate::types::{GatePlace, PoolKey, RunSuspension, WaitingOn, NO_AGENT_POOL};
 
 /// The agent pool's key when the host doesn't name one.
@@ -860,21 +861,17 @@ fn is_waiting_descendant(state: &ExecutionState, place: &Place) -> Result<bool> 
     if !waits_for_place {
         return Ok(false);
     }
-    let mut visited = HashSet::from([run.id]);
-    let mut next = run.parent_workflow_run_id;
-    while let Some(id) = next {
+    let found = walk_ancestors(&run.id, run.parent_workflow_run_id, |id| {
         if id == state.workflow_run_id {
-            return Ok(true);
+            return Ok::<_, EngineError>(ControlFlow::Break(()));
         }
-        if !visited.insert(id.clone()) || visited.len() > MAX_ANCESTOR_DEPTH {
-            break;
-        }
-        next = state
+        let parent = state
             .persistence
-            .get_run(&id)?
+            .get_run(id)?
             .and_then(|run| run.parent_workflow_run_id);
-    }
-    Ok(false)
+        Ok(ControlFlow::Continue(parent))
+    })?;
+    Ok(found.is_some())
 }
 
 /// Release every place the run holds: its own and an unclaimed descendant grant. Called
