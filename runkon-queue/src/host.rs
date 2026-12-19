@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
-use runkon_flow::types::{WorkflowExecConfig, WorkflowRun};
+use runkon_flow::types::{GatePlace, WorkflowExecConfig, WorkflowRun};
 use runkon_pool::{Place, PoolKey};
 use serde::{Deserialize, Serialize};
 
@@ -169,14 +169,21 @@ pub struct RunStart {
     /// The priority the run's pool waits rank by ([`WorkflowExecConfig::pool_priority`]):
     /// the item's position.
     pub pool_priority: i64,
+    /// The item's place, which the run gives back while it waits at a gate for a person
+    /// ([`WorkflowExecConfig::gate_place`]): set for a phase that
+    /// [yields at gates](PhaseDef::yields_at_gates), unless the host
+    /// [exempts](QueueHost::keeps_place_at_gates) the item.
+    #[serde(default)]
+    pub gate_place: Option<GatePlace>,
 }
 
 impl RunStart {
-    /// Set `start_place`, `agent_pool` and `pool_priority` on `config`.
+    /// Set `start_place`, `agent_pool`, `pool_priority` and `gate_place` on `config`.
     pub fn apply(&self, config: &mut WorkflowExecConfig) {
         config.start_place = self.start_place.clone();
         config.agent_pool = self.agent_pool.clone();
         config.pool_priority = self.pool_priority;
+        config.gate_place = self.gate_place.clone();
     }
 }
 
@@ -218,28 +225,36 @@ pub struct RunResume {
     /// A place the run takes over when it resumes: the item's place, when a person
     /// retried a phase that runs agents by resuming its run.
     pub start_place: Option<Place>,
+    /// The item's place, which the run gives back while it waits at a gate for a person, as
+    /// in [`RunStart::gate_place`].
+    #[serde(default)]
+    pub gate_place: Option<GatePlace>,
 }
 
 impl RunResume {
-    /// A resume with no start place.
+    /// A resume with no start place. `gate_place` is that of the run's item
+    /// ([`QueueItem::gate_place`]).
     pub(crate) fn new(
         reason: ResumeReason,
         pool_priority: i64,
         agent_pool: Option<PoolKey>,
+        gate_place: Option<GatePlace>,
     ) -> Self {
         Self {
             reason,
             pool_priority,
             agent_pool,
             start_place: None,
+            gate_place,
         }
     }
 
-    /// Set `start_place`, `agent_pool` and `pool_priority` on `config`.
+    /// Set `start_place`, `agent_pool`, `pool_priority` and `gate_place` on `config`.
     pub fn apply(&self, config: &mut WorkflowExecConfig) {
         config.start_place = self.start_place.clone();
         config.agent_pool = self.agent_pool.clone();
         config.pool_priority = self.pool_priority;
+        config.gate_place = self.gate_place.clone();
     }
 }
 
@@ -302,6 +317,23 @@ pub trait QueueHost<P>: Send + Sync {
     fn pool(&self, item: &QueueItem<P>, phase: &PhaseDef) -> Result<PoolKey, QueueError> {
         let _ = item;
         Ok(phase.pool.clone())
+    }
+
+    /// Whether `item` keeps its place while its run waits at a gate for a person, although
+    /// `phase` [gives it back](PhaseDef::yields_at_gates): for a run whose workflow can't
+    /// handle what other items did meanwhile, such as a base branch that moved.
+    ///
+    /// The runner asks, about such phases only, as it starts the phase's run, and again when a
+    /// person's retry resumes one. The answer is stored with the item and holds for that run,
+    /// also under another runner. An error is logged and counts as `true`. The default answers
+    /// `false`.
+    fn keeps_place_at_gates(
+        &self,
+        item: &QueueItem<P>,
+        phase: &PhaseDef,
+    ) -> Result<bool, QueueError> {
+        let _ = (item, phase);
+        Ok(false)
     }
 
     /// Whether `blocker`, one of `item`'s [`depends_on`](QueueItem::depends_on), is done.
@@ -761,6 +793,11 @@ mod tests {
             generation: 1,
             lease_until: crate::test_util::t0(),
         };
+        let gate_place = GatePlace {
+            pool: PoolKey::new("merge"),
+            holder: runkon_pool::Holder::queue_item("i", "finish"),
+            priority: 1,
+        };
         let start = RunStart {
             launch: PhaseLaunch {
                 workflow: "wf".into(),
@@ -769,23 +806,34 @@ mod tests {
             start_place: Some(place.clone()),
             agent_pool: Some(PoolKey::new("check")),
             pool_priority: 7,
+            gate_place: Some(gate_place.clone()),
         };
         let mut config = WorkflowExecConfig::default();
         start.apply(&mut config);
         assert_eq!(config.start_place, Some(place));
         assert_eq!(config.agent_pool, Some(PoolKey::new("check")));
         assert_eq!(config.pool_priority, 7);
+        assert_eq!(config.gate_place, Some(gate_place.clone()));
 
         let resume = RunResume {
             reason: ResumeReason::Died,
             pool_priority: 3,
             agent_pool: None,
             start_place: None,
+            gate_place: None,
         };
         resume.apply(&mut config);
         assert_eq!(config.start_place, None);
         assert_eq!(config.agent_pool, None);
         assert_eq!(config.pool_priority, 3);
+        assert_eq!(config.gate_place, None);
+
+        let resume = RunResume {
+            gate_place: Some(gate_place.clone()),
+            ..resume
+        };
+        resume.apply(&mut config);
+        assert_eq!(config.gate_place, Some(gate_place));
     }
 
     #[test]

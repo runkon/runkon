@@ -426,7 +426,8 @@ phase)` reads one.
 For a phase whose `PhaseDef::runs_agents` is true, the runner grants the item a place in
 its pool for the phase, then hands it to the run as `start_place`; the run keeps it while it
 runs. Any other phase (a `merge:*` pool, say) keeps the place on the item for the whole
-phase: the runner renews it each poll and releases it when the phase ends.
+phase: the runner renews it each poll and releases it when the phase ends. A phase can
+[give it back while its run waits for a person](#giving-the-place-back-at-a-gate).
 
 When such a place is gone while the item's run is still going (it ran out and was reaped, say),
 the runner takes it again at the next poll with `PoolStore::reinstate`, ahead of the line and
@@ -487,6 +488,56 @@ item has used since the runner started counts as well.
 To show what an item waits for, pass the host's answer to `pool_line(&statuses, &pool,
 &item.id)` and set the result as `WaitFacts::pool_line`. `wait_for` then names the concrete
 pool, even one nobody uses yet.
+
+### Giving the place back at a gate
+
+By default an item keeps its place while its run waits at a gate, so one merge that waits for
+a sign-off blocks every other merge in its pool. Mark the phase to give the place back
+meanwhile:
+
+```rust
+PhaseDef::new("finish", "verify-and-merge", "merge:main")
+    .finishing()
+    .yielding_at_gates()
+```
+
+- While the run, or a run nested in it, waits at a gate **for a person** (`human_approval`,
+  `human_review`), the engine gives the item's place back and other items can start the phase.
+  An automatic gate, such as `pr_checks`, keeps the place. So does a parallel `foreach` while
+  any of its child runs still works.
+- Once the gate is answered, the run does nothing until the item has a place again. If the pool
+  has room, the engine takes it and goes on. If not, the run suspends, and the runner resumes
+  it when the place is free.
+- An answered run goes **ahead of every item that hasn't started the phase**, whatever their
+  positions. Several answered runs go in queue order. The runner keeps the item's turn from the
+  poll that sees the answer, also while the run's engine is dead.
+- The run still counts as the item's phase run: the item keeps its claim, and a suspended run
+  isn't a failure.
+
+**The workflow must cope with what happened meanwhile.** Other items may have merged, so the
+steps after the gate start from a base branch that moved: check, or rebase, again after the
+gate. For an item whose workflow can't, answer `true` from `keeps_place_at_gates(item, phase)`.
+The runner asks, about marked phases only, when the phase's run starts and when a person's
+retry resumes one. The answer is stored with the item (`PhaseMemo::gate_pool`) and holds for
+that run. An error is logged, and the item keeps its place. A run that was already going when
+the phase was marked keeps its place too.
+
+What the host must do:
+
+- Call `start.apply(&mut exec_config)` and `resume.apply(&mut exec_config)`, which set
+  `WorkflowExecConfig::gate_place`, and give the engine the runner's pool store. Without
+  either, the place is never given back, as in an unmarked phase.
+- When it resumes a run itself, after `RunVerdict::Wait`, set
+  `exec_config.gate_place = item.gate_place()`. Without it the run goes on after a gate while
+  another item has the place.
+- Resume child runs with `FlowEngine::resume_child`, not `resume` (see
+  `docs/resource-pools.md`).
+
+Under a pause that holds the phase, a suspended answered run leaves the line and joins it again
+when the pause clears; `PauseAllow::FinishPhases` lets it go on in a finishing phase. If the
+place of such a run is lost while a step runs, the run takes it again at its next step: the
+runner never takes one over the pool's capacity for it. The mark has no effect on a phase that
+runs agents, whose runs give their own places back at every gate.
 
 ## Reordering the queue
 
@@ -640,7 +691,8 @@ startup, drops that code: two of them would resume a run twice.
 ## Reaping
 
 Each poll first renews what the runner's live items hold: the claim of every item whose phase
-is running or gated, and the place the item itself holds. What is gone is taken again. Only
+is running or gated, and the place the item itself holds. What is gone is taken again, except
+the place of a run that [gives it back at gates](#giving-the-place-back-at-a-gate). Only
 then does it reap the places and claims whose leases ran out (`PoolStore::reap_expired`,
 `QueueStore::reap_expired_claims`). So a gap in polling longer than `claim_lease` or
 `place_lease`, because the machine slept or the runner was stopped, costs a live item neither,

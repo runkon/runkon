@@ -420,6 +420,8 @@ impl FlowEngine {
         if let Some(config) = &self.pool_config {
             state.pools.set_config(Arc::clone(config));
         }
+        // A child already has its root's hold, from `run_child` or `resume_child`.
+        crate::pools::hold_gate_place(state);
         let result = self.run_leased(def, state, reopen_ended);
         crate::pools::release_all(state);
         if matches!(&result, Ok(r) if r.suspended.is_some()) {
@@ -729,14 +731,17 @@ impl FlowEngine {
         );
         state.pools.set_inherited(parent_ctx.held_pools.clone());
         state.pools.set_never_suspend(parent_ctx.never_suspend);
+        state.pools.set_gate_hold(parent_ctx.gate_hold.clone());
         self.run_inner(def, &mut state, false)
     }
 
     /// Resume a child run as part of a [`ChildWorkflowRunner::resume_child`]
     /// implementation: [`resume`](Self::resume), carrying the pools the parent run tree
-    /// holds (`parent_ctx.held_pools`) and its never-suspend mode into the child, as
+    /// holds (`parent_ctx.held_pools`), its never-suspend mode and its share of the root's
+    /// gate place (`parent_ctx.gate_hold`) into the child, as
     /// [`run_child`](Self::run_child) does for a new child. A runner that calls `resume`
-    /// instead loses that, and the child may suspend on a pool its parent holds.
+    /// instead loses that: the child may suspend on a pool its parent holds, and goes on
+    /// after a gate without the gate place.
     pub fn resume_child(
         &self,
         def: &WorkflowDef,
@@ -745,6 +750,7 @@ impl FlowEngine {
     ) -> crate::engine_error::Result<WorkflowResult> {
         state.pools.set_inherited(parent_ctx.held_pools.clone());
         state.pools.set_never_suspend(parent_ctx.never_suspend);
+        state.pools.set_gate_hold(parent_ctx.gate_hold.clone());
         self.resume(def, state)
     }
 
@@ -4603,6 +4609,7 @@ mod tests {
             event_sinks: Arc::from(vec![]),
             held_pools: Vec::new(),
             never_suspend: false,
+            gate_hold: Default::default(),
         };
 
         let result = engine
@@ -4663,6 +4670,7 @@ mod tests {
             event_sinks: Arc::from(vec![]),
             held_pools: Vec::new(),
             never_suspend: false,
+            gate_hold: Default::default(),
         };
 
         let mut override_inputs = HashMap::new();

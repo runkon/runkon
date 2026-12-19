@@ -9,7 +9,9 @@ use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::start::{AfterFailure, FailedStart};
-use super::{item_of_root, phase_run, pool_err, with_causes, Next, PollReport, Runner, StartHold};
+use super::{
+    item_of_root, live_phase, phase_run, pool_err, with_causes, Next, PollReport, Runner, StartHold,
+};
 use crate::after::{after_status, AfterStatus};
 use crate::claim::{check_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
 use crate::error::QueueError;
@@ -95,6 +97,17 @@ where
         }
         // Replaced whole, so a reader never sees a half-built list.
         self.memory().start_holds = holds;
+        // Before any grant, so an item that hasn't started never slips in ahead of a run whose
+        // gate was answered.
+        for item in &items {
+            if let Err(e) = self.line_up_answered(item, &statuses, now, report) {
+                tracing::warn!(
+                    "runner: could not see to the place item {} gives back at gates: {}",
+                    item.id,
+                    with_causes(&e)
+                );
+            }
+        }
         for (item, def, place) in held_starts {
             let pool = place.pool.clone();
             if let Err(e) = self.start_phase(&item, &def, &pool, Some(place), now, report) {
@@ -183,8 +196,10 @@ where
 
     /// Set the priority of every waiter that belongs to a queue item (the item's own
     /// waiter, or a suspended run of its phase) to the item's position, where they differ,
-    /// so pool grants follow a [`reposition`](crate::QueueStore::reposition). Waiters of
-    /// no queue item are left alone. Returns whether any priority changed; each failure is
+    /// so pool grants follow a [`reposition`](crate::QueueStore::reposition). An item in line
+    /// for the place its run gave back at a gate ranks by its position too, but ahead of the
+    /// others ([`QueueItem::line_priority`](crate::QueueItem)). Waiters of no queue item are
+    /// left alone. Returns whether any priority changed; each failure is
     /// logged.
     fn reconcile_priorities(
         &self,
@@ -223,15 +238,21 @@ where
                         roots.get(run_id).and_then(|root| by_run.get(root.as_str()))
                     }
                 };
-                let Some(item) = item.filter(|item| item.position != waiter.priority) else {
+                let Some(item) = item else {
                     continue;
                 };
-                match self.stores.pools.set_priority(
-                    &status.pool,
-                    &waiter.holder,
-                    item.position,
-                    now,
-                ) {
+                let priority = match &waiter.holder {
+                    Holder::QueueItem { .. } => item.line_priority(&status.pool),
+                    Holder::Run { .. } => item.position,
+                };
+                if priority == waiter.priority {
+                    continue;
+                }
+                match self
+                    .stores
+                    .pools
+                    .set_priority(&status.pool, &waiter.holder, priority, now)
+                {
                     Ok(updated) => changed |= updated,
                     Err(e) => tracing::warn!(
                         "runner: could not set the priority of {} {} in pool {} to item {}'s \
@@ -541,7 +562,13 @@ where
             return Ok(Next::Continue);
         }
         let root = self.root_of(run_id)?;
-        let item = item_of_root(items, &root);
+        // A run started since `items` was read may have suspended already. Resumed as a run of
+        // no item, it would go on without what its item says, such as its gate place.
+        let fresh = match item_of_root(items, &root) {
+            Some(_) => Vec::new(),
+            None => self.stores.queue.list_open()?,
+        };
+        let item = item_of_root(items, &root).or_else(|| item_of_root(&fresh, &root));
         if self.pause_holds_run(item, now)? {
             // Out of line until the pause clears, so it doesn't block the holders behind it.
             self.leave_line(pool, holder)?;
@@ -574,7 +601,12 @@ where
             return Ok(Next::StopPool);
         };
         let reason = ResumeReason::Granted { pool: pool.clone() };
-        let resume = RunResume::new(reason.clone(), priority, agent_pool);
+        let resume = RunResume::new(
+            reason.clone(),
+            priority,
+            agent_pool,
+            item.and_then(StoredItem::gate_place),
+        );
         self.mark_started(&root, now);
         if let Err(e) = self.host.resume_run(&root, &resume) {
             tracing::warn!("runner: could not resume run {root} for pool {pool}: {e}");
@@ -603,7 +635,8 @@ where
         Ok(Next::Continue)
     }
 
-    /// Start the phase of the item next in line, when it still waits to.
+    /// Start the phase of the item next in line, when it still waits to, or see to its run
+    /// when that waits for the place it gave back at a gate.
     fn grant_item(
         &self,
         pool: &PoolKey,
@@ -617,6 +650,11 @@ where
             Ok(id) => self.stores.queue.get(&id)?,
             Err(_) => None,
         };
+        if let Some(item) = &item {
+            if live_phase(item).is_some() && item.gate_pool() == Some(pool) {
+                return self.grant_answered(item, pool, now, report);
+            }
+        }
         let waiting = item.as_ref().filter(|item| {
             !item.is_parked()
                 && matches!(&item.phase, PhaseState::InPhase {
@@ -759,7 +797,8 @@ where
     }
 
     /// Create (or, for a person's resume, pick) the phase's run, record it on the item,
-    /// then start it through the host. `fingerprint`, taken just before the claim, is kept
+    /// then start it through the host. Whether the run gives `place` back at gates is asked now
+    /// and stored with it. `fingerprint`, taken just before the claim, is kept
     /// with a new run; a resumed run keeps the one its start saw. A host's failure to start is
     /// returned as a [`Launched`], for the caller to act on. Any other error (a store's
     /// before the item records the run, or a failed resume) undoes the start: the caller
@@ -799,6 +838,7 @@ where
                             ResumeReason::Retried { step: from.step },
                             stored.position,
                             agent_pool,
+                            None,
                         )
                     }),
                 )),
@@ -813,15 +853,18 @@ where
                             start_place,
                             agent_pool,
                             pool_priority: stored.position,
+                            gate_place: None,
                         }),
                     ))
                 }
             });
-        let (run_id, start) = match planned {
+        let (run_id, mut start) = match planned {
             Ok(planned) => planned,
             Err(e @ QueueError::Transient { .. }) => return Ok(Launched::NotYet(e)),
             Err(e) => return Ok(Launched::CannotStart(Box::new(stored), e)),
         };
+
+        let gate_pool = self.yields_place(&item, def).then(|| place.pool.clone());
 
         // Record the run before any process exists, so a crash from here on leaves a run
         // the runner finds again, never a second run for the phase.
@@ -830,6 +873,7 @@ where
             if new_run {
                 it.record_fingerprint(fingerprint.clone())?;
             }
+            it.record_gate_pool(gate_pool.clone())?;
             Ok(events)
         })?;
         let Some(recorded) = recorded else {
@@ -848,6 +892,12 @@ where
                 "runner: item {}'s claim ended before run {run_id} was attached",
                 claim.item
             );
+        }
+
+        let gate_place = recorded.gate_place();
+        match &mut start {
+            Launch::Start(start) => start.gate_place = gate_place,
+            Launch::Resume(resume) => resume.gate_place = gate_place,
         }
 
         self.mark_started(&run_id, now);

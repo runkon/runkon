@@ -42,8 +42,9 @@
 /// and through a later `claim`, each an attempt; reaped claims ordered by item id; renewing
 /// an expired claim that hasn't been ended; the attempt cap parking the item with the
 /// attempts, their runs and why each ended; `update` fenced by revision, keeping the
-/// store's claim fields, and stale after an attempt; `after` holds over store reads;
-/// removing twice; times from the caller, truncated to microseconds; JSON payloads; item
+/// store's claim fields, and stale after an attempt; `update` storing the phase's
+/// `PhaseMemo`; `after` holds over store reads; removing twice; times from the caller,
+/// truncated to microseconds; JSON payloads; item
 /// and lease validation; idempotent migration and, with `newer_schema`, refusing a newer
 /// schema; `reposition` before and after an anchor (in the middle and at either end), to
 /// the front and the end (on a one-item queue, and a no-op for items already there), as a
@@ -64,8 +65,8 @@ macro_rules! queue_store_conformance {
             use ::chrono::DurationRound as _;
             use ::runkon_queue::{
                 after_status, AfterEnd, AfterStatus, AfterTarget, AttemptEnd, Claim, ClaimEnd,
-                ClaimRefusal, Claimant, Claimed, ItemId, NewItem, ParkReason,
-                PhaseState, Placement, QueueError, QueueStore, RememberedOutcome,
+                ClaimRefusal, Claimant, Claimed, ItemId, NewItem, ParkReason, PhaseMemo,
+                PhaseState, Placement, PoolKey, QueueError, QueueStore, RememberedOutcome,
                 RememberedResult, SchemaStore, StoredItem,
             };
             use $crate::FakeClock;
@@ -592,6 +593,33 @@ macro_rules! queue_store_conformance {
                 stale.position = 99;
                 assert!(p.update(&stale, clock.advance(1)).expect("update").is_stale());
                 assert_eq!(get(p, &item.id), stored, "a stale update changes nothing");
+            }
+
+            /// `update` stores what an item keeps about its phase, the pool its run gives
+            /// its place back in included.
+            #[test]
+            fn update_keeps_the_phase_memo() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let mut item = enqueue(p, new_item(), clock.now());
+                item.advance(clock.now()).expect("advance");
+                item.phase_started("run-1", clock.now()).expect("phase_started");
+                let mut kept = PhaseMemo::default();
+                kept.fingerprint = Some("f1".into());
+                kept.gate_pool = Some(PoolKey::new("merge:r/main"));
+                match &mut item.phase {
+                    PhaseState::InPhase { memo, .. } => *memo = kept.clone(),
+                    other => panic!("the item is in its phase, not {other:?}"),
+                }
+                let stored = update(p, &item, clock.advance(1));
+                assert_eq!(stored.phase, item.phase);
+                let read = get(p, &item.id);
+                assert!(
+                    matches!(&read.phase, PhaseState::InPhase { memo, .. } if *memo == kept),
+                    "{:?}",
+                    read.phase
+                );
             }
 
             /// Recording an attempt bumps the revision, so a copy read before it is stale.

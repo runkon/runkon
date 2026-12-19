@@ -283,6 +283,7 @@ One runner per database (the first version). Each poll:
 1. Renew the claims and places of items whose phase is running or gated, or take them again (#329). Then reap expired pool places and dead runs; resume runs whose engine died, as today.
 2. For each pool with a free place, take its `grantable` holders in priority order:
    - a **suspended run**: resume it (in a new process);
+   - an **item whose run gave its place back at a gate for a person** (a phase marked `yielding_at_gates`, #335): resume the run. Such items go ahead of every item still to start the phase;
    - an **item waiting to start a phase**: check its dependencies and holds, ask the host for admission when the pool runs agents (`agent`, `check`), then start the phase's workflow.
 3. Move items whose runs ended to their next phase, `done`, or parked.
 

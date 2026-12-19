@@ -253,8 +253,10 @@ pub fn execute_call_workflow(
     }
 
     // The step boundary: the step takes a place only in a pool it declares; its child run
-    // uses that place (and any its ancestors hold) instead of taking its own.
-    crate::pools::enter_step(
+    // uses that place (and any its ancestors hold) instead of taking its own. The place held
+    // for the run tree is asked for below, only when a new child starts: a child that died at
+    // its gate must get back there without it.
+    crate::pools::enter_own_pool(
         state,
         &wf_step_name,
         crate::pools::StepPool::Declared(node.resource.as_deref()),
@@ -406,6 +408,7 @@ pub fn execute_call_workflow(
                 prior_child.id,
             );
 
+            crate::pools::stop_working(state);
             let resume_token = state.cancellation.child();
             let resume_outcome = child_runner.resume_child(
                 &prior_child.id,
@@ -530,6 +533,8 @@ pub fn execute_call_workflow(
         }
     }
 
+    crate::pools::take_gate_place(state, &wf_step_name)?;
+
     // A waiting row left by a suspended child that can no longer be resumed is settled,
     // and a fresh child run gets a row of its own.
     if let Some((row_id, child_run_id)) = &waiting_row {
@@ -628,6 +633,7 @@ pub fn execute_call_workflow(
         };
 
         // Use the child_runner to execute — it resolves the real def by name
+        crate::pools::stop_working(state);
         let child_token = state.cancellation.child();
         let outcome = child_runner.execute_child(
             &node.workflow,

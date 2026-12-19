@@ -19,7 +19,27 @@
 //! The run's place is renewed by the engine's lease-refresh thread and released when the
 //! run ends or suspends, whatever the outcome. With no pool store nothing here does
 //! anything.
+//!
+//! # A place held for the run tree
+//!
+//! Apart from its own places, a run tree may work under a place another holder has in some
+//! pool ([`WorkflowExecConfig::gate_place`](crate::types::WorkflowExecConfig::gate_place)),
+//! such as the queue item whose phase the run is. All runs of the tree share it through a
+//! [`GateHold`]:
+//!
+//! - A step that does anything first makes sure the holder has the place ([`enter_step`],
+//!   [`take_gate_place`]), and marks its run as working. When the pool is full the run
+//!   suspends, or waits in-process in its `always` block, as for a place of its own.
+//! - A run that waits at a gate for a person, or for its child runs, isn't working
+//!   ([`enter_person_gate`], [`stop_working`]). The gate's poll loop gives the place back
+//!   while no run of the tree works ([`release_idle_gate_place`]). Nothing else in the
+//!   engine releases it: an answer and the release happen on one thread, one after the
+//!   other, and the place's owner gives it back once the run has ended.
+//! - A `call workflow` step that resumes its child doesn't ask for the place, so a child
+//!   whose engine died at its gate gets back to the gate also while the pool is full.
+//! - A step whose own pool is the gate place's uses that place.
 
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -27,7 +47,7 @@ use runkon_pool::{Fenced, Holder, Place, PoolError, PoolStore};
 
 use crate::engine::ExecutionState;
 use crate::engine_error::{EngineError, Result};
-use crate::types::{PoolKey, RunSuspension, WaitingOn};
+use crate::types::{GatePlace, PoolKey, RunSuspension, WaitingOn};
 
 /// The agent pool's key when the host doesn't name one.
 pub const DEFAULT_AGENT_POOL: &str = "agent";
@@ -59,6 +79,160 @@ impl PoolConfig {
     }
 }
 
+/// What the runs of one tree share about their root's
+/// [`gate_place`](crate::types::WorkflowExecConfig::gate_place): where the place is, and which
+/// of the runs are working. Empty (the default) for a tree without one.
+///
+/// Opaque to hosts, which only pass it on: it reaches a child run through
+/// [`ChildWorkflowContext::gate_hold`](crate::ChildWorkflowContext::gate_hold).
+#[derive(Clone, Default)]
+pub struct GateHold(Option<Arc<SharedHold>>);
+
+struct SharedHold {
+    gate: GatePlace,
+    /// Locked across the pool store's calls, so a run that starts to work and one that gives
+    /// the place back never interleave.
+    state: Mutex<HoldState>,
+}
+
+#[derive(Default)]
+struct HoldState {
+    place: HeldPlace,
+    /// The ids of the tree's runs that are working.
+    working: HashSet<String>,
+}
+
+/// What the engine knows about the gate place.
+#[derive(Default)]
+enum HeldPlace {
+    /// Nothing yet: the holder may have had it before this engine started.
+    #[default]
+    Unknown,
+    Held(Place),
+    /// Given back, or not granted.
+    Released,
+}
+
+impl GateHold {
+    fn new(gate: GatePlace) -> Self {
+        Self(Some(Arc::new(SharedHold {
+            gate,
+            state: Mutex::default(),
+        })))
+    }
+
+    fn pool(&self) -> Option<&PoolKey> {
+        self.0.as_ref().map(|shared| &shared.gate.pool)
+    }
+}
+
+impl std::fmt::Debug for GateHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("GateHold")
+            .field(&self.0.as_ref().map(|shared| &shared.gate))
+            .finish()
+    }
+}
+
+impl SharedHold {
+    fn lock(&self) -> MutexGuard<'_, HoldState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make sure the holder has the place and note that the run works. `false` when the pool
+    /// has no room: the holder then waits in its line.
+    fn take(&self, state: &ExecutionState, config: &PoolConfig, step_name: &str) -> Result<bool> {
+        let mut hold = self.lock();
+        if !matches!(hold.place, HeldPlace::Held(_)) {
+            // Of an engine that lost the run, the place would be taken behind the back of the
+            // one that has it, and never be given back at a gate.
+            state.verify_lease()?;
+        }
+        // Asked also when the place is known: it may have been reaped meanwhile, and a holder
+        // that has it gets the same place again.
+        let place = config
+            .store
+            .acquire(
+                &self.gate.pool,
+                &self.gate.holder,
+                self.gate.priority,
+                place_lease(state.exec_config.lease_ttl_secs),
+                chrono::Utc::now(),
+            )
+            .map_err(|e| pool_err(step_name, e))?;
+        let Some(place) = place else {
+            hold.place = HeldPlace::Released;
+            return Ok(false);
+        };
+        hold.place = HeldPlace::Held(place);
+        hold.working.insert(state.workflow_run_id.clone());
+        Ok(true)
+    }
+
+    fn stop_working(&self, run_id: &str) {
+        self.lock().working.remove(run_id);
+    }
+
+    /// Give the place back if no run of the tree works. A store error is logged, and the next
+    /// call tries again.
+    fn release_if_idle(&self, state: &ExecutionState, config: &PoolConfig) -> Result<()> {
+        let mut hold = self.lock();
+        if !hold.working.is_empty() || matches!(hold.place, HeldPlace::Released) {
+            return Ok(());
+        }
+        // Only the engine that has the run may take the place from it.
+        state.verify_lease()?;
+        let GatePlace { pool, holder, .. } = &self.gate;
+        let place = match &hold.place {
+            HeldPlace::Held(place) => Ok(Some(place.clone())),
+            _ => find_place(config, pool, holder),
+        };
+        let released = place.and_then(|place| match place {
+            Some(place) => config.store.release(&place).map(Some),
+            None => Ok(None),
+        });
+        hold.place = match released {
+            Ok(None | Some(Fenced::Applied(()))) => {
+                tracing::info!(
+                    "run {}: waits for a person; the place in pool {pool} held for it by {} \
+                     {:?} is free",
+                    state.workflow_run_id,
+                    holder.kind(),
+                    holder.id()
+                );
+                HeldPlace::Released
+            }
+            // Not the place the holder has now, if it has one: look again.
+            Ok(Some(Fenced::Stale)) => HeldPlace::Unknown,
+            Err(e) => {
+                tracing::warn!(
+                    "run {}: could not give back the place in pool {pool} held for it while it \
+                     waits for a person; trying again: {e}",
+                    state.workflow_run_id
+                );
+                return Ok(());
+            }
+        };
+        Ok(())
+    }
+}
+
+/// The place `holder` has in `pool`, found through `status()` rather than `acquire`, which
+/// would grant a place if one were free.
+fn find_place(
+    config: &PoolConfig,
+    pool: &PoolKey,
+    holder: &Holder,
+) -> std::result::Result<Option<Place>, PoolError> {
+    Ok(config
+        .store
+        .status()?
+        .into_iter()
+        .filter(|p| p.pool == *pool)
+        .flat_map(|p| p.places)
+        .find(|place| place.holder.same_as(holder)))
+}
+
 /// A run's pool places: the [`ExecutionState`] side of resource pools.
 ///
 /// Hosts that build an `ExecutionState` by hand write `pools: Default::default()`; the
@@ -79,6 +253,8 @@ pub struct RunPools {
     /// Given back if this run must suspend before it reaches the step that resumes the
     /// descendant, so the run tree never waits while holding a place.
     descendant_grant: Option<(String, PoolKey)>,
+    /// The run tree's share of its root's gate place.
+    gate: GateHold,
 }
 
 impl RunPools {
@@ -100,6 +276,15 @@ impl RunPools {
     /// Whether a full pool is waited for in-process instead of suspending the run.
     pub fn never_suspend(&self) -> bool {
         self.never_suspend
+    }
+
+    /// The run tree's share of its root's gate place, empty when it has none.
+    pub fn gate_hold(&self) -> &GateHold {
+        &self.gate
+    }
+
+    pub(crate) fn set_gate_hold(&mut self, gate: GateHold) {
+        self.gate = gate;
     }
 
     pub(crate) fn set_config(&mut self, config: Arc<PoolConfig>) {
@@ -144,6 +329,7 @@ impl RunPools {
             inherited: self.inherited.clone(),
             never_suspend: false,
             descendant_grant: None,
+            gate: self.gate.clone(),
         }
     }
 
@@ -223,10 +409,23 @@ pub(crate) enum StepPool<'a> {
 /// which needs `need`. Call it after the step's resume skip check and before its row is
 /// written, so a skipped step takes no place.
 ///
+/// The step does something, so the run tree's gate place is taken first, if it has one.
+///
 /// Returns `Err(EngineError::Suspended)` when the pool the step needs is full and the run
 /// may suspend; the run then holds no place of its own (and gives back a place granted to
 /// a descendant it has not resumed yet). A no-op without a pool store.
 pub(crate) fn enter_step(
+    state: &mut ExecutionState,
+    step_name: &str,
+    need: StepPool<'_>,
+) -> Result<()> {
+    take_gate_place(state, step_name)?;
+    enter_own_pool(state, step_name, need)
+}
+
+/// [`enter_step`] for the run's own place alone, leaving the gate place as it is: for a step
+/// that doesn't work itself, or asks for the gate place apart.
+pub(crate) fn enter_own_pool(
     state: &mut ExecutionState,
     step_name: &str,
     need: StepPool<'_>,
@@ -254,7 +453,9 @@ pub(crate) fn enter_step(
             Ok(())
         }
         Some(pool) if held.as_ref() == Some(&pool) => Ok(()),
-        Some(pool) if state.pools.inherited.contains(&pool) => {
+        Some(pool)
+            if state.pools.inherited.contains(&pool) || state.pools.gate.pool() == Some(&pool) =>
+        {
             release_current(state);
             Ok(())
         }
@@ -262,6 +463,73 @@ pub(crate) fn enter_step(
             release_current(state);
             acquire(state, &config, step_name, &pool)
         }
+    }
+}
+
+/// The boundary of a gate a person answers: the run gives its own place back and works no
+/// more. The gate's poll loop then gives the gate place back
+/// ([`release_idle_gate_place`]).
+pub(crate) fn enter_person_gate(state: &mut ExecutionState, step_name: &str) -> Result<()> {
+    enter_own_pool(state, step_name, StepPool::None)?;
+    stop_working(state);
+    Ok(())
+}
+
+/// Set up the run tree's share of the root's
+/// [`gate_place`](crate::types::WorkflowExecConfig::gate_place). Does nothing for a run that
+/// has a share already, as a child does, and without a pool store.
+pub(crate) fn hold_gate_place(state: &mut ExecutionState) {
+    let Some(gate) = state.exec_config.gate_place.clone() else {
+        return;
+    };
+    if !state.pools.is_enabled() {
+        tracing::warn!(
+            "run {}: given a place in pool {} to give back at gates, but the engine has no \
+             pool store; ignoring it",
+            state.workflow_run_id,
+            gate.pool
+        );
+    } else if state.pools.gate.0.is_none() {
+        state.pools.gate = GateHold::new(gate);
+    }
+}
+
+/// Make sure the run tree has its gate place before `step_name` does anything, and note that
+/// the run works. When the pool is full, the run gives back its own place and, as in
+/// [`enter_step`], suspends or waits in-process. A no-op without a gate place.
+pub(crate) fn take_gate_place(state: &mut ExecutionState, step_name: &str) -> Result<()> {
+    let (Some(config), Some(shared)) = (state.pools.config.clone(), state.pools.gate.0.clone())
+    else {
+        return Ok(());
+    };
+    if shared.take(state, &config, step_name)? {
+        return Ok(());
+    }
+    release_current(state);
+    let GatePlace { pool, holder, .. } = &shared.gate;
+    if state.pools.never_suspend {
+        return wait_in_process(state, &config, step_name, pool, holder, |state| {
+            shared.take(state, &config, step_name)
+        });
+    }
+    Err(suspension(state, pool, step_name))
+}
+
+/// Note that the run itself does nothing for now: it waits at a gate for a person or for its
+/// child runs, which count for themselves, or it ended.
+pub(crate) fn stop_working(state: &ExecutionState) {
+    if let Some(shared) = &state.pools.gate.0 {
+        shared.stop_working(&state.workflow_run_id);
+    }
+}
+
+/// Give the run tree's gate place back while no run of the tree works. A gate for a person
+/// calls it at each poll that finds no answer. Errors only when the run's lease was lost: the
+/// place then belongs to the run's new engine.
+pub(crate) fn release_idle_gate_place(state: &ExecutionState) -> Result<()> {
+    match (&state.pools.config, &state.pools.gate.0) {
+        (Some(config), Some(shared)) => shared.release_if_idle(state, config),
+        _ => Ok(()),
     }
 }
 
@@ -298,50 +566,64 @@ fn acquire(
     pool: &PoolKey,
 ) -> Result<()> {
     let holder = Holder::run(state.workflow_run_id.clone(), step_name);
-    let lease = place_lease(state.exec_config.lease_ttl_secs);
-    let priority = state.exec_config.pool_priority;
-    let now = chrono::Utc::now();
-    if let Some(place) = config
-        .store
-        .acquire(pool, &holder, priority, lease, now)
-        .map_err(|e| pool_err(step_name, e))?
-    {
+    let try_acquire = |state: &ExecutionState| -> Result<bool> {
+        let place = config
+            .store
+            .acquire(
+                pool,
+                &holder,
+                state.exec_config.pool_priority,
+                place_lease(state.exec_config.lease_ttl_secs),
+                chrono::Utc::now(),
+            )
+            .map_err(|e| pool_err(step_name, e))?;
+        let granted = place.is_some();
+        if granted {
+            *lock(&state.pools.current) = place;
+        }
+        Ok(granted)
+    };
+    if try_acquire(state)? {
         tracing::debug!(
             "run {}: step '{step_name}' took a place in pool {pool}",
             state.workflow_run_id
         );
-        *lock(&state.pools.current) = Some(place);
         return Ok(());
     }
-
     if state.pools.never_suspend {
-        return wait_in_process(state, config, step_name, pool, &holder);
+        return wait_in_process(state, config, step_name, pool, &holder, try_acquire);
     }
+    Err(suspension(state, pool, step_name))
+}
 
-    // A run never waits while holding a place: give back the place granted to a
-    // descendant this run hasn't resumed yet, then suspend.
+/// The suspension of a run whose step `step_name` waits for a place in `pool`. A run never
+/// waits while holding a place: the one granted to a descendant this run hasn't resumed yet
+/// is given back first.
+fn suspension(state: &mut ExecutionState, pool: &PoolKey, step_name: &str) -> EngineError {
     release_descendant_grant(state);
     tracing::info!(
         "run {}: pool {pool} is full at step '{step_name}'; suspending the run",
         state.workflow_run_id
     );
-    Err(EngineError::Suspended(RunSuspension {
+    EngineError::Suspended(RunSuspension {
         run_id: state.workflow_run_id.clone(),
         pool: pool.clone(),
         step: step_name.to_string(),
-        since: now.to_rfc3339(),
-    }))
+        since: chrono::Utc::now().to_rfc3339(),
+    })
 }
 
-/// Wait in-process for a place (an `always` step never suspends): ask again every
-/// `poll_interval`, checking for cancellation in between. The lease-refresh thread keeps
-/// the run's lease alive meanwhile. A cancelled wait gives up its waiter row.
+/// Wait in-process for a place (an `always` step never suspends): call `try_acquire` again
+/// every `poll_interval` until it says the place was granted, checking for cancellation in
+/// between. The lease-refresh thread keeps the run's lease alive meanwhile. A cancelled wait
+/// gives up `holder`'s waiter row.
 fn wait_in_process(
-    state: &mut ExecutionState,
+    state: &ExecutionState,
     config: &PoolConfig,
     step_name: &str,
     pool: &PoolKey,
     holder: &Holder,
+    try_acquire: impl Fn(&ExecutionState) -> Result<bool>,
 ) -> Result<()> {
     tracing::info!(
         "run {}: pool {pool} is full at step '{step_name}'; waiting for a place (always)",
@@ -371,19 +653,7 @@ fn wait_in_process(
             }
             return state.cancellation.error_if_cancelled();
         }
-        let lease = place_lease(state.exec_config.lease_ttl_secs);
-        if let Some(place) = config
-            .store
-            .acquire(
-                pool,
-                holder,
-                state.exec_config.pool_priority,
-                lease,
-                chrono::Utc::now(),
-            )
-            .map_err(|e| pool_err(step_name, e))?
-        {
-            *lock(&state.pools.current) = Some(place);
+        if try_acquire(state)? {
             return Ok(());
         }
     }
@@ -471,8 +741,7 @@ pub(crate) fn release_current(state: &ExecutionState) {
 }
 
 /// Give back the place granted to the descendant this resumed run waited on, if it is
-/// still unclaimed. Found through `status()` rather than `acquire`, which would grant a
-/// place if one were free.
+/// still unclaimed.
 pub(crate) fn release_descendant_grant(state: &mut ExecutionState) {
     let Some((run_id, pool)) = state.pools.descendant_grant.take() else {
         return;
@@ -481,12 +750,8 @@ pub(crate) fn release_descendant_grant(state: &mut ExecutionState) {
         return;
     };
     let holder = Holder::run(run_id.clone(), "");
-    let place = match config.store.status() {
-        Ok(pools) => pools
-            .into_iter()
-            .filter(|p| p.pool == pool)
-            .flat_map(|p| p.places)
-            .find(|place| place.holder.same_as(&holder)),
+    let place = match find_place(config, &pool, &holder) {
+        Ok(place) => place,
         Err(e) => {
             tracing::warn!(
                 "run {}: could not read pool {pool} to give back run {run_id}'s place: {e}",
@@ -510,8 +775,10 @@ pub(crate) fn release_descendant_grant(state: &mut ExecutionState) {
 }
 
 /// Release every place the run holds: its own and an unclaimed descendant grant. Called
-/// when the run ends or suspends, whatever the outcome.
+/// when the run ends or suspends, whatever the outcome. The gate place isn't the run's to
+/// release here: its owner does that. The run just no longer works.
 pub(crate) fn release_all(state: &mut ExecutionState) {
+    stop_working(state);
     release_current(state);
     release_descendant_grant(state);
 }

@@ -29,7 +29,8 @@ rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 # Path only, so `cargo publish` strips it (runkon-test-support is not published).
 runkon-test-support = { path = "../runkon-test-support" }
 # The SQLite stores of runkon-flow and runkon-pool, for the shared-connection test.
-runkon-flow = { workspace = true, features = ["sqlite"] }
+# `test-utils` is for gate_places, which runs a real engine.
+runkon-flow = { workspace = true, features = ["sqlite", "test-utils"] }
 runkon-pool = { workspace = true, features = ["sqlite"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
@@ -42,3 +43,6 @@ name = "shared_sqlite_connection"
 
 [[test]]
 name = "runner"
+
+[[test]]
+name = "gate_places"

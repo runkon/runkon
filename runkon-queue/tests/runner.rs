@@ -75,6 +75,8 @@ struct FakeHost {
     transient: Mutex<HashSet<(&'static str, ItemId)>>,
     /// When set, the failures above carry a source error, itself caused by this.
     cause: Mutex<Option<&'static str>>,
+    /// The items that keep their place at gates.
+    exempt: Mutex<HashSet<ItemId>>,
 }
 
 /// The next of `answers`, the last one repeated.
@@ -306,6 +308,16 @@ impl QueueHost<Value> for FakeHost {
         Ok(chosen.unwrap_or(&phase.pool).clone())
     }
 
+    fn keeps_place_at_gates(
+        &self,
+        item: &QueueItem<Value>,
+        phase: &PhaseDef,
+    ) -> Result<bool, QueueError> {
+        assert!(phase.yields_at_gates, "asked only about marked phases");
+        self.check_item("keeps_place_at_gates", item.id)?;
+        Ok(self.exempt.lock().unwrap().contains(&item.id))
+    }
+
     fn blocker(
         &self,
         _item: &QueueItem<Value>,
@@ -400,6 +412,7 @@ fn world_with(agent_capacity: u32, phases: Phases) -> World {
         pools: Mutex::default(),
         transient: Mutex::default(),
         cause: Mutex::default(),
+        exempt: Mutex::default(),
     });
     World {
         clock,
@@ -6927,4 +6940,305 @@ fn suspended_and_pending_runs_under_an_ended_root_stay_while_the_tree_is_held() 
     }
     assert!(w.waiters("agent").is_empty(), "out of line");
     assert!(w.resumes().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// Phases that give their place back at gates (#335)
+// ---------------------------------------------------------------------------
+
+const MERGE: &str = "merge:main";
+
+/// One phase, `finish`, whose runs give their place back at gates.
+fn yielding_world() -> World {
+    let finish = PhaseDef::new("finish", "verify-and-merge", MERGE);
+    let phases = Phases::new(vec![finish.finishing().yielding_at_gates()]);
+    world_with(1, phases.expect("valid phases"))
+}
+
+impl World {
+    /// Give `id`'s place in the merge pool back, as its run's engine does at a gate.
+    fn give_back(&self, id: ItemId) {
+        let mut places = self.places(MERGE).into_iter();
+        let place = places.find(|p| is_item(&p.holder, id));
+        let released = self.pools.release(&place.expect("the item has the place"));
+        assert!(released.expect("release").is_applied());
+    }
+
+    /// Start `id`'s phase, and take its run to a gate for a person, with the place free.
+    fn start_to_gate(
+        &self,
+        runner: &Runner<Value, FakeHost>,
+        id: ItemId,
+    ) -> (String, Engine, GateWait) {
+        let (run, engine) = self.start_phase(runner, id);
+        let gate = self.open_gate(&run, &engine, "sign-off", 0);
+        self.give_back(id);
+        (run, engine, gate)
+    }
+
+    /// The gate was answered, the pool is full, and `id`'s run suspends for the item's place.
+    fn suspend_for_item(&self, id: ItemId, run: &str, engine: &Engine) {
+        let now = self.clock.now();
+        let gate = self.item(id).gate_place().expect("a gate place");
+        let lease = Duration::seconds(RUN_TTL);
+        let taken = self
+            .pools
+            .acquire(&gate.pool, &gate.holder, gate.priority, lease, now);
+        assert!(taken.expect("acquire").is_none(), "the pool is full");
+        let waiting = WaitingOn::Resource {
+            run_id: run.to_string(),
+            pool: gate.pool,
+            step: "merge".into(),
+            since: now.to_rfc3339(),
+        };
+        assert!(self
+            .runs
+            .set_run_waiting(run, &engine.token, engine.generation, &waiting)
+            .expect("set_run_waiting"));
+        assert!(self
+            .runs
+            .release_lease(run, &engine.token, engine.generation)
+            .expect("release_lease"));
+    }
+
+    /// `a`'s run is suspended after its answered gate, and `b`'s works with the place.
+    /// Returns the two runs.
+    fn suspended_behind(
+        &self,
+        runner: &Runner<Value, FakeHost>,
+        a: ItemId,
+        b: ItemId,
+    ) -> (String, String) {
+        let (run_a, engine, gate) = self.start_to_gate(runner, a);
+        let (run_b, _) = self.start_phase(runner, b);
+        self.approve(&gate, &engine);
+        self.suspend_for_item(a, &run_a, &engine);
+        (run_a, run_b)
+    }
+
+    /// The items with a place in the merge pool.
+    fn merging(&self) -> Vec<String> {
+        let holders = self.holders(MERGE).into_iter();
+        holders.map(|h| h.id().to_string()).collect()
+    }
+
+    /// The items in line for the merge pool, the next one first.
+    fn merge_line(&self) -> Vec<String> {
+        let waiters = self.waiters(MERGE).into_iter();
+        waiters.map(|h| h.id().to_string()).collect()
+    }
+}
+
+fn ids(items: &[ItemId]) -> Vec<String> {
+    items.iter().map(ItemId::to_string).collect()
+}
+
+#[test]
+fn answered_runs_go_on_in_queue_order_ahead_of_items_still_to_start() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let c = w.enqueue(&["finish"]);
+    let d = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run_a, engine_a, gate_a) = w.start_to_gate(&runner, a);
+    let start = w.start_of(&run_a);
+    assert_eq!(start.gate_place, w.item(a).gate_place());
+    assert!(start.gate_place.is_some());
+    assert_eq!(start.start_place, None, "the place stays the item's");
+    let (run_b, engine_b, gate_b) = w.start_to_gate(&runner, b);
+    let (run_c, _) = w.start_phase(&runner, c);
+    assert_eq!(w.merging(), ids(&[c]));
+
+    // b's gate is answered first; a still goes before it.
+    w.approve(&gate_b, &engine_b);
+    w.suspend_for_item(b, &run_b, &engine_b);
+    w.poll(&runner);
+    assert_eq!(w.merge_line(), ids(&[b, d]));
+    w.approve(&gate_a, &engine_a);
+    w.suspend_for_item(a, &run_a, &engine_a);
+    w.poll(&runner);
+    assert_eq!(w.merge_line(), ids(&[a, b, d]));
+    assert!(w.resumes().is_empty(), "c has the place");
+
+    w.complete(&run_c);
+    assert_eq!(w.poll(&runner).resumed, vec![run_a.clone()]);
+    assert_eq!(w.merging(), ids(&[a]));
+    let (resumed, resume) = w.resumes().remove(0);
+    assert_eq!(resumed, run_a);
+    assert_eq!(resume.gate_place, w.item(a).gate_place());
+    let pool = PoolKey::new(MERGE);
+    assert_eq!(resume.reason, ResumeReason::Granted { pool });
+
+    w.engine_takes(&run_a);
+    w.complete(&run_a);
+    let report = w.poll(&runner);
+    assert_eq!(report.resumed, vec![run_b]);
+    assert!(report.started.is_empty(), "d waits behind b");
+    assert_eq!(w.merge_line(), ids(&[d]));
+}
+
+#[test]
+fn an_answered_run_keeps_its_turn_and_gets_no_place_from_the_runner() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let c = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run_a, engine_a, gate_a) = w.start_to_gate(&runner, a);
+    let (run_b, _) = w.start_phase(&runner, b);
+    assert_eq!(w.merge_line(), ids(&[c]), "a needs no place at its gate");
+
+    // Answered, and its engine hasn't come to the next step yet.
+    w.approve(&gate_a, &engine_a);
+    for _ in 0..3 {
+        w.clock.advance(1);
+        w.poll(&runner);
+        assert_eq!(w.merging(), ids(&[b]), "never over capacity");
+        assert_eq!(w.merge_line(), ids(&[a, c]));
+    }
+
+    w.complete(&run_b);
+    let report = w.poll(&runner);
+    assert!(report.started.is_empty(), "c doesn't overtake a");
+    assert!(report.resumed.is_empty(), "a's engine has its run");
+    assert!(w.merging().is_empty(), "a's engine takes the place itself");
+    assert_eq!(w.status(&run_a), WorkflowRunStatus::Running);
+    assert_eq!(w.merge_line(), ids(&[a, c]));
+}
+
+#[test]
+fn a_pause_that_lets_phases_finish_lets_an_answered_run_go_on() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run_a, run_b) = w.suspended_behind(&runner, a, b);
+    w.pause(PauseAllow::FinishPhases);
+    w.poll(&runner);
+    w.complete(&run_b);
+    assert_eq!(w.poll(&runner).resumed, vec![run_a]);
+}
+
+#[test]
+fn a_full_pause_holds_a_suspended_answered_run_out_of_line() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run_a, run_b) = w.suspended_behind(&runner, a, b);
+    w.pause(PauseAllow::Nothing);
+    w.complete(&run_b);
+    for _ in 0..2 {
+        assert!(w.poll(&runner).resumed.is_empty());
+        assert!(w.merge_line().is_empty(), "out of line");
+        assert!(w.merging().is_empty());
+    }
+
+    w.unpause();
+    w.poll(&runner);
+    w.poll(&runner);
+    let resumed: Vec<String> = w.resumes().into_iter().map(|(run, _)| run).collect();
+    assert_eq!(resumed, vec![run_a], "resumed once");
+    assert_eq!(w.merging(), ids(&[a]));
+}
+
+#[test]
+fn an_answered_run_that_cannot_be_resumed_goes_back_in_line() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let c = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run_a, run_b) = w.suspended_behind(&runner, a, b);
+    w.complete(&run_b);
+    w.fail_host("resume_run");
+    let report = w.poll(&runner);
+    assert!(report.resumed.is_empty());
+    assert!(report.started.is_empty(), "c doesn't overtake a");
+    assert!(w.merging().is_empty(), "the place is given back");
+    assert_eq!(w.merge_line(), ids(&[a, c]));
+
+    w.heal_host();
+    assert_eq!(w.poll(&runner).resumed, vec![run_a]);
+    assert_eq!(w.merging(), ids(&[a]));
+}
+
+#[test]
+fn a_run_that_dies_at_its_gate_is_resumed_with_its_gate_place_and_gets_no_place() {
+    let w = yielding_world();
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run_a, _, _) = w.start_to_gate(&runner, a);
+    w.poll(&runner);
+    run_dies(&w);
+    w.poll(&runner);
+    let resumes = w.resumes();
+    assert_eq!(resumes.len(), 1);
+    assert_eq!(resumes[0].0, run_a);
+    assert_eq!(resumes[0].1.reason, ResumeReason::Died);
+    assert!(resumes[0].1.gate_place.is_some());
+    assert_eq!(resumes[0].1.gate_place, w.item(a).gate_place());
+    assert!(w.merging().is_empty(), "its gate is still open");
+    assert!(w.merge_line().is_empty());
+}
+
+#[test]
+fn a_place_is_kept_at_gates_when_the_host_says_so_or_cannot_say() {
+    let w = yielding_world();
+    let runner = w.runner();
+    for failing in [false, true] {
+        let a = w.enqueue(&["finish"]);
+        if failing {
+            w.fail_host("keeps_place_at_gates");
+        } else {
+            w.host.exempt.lock().unwrap().insert(a);
+        }
+        let (run_a, engine) = w.start_phase(&runner, a);
+        assert_eq!(w.start_of(&run_a).gate_place, None);
+        assert_eq!(w.item(a).gate_place(), None);
+
+        // The answer holds for the run, whatever the host says later.
+        w.heal_host();
+        w.host.exempt.lock().unwrap().clear();
+        w.open_gate(&run_a, &engine, "sign-off", 0);
+        w.clock.advance(1);
+        w.poll(&runner);
+        assert_eq!(w.item(a).gate_place(), None);
+        assert_eq!(w.merging(), ids(&[a]));
+        w.complete(&run_a);
+        w.poll(&runner);
+    }
+}
+
+#[test]
+fn a_cancelled_or_parked_run_leaves_the_line_for_its_place() {
+    for cancelled in [true, false] {
+        let w = yielding_world();
+        // One attempt, so the cancelled run's item parks and doesn't line up to start again.
+        let item = NewItem::new(Value::Null, plan(&["finish"])).with_max_attempts(1);
+        let a = w.enqueue_item(item);
+        let b = w.enqueue(&["finish"]);
+        let runner = w.runner();
+        let (run_a, run_b) = w.suspended_behind(&runner, a, b);
+        w.poll(&runner);
+        assert_eq!(w.merge_line(), ids(&[a]));
+
+        if cancelled {
+            w.ask_cancel(&run_a, None);
+        } else {
+            let mut item = w.item(a);
+            let note = "wait".to_string();
+            item.park(ParkReason::Held { note }, w.clock.now())
+                .expect("park");
+            w.update(&item);
+        }
+        w.poll(&runner);
+        w.poll(&runner);
+        assert!(w.item(a).is_parked());
+        assert!(w.merge_line().is_empty(), "cancelled: {cancelled}");
+        w.complete(&run_b);
+        assert!(w.poll(&runner).resumed.is_empty());
+        assert!(w.merging().is_empty());
+    }
 }

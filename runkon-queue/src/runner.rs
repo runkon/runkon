@@ -74,14 +74,32 @@
 //! A phase that [runs agents](crate::PhaseDef::runs_agents) hands its item's place to its
 //! run ([`RunStart::start_place`](crate::RunStart::start_place)): the engine takes it over
 //! when the run starts, so two runs never hold more places in the pool than it has. Any other phase (`merge:*`) keeps
-//! its item's place for the whole phase. The runner never holds a place itself, and stopping
+//! its item's place for the whole phase, or, when it is so marked, until its run waits for a
+//! person (see below). The runner never holds a place itself, and stopping
 //! it leaves runs going. The only runs it cancels are those that were created and never
 //! started, once their item is parked or moves on, and those no engine is left to finish:
 //! `cancelling` runs, and runs whose root has ended.
 //!
+//! # Phases that give their place back at gates
+//!
+//! In a phase marked [`yields_at_gates`](crate::PhaseDef::yields_at_gates), the **engine**
+//! gives the item's place back while the run tree waits at a gate for a person, and takes it
+//! again for the item before the next step that does anything; when the pool is full, the run
+//! suspends. The runner never releases the place of a live run, and never takes one for it
+//! outside a grant: it renews the place while there is one ([`PoolStore::reinstate`], which
+//! passes the capacity by, isn't used for such a run). Each poll, before granting, it keeps
+//! the item of every such run that has no place in line once its gate is answered, ahead of
+//! every item still to start, with a priority below all positions. A grant resumes the root.
+//! One whose resume was lost, because the runner stopped in between, is resumed again. Where
+//! such a run stands is stored with the item
+//! ([`PhaseMemo::gate_pool`](crate::PhaseMemo::gate_pool)), in the pool and in the run, so
+//! another runner goes on from there. A pause that holds the phase takes its suspended runs
+//! out of line.
+//!
 //! `docs/queue-runner.md` is the guide for a host adopting the runner.
 
 mod advance;
+mod answered;
 mod busy;
 mod grant;
 mod reap;
@@ -689,7 +707,8 @@ where
         Ok((pool, place))
     }
 
-    /// The place `item` holds for the phase `def`. When the host has to be asked for the
+    /// The place `item` holds for the phase `def`. The pool of a run that gives its place back
+    /// at gates is stored with the item. When the host has to be asked for the
     /// pool and can't answer, that is logged and no place is found.
     fn held_place(
         &self,
@@ -697,6 +716,9 @@ where
         def: &PhaseDef,
         statuses: &[PoolStatus],
     ) -> Option<Place> {
+        if let Some(pool) = item.gate_pool() {
+            return item_place(statuses, pool, &item.id);
+        }
         match self.pool_and_place(item, def, statuses) {
             Ok((_, place)) => place,
             Err(e) => {
@@ -938,6 +960,18 @@ where
             {
                 tracing::debug!("runner: a place in pool {} was already gone", place.pool);
             }
+        }
+        Ok(())
+    }
+
+    /// Take `item`, which leaves its phase's run, out of the line it waited in for the place
+    /// that run gave back at a gate.
+    fn leave_gate_line(&self, item: &StoredItem) -> Result<(), QueueError> {
+        if let Some(gate) = item.gate_place() {
+            self.stores
+                .pools
+                .cancel_wait(&gate.pool, &gate.holder)
+                .map_err(pool_err)?;
         }
         Ok(())
     }
