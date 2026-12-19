@@ -1204,7 +1204,10 @@ impl FlowEngineBuilder {
     }
 
     /// The pool agent `call` steps and `parallel` blocks take a place in when they declare
-    /// no `resource`. Defaults to `agent`. Used only with a [`pool_store`](Self::pool_store).
+    /// no `resource`. Defaults to `agent`; with [`NO_AGENT_POOL`](crate::types::NO_AGENT_POOL)
+    /// they take no place. A run overrides it with
+    /// [`WorkflowExecConfig::agent_pool`](crate::types::WorkflowExecConfig::agent_pool). Used
+    /// only with a [`pool_store`](Self::pool_store).
     pub fn agent_pool(mut self, pool: impl Into<crate::types::PoolKey>) -> Self {
         self.agent_pool = Some(pool.into());
         self

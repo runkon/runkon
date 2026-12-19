@@ -14,7 +14,7 @@ use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::gate_approval_store::GateAnswer;
 use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::traits::persistence::{GateStepInfo, NewRun, NewStep, StepUpdate};
-use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun};
+use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, NO_AGENT_POOL};
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSpec, PoolStatus, PoolStore,
 };
@@ -818,6 +818,11 @@ impl World {
     }
 }
 
+/// What a run of a phase that runs no agents is started and resumed with.
+fn no_agent_pool() -> Option<PoolKey> {
+    Some(PoolKey::new(NO_AGENT_POOL))
+}
+
 fn is_run(holder: &Holder, run_id: &str) -> bool {
     matches!(holder, Holder::Run { run_id: r, .. } if r == run_id)
 }
@@ -1000,7 +1005,7 @@ fn a_merge_place_is_held_by_the_item_for_the_whole_phase() {
     let run_a = w.run_of(a);
     let start = w.start_of(&run_a);
     assert_eq!(start.start_place, None);
-    assert_eq!(start.agent_pool, None);
+    assert_eq!(start.agent_pool, no_agent_pool());
 
     w.engine_takes(&run_a);
     for _ in 0..2 {
@@ -8331,6 +8336,7 @@ fn answered_runs_go_on_in_queue_order_ahead_of_items_still_to_start() {
     assert_eq!(start.gate_place, w.item(a).gate_place());
     assert!(start.gate_place.is_some());
     assert_eq!(start.start_place, None, "the place stays the item's");
+    assert_eq!(start.agent_pool, no_agent_pool());
     let (run_b, engine_b, gate_b) = w.start_to_gate(&runner, b);
     let (run_c, _) = w.start_phase(&runner, c);
     assert_eq!(w.merging(), ids(&[c]));
@@ -8355,6 +8361,7 @@ fn answered_runs_go_on_in_queue_order_ahead_of_items_still_to_start() {
     let (resumed, resume) = w.resumes().remove(0);
     assert_eq!(resumed, run_a);
     assert_eq!(resume.gate_place, w.item(a).gate_place());
+    assert_eq!(resume.agent_pool, no_agent_pool());
     let pool = PoolKey::new(MERGE);
     assert_eq!(resume.reason, ResumeReason::Granted { pool });
 
@@ -8489,6 +8496,7 @@ fn a_run_that_dies_at_its_gate_is_resumed_with_its_gate_place_and_gets_no_place(
     assert_eq!(resumes[0].1.reason, ResumeReason::Died);
     assert!(resumes[0].1.gate_place.is_some());
     assert_eq!(resumes[0].1.gate_place, w.item(a).gate_place());
+    assert_eq!(resumes[0].1.agent_pool, no_agent_pool());
     assert!(w.merging().is_empty(), "its gate is still open");
     assert!(w.merge_line().is_empty());
 }
@@ -8602,6 +8610,7 @@ fn a_run_granted_an_agent_place_is_resumed_with_its_gate_place() {
     assert!(w.pools.release(&other).expect("release").is_applied());
     assert_eq!(w.poll(&runner).resumed, vec![run_a]);
     let (_, resume) = w.resumes().remove(0);
+    assert_eq!(resume.agent_pool, no_agent_pool());
     assert!(resume.gate_place.is_some());
     assert_eq!(resume.gate_place, w.item(a).gate_place());
 }
@@ -8673,6 +8682,7 @@ fn a_retried_run_is_resumed_with_its_gate_place() {
     assert_eq!(w.poll(&runner).started, vec![run_a]);
     let (_, resume) = w.resumes().remove(0);
     assert_eq!(resume.reason, ResumeReason::Retried { step: None });
+    assert_eq!(resume.agent_pool, no_agent_pool());
     assert!(resume.gate_place.is_some());
     assert_eq!(resume.gate_place, w.item(a).gate_place());
 }
@@ -8690,6 +8700,27 @@ fn a_run_still_pending_is_started_again_with_its_gate_place() {
     let again = w.start_of(&run_a);
     assert!(again.gate_place.is_some());
     assert_eq!(again.gate_place, w.item(a).gate_place());
+    assert_eq!(again.agent_pool, no_agent_pool());
+}
+
+#[test]
+fn a_refused_admission_for_the_merge_pool_holds_no_run_of_a_phase_without_agents() {
+    let w = yielding_world();
+    w.refuse_admission(MERGE, 1000);
+    w.refuse_admission(NO_AGENT_POOL, 1000);
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run_a, run_b) = w.suspended_behind(&runner, a, b);
+    w.complete(&run_b);
+    // A poll grants before it moves ended runs on, so b's place is free from the next one.
+    w.poll(&runner);
+    assert_eq!(w.poll(&runner).resumed, vec![run_a.clone()]);
+
+    w.engine_takes(&run_a);
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run_a]);
+    assert!(runner.holds().is_empty());
 }
 
 #[test]

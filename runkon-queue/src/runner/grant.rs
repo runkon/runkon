@@ -663,10 +663,14 @@ where
         if runs_agents && !self.admit_resume(item, run_id, pool, now)? {
             return Ok(Next::StopPool);
         }
+        let def = match item {
+            Some(item) => self.phase_def_of(item)?,
+            None => None,
+        };
         let resume = RunResume::new(
             ResumeReason::Granted { pool: pool.clone() },
             priority,
-            agent_pool,
+            Self::passed_agent_pool(def.as_ref(), agent_pool),
             item.and_then(StoredItem::gate_place),
         );
         let waiter = (pool, holder, priority);
@@ -916,7 +920,7 @@ where
             _ => None,
         };
         let start_place = def.runs_agents.then(|| place.clone());
-        let agent_pool = def.runs_agents.then(|| place.pool.clone());
+        let agent_pool = Self::passed_agent_pool(Some(def), Some(place.pool.clone()));
 
         // Only the host's errors end up in `prepared` and `planned`.
         let prepared = self
