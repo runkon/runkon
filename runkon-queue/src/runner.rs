@@ -6,7 +6,16 @@
 //!    holds). A lease another runner took over stops the runner with
 //!    [`QueueError::RunnerHeld`]; a stop asked for ([`RunnerStore::request_stop`] or
 //!    [`RunnerStop::stop`]) ends it.
-//! 1. **Reap:** expired pool places, expired claims, and dead runs. A run whose
+//!
+//!    Then, before anything is reaped, **renew** the runner's claim on every item whose phase
+//!    is running or gated, and the place the item holds, or take them again when they are
+//!    gone, so a gap in polling (the machine slept, the runner was restarted) costs a live
+//!    item nothing. No attempt is counted. A place is taken again whatever the pool's
+//!    capacity and line ([`PoolStore::reinstate`]): the work is already going. An item
+//!    another claimant holds is left alone.
+//! 1. **Reap:** expired pool places, expired claims, and dead runs. Places and claims are
+//!    left for a later poll when the items or the pools can't be read, or a store failed to
+//!    renew one. A run whose
 //!    engine died (it has an owner and its lease ran out) is marked `needs_resume` and its
 //!    root resumed through [`QueueHost::resume_run`], at most
 //!    [`max_resumes`](RunnerConfig::max_resumes) times; after that it is failed and its
@@ -37,8 +46,8 @@
 //!    remembered phase's ending is stored first); a run still `pending` with no engine
 //!    after [`start_grace`](RunnerConfig::start_grace) is a failed start, and is started again
 //!    unless the host says otherwise or the failed starts reach the item's `max_attempts`;
-//!    suspensions are reported; claims and
-//!    item-held places are renewed; `queue.empty` fires when nothing is left.
+//!    suspensions are reported; claims and item-held places not renewed at this poll yet
+//!    are renewed; `queue.empty` fires when nothing is left.
 //!
 //! # Pausing vs stopping
 //!
@@ -71,6 +80,7 @@ mod busy;
 mod grant;
 mod reap;
 mod remember;
+mod renew;
 mod start;
 
 pub use busy::queue_busy;
@@ -88,14 +98,14 @@ use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::claim::{Claim, ClaimEnd, Claimant};
+use crate::claim::{Claim, ClaimEnd, ClaimOutcome, Claimant};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{Admission, QueueHost};
 use crate::item::{ItemId, QueueItem, StoredItem};
 use crate::phase::{PhaseDef, PhaseName};
 use crate::runner_store::{Pause, PoolHold, RunnerClaim, RunnerInfo, RunnerLease, RunnerStore};
-use crate::state::PhaseState;
+use crate::state::{PhaseState, PhaseStep};
 use crate::store::QueueStore;
 use crate::Fenced;
 
@@ -113,11 +123,13 @@ pub struct RunnerConfig {
     /// lets another one start. Default 60 seconds.
     pub runner_lease: Duration,
     /// The lease of the claim the runner takes on an item for a phase, renewed every poll
-    /// while the phase runs. Default 10 minutes.
+    /// while the phase runs or is gated, before expired claims are reaped. So a runner that
+    /// didn't poll for longer still finds its claims. Default 10 minutes.
     pub claim_lease: Duration,
     /// The lease of a place the runner takes for a holder (an item starting a phase, a
-    /// suspended run it resumes), renewed every poll while an item holds it. A run renews
-    /// its own places with its run lease. Default 2 minutes.
+    /// suspended run it resumes), renewed every poll while an item holds it, before expired
+    /// places are reaped; a running item's place that is gone is taken again, also over the
+    /// pool's capacity. A run renews its own places with its run lease. Default 2 minutes.
     pub place_lease: Duration,
     /// How many times the runner resumes a run whose engine died before it fails the run
     /// and parks its item with [`ParkReason::RunDied`](crate::ParkReason::RunDied).
@@ -425,8 +437,8 @@ where
         holds
     }
 
-    /// Run one poll at `now`: heartbeat, reap, grant, advance. Tests drive the runner with
-    /// it and a fixed clock; [`run`](Self::run) calls it in a loop.
+    /// Run one poll at `now`: heartbeat, renew, reap, grant, advance. Tests drive the runner
+    /// with it and a fixed clock; [`run`](Self::run) calls it in a loop.
     ///
     /// A failure on one item, run or pool is logged and the poll goes on. Errors:
     /// [`QueueError::RunnerHeld`] when another runner took the lease over (the runner must
@@ -471,7 +483,8 @@ where
             }
         }
 
-        self.reap(now, &mut report);
+        let reapable = self.renew_live(now);
+        self.reap(now, reapable, &mut report);
         self.grant(now, &mut report);
         self.advance(now, &mut report);
         Ok(report)
@@ -923,6 +936,65 @@ where
         Ok(())
     }
 
+    /// Claim `item` for the runner, delivering the events of an expired claim the claim
+    /// ended and, when the claim is a new one, `ClaimStarted`.
+    fn take_claim(&self, item: ItemId, now: DateTime<Utc>) -> Result<ClaimOutcome, QueueError> {
+        let lease = self.config.claim_lease;
+        let claimed = self
+            .stores
+            .queue
+            .claim(&item, &self.claimant(), lease, now)?;
+        if let Some(expired) = &claimed.expired {
+            self.notify(expired.events());
+        }
+        if let ClaimOutcome::Granted(claim) = &claimed.outcome {
+            if claim.since == crate::item::truncate(now) {
+                self.notify(vec![QueueEvent::ClaimStarted {
+                    item,
+                    claimant: claim.claimant.clone(),
+                }]);
+            }
+        }
+        Ok(claimed.outcome)
+    }
+
+    /// Renew `claim`. `None`, logged, when it was gone.
+    fn renew_item_claim(
+        &self,
+        claim: &Claim,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Claim>, QueueError> {
+        let lease = self.config.claim_lease;
+        let renewed = self.stores.queue.renew_claim(claim, lease, now)?.applied();
+        if renewed.is_none() {
+            tracing::warn!("runner: item {}'s claim was gone when renewed", claim.item);
+        }
+        Ok(renewed)
+    }
+
+    /// Renew `item`'s `place`. A place that was gone is logged.
+    fn renew_item_place(
+        &self,
+        item: &ItemId,
+        place: &Place,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let lease = self.config.place_lease;
+        if self
+            .stores
+            .pools
+            .renew(place, lease, now)
+            .map_err(pool_err)?
+            .is_stale()
+        {
+            tracing::warn!(
+                "runner: item {item}'s place in pool {} was gone when renewed",
+                place.pool
+            );
+        }
+        Ok(())
+    }
+
     /// End `claim`, if there is one, with `end`, and deliver the claim's events.
     fn end_claim(
         &self,
@@ -982,6 +1054,23 @@ fn phase_run(item: &StoredItem) -> Option<&str> {
             run_id: Some(run_id),
             ..
         } => Some(run_id),
+        _ => None,
+    }
+}
+
+/// The phase `item` is in, its step and its run, when the item is live: neither done nor
+/// parked, in a phase that is running or gated, with a run.
+fn live_phase(item: &StoredItem) -> Option<(&PhaseName, &PhaseStep, &str)> {
+    if item.is_done() || item.is_parked() {
+        return None;
+    }
+    match &item.phase {
+        PhaseState::InPhase {
+            name,
+            step: step @ (PhaseStep::Running | PhaseStep::Gated { .. }),
+            run_id: Some(run_id),
+            ..
+        } => Some((name, step, run_id.as_str())),
         _ => None,
     }
 }

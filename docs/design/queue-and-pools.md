@@ -135,6 +135,8 @@ pub struct Place {
 pub trait PoolStore: Send + Sync {
     /// Take a place now if one is free; otherwise join the pool's waiters (idempotent) and return None.
     fn acquire(&self, pool: &PoolKey, holder: &Holder, priority: i64, lease: Duration) -> Result<Option<Place>>;
+    /// For a holder whose work is already going: renew its place, or take one again whatever the capacity and line (#329).
+    fn reinstate(&self, pool: &PoolKey, holder: &Holder, lease: Duration) -> Result<Place>;
     fn renew(&self, place: &Place, lease: Duration) -> Result<()>;        // fenced by token + generation
     fn release(&self, place: &Place) -> Result<()>;                        // fenced; a stale holder's release is a no-op
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<()>;
@@ -158,7 +160,7 @@ pub trait PoolStore: Send + Sync {
 
 | Table | Columns | Keys and rules |
 |---|---|---|
-| `runkon_pool_places` | `pool`, `holder_kind`, `holder_id`, `holder_part` (step or phase), `token`, `generation`, `lease_until`, `granted_at` | unique (`pool`, `holder_kind`, `holder_id`); at most `capacity` rows per `pool`, checked inside `acquire` |
+| `runkon_pool_places` | `pool`, `holder_kind`, `holder_id`, `holder_part` (step or phase), `token`, `generation`, `lease_until`, `granted_at` | unique (`pool`, `holder_kind`, `holder_id`); `acquire` adds a row only below `capacity` per `pool`, checked inside the call; `reinstate` may go over it |
 | `runkon_pool_waiters` | `pool`, `holder_kind`, `holder_id`, `holder_part`, `priority`, `waiting_since` | unique (`pool`, `holder_kind`, `holder_id`); index on (`pool`, `priority`, `waiting_since`) for grant order |
 | `runkon_pool_specs` | `key` (a key or a pattern), `default_capacity`, `override_capacity` | unique (`key`); at least one capacity set; the capacity in force is the override, else the default |
 | `runkon_pool_schema_versions` | `version`, `description`, `applied_at` | one row per applied migration |
@@ -278,7 +280,7 @@ This answers two of #264's open questions: the optional finish phase and the rea
 
 One runner per database (the first version). Each poll:
 
-1. Reap expired pool places and dead runs; resume runs whose engine died, as today.
+1. Renew the claims and places of items whose phase is running or gated, or take them again (#329). Then reap expired pool places and dead runs; resume runs whose engine died, as today.
 2. For each pool with a free place, take its `grantable` holders in priority order:
    - a **suspended run**: resume it (in a new process);
    - an **item waiting to start a phase**: check its dependencies and holds, ask the host for admission when the pool runs agents (`agent`, `check`), then start the phase's workflow.

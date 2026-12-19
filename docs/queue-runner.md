@@ -74,10 +74,11 @@ store.set_paused(Some(pause), now)?;
 
 While paused, the runner keeps polling and does everything but start new work:
 
-- it renews its lease, reaps expired places and claims, and resumes dead runs, in the
+- it renews its lease, renews the claims and places of running and gated items (or takes
+  them again), reaps expired places and claims, and resumes dead runs, in the
   queue or outside it (a resume continues work already started);
-- it records runs that ended and moves their items on, renews the claims and places of
-  running phases, and restarts a run stuck in `pending`;
+- it records runs that ended and moves their items on, and restarts a run stuck in
+  `pending`;
 - it takes **no new claim** and **grants no place to a suspended run**, except what
   `allow` permits. `PauseAllow::Nothing` (the default) starts nothing.
   `PauseAllow::FinishPhases` still starts phases marked `PhaseDef::finishing` (a host's
@@ -427,6 +428,12 @@ its pool for the phase, then hands it to the run as `start_place`; the run keeps
 runs. Any other phase (a `merge:*` pool, say) keeps the place on the item for the whole
 phase: the runner renews it each poll and releases it when the phase ends.
 
+When such a place is gone while the item's run is still going (it ran out and was reaped, say),
+the runner takes it again at the next poll with `PoolStore::reinstate`, ahead of the line and
+whatever the capacity, because the work is already happening. The pool may then hold more
+places than its capacity, as after a lowered one. Nothing else starts in it until the count is
+below the capacity.
+
 Items line up in queue order. In each pool the runner grants in priority order and stops at
 the first holder it can't grant, so a later item never overtakes an earlier one, except an
 item the host holds or whose start failed (see
@@ -617,8 +624,31 @@ startup, drops that code: two of them would resume a run twice.
 
 ## Reaping
 
-Each poll first reaps places and claims whose leases ran out (`PoolStore::reap_expired`,
-`QueueStore::reap_expired_claims`). A suspended run that no engine holds and that has
+Each poll first renews what the runner's live items hold: the claim of every item whose phase
+is running or gated, and the place the item itself holds. What is gone is taken again. Only
+then does it reap the places and claims whose leases ran out (`PoolStore::reap_expired`,
+`QueueStore::reap_expired_claims`). So a gap in polling longer than `claim_lease` or
+`place_lease`, because the machine slept or the runner was stopped, costs a live item neither,
+counts no attempt, and lets no other item start in its pool. An item whose run ended during the
+gap moves on as usual.
+
+Still reaped are:
+
+- the places of runs and other holders the runner doesn't renew for (a run renews its own);
+- the claim of another claimant, and the place of an item such a claimant holds;
+- the claim and place of an item that is parked, or whose start was interrupted before its run
+  was recorded.
+
+When the queue's items or the pools can't be read, that poll reaps no places or claims, since a
+live item may hold them.
+When a store fails to renew a live item's claim, that poll reaps no claims, and when it fails
+to renew or take again a place, it reaps no places.
+
+A host may put an item in a running phase itself, with the id of its run, for example when it
+moves its data onto runkon-queue. The runner claims the item at its next poll and, in a phase
+that runs no agents, takes its place. A later failure of that run counts as an attempt.
+
+A suspended run that no engine holds and that has
 neither a place nor a waiter row (its granted place was reaped, or putting it back failed)
 joins the pool's waiters again, and the next waiter is granted.
 

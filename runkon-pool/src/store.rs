@@ -20,7 +20,9 @@
 //!   stored matches is [`PoolError::UnknownPool`]. Every method reads capacity inside
 //!   its own atomic step, so every store on the same data (every process on one
 //!   database) enforces the same number. Lowering capacity takes no place back, and a
-//!   capacity of 0 makes every new `acquire` wait.
+//!   capacity of 0 makes every new `acquire` wait. Only
+//!   [`reinstate`](PoolStore::reinstate) grants a place over capacity; nobody else is
+//!   then granted until the count is below it.
 //! - **Fencing.** A place carries a `token` (a ULID the crate makes on every grant) and a
 //!   `generation` (one more than the highest generation among the pool's places at the
 //!   time, or 1 for an empty pool). `renew`, `release` and `transfer` compare both against
@@ -30,11 +32,12 @@
 //! - **Grant order.** Waiters are granted in order of `priority` (lower first), then
 //!   `waiting_since` (earlier first), then holder id, then holder kind. `acquire` never
 //!   lets a holder overtake waiters ranked ahead of it, and `grantable` uses the same
-//!   ranking. A waiter's `priority` may change later through
+//!   ranking. [`reinstate`](PoolStore::reinstate) waits for nobody and leaves the other
+//!   waiters as they are. A waiter's `priority` may change later through
 //!   [`set_priority`](PoolStore::set_priority); its `waiting_since` never does.
 //! - **Idempotency.** `acquire` by a holder that holds a place returns that place
-//!   unchanged; `acquire` or `join` by a holder already waiting keeps its original waiter
-//!   row; a second `release` or `transfer` of the same place is `Stale`; a second
+//!   unchanged; `reinstate` by such a holder only extends its lease; `acquire` or `join`
+//!   by a holder already waiting keeps its original waiter row; a second `release` or `transfer` of the same place is `Stale`; a second
 //!   `cancel_wait` returns `false`.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds. A backend never reads its own clock (no database time functions).
@@ -42,8 +45,8 @@
 //!   place but is not part of the identity, so a holder has at most one place and at most
 //!   one waiter row per pool.
 //! - **Expiry.** A place whose lease ran out still counts against capacity, and can still
-//!   be renewed, until [`reap_expired`](PoolStore::reap_expired) removes it. A lease still
-//!   holds at exactly `lease_until`.
+//!   be renewed or reinstated, until [`reap_expired`](PoolStore::reap_expired) removes it.
+//!   A lease still holds at exactly `lease_until`.
 //! - **No transactions across stores.** A pool store's methods never join a transaction of
 //!   another store (a workflow store, a queue store); a host orders the calls itself.
 
@@ -82,6 +85,34 @@ pub trait PoolStore: Send + Sync {
         lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<Option<Place>, PoolError>;
+
+    /// Make sure `holder`, whose work is already going, has a place in `pool` until
+    /// `now + lease`: renew the one it has, or take one again.
+    ///
+    /// This is not a way to start work: it passes the line and the capacity by. Use
+    /// [`acquire`](Self::acquire) for that.
+    ///
+    /// Atomic:
+    ///
+    /// - If the holder (same kind and id) has a place in `pool`, also one whose lease ran
+    ///   out but that hasn't been reaped, it sets `lease_until = now + lease` and returns
+    ///   the place with the same token, generation and stored step or phase.
+    /// - Otherwise it grants a place with a fresh ULID token, the next generation and
+    ///   `lease_until = now + lease`, whatever the capacity (0 included) and whoever
+    ///   waits. The pool may then hold more places than its capacity, as after a lowered
+    ///   capacity: nobody is granted by `acquire` until the count is below it.
+    ///
+    /// Either way the holder's own waiter row is removed, and other waiters are untouched.
+    ///
+    /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`, and
+    /// [`PoolError::InvalidLease`]. Neither changes anything.
+    fn reinstate(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Place, PoolError>;
 
     /// Extend `place`'s lease to `now + lease`.
     ///

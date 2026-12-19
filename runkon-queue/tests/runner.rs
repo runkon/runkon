@@ -19,13 +19,13 @@ use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSpec, PoolStatus, PoolStore,
 };
 use runkon_queue::{
-    Admission, AfterEnd, AfterTarget, BlockerStatus, Claim, ClaimEnd, ClaimEnded, Claimant,
-    Claimed, GateDeath, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, Pause,
-    PauseAllow, PersonRequest, PhaseDef, PhaseLaunch, PhaseName, PhaseState, PhaseStep, Phases,
-    Placement, PollReport, QueueError, QueueEvent, QueueHost, QueueItem, QueueStore,
-    RememberedOutcome, RememberedResult, ResumeReason, RetryOption, RunResume, RunStart,
-    RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate, StartHold,
-    StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
+    Admission, AfterEnd, AfterTarget, AttemptEnd, BlockerStatus, Claim, ClaimEnd, ClaimEnded,
+    Claimant, Claimed, GateDeath, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem,
+    ParkReason, Pause, PauseAllow, PersonRequest, PhaseDef, PhaseLaunch, PhaseName, PhaseState,
+    PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost, QueueItem,
+    QueueStore, RememberedOutcome, RememberedResult, ResumeReason, RetryOption, RunResume,
+    RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate,
+    StartHold, StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -2039,6 +2039,10 @@ struct StaleQueue {
     stale: AtomicBool,
     unreadable: AtomicBool,
     lists: AtomicUsize,
+    /// Whether `renew_claim` fails.
+    renew_fails: AtomicBool,
+    /// Whether `renew_claim` fails with an error that is not the store's.
+    renew_rejects: AtomicBool,
 }
 
 impl QueueStore for StaleQueue {
@@ -2103,7 +2107,13 @@ impl QueueStore for StaleQueue {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Fenced<Claim>, QueueError> {
-        self.inner.renew_claim(claim, lease, now)
+        if self.renew_rejects.load(Ordering::SeqCst) {
+            return Err(QueueError::InvalidLease("renew rejected".into()));
+        }
+        match self.renew_fails.load(Ordering::SeqCst) {
+            true => Err(QueueError::backend("renew refused")),
+            false => self.inner.renew_claim(claim, lease, now),
+        }
     }
     fn attach_run(
         &self,
@@ -2154,6 +2164,8 @@ fn a_park_that_does_not_apply_is_tried_again_before_the_run_is_failed() {
         stale: AtomicBool::new(false),
         unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
+        renew_fails: AtomicBool::new(false),
+        renew_rejects: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -2193,6 +2205,8 @@ fn polls_and_queue_busy_read_only_the_open_items() {
         stale: AtomicBool::new(false),
         unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
+        renew_fails: AtomicBool::new(false),
+        renew_rejects: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -2235,6 +2249,10 @@ fn polls_and_queue_busy_read_only_the_open_items() {
 struct CountingPools {
     inner: Arc<InMemoryPoolStore>,
     line_writes: AtomicUsize,
+    /// Whether `status` fails.
+    unreadable: AtomicBool,
+    /// Whether `reinstate` fails.
+    reinstate_fails: AtomicBool,
 }
 
 impl PoolStore for CountingPools {
@@ -2247,6 +2265,21 @@ impl PoolStore for CountingPools {
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Place>, PoolError> {
         self.inner.acquire(pool, holder, priority, lease, now)
+    }
+    fn reinstate(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Place, PoolError> {
+        if self.reinstate_fails.load(Ordering::SeqCst) {
+            return Err(PoolError::Backend {
+                message: "reinstate refused".into(),
+                source: None,
+            });
+        }
+        self.inner.reinstate(pool, holder, lease, now)
     }
     fn renew(
         &self,
@@ -2299,6 +2332,12 @@ impl PoolStore for CountingPools {
         self.inner.reap_expired(now)
     }
     fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
+        if self.unreadable.load(Ordering::SeqCst) {
+            return Err(PoolError::Backend {
+                message: "status refused".into(),
+                source: None,
+            });
+        }
         self.inner.status()
     }
     fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<(), PoolError> {
@@ -2320,6 +2359,8 @@ fn polls_that_change_nothing_do_not_write_the_line() {
     let pools = Arc::new(CountingPools {
         inner: Arc::clone(&w.pools),
         line_writes: AtomicUsize::new(0),
+        unreadable: AtomicBool::new(false),
+        reinstate_fails: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -3470,6 +3511,8 @@ fn polls_do_not_write_the_line_for_an_item_the_host_holds() {
     let pools = Arc::new(CountingPools {
         inner: Arc::clone(&w.pools),
         line_writes: AtomicUsize::new(0),
+        unreadable: AtomicBool::new(false),
+        reinstate_fails: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -3827,6 +3870,8 @@ fn a_skip_that_is_not_stored_keeps_the_claim_and_place() {
         stale: AtomicBool::new(false),
         unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
+        renew_fails: AtomicBool::new(false),
+        renew_rejects: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -4783,6 +4828,8 @@ fn a_result_that_cannot_be_read_holds_only_its_item() {
         stale: AtomicBool::new(false),
         unreadable: AtomicBool::new(true),
         lists: AtomicUsize::new(0),
+        renew_fails: AtomicBool::new(false),
+        renew_rejects: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -5926,4 +5973,558 @@ fn an_engine_that_dies_after_its_gate_was_answered_takes_the_item_out_of_gated()
     assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
     assert_eq!(w.status(&run), WorkflowRunStatus::NeedsResume);
     assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+}
+
+// ---------------------------------------------------------------------------
+// What live items hold over a gap in polling
+// ---------------------------------------------------------------------------
+
+/// Seconds without a poll, longer than the lease of a claim and of a place.
+const GAP: i64 = 700;
+
+impl World {
+    /// The item's claim and its place in the merge lane.
+    fn held_by(&self, id: ItemId) -> (Claim, Place) {
+        let claim = self.item(id).claim.expect("claimed");
+        let place = self
+            .places("merge:main")
+            .into_iter()
+            .find(|p| is_item(&p.holder, id))
+            .expect("the item holds a place");
+        (claim, place)
+    }
+
+    /// The item still has the claim and place it had, renewed, and no attempt.
+    fn assert_kept(&self, id: ItemId, (claim, place): &(Claim, Place)) {
+        let item = self.item(id);
+        assert!(item.attempts.is_empty(), "{:?}", item.attempts);
+        assert!(!item.is_parked());
+        let now = self.clock.now();
+        let (claim_now, place_now) = self.held_by(id);
+        assert!(claim_now.lease_until > now && place_now.lease_until > now);
+        assert_eq!(
+            claim_now,
+            Claim {
+                lease_until: claim_now.lease_until,
+                ..claim.clone()
+            }
+        );
+        assert_eq!(
+            place_now,
+            Place {
+                lease_until: place_now.lease_until,
+                ..place.clone()
+            }
+        );
+    }
+
+    /// Give the item's place in the merge lane back behind the runner's back.
+    fn drop_place(&self, id: ItemId) {
+        let (_, place) = self.held_by(id);
+        assert!(self.pools.release(&place).expect("release").is_applied());
+    }
+}
+
+#[test]
+fn a_running_item_keeps_its_claim_and_place_over_a_gap_in_polling() {
+    for new_runner in [false, true] {
+        let w = world(1);
+        let a = w.enqueue(&["finish"]);
+        let b = w.enqueue(&["finish"]);
+        let mut runner = w.runner();
+        let (run, engine) = w.start_phase(&runner, a);
+        let held = w.held_by(a);
+        assert!(is_item(&w.waiters("merge:main")[0], b));
+
+        w.clock.advance(GAP);
+        w.renew_lease(&run, &engine);
+        if new_runner {
+            runner = w.runner();
+        }
+        assert_eq!(w.poll(&runner), PollReport::default());
+        w.assert_kept(a, &held);
+        assert_eq!(w.run_of(a), run);
+        assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+        assert_eq!(w.holders("merge:main").len(), 1);
+        assert_eq!(w.start_count(), 1);
+    }
+}
+
+#[test]
+fn a_gated_item_keeps_its_claim_and_place_over_more_gaps_than_its_attempts() {
+    for max_attempts in [1, 2] {
+        let w = world(1);
+        let a = w.enqueue_tries(&["finish"], max_attempts);
+        let b = w.enqueue(&["finish"]);
+        let mut runner = w.runner();
+        let (run, engine) = w.start_phase(&runner, a);
+        w.wait_at_gate(&run, &engine);
+        w.poll(&runner);
+        let held = w.held_by(a);
+
+        for gap in 0..4 {
+            w.clock.advance(GAP);
+            if gap % 2 == 1 {
+                runner = w.runner();
+            }
+            assert_eq!(w.poll(&runner), PollReport::default());
+            w.assert_kept(a, &held);
+            assert!(matches!(w.step_of(a), Some(PhaseStep::Gated { .. })));
+            assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+        }
+
+        w.complete(&run);
+        w.poll(&runner);
+        assert!(w.item(a).is_done());
+        assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    }
+}
+
+#[test]
+fn a_running_item_with_no_place_gets_one_before_any_grant() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    w.start_phase(&runner, a);
+    w.drop_place(a);
+    w.clear_events();
+
+    // The lane is free and b is first in line.
+    assert_eq!(w.poll(&runner), PollReport::default());
+    let holders = w.holders("merge:main");
+    assert!(holders.len() == 1 && is_item(&holders[0], a), "{holders:?}");
+    assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+    assert_eq!(w.count("pool.granted"), 0, "nothing waited for it");
+}
+
+#[test]
+fn a_place_taken_again_may_put_the_pool_over_its_capacity() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.drop_place(a);
+    let outside = w.occupy("merge:main", "outside-run");
+    let b = w.enqueue(&["finish"]);
+
+    w.poll(&runner);
+    assert_eq!(w.places("merge:main").len(), 2);
+    assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+
+    assert!(w.pools.release(&outside).expect("release").is_applied());
+    assert!(
+        w.poll(&runner).started.is_empty(),
+        "a still holds its place"
+    );
+    w.complete(&run);
+    w.poll(&runner);
+    assert!(w.item(a).is_done());
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+}
+
+#[test]
+fn an_item_a_host_put_in_a_running_phase_gets_a_claim_and_a_place() {
+    let w = world(1);
+    let a = w.enqueue_tries(&["finish"], 2);
+    let b = w.enqueue(&["finish"]);
+    let run = w.manual_run();
+    w.engine_takes(&run);
+    let mut item = w.item(a);
+    let now = w.clock.now();
+    item.advance(now).expect("enter the phase");
+    item.phase_started(run.clone(), now).expect("running");
+    w.update(&item);
+
+    let runner = w.runner();
+    w.clear_events();
+    assert!(w.poll(&runner).started.is_empty());
+    let (claim, _) = w.held_by(a);
+    assert_eq!(claim.claimant, Claimant::agent(RUNNER_CLAIMANT));
+    assert_eq!(claim.run_id, Some(run.clone()));
+    assert!(w.item(a).attempts.is_empty());
+    assert_eq!(w.count("queue.claim_started"), 1);
+    assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+
+    // A failure of its run is an attempt that names it.
+    w.fail(&run);
+    w.poll(&runner);
+    let attempts = w.item(a).attempts;
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].run_id, Some(run));
+}
+
+#[test]
+fn an_item_whose_run_ended_during_the_gap_moves_on() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.complete(&run);
+    w.clock.advance(GAP);
+    let report = w.poll(&runner);
+    assert_eq!((report.reaped_claims, report.reaped_places), (0, 0));
+    assert_eq!(report.advanced, 1);
+    w.assert_moved_on(a);
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+}
+
+#[test]
+fn an_item_whose_run_failed_during_the_gap_has_one_failed_attempt() {
+    let w = world(1);
+    let a = w.enqueue_tries(&["finish"], 2);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.fail(&run);
+    w.clock.advance(GAP);
+    let report = w.poll(&runner);
+    assert_eq!((report.reaped_claims, report.reaped_places), (0, 0));
+    let item = w.item(a);
+    assert_eq!(item.attempts.len(), 1);
+    assert!(matches!(item.attempts[0].end, AttemptEnd::Failed { .. }));
+    assert!(!item.is_parked());
+    assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+    w.assert_gave_back(a);
+}
+
+#[test]
+fn an_expired_place_of_a_holder_outside_the_queue_is_still_reaped() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let held = w.held_by(a);
+    w.occupy("agent", "outside-run");
+    w.clock.advance(GAP);
+    w.renew_lease(&run, &engine);
+    let report = w.poll(&runner);
+    assert_eq!((report.reaped_claims, report.reaped_places), (0, 1));
+    assert!(w.places("agent").is_empty());
+    w.assert_kept(a, &held);
+}
+
+#[test]
+fn an_item_another_claimant_holds_still_loses_its_expired_claim_and_place() {
+    let w = world(1);
+    let a = w.enqueue_tries(&["finish"], 2);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let (claim, _) = w.held_by(a);
+    let now = w.clock.now();
+    let ended = w.queue.end_claim(&claim, ClaimEnd::Succeeded, now);
+    assert!(ended.expect("end_claim").is_applied());
+    let other = Claimant::agent("other");
+    let claimed = w.queue.claim(&a, &other, Duration::seconds(60), now);
+    assert!(claimed.expect("claim").into_granted().is_some());
+
+    w.clock.advance(GAP);
+    w.renew_lease(&run, &engine);
+    let report = w.poll(&runner);
+    assert_eq!((report.reaped_claims, report.reaped_places), (1, 1));
+    let item = w.item(a);
+    assert_eq!(item.attempts.len(), 1);
+    assert_eq!(item.attempts[0].claimant, other);
+    assert_eq!(item.attempts[0].end, AttemptEnd::Expired);
+
+    // Nobody holds the item any more: the runner takes it over.
+    w.poll(&runner);
+    let (claim, _) = w.held_by(a);
+    assert_eq!(claim.claimant, Claimant::agent(RUNNER_CLAIMANT));
+    assert_eq!(w.item(a).attempts.len(), 1);
+}
+
+#[test]
+fn a_parked_items_expired_claim_and_place_are_still_reaped() {
+    let w = world(1);
+    let a = w.enqueue_tries(&["finish"], 3);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let mut item = w.item(a);
+    let reason = ParkReason::NeedsPerson {
+        phase: Some("finish".into()),
+        run_id: Some(run.clone()),
+        kind: "sign_off".into(),
+        message: "look at this".into(),
+    };
+    item.park(reason, w.clock.now()).expect("park");
+    w.update(&item);
+
+    w.clock.advance(GAP);
+    w.renew_lease(&run, &engine);
+    let report = w.poll(&runner);
+    assert_eq!((report.reaped_claims, report.reaped_places), (1, 1));
+    assert_eq!(w.item(a).attempts[0].end, AttemptEnd::Expired);
+    w.assert_gave_back(a);
+}
+
+#[test]
+fn an_interrupted_starts_expired_claim_and_place_are_still_reaped() {
+    let w = world(1);
+    let a = w.enqueue_tries(&["finish"], 2);
+    let claimant = Claimant::agent(RUNNER_CLAIMANT);
+    let (lease, now) = (Duration::seconds(60), w.clock.now());
+    let claimed = w.queue.claim(&a, &claimant, lease, now);
+    assert!(claimed.expect("claim").into_granted().is_some());
+    let holder = Holder::queue_item(a.to_string(), "finish");
+    let place = w
+        .pools
+        .acquire(&PoolKey::new("merge:main"), &holder, 0, lease, now);
+    assert!(place.expect("acquire").is_some());
+
+    w.clock.advance(GAP);
+    let report = w.poll(&w.runner());
+    assert_eq!((report.reaped_claims, report.reaped_places), (1, 1));
+    assert_eq!(w.item(a).attempts[0].end, AttemptEnd::Expired);
+    assert_eq!(report.started, vec![w.run_of(a)], "it starts again");
+}
+
+#[test]
+fn an_item_whose_run_holds_the_place_gets_none_of_its_own() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let claim = w.item(a).claim.expect("claimed");
+    assert!(is_run(&w.holders("agent")[0], &run));
+
+    w.clock.advance(GAP);
+    w.renew_lease(&run, &engine);
+    let report = w.poll(&runner);
+    // The run's own place, which its engine renews and here didn't.
+    assert_eq!((report.reaped_claims, report.reaped_places), (0, 1));
+    assert!(w.places("agent").is_empty());
+    let item = w.item(a);
+    assert!(item.attempts.is_empty());
+    assert_eq!(item.claim.expect("claimed").token, claim.token);
+}
+
+#[test]
+fn an_agent_place_a_missing_run_never_took_is_kept_over_a_gap() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let place = w.places("agent").remove(0);
+    assert!(is_item(&place.holder, a), "not handed over yet");
+    w.lose_run(a);
+    w.answer(RunVerdict::Wait);
+    w.clock.advance(GAP);
+    assert_eq!(w.poll(&runner), PollReport::default());
+    let places = w.places("agent");
+    assert_eq!(places.len(), 1);
+    assert_eq!(places[0].token, place.token);
+    assert!(places[0].lease_until > w.clock.now());
+    assert!(w.item(a).attempts.is_empty());
+}
+
+// The only test that logs this warning, so no parallel test can register the log call as
+// disabled first.
+#[test]
+fn an_error_from_pool_is_logged_and_the_claim_is_still_renewed() {
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        let w = world(1);
+        let a = w.enqueue(&["finish"]);
+        let runner = w.runner();
+        let (run, engine) = w.start_phase(&runner, a);
+        let (claim, _) = w.held_by(a);
+        w.drop_place(a);
+        w.fail_transiently("pool", a);
+
+        w.clock.advance(GAP);
+        w.renew_lease(&run, &engine);
+        assert_eq!(w.poll(&runner), PollReport::default());
+        let item = w.item(a);
+        let renewed = item.claim.expect("claimed");
+        assert_eq!(renewed.token, claim.token);
+        assert!(renewed.lease_until > w.clock.now());
+        assert!(item.attempts.is_empty());
+        assert!(w.places("merge:main").is_empty());
+        let logged = warnings.0.lock().unwrap().clone();
+        let id = a.to_string();
+        let parts = ["could not renew", id.as_str(), "pool timed out"];
+        let told = |m: &String| parts.iter().all(|part| m.contains(*part));
+        assert!(logged.iter().any(told), "{logged:?}");
+
+        w.heal_host();
+        w.poll(&runner);
+        assert!(is_item(&w.holders("merge:main")[0], a));
+    });
+}
+
+#[test]
+fn nothing_is_reaped_while_the_pools_cannot_be_read() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let pools = Arc::new(CountingPools {
+        inner: Arc::clone(&w.pools),
+        line_writes: AtomicUsize::new(0),
+        unreadable: AtomicBool::new(false),
+        reinstate_fails: AtomicBool::new(false),
+    });
+    let runner = Runner::start(
+        RunnerStores {
+            pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        config(),
+        w.clock.now(),
+    )
+    .expect("start");
+    let (run, engine) = w.start_phase(&runner, a);
+    let held = w.held_by(a);
+
+    w.clock.advance(GAP);
+    w.renew_lease(&run, &engine);
+    pools.unreadable.store(true, Ordering::SeqCst);
+    assert_eq!(w.poll(&runner), PollReport::default());
+    assert_eq!(w.held_by(a), held, "neither reaped nor renewed");
+
+    pools.unreadable.store(false, Ordering::SeqCst);
+    assert_eq!(w.poll(&runner), PollReport::default());
+    w.assert_kept(a, &held);
+    assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+}
+
+#[test]
+fn what_a_store_failed_to_renew_is_not_reaped() {
+    for claim_fails in [true, false] {
+        let w = world(1);
+        let a = w.enqueue_tries(&["finish"], 1);
+        let b = w.enqueue(&["finish"]);
+        let queue = Arc::new(StaleQueue {
+            inner: Arc::clone(&w.queue),
+            stale: AtomicBool::new(false),
+            unreadable: AtomicBool::new(false),
+            lists: AtomicUsize::new(0),
+            renew_fails: AtomicBool::new(false),
+            renew_rejects: AtomicBool::new(false),
+        });
+        let pools = Arc::new(CountingPools {
+            inner: Arc::clone(&w.pools),
+            line_writes: AtomicUsize::new(0),
+            unreadable: AtomicBool::new(false),
+            reinstate_fails: AtomicBool::new(false),
+        });
+        let runner = Runner::start(
+            RunnerStores {
+                queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+                pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
+                ..w.stores()
+            },
+            Arc::clone(&w.host),
+            RunnerInfo::new("test host"),
+            config(),
+            w.clock.now(),
+        )
+        .expect("start");
+        let (run, engine) = w.start_phase(&runner, a);
+        let held = w.held_by(a);
+
+        w.clock.advance(GAP);
+        w.renew_lease(&run, &engine);
+        queue.renew_fails.store(claim_fails, Ordering::SeqCst);
+        pools.reinstate_fails.store(!claim_fails, Ordering::SeqCst);
+        assert_eq!(w.poll(&runner), PollReport::default());
+        assert!(w.item(a).attempts.is_empty());
+        let (claim, place) = w.held_by(a);
+        assert_eq!(claim.token, held.0.token);
+        assert_eq!(place.token, held.1.token);
+        // Only the half that failed is left expired.
+        assert_eq!(claim.lease_until < w.clock.now(), claim_fails);
+        assert_eq!(place.lease_until < w.clock.now(), !claim_fails);
+        assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+
+        queue.renew_fails.store(false, Ordering::SeqCst);
+        pools.reinstate_fails.store(false, Ordering::SeqCst);
+        assert_eq!(w.poll(&runner), PollReport::default());
+        w.assert_kept(a, &held);
+    }
+}
+
+#[test]
+fn a_renewal_error_that_is_not_the_stores_holds_back_no_reaping() {
+    // The claim renewal is rejected, or the place renewal meets an unknown phase.
+    for claim_fails in [true, false] {
+        let w = world(1);
+        let queue = Arc::new(StaleQueue {
+            inner: Arc::clone(&w.queue),
+            stale: AtomicBool::new(false),
+            unreadable: AtomicBool::new(false),
+            lists: AtomicUsize::new(0),
+            renew_fails: AtomicBool::new(false),
+            renew_rejects: AtomicBool::new(false),
+        });
+        let runner = Runner::start(
+            RunnerStores {
+                queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+                ..w.stores()
+            },
+            Arc::clone(&w.host),
+            RunnerInfo::new("test host"),
+            config(),
+            w.clock.now(),
+        )
+        .expect("start");
+        let (run, engine) = if claim_fails {
+            let a = w.enqueue(&["finish"]);
+            w.start_phase(&runner, a)
+        } else {
+            let a = w.enqueue(&["ghost"]);
+            let run = w.manual_run();
+            let engine = w.engine_takes(&run);
+            let mut item = w.item(a);
+            let now = w.clock.now();
+            item.advance(now).expect("enter the phase");
+            item.phase_started(run.clone(), now).expect("running");
+            w.update(&item);
+            (run, engine)
+        };
+        let other = w.enqueue(&["run"]);
+        let claimant = Claimant::agent("other");
+        let claimed = w
+            .queue
+            .claim(&other, &claimant, Duration::seconds(60), w.clock.now());
+        assert!(claimed.expect("claim").into_granted().is_some());
+        w.occupy("check", "outside-run");
+
+        w.clock.advance(GAP);
+        w.renew_lease(&run, &engine);
+        queue.renew_rejects.store(claim_fails, Ordering::SeqCst);
+        let report = w.poll(&runner);
+        // The item whose claim was rejected loses it too.
+        let claims = if claim_fails { 2 } else { 1 };
+        assert_eq!((report.reaped_claims, report.reaped_places), (claims, 1));
+        assert_eq!(w.item(other).attempts[0].end, AttemptEnd::Expired);
+        assert!(w.places("check").is_empty());
+    }
+}
+
+#[test]
+fn another_claimants_claim_and_place_are_renewed_while_its_phase_goes_on() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let (claim, _) = w.held_by(a);
+    let now = w.clock.now();
+    let ended = w.queue.end_claim(&claim, ClaimEnd::Succeeded, now);
+    assert!(ended.expect("end_claim").is_applied());
+    let other = Claimant::agent("other");
+    let claimed = w.queue.claim(&a, &other, Duration::seconds(100), now);
+    assert!(claimed.expect("claim").into_granted().is_some());
+    let held = w.held_by(a);
+
+    // Both leases still run.
+    w.clock.advance(60);
+    w.renew_lease(&run, &engine);
+    assert_eq!(w.poll(&runner), PollReport::default());
+    w.assert_kept(a, &held);
+    let (claim, place) = w.held_by(a);
+    assert!(claim.lease_until > held.0.lease_until);
+    assert!(place.lease_until > held.1.lease_until);
 }
