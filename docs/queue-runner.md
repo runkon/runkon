@@ -791,6 +791,11 @@ a `failed` or `stopped` root the runs become `failed`, so a later retry of the r
 resume them; under a `completed` or `cancelled` one, which is final, they become `cancelled`. A
 root that a retry is just resuming, or whose engine still has its lease, is left for a later poll.
 
+The suspended and pending runs under an ended root end in the same way when no run of the tree is
+dead, once no engine holds any run of the tree. A pending run then ends only once it is older than
+`start_grace`, since an engine may be about to take it. A suspended root, and a suspended run whose
+root hasn't ended, still wait for their place.
+
 A `cancelling` run that no engine holds, because its engine died or it was suspended, is finished
 as `cancelled`, after the runs under it that no engine holds. Their places and waiter rows go too.
 Its item then goes on as for any cancelled run: the host's `run_ended` is asked, and by default it
