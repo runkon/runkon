@@ -79,7 +79,7 @@ enum DeadRoot {
 }
 
 /// Whether an engine holds `run`. One whose lease can't be read counts as held.
-fn is_held(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
+pub(super) fn is_held(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
     run.owner_token.is_some() && !lease_ran_out(run, now)
 }
 
@@ -147,7 +147,8 @@ where
     /// Put back in line every suspended run that no engine holds and that has neither a
     /// place nor a waiter row: its granted place ran out before it took it, putting it
     /// back failed, or a pause took it out of line. Without this nothing would ever resume
-    /// it. A run the pause still holds stays out of line.
+    /// it. A run the pause still holds stays out of line. One that waits for the place its
+    /// item gave back at a gate isn't in line itself: `line_up_answered` sees to its item.
     fn rejoin_orphans(&self, now: DateTime<Utc>) -> Result<(), QueueError> {
         let waiting = self
             .stores
@@ -191,6 +192,9 @@ where
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
         let item = item_of_root(items, &self.root_of(run_id)?);
+        if item.is_some_and(|item| item.gate_pool() == Some(pool)) {
+            return Ok(());
+        }
         if self.pause_holds_run(item, now)? {
             return Ok(());
         }
@@ -641,6 +645,7 @@ where
             ResumeReason::Died,
             item.map_or(0, |i| i.position),
             agent_pool,
+            item.and_then(StoredItem::gate_place),
         );
         self.mark_started(root, now);
         for run in dead {
@@ -718,6 +723,7 @@ where
             if !def.runs_agents {
                 let statuses = self.stores.pools.status().map_err(pool_err)?;
                 self.release_place(self.held_place(item, &def, &statuses).as_ref())?;
+                self.leave_gate_line(item)?;
             }
             let why = message.clone();
             self.end_claim(parked.claim.as_ref(), ClaimEnd::Failed { why }, now)?;

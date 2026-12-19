@@ -71,6 +71,18 @@ pub struct PhaseDef {
     /// fingerprint changes. See [`remember`](crate::remember).
     #[serde(default)]
     pub remembered: bool,
+    /// Whether an item gives its place in the phase's pool back while its run, or a run nested
+    /// in it, waits at a gate for a person, so other items can start the phase meanwhile. Once
+    /// the gate is answered, the run does nothing until it has a place again, ahead of every
+    /// item that hasn't started the phase.
+    ///
+    /// The run's workflow must cope with what the other items did in between, such as a base
+    /// branch that moved;
+    /// [`keeps_place_at_gates`](crate::QueueHost::keeps_place_at_gates) exempts an item whose
+    /// workflow can't. No effect on a phase that [runs agents](Self::runs_agents), whose run
+    /// gives its place back at every gate already.
+    #[serde(default)]
+    pub yields_at_gates: bool,
 }
 
 impl PhaseDef {
@@ -88,6 +100,7 @@ impl PhaseDef {
             optional: false,
             finishing: false,
             remembered: false,
+            yields_at_gates: false,
         }
     }
 
@@ -114,6 +127,13 @@ impl PhaseDef {
     /// item advances or is parked for a person, the same input isn't run again.
     pub fn remembered(mut self) -> Self {
         self.remembered = true;
+        self
+    }
+
+    /// The phase, marked as [giving its place back](Self::yields_at_gates) while its run waits
+    /// at a gate for a person.
+    pub fn yielding_at_gates(mut self) -> Self {
+        self.yields_at_gates = true;
         self
     }
 }
@@ -282,6 +302,24 @@ mod tests {
         assert!(json.as_object_mut().unwrap().remove("remembered").is_some());
         let def: PhaseDef = serde_json::from_value(json).unwrap();
         assert!(!def.remembered);
+    }
+
+    #[test]
+    fn a_phase_keeps_its_places_at_gates_unless_marked() {
+        let def = PhaseDef::new("finish", "wf", "merge");
+        assert!(!def.yields_at_gates);
+        let mut json = serde_json::to_value(def.yielding_at_gates()).unwrap();
+        let def: PhaseDef = serde_json::from_value(json.clone()).unwrap();
+        assert!(def.yields_at_gates);
+
+        // Stored before the field existed.
+        assert!(json
+            .as_object_mut()
+            .unwrap()
+            .remove("yields_at_gates")
+            .is_some());
+        let def: PhaseDef = serde_json::from_value(json).unwrap();
+        assert!(!def.yields_at_gates);
     }
 
     #[test]

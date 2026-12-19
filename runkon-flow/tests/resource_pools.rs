@@ -30,10 +30,10 @@ use runkon_flow::traits::action_executor::{
 use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::item_provider::{FanOutItem, ItemProvider, ProviderInfo};
 use runkon_flow::traits::persistence::prelude::*;
-use runkon_flow::traits::persistence::NewRun;
+use runkon_flow::traits::persistence::{GateAnswer, GateStepInfo, NewRun, NewStep, StepUpdate};
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::traits::script_env_provider::NoOpScriptEnvProvider;
-use runkon_flow::types::{WaitingOn, WorkflowResult, WorkflowRun};
+use runkon_flow::types::{GatePlace, WaitingOn, WorkflowResult, WorkflowRun};
 use runkon_flow::{
     CancellationReason, ChildRunInput, FlowEngine, FlowEngineBuilder, ItemProviderRegistry,
 };
@@ -85,6 +85,8 @@ against_both_backends!(
     a_foreach_lets_running_children_finish_then_suspends,
     a_resumed_foreach_starts_its_pending_items,
     a_resuming_root_gives_back_its_childs_place_when_its_own_pool_is_full,
+    a_run_whose_gate_place_is_gone_suspends_at_the_step_after_the_gate,
+    a_tree_resumed_at_an_open_gate_waits_there_and_not_for_the_gate_place,
 );
 
 // ---------------------------------------------------------------------------
@@ -1668,4 +1670,391 @@ fn a_check_run_started_with_a_check_place_keeps_it() {
     let (run_id, result) = h.start(&make_def("wf", vec![call("a", None)]));
     assert!(result.all_succeeded && result.suspended.is_none());
     assert_eq!(holders_of(&h.probe.seen("a")[0], "check"), vec![run_id]);
+}
+
+// ---------------------------------------------------------------------------
+// The gate place: a place held for the run tree, given back at a person's gate (#335)
+// ---------------------------------------------------------------------------
+
+/// The place `item_place(store, pool, "item-1")` takes, as a run's gate place.
+fn gate_place(pool: &str) -> GatePlace {
+    GatePlace {
+        pool: PoolKey::new(pool),
+        holder: Holder::queue_item("item-1", "run"),
+        priority: -7,
+    }
+}
+
+/// A gate a person answers.
+fn review() -> WorkflowNode {
+    let WorkflowNode::Gate(gate) = gate_node("review") else {
+        unreachable!()
+    };
+    WorkflowNode::Gate(GateNode {
+        gate_type: GateKind::HumanReview,
+        timeout_secs: Some(10),
+        ..gate
+    })
+}
+
+/// Poll `check` until it gives a value.
+fn eventually<T>(what: &str, check: impl Fn() -> Option<T>) -> T {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = check() {
+            return value;
+        }
+        assert!(std::time::Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The holders of `pool`'s places now.
+fn holding(store: &InMemoryPoolStore, pool: &str) -> Vec<String> {
+    places(store)
+        .into_iter()
+        .filter(|(p, _)| p == pool)
+        .map(|(_, holder)| holder)
+        .collect()
+}
+
+impl Harness {
+    /// Start `def` as a new top-level run on a thread of its own.
+    fn start_on_thread(
+        &self,
+        def: &WorkflowDef,
+    ) -> (String, std::thread::JoinHandle<WorkflowResult>) {
+        let run = self.new_run(&def.name, None);
+        let (h, def, id) = (self.clone(), def.clone(), run.id.clone());
+        let engine = std::thread::spawn(move || {
+            let mut state = h.state(&id, &def.name);
+            h.engine.run(&def, &mut state).expect("run")
+        });
+        (run.id, engine)
+    }
+
+    /// The waiting `review` row of `run_id`, if it is at its gate.
+    fn review_row(&self, run_id: &str) -> Option<String> {
+        self.steps(run_id)
+            .into_iter()
+            .find(|s| s.step_name == "review" && s.status == WorkflowStepStatus::Waiting)
+            .map(|s| s.id)
+    }
+
+    /// Approve the `review` gate of `run_id`, once it waits there.
+    fn approve_review(&self, run_id: &str) {
+        let step = eventually("the run waits at its gate", || self.review_row(run_id));
+        let answer = self
+            .persistence
+            .approve_gate(&step, "tester", None, None, chrono::Utc::now())
+            .expect("approve");
+        assert_eq!(answer, GateAnswer::Recorded);
+    }
+
+    /// A step row of `run_id` as its engine left it when it died.
+    fn left_row(&self, run_id: &str, step: &str, child: Option<&str>) {
+        let p = &self.persistence;
+        let now = chrono::Utc::now();
+        let generation = p
+            .acquire_lease(run_id, "dead", 60, now)
+            .expect("acquire_lease")
+            .expect("the lease is free");
+        let gate = child.is_none().then(|| GateStepInfo {
+            gate_type: GateKind::HumanReview,
+            prompt: None,
+            timeout_secs: Some(10),
+            options: vec![],
+        });
+        let new = NewStep {
+            generation,
+            workflow_run_id: run_id.to_string(),
+            step_name: step.to_string(),
+            role: if child.is_some() { "workflow" } else { "gate" }.to_string(),
+            can_commit: false,
+            position: 0,
+            iteration: 0,
+            retry_count: None,
+            gate,
+        };
+        let row = p.insert_step(new, now).expect("insert_step");
+        let update = StepUpdate {
+            generation,
+            status: match child {
+                Some(_) => WorkflowStepStatus::Running,
+                None => WorkflowStepStatus::Waiting,
+            },
+            child_run_id: child.map(str::to_string),
+            result_text: None,
+            context_out: None,
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        };
+        p.update_step(&row, update, now).expect("update_step");
+        assert!(p
+            .release_lease(run_id, "dead", generation)
+            .expect("release_lease"));
+    }
+}
+
+#[test]
+fn the_gate_place_is_free_at_a_persons_gate_and_taken_again_for_the_next_step() {
+    let store = pool_store(&[("agent", 1), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let def = make_def("wf", vec![call("a", None), review(), call("b", None)]);
+    let (run_id, engine) = h.start_on_thread(&def);
+
+    eventually("the place is free at the gate", || {
+        (h.review_row(&run_id).is_some() && holding(&store, "merge").is_empty()).then_some(())
+    });
+    assert!(
+        waiters(&store, "merge").is_empty(),
+        "nobody waits for a place the run doesn't need yet"
+    );
+    h.approve_review(&run_id);
+    let result = engine.join().expect("the engine's thread");
+    assert!(result.all_succeeded && result.suspended.is_none());
+
+    for step in ["a", "b"] {
+        assert_eq!(
+            holders_of(&h.probe.seen(step)[0], "merge"),
+            vec!["item-1".to_string()],
+            "{step}"
+        );
+    }
+    assert_eq!(
+        holding(&store, "merge"),
+        vec!["item-1".to_string()],
+        "the run's end leaves the place to its owner"
+    );
+}
+
+/// A `pr_checks` gate that passes at its third poll, and notes who holds `merge` at each.
+struct SlowChecks {
+    store: Arc<InMemoryPoolStore>,
+    held: Arc<Mutex<Vec<Vec<String>>>>,
+}
+
+impl GateResolver for SlowChecks {
+    fn gate_kind(&self) -> GateKind {
+        GateKind::PrChecks
+    }
+
+    fn poll(
+        &self,
+        _run_id: &str,
+        _params: &GateParams,
+        _ctx: &dyn RunContext,
+    ) -> Result<GatePoll, EngineError> {
+        let mut held = self.held.lock().unwrap();
+        held.push(holding(&self.store, "merge"));
+        Ok(if held.len() < 3 {
+            GatePoll::Pending
+        } else {
+            GatePoll::Approved(None)
+        })
+    }
+}
+
+#[test]
+fn an_automatic_gate_keeps_the_gate_place() {
+    let store = pool_store(&[("agent", 1), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let held = Arc::default();
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.engine = Arc::new(
+        FlowEngineBuilder::new()
+            .pool_store(Arc::clone(&store) as Arc<dyn PoolStore>)
+            .gate_resolver(SlowChecks {
+                store: Arc::clone(&store),
+                held: Arc::clone(&held),
+            })
+            .build()
+            .expect("engine"),
+    );
+    h.exec.gate_place = Some(gate_place("merge"));
+    let WorkflowNode::Gate(gate) = review() else {
+        unreachable!()
+    };
+    let checks = WorkflowNode::Gate(GateNode {
+        gate_type: GateKind::PrChecks,
+        ..gate
+    });
+    let (_, result) = h.start(&make_def("wf", vec![checks, call("b", None)]));
+    assert!(result.all_succeeded && result.suspended.is_none());
+    assert_eq!(
+        *held.lock().unwrap(),
+        vec![vec!["item-1".to_string()]; 3],
+        "the item has the place at every poll"
+    );
+}
+
+fn a_run_whose_gate_place_is_gone_suspends_at_the_step_after_the_gate(
+    p: Arc<dyn WorkflowPersistence>,
+) {
+    let store = pool_store(&[("agent", 1), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let mut h = Harness::new(p, &store, &[]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let def = make_def("wf", vec![call("a", None), review(), call("b", None)]);
+    let (run_id, engine) = h.start_on_thread(&def);
+    eventually("the place is free at the gate", || {
+        holding(&store, "merge").is_empty().then_some(())
+    });
+    let other = occupy(&store, "merge", "other-item");
+    h.approve_review(&run_id);
+
+    let suspension = engine
+        .join()
+        .expect("the engine's thread")
+        .suspended
+        .expect("the run suspended");
+    assert_eq!(suspension.pool.as_str(), "merge");
+    assert_eq!(suspension.step, "b");
+    assert!(h.probe.seen("b").is_empty(), "nothing ran after the gate");
+    let run = h.run(&run_id);
+    assert_eq!(run.status, WorkflowRunStatus::Waiting);
+    assert!(run.owner_token.is_none(), "the lease is released");
+    let line = waiters(&store, "merge");
+    assert_eq!(line.len(), 1);
+    assert_eq!(line[0].holder, Holder::queue_item("item-1", "run"));
+    assert_eq!(line[0].priority, -7, "the gate place's own priority");
+
+    assert!(store.release(&other).unwrap().is_applied());
+    assert_eq!(grant(&store, "merge").len(), 1);
+    let resumed = h.resume(&def, &run_id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(h.probe.seen("a").len(), 1);
+    assert_eq!(h.probe.seen("b").len(), 1);
+    assert_eq!(
+        holders_of(&h.probe.seen("b")[0], "merge"),
+        vec!["item-1".to_string()]
+    );
+}
+
+#[test]
+fn an_always_step_waits_in_process_for_the_gate_place() {
+    let store = pool_store(&[("agent", 1), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let def = make_def_with_always("wf", vec![review()], vec![call("cleanup", None)]);
+    let (run_id, engine) = h.start_on_thread(&def);
+    eventually("the place is free at the gate", || {
+        let at_gate = h.review_row(&run_id).is_some();
+        (at_gate && holding(&store, "merge").is_empty()).then_some(())
+    });
+    let other = occupy(&store, "merge", "other-item");
+    h.approve_review(&run_id);
+    eventually("the item waits in line", || {
+        (waiters(&store, "merge").len() == 1).then_some(())
+    });
+    assert!(h.probe.seen("cleanup").is_empty());
+    assert!(store.release(&other).unwrap().is_applied());
+
+    let result = engine.join().expect("the engine's thread");
+    assert!(result.suspended.is_none(), "always never suspends");
+    assert!(result.all_succeeded);
+    assert_eq!(
+        holders_of(&h.probe.seen("cleanup")[0], "merge"),
+        vec!["item-1".to_string()]
+    );
+}
+
+#[test]
+fn a_parallel_foreach_keeps_the_gate_place_while_a_sibling_works() {
+    let store = pool_store(&[("agent", 2), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let child = make_def("child", vec![call("delay", None), review()]);
+    let mut h =
+        Harness::new(memory(), &store, &[child]).with_items(vec![("i1", "one"), ("i2", "two")]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let (_, engine) = h.start_on_thread(&make_def("wf", vec![foreach("child", 2, None)]));
+
+    eventually("both children wait, and the place is free", || {
+        let children: Vec<String> = h.child_inputs.lock().unwrap().keys().cloned().collect();
+        let waiting = children
+            .iter()
+            .filter(|id| h.review_row(id).is_some())
+            .count();
+        (waiting == 2 && holding(&store, "merge").is_empty()).then_some(())
+    });
+    let worked = h.probe.seen("delay");
+    assert_eq!(worked.len(), 2);
+    for seen in &worked {
+        assert_eq!(
+            holders_of(seen, "merge"),
+            vec!["item-1".to_string()],
+            "kept for the second child while the first was at its gate"
+        );
+    }
+    let children: Vec<String> = h.child_inputs.lock().unwrap().keys().cloned().collect();
+    for child in &children {
+        h.approve_review(child);
+    }
+    let result = engine.join().expect("the engine's thread");
+    assert!(result.all_succeeded && result.suspended.is_none());
+}
+
+fn a_tree_resumed_at_an_open_gate_waits_there_and_not_for_the_gate_place(
+    p: Arc<dyn WorkflowPersistence>,
+) {
+    // The tree's engine died while the child waited at its gate, and another item has the
+    // place since.
+    let store = pool_store(&[("agent", 1), ("merge", 1)]);
+    let other = occupy(&store, "merge", "other-item");
+    let child_def = make_def("child", vec![review(), call("b", None)]);
+    let def = make_def("wf", vec![call_wf("child", None)]);
+    let mut h = Harness::new(p, &store, &[child_def]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let root = h.new_run("wf", None).id;
+    let child = h.new_run("child", Some(&root)).id;
+    h.left_row(&root, "workflow:child", Some(&child));
+    h.left_row(&child, "review", None);
+
+    let engine = {
+        let (h, def, root) = (h.clone(), def.clone(), root.clone());
+        std::thread::spawn(move || h.resume(&def, &root))
+    };
+    eventually("the tree shows its gate again", || {
+        matches!(h.run(&root).waiting_on, Some(WaitingOn::Person(_))).then_some(())
+    });
+    assert!(
+        waiters(&store, "merge").is_empty(),
+        "the tree waits for a person, not for the pool"
+    );
+    assert_eq!(h.child_starts.load(Ordering::SeqCst), 0);
+
+    h.approve_review(&child);
+    let result = engine.join().expect("the engine's thread");
+    let suspension = result.suspended.expect("the pool is full");
+    assert_eq!(suspension.pool.as_str(), "merge");
+    assert!(h.probe.seen("b").is_empty());
+
+    assert!(store.release(&other).unwrap().is_applied());
+    assert_eq!(grant(&store, "merge").len(), 1);
+    let resumed = h.resume(&def, &root);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(h.probe.seen("b").len(), 1);
+}
+
+#[test]
+fn a_step_on_the_gate_places_own_pool_uses_that_place() {
+    let store = pool_store(&[("agent", 1), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let (_, result) = h.start(&make_def("wf", vec![call("a", Some("merge"))]));
+    assert!(
+        result.all_succeeded && result.suspended.is_none(),
+        "the run doesn't wait behind the place held for it"
+    );
+    assert_eq!(
+        holders_of(&h.probe.seen("a")[0], "merge"),
+        vec!["item-1".to_string()]
+    );
 }

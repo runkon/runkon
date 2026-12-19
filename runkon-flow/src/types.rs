@@ -516,6 +516,29 @@ pub struct WorkflowExecConfig {
     /// run and its children. Defaults to `None` (the engine's agent pool). A queue sets it
     /// to `check` for a check run, so the check's agent steps use the `check` pool.
     pub agent_pool: Option<PoolKey>,
+    /// A place someone else holds for this run and its children, which the engine gives back
+    /// while the run tree waits at a gate for a person and takes again before the next step
+    /// that does anything. Set it on the root run; children share the root's. Defaults to
+    /// `None`, and does nothing without a pool store.
+    pub gate_place: Option<GatePlace>,
+}
+
+/// A pool place held for a whole run tree by a holder other than its runs, such as the queue
+/// item whose phase the run is ([`WorkflowExecConfig::gate_place`]).
+///
+/// The run tree works only while `holder` has a place in `pool`: each step that does
+/// anything makes sure of it first, and the run suspends
+/// ([`WaitingOn::Resource`]) when the pool is full. While the tree only waits at gates for a
+/// person ([`GateKind::waits_on_person`]), the engine gives the place back. The engine doesn't
+/// renew the place, nor release it when the run ends or suspends: its owner does both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatePlace {
+    /// The pool the place is in.
+    pub pool: PoolKey,
+    /// Who holds the place, and waits for it.
+    pub holder: runkon_pool::Holder,
+    /// The priority the engine asks for the place with; lower values are granted first.
+    pub priority: i64,
 }
 
 impl std::fmt::Debug for WorkflowExecConfig {
@@ -535,6 +558,7 @@ impl std::fmt::Debug for WorkflowExecConfig {
             .field("pool_priority", &self.pool_priority)
             .field("start_place", &self.start_place)
             .field("agent_pool", &self.agent_pool)
+            .field("gate_place", &self.gate_place)
             .finish()
     }
 }
@@ -553,6 +577,7 @@ impl Default for WorkflowExecConfig {
             pool_priority: 0,
             start_place: None,
             agent_pool: None,
+            gate_place: None,
         }
     }
 }

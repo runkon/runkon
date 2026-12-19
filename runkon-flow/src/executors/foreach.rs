@@ -480,6 +480,8 @@ pub fn execute_foreach(
         to_resume.len(),
     );
 
+    // From here on only the child runs work.
+    crate::pools::stop_working(state);
     let pool = threadpool::ThreadPool::new(max_slots);
 
     loop {

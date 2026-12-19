@@ -48,7 +48,7 @@ pub use extensions::RunFailureCause;
 pub use extensions::RunStopCause;
 pub use flow_engine::{ChildRunInput, FlowEngine, FlowEngineBuilder, RunInput};
 pub use lookup::{FallbackRoots, LayerOrigin, PipelineLayers, ResolvedFile};
-pub use pools::{PoolConfig, RunPools};
+pub use pools::{GateHold, PoolConfig, RunPools};
 pub use traits::action_executor::ActionRegistry;
 pub use traits::gate_resolver::GateResolverRegistry;
 pub use traits::item_provider::ItemProviderRegistry;

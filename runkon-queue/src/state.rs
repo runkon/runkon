@@ -6,7 +6,8 @@
 //! phase move until a person retries or closes it.
 
 use chrono::{DateTime, Utc};
-use runkon_flow::types::GateWait;
+use runkon_flow::types::{GatePlace, GateWait};
+use runkon_pool::{Holder, PoolKey};
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueueError;
@@ -87,7 +88,8 @@ pub enum PhaseState {
         /// When a person chose to resume, the run and step the next start resumes.
         resume: Option<ResumeFrom>,
         /// What the queue keeps about the phase: what is
-        /// [remembered](crate::PhaseDef::remembered()) of it, and its run's failed starts.
+        /// [remembered](crate::PhaseDef::remembered()) of it, its run's failed starts, and
+        /// the pool the run gives its place back in at gates.
         #[serde(default, skip_serializing_if = "PhaseMemo::is_empty")]
         memo: PhaseMemo,
     },
@@ -370,6 +372,64 @@ impl<P> QueueItem<P> {
             return Ok(());
         }
         Err(self.refuse("record a fingerprint"))
+    }
+
+    /// The pool in which the phase's run gives the item's place back while it waits at a gate
+    /// for a person; `None` when the run keeps its place.
+    pub(crate) fn gate_pool(&self) -> Option<&PoolKey> {
+        match &self.phase {
+            PhaseState::InPhase { memo, .. } => memo.gate_pool.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// The place the phase's run gives back while it waits at a gate for a person, for the
+    /// run's [`WorkflowExecConfig::gate_place`]. `None` when the run keeps its place, or the
+    /// item has no run.
+    ///
+    /// [`RunStart::apply`](crate::RunStart::apply) and
+    /// [`RunResume::apply`](crate::RunResume::apply) set it. A host that resumes the run on its
+    /// own, after [`RunVerdict::Wait`](crate::RunVerdict::Wait), must set it too: without it
+    /// the run goes on after a gate while another item holds the place.
+    ///
+    /// [`WorkflowExecConfig::gate_place`]: runkon_flow::types::WorkflowExecConfig::gate_place
+    pub fn gate_place(&self) -> Option<GatePlace> {
+        Some(GatePlace {
+            pool: self.gate_pool()?.clone(),
+            holder: Holder::queue_item(self.id.to_string(), self.current_phase()?.as_str()),
+            priority: self.line_priority(self.gate_pool()?),
+        })
+    }
+
+    /// The priority the item itself waits with in `pool`: its position, or, for a run that
+    /// gave its place there back, one ahead of every item that has yet to start, with such
+    /// runs in queue order among themselves.
+    pub(crate) fn line_priority(&self, pool: &PoolKey) -> i64 {
+        if self.gate_pool() == Some(pool) {
+            // Positions aren't negative, so this can't reach another item's.
+            i64::MIN.saturating_add(self.position)
+        } else {
+            self.position
+        }
+    }
+
+    /// Keep with the running phase that its run gives the item's place in `pool` back at
+    /// gates, or, with `None`, that it keeps it. No event.
+    ///
+    /// Errors: [`QueueError::InvalidTransition`] unless the item is running and not parked.
+    pub(crate) fn record_gate_pool(&mut self, pool: Option<PoolKey>) -> Result<(), QueueError> {
+        const ACTION: &str = "record how its run holds its place";
+        self.ensure_movable(ACTION)?;
+        if let PhaseState::InPhase {
+            step: PhaseStep::Running,
+            memo,
+            ..
+        } = &mut self.phase
+        {
+            memo.gate_pool = pool;
+            return Ok(());
+        }
+        Err(self.refuse(ACTION))
     }
 
     /// The starts of the phase's run, when one failed or was made again and no engine has
@@ -1091,6 +1151,39 @@ mod tests {
             assert!(it.skip_phase(None, "e", None, t0()).is_err(), "{before:?}");
             assert_eq!(it, before);
         }
+    }
+
+    #[test]
+    fn a_gate_place_is_the_items_and_ranks_ahead_of_every_position() {
+        let pool = PoolKey::new("merge");
+        let mut it = waiting_item();
+        it.position = 3;
+        assert!(
+            it.record_gate_pool(Some(pool.clone())).is_err(),
+            "the phase has no run yet"
+        );
+        it.phase_started("r", t0()).unwrap();
+        assert_eq!(it.gate_place(), None, "a run keeps its place by default");
+        assert_eq!(it.line_priority(&pool), 3);
+
+        it.record_gate_pool(Some(pool.clone())).unwrap();
+        let place = it.gate_place().expect("the run gives its place back");
+        assert_eq!(place.pool, pool);
+        let holder = Holder::queue_item(it.id.to_string(), "check");
+        assert_eq!(place.holder, holder);
+        assert_eq!(place.priority, it.line_priority(&pool));
+        assert!(place.priority < 0);
+        assert_eq!(it.line_priority(&PoolKey::new("agent")), 3);
+
+        // Two such runs keep queue order between them.
+        let mut later = it.clone();
+        later.position = 4;
+        assert!(place.priority < later.line_priority(&pool));
+
+        // The next phase starts with nothing recorded.
+        it.phase_done(t0()).unwrap();
+        it.advance(t0()).unwrap();
+        assert_eq!(it.gate_place(), None);
     }
 
     #[test]

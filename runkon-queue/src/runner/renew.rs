@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use runkon_pool::{Holder, PoolStatus};
 use serde::de::DeserializeOwned;
 
-use super::{live_phase, phase_place, pool_err, with_causes, Runner};
+use super::{item_place, live_phase, phase_place, pool_err, with_causes, Runner};
 use crate::claim::ClaimOutcome;
 use crate::error::QueueError;
 use crate::host::QueueHost;
@@ -128,6 +128,10 @@ where
     ///
     /// In a phase that runs agents the run holds the place, so none is taken. Only a place
     /// the item still has because its run went missing before taking it over is renewed.
+    ///
+    /// A run that gives its place back at gates may have none, and takes one itself before it
+    /// works again, so its place is only renewed: taking one here would pass the pool's
+    /// capacity by for a run that may wait behind another.
     fn renew_or_reinstate(
         &self,
         item: &StoredItem,
@@ -146,6 +150,20 @@ where
                 return Ok(());
             }
             return self.renew_item_place(&item.id, &place, now);
+        }
+        if let Some(pool) = item.gate_pool() {
+            let Some(place) = item_place(statuses, pool, &item.id) else {
+                return Ok(());
+            };
+            // Stale when the run gave it back since `statuses` was read.
+            let renewed = pools.renew(&place, lease, now).map_err(pool_err)?;
+            if renewed.is_stale() {
+                tracing::debug!(
+                    "runner: item {}'s place in pool {pool} was gone when renewed",
+                    item.id
+                );
+            }
+            return Ok(());
         }
         let (pool, held) = self.pool_and_place(item, &def, statuses)?;
         let holder = Holder::queue_item(item.id.to_string(), phase.as_str());

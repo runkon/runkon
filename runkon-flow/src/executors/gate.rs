@@ -490,6 +490,7 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
 
     // Quality gates evaluate immediately — no blocking/waiting.
     if node.gate_type == GateKind::Quality {
+        crate::pools::take_gate_place(state, &node.name)?;
         return execute_quality_gate(state, node, pos, iteration);
     }
 
@@ -516,8 +517,14 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
 
     // The step boundary: a gate needs no pool, so the run gives its place back and does
     // not sit on it while the gate waits. (Quality gates and dry-run gates decide at once
-    // and keep the place.)
-    crate::pools::enter_step(state, &node.name, crate::pools::StepPool::None)?;
+    // and keep the place.) A gate for a person gives back the place held for the run tree as
+    // well, in the loop below; an automatic one keeps it.
+    let waits_on_person = node.gate_type.waits_on_person();
+    if waits_on_person {
+        crate::pools::enter_person_gate(state, &node.name)?;
+    } else {
+        crate::pools::enter_step(state, &node.name, crate::pools::StepPool::None)?;
+    }
 
     // Resolve options first so a bad StepRef fails before any row or event exists.
     let options = resolve_gate_options(state, node)?;
@@ -681,7 +688,13 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
             GateApprovalState::Rejected { feedback } => {
                 return finish_rejected(state, node, &step_id, feedback)
             }
-            GateApprovalState::Pending => thread::sleep(state.exec_config.poll_interval),
+            GateApprovalState::Pending => {
+                // At every poll: another run of the tree may have stopped working meanwhile.
+                if waits_on_person {
+                    crate::pools::release_idle_gate_place(state)?;
+                }
+                thread::sleep(state.exec_config.poll_interval);
+            }
         }
 
         // Check cancellation
