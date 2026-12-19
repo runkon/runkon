@@ -1,12 +1,19 @@
 //! A SQLite pool store (`sqlite` feature). All of the crate's SQL lives in this module.
 //!
-//! Each method runs in one `BEGIN IMMEDIATE` transaction, so the capacity read, the count
-//! and the insert in `acquire` are atomic across connections and processes, not only
-//! across the threads sharing this store's connection. Capacity is stored in
-//! `runkon_pool_specs` (a default and an optional override per key or pattern), so every
-//! process on one database enforces the same number. Times are stored as fixed-width UTC text
-//! (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), which sorts in time order; nothing reads the
-//! database's clock. The tables are described in neutral terms in
+//! Each method that writes runs in one `BEGIN IMMEDIATE` transaction, so the capacity read,
+//! the count and the insert in `acquire` are atomic across connections and processes, not
+//! only across the threads sharing this store's connection.
+//!
+//! `status` and `grantable` only read, so each runs in one deferred transaction: it sees one
+//! committed state and never takes the write lock. In WAL mode they don't wait for a writer,
+//! nor a writer for them. [`SqlitePoolStore::open`] sets WAL mode; a host that passes its own
+//! connection to [`SqlitePoolStore::open_checked`] sets it itself, and without it a read can
+//! still meet a lock while a writer commits.
+//!
+//! Capacity is stored in `runkon_pool_specs` (a default and an optional override per key or
+//! pattern), so every process on one database enforces the same number. Times are stored as
+//! fixed-width UTC text (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), which sorts in time order; nothing
+//! reads the database's clock. The tables are described in neutral terms in
 //! `docs/storage/pool-tables.md`.
 
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -371,8 +378,12 @@ fn record_defaults(conn: &Connection, op: &str, specs: &[PoolSpec]) -> Result<()
 
 /// Record `specs` as defaults when the database has the capacity table, in one
 /// transaction. On a database not yet migrated it changes nothing, so opening never
-/// creates a table.
+/// creates a table. With no specs there is nothing to record, so it doesn't take the
+/// write lock.
 fn record_open_defaults(conn: &Connection, op: &str, specs: &[PoolSpec]) -> Result<(), PoolError> {
+    if specs.is_empty() {
+        return Ok(());
+    }
     // The table is never dropped, so once it exists it stays.
     if !has_specs_table(conn, op)? {
         return Ok(());
@@ -429,6 +440,14 @@ fn immediate<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, Pool
         .map_err(db_err(op, "begin transaction"))
 }
 
+/// Start a deferred transaction, for a method that only reads. Its first read fixes the
+/// snapshot, so every read in it sees the same committed state, and it never takes the
+/// write lock. Don't write in one: what it read may be out of date by then.
+fn deferred<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, PoolError> {
+    Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
+        .map_err(db_err(op, "begin transaction"))
+}
+
 /// A [`PoolStore`] on SQLite.
 ///
 /// Open it with [`open`](Self::open) or [`open_checked`](Self::open_checked), which refuse
@@ -476,6 +495,11 @@ impl SqlitePoolStore {
     /// mode, foreign keys on and a 5-second busy timeout, recording `specs` as the
     /// default capacities when the database is migrated.
     ///
+    /// With empty `specs` it records nothing, and on a database already in WAL mode it
+    /// doesn't take the write lock, so a process that only reads the pools can open this
+    /// way beside a writer. Such a store sizes pools by the stored capacities; on a
+    /// database not yet migrated to version 2 it knows no capacity.
+    ///
     /// Errors: [`PoolError::InvalidSpec`] for bad specs, and [`PoolError::NewerSchema`]
     /// when the database's pool schema is newer than this build's. It never migrates and
     /// never creates a table: call [`SchemaStore::migrate`] to create or upgrade the
@@ -496,7 +520,8 @@ impl SqlitePoolStore {
     }
 
     /// Wrap an existing shared connection after checking its pool schema version, and
-    /// record `specs` as the default capacities when the database is migrated.
+    /// record `specs` as the default capacities when the database is migrated. With empty
+    /// `specs` it records nothing and doesn't take the write lock, as [`open`](Self::open).
     ///
     /// Errors: [`PoolError::InvalidSpec`] for bad specs, and [`PoolError::NewerSchema`]
     /// when the stored pool schema is newer than this build's [`POOL_SCHEMA_VERSION`]. It
@@ -866,7 +891,7 @@ impl PoolStore for SqlitePoolStore {
     fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
         let op = format!("grantable in pool {pool}");
         let conn = self.lock()?;
-        let tx = immediate(&conn, &op)?;
+        let tx = deferred(&conn, &op)?;
         let capacity = self.capacity_of(&tx, &op, pool)?;
         let free = capacity.saturating_sub(place_count(&tx, &op, pool)?) as usize;
         let waiters = waiters_in(&tx, &op, pool)?;
@@ -906,7 +931,7 @@ impl PoolStore for SqlitePoolStore {
     fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
         let op = "status";
         let conn = self.lock()?;
-        let tx = immediate(&conn, op)?;
+        let tx = deferred(&conn, op)?;
         let stored = query_all(
             &tx,
             op,
@@ -1172,6 +1197,17 @@ mod tests {
     }
 
     #[test]
+    fn opening_with_no_specs_changes_no_capacity() {
+        let conn = shared();
+        let store = held_and_waited(&conn);
+        store.set_capacity(&PoolKey::new("agent"), 4).unwrap();
+        let before = spec_rows(&conn);
+        assert_eq!(before, vec![("agent".to_string(), Some(1), Some(4))]);
+        SqlitePoolStore::open_checked(Arc::clone(&conn), vec![]).unwrap();
+        assert_eq!(spec_rows(&conn), before);
+    }
+
+    #[test]
     fn reset_capacity_forgets_a_row_with_no_default() {
         let conn = shared();
         let store = held_and_waited(&conn);
@@ -1222,6 +1258,14 @@ mod tests {
         let conn = newer_database();
         assert!(matches!(
             SqlitePoolStore::open_checked(conn, specs()),
+            Err(PoolError::NewerSchema { .. })
+        ));
+    }
+
+    #[test]
+    fn open_checked_with_no_specs_refuses_a_newer_schema() {
+        assert!(matches!(
+            SqlitePoolStore::open_checked(newer_database(), vec![]),
             Err(PoolError::NewerSchema { .. })
         ));
     }
@@ -1322,6 +1366,114 @@ mod tests {
         assert!(acquire(&store, "a").unwrap().is_some());
         assert!(acquire(&store, "b").unwrap().is_none());
         store
+    }
+
+    /// A WAL database file in `dir`, migrated, with a pool of 1: `a` holds the place and
+    /// `b` waits.
+    fn wal_database(dir: &tempfile::TempDir) -> std::path::PathBuf {
+        let path = dir.path().join("pools.db");
+        let store = SqlitePoolStore::open(&path, vec![]).unwrap();
+        held_and_waited(&store.conn);
+        path
+    }
+
+    /// Another connection to `path` that fails at once when it meets a lock.
+    fn impatient(path: &std::path::Path) -> Arc<Mutex<Connection>> {
+        let conn = Connection::open(path).unwrap();
+        conn.pragma_update(None, "busy_timeout", 0).unwrap();
+        Arc::new(Mutex::new(conn))
+    }
+
+    #[test]
+    fn reading_needs_no_write_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = wal_database(&dir);
+        let agent = PoolKey::new("agent");
+
+        let writer = Connection::open(&path).unwrap();
+        let tx = immediate(&writer, "test").unwrap();
+        tx.execute("DELETE FROM runkon_pool_places", []).unwrap();
+
+        // The control: an open that records specs needs the lock, so it really is held.
+        let msg = message(SqlitePoolStore::open_checked(
+            impatient(&path),
+            vec![PoolSpec::new("agent", 1)],
+        ));
+        assert!(msg.contains("open_checked: begin transaction"), "{msg}");
+
+        let store = SqlitePoolStore::open_checked(impatient(&path), vec![]).unwrap();
+        let status = store.status().unwrap();
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].capacity, 1);
+        assert_eq!(status[0].places.len(), 1, "the delete isn't committed");
+        assert_eq!(status[0].waiters.len(), 1);
+        assert!(store.grantable(&agent).unwrap().is_empty());
+        assert!(store.schema_version().unwrap().is_current());
+
+        let opened = SqlitePoolStore::open(&path, vec![]).unwrap();
+        assert_eq!(opened.status().unwrap(), status);
+
+        tx.commit().unwrap();
+        assert!(store.status().unwrap()[0].places.is_empty());
+        assert_eq!(
+            store.grantable(&agent).unwrap(),
+            vec![Holder::run("b", "step")]
+        );
+    }
+
+    #[test]
+    fn a_deferred_transaction_keeps_its_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = wal_database(&dir);
+        let agent = PoolKey::new("agent");
+        let reader = Connection::open(&path).unwrap();
+        let writer = Connection::open(&path).unwrap();
+
+        let tx = deferred(&reader, "test").unwrap();
+        assert_eq!(place_count(&tx, "test", &agent).unwrap(), 1);
+        writer
+            .execute("DELETE FROM runkon_pool_places", [])
+            .unwrap();
+        assert_eq!(place_count(&tx, "test", &agent).unwrap(), 1);
+        tx.commit().unwrap();
+        assert_eq!(place_count(&reader, "test", &agent).unwrap(), 0);
+    }
+
+    #[test]
+    fn status_sees_a_concurrent_move_whole_or_not_at_all() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = wal_database(&dir);
+        let store = SqlitePoolStore::open(&path, vec![]).unwrap();
+        let done = AtomicBool::new(false);
+
+        // One place moves between two pools, so every committed state holds exactly one.
+        let counts = std::thread::scope(|s| {
+            s.spawn(|| {
+                let writer = Connection::open(&path).unwrap();
+                while !done.load(Ordering::Relaxed) {
+                    writer
+                        .execute(
+                            "UPDATE runkon_pool_places SET pool = \
+                             CASE pool WHEN 'agent' THEN 'simulator' ELSE 'agent' END",
+                            [],
+                        )
+                        .unwrap();
+                }
+            });
+            // Nothing here panics, so the writer is always told to stop.
+            let counts = (0..500)
+                .map(|_| -> Result<usize, PoolError> {
+                    let status = store.status()?;
+                    Ok(status.iter().map(|p| p.places.len()).sum())
+                })
+                .collect::<Result<Vec<_>, _>>();
+            done.store(true, Ordering::Relaxed);
+            counts
+        })
+        .unwrap();
+        assert!(counts.iter().all(|n| *n == 1), "{counts:?}");
     }
 
     fn message<T: std::fmt::Debug>(result: Result<T, PoolError>) -> String {
