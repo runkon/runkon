@@ -196,6 +196,7 @@ pub struct CountingPersistence {
     cancelled: std::sync::atomic::AtomicBool,
     failing_gate_writes: std::sync::atomic::AtomicUsize,
     failing_gate_reads: std::sync::atomic::AtomicBool,
+    next_failing_gate_reads: std::sync::atomic::AtomicUsize,
     failing_step_reads: std::sync::atomic::AtomicBool,
     failing_cancel_reads: std::sync::atomic::AtomicBool,
     wait_write_fault: std::sync::Mutex<Option<WaitWriteFault>>,
@@ -214,6 +215,7 @@ impl CountingPersistence {
             cancelled: std::sync::atomic::AtomicBool::new(false),
             failing_gate_writes: std::sync::atomic::AtomicUsize::new(0),
             failing_gate_reads: std::sync::atomic::AtomicBool::new(false),
+            next_failing_gate_reads: Default::default(),
             failing_step_reads: std::sync::atomic::AtomicBool::new(false),
             failing_cancel_reads: std::sync::atomic::AtomicBool::new(false),
             wait_write_fault: Default::default(),
@@ -222,6 +224,11 @@ impl CountingPersistence {
     /// Make the next `n` `approve_gate` / `reject_gate` calls return an error.
     pub fn fail_next_gate_writes(&self, n: usize) {
         self.failing_gate_writes
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+    /// Make the next `n` `get_gate_approval` calls return an error.
+    pub fn fail_next_gate_reads(&self, n: usize) {
+        self.next_failing_gate_reads
             .store(n, std::sync::atomic::Ordering::Relaxed);
     }
     /// While `v` is true, `get_gate_approval` returns an error.
@@ -266,9 +273,18 @@ impl GateDecisionStore for CountingPersistence {
         crate::traits::gate_approval_store::GateApprovalState,
         crate::engine_error::EngineError,
     > {
-        if self
-            .failing_gate_reads
-            .load(std::sync::atomic::Ordering::Relaxed)
+        let fail_once = self
+            .next_failing_gate_reads
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |n| n.checked_sub(1),
+            )
+            .is_ok();
+        if fail_once
+            || self
+                .failing_gate_reads
+                .load(std::sync::atomic::Ordering::Relaxed)
         {
             return Err(crate::engine_error::EngineError::Workflow(
                 "injected gate read failure".to_string(),

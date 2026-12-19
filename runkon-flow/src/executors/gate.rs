@@ -15,6 +15,10 @@ use crate::traits::persistence::{
 };
 use crate::types::{GateWait, WaitingOn, WorkflowRun};
 
+/// How many approval reads in a row must fail, on a gate past its time limit, before the
+/// gate gives up with the read's error.
+const MAX_FAILED_APPROVAL_READS: u32 = 5;
+
 /// The gate poll loop's clock. Tests add a thread-local offset (see
 /// [`advance_gate_clock`]) so a gate can wait past its limit, or past 24 hours with no
 /// limit, without really waiting.
@@ -657,30 +661,43 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
 
     // Poll/timeout loop. A recorded manual decision (persistence.get_gate_approval()) always
     // wins, also over a limit that has passed; then the limit is checked; then the node's
-    // resolver is polled, throttled by its poll interval.
+    // resolver is polled, throttled by its poll interval. A limit is only applied after a
+    // successful read: a failed one can't show that no decision is recorded.
     let start = gate_now();
+    let mut failed_reads: u32 = 0;
     loop {
         // The refresh thread flags a lost lease on the token; stop polling rather than
         // act on a decision for a run another engine now owns. This and the cancel checks
         // below also end a wait that has no time limit.
         state.cancellation.error_if_cancelled()?;
 
-        let mut approval = match state.persistence.get_gate_approval(&step_id) {
-            Ok(s) => s,
+        let read = state.persistence.get_gate_approval(&step_id);
+        let over_limit = node.timeout_secs.is_some_and(|limit| {
+            waited_before.saturating_add(gate_now().duration_since(start))
+                > Duration::from_secs(limit)
+        });
+        let mut approval = match read {
+            Ok(s) => {
+                failed_reads = 0;
+                s
+            }
             Err(e) => {
                 tracing::warn!("Gate '{}': error checking approval state: {e}", node.name);
+                failed_reads = failed_reads.saturating_add(1);
+                if over_limit && failed_reads >= MAX_FAILED_APPROVAL_READS {
+                    return Err(e);
+                }
                 GateApprovalState::Pending
             }
         };
 
         if matches!(approval, GateApprovalState::Pending) {
-            if let Some(limit) = node.timeout_secs {
-                let waited = waited_before.saturating_add(gate_now().duration_since(start));
-                if waited > Duration::from_secs(limit) {
+            // Past the limit the resolver is no longer polled; a failed read is retried.
+            if over_limit {
+                if failed_reads == 0 {
                     return handle_gate_timeout(state, &step_id, node);
                 }
-            }
-            if let Some(ref resolver) = resolver {
+            } else if let Some(ref resolver) = resolver {
                 let interval = resolver
                     .poll_interval()
                     .unwrap_or(state.exec_config.poll_interval);
@@ -1890,6 +1907,37 @@ mod tests {
         );
         let err = execute_gate(&mut state, &node, 0).unwrap_err().to_string();
         assert!(err.contains("not yet"), "{err}");
+    }
+
+    #[test]
+    fn a_failed_read_on_an_expired_gate_does_not_hide_a_recorded_rejection() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let mut node = pr_checks_node();
+        node.on_timeout = OnTimeout::Continue;
+        let id = seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
+        assert_eq!(
+            cp.reject_gate(&id, "alice", Some("not yet"), chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
+        cp.fail_next_gate_reads(1);
+        let err = execute_gate(&mut state, &node, 0).unwrap_err().to_string();
+        assert!(err.contains("not yet"), "{err}");
+        assert_eq!(gate_step(&cp, &run_id).status, WorkflowStepStatus::Failed);
+    }
+
+    #[test]
+    fn an_expired_gate_that_cannot_be_read_fails_without_applying_on_timeout() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let (polls, _seen) = install_resolver(&mut state, |_, _| GatePoll::Approved(None));
+        let mut node = pr_checks_node();
+        node.on_timeout = OnTimeout::Continue;
+        seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
+        cp.set_gate_reads_failing(true);
+        let err = execute_gate(&mut state, &node, 0).unwrap_err().to_string();
+        assert!(err.contains("injected gate read failure"), "{err}");
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
+        assert_eq!(gate_step(&cp, &run_id).status, WorkflowStepStatus::Waiting);
     }
 
     #[test]
