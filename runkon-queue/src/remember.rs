@@ -8,6 +8,7 @@
 //! same, the [`Runner`](crate::Runner) reuses the ending instead of starting a run.
 
 use chrono::{DateTime, Utc};
+use runkon_pool::PoolKey;
 use serde::{Deserialize, Serialize};
 
 use crate::phase::PhaseName;
@@ -54,8 +55,9 @@ pub struct RememberedResult {
 }
 
 /// What an item keeps about its current phase, in
-/// [`PhaseState::InPhase`](crate::PhaseState::InPhase): what is remembered about it, and the
-/// failed starts of its run. The queue sets it; leaving the phase clears it.
+/// [`PhaseState::InPhase`](crate::PhaseState::InPhase): what is remembered about it, the
+/// failed starts of its run, and whether that run gives its place back at gates. The queue sets
+/// it; leaving the phase clears it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PhaseMemo {
@@ -74,6 +76,11 @@ pub struct PhaseMemo {
     /// `None` again once the run starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starts: Option<StartTries>,
+    /// The pool of a run that gives the item's place back while it waits at a gate for a
+    /// person ([`PhaseDef::yields_at_gates`](crate::PhaseDef::yields_at_gates)). Set when the
+    /// run starts, and kept for the whole run. `None` for a run that keeps its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_pool: Option<PoolKey>,
 }
 
 /// How starting a phase's run has gone while no engine has taken it. Stored with the item, so
@@ -165,6 +172,7 @@ mod tests {
         assert!(!memo.is_empty());
         let json = serde_json::to_string(&memo).unwrap();
         assert!(!json.contains("starts"), "{json}");
+        assert!(!json.contains("gate_pool"), "{json}");
         assert_eq!(serde_json::from_str::<PhaseMemo>(&json).unwrap(), memo);
 
         let memo = PhaseMemo {

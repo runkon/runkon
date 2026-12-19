@@ -10,7 +10,7 @@ use runkon_pool::{Holder, Place, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::start::{AfterFailure, FailedStart};
-use super::{flow_err, item_of_root, live_phase, with_causes, PollReport, Runner};
+use super::{flow_err, item_of_root, live_phase, pool_err, with_causes, PollReport, Runner};
 use crate::claim::{Claim, ClaimEnd};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
@@ -78,6 +78,13 @@ where
         // that is missing may have gone before it took the place over.
         let place = if def.runs_agents && run.is_some() {
             None
+        } else if item.gate_pool().is_some()
+            && run.as_ref().is_none_or(|run| run.status.is_terminal())
+        {
+            // The run may have taken its place again, or another one, since `statuses` was
+            // read. Now that it ended it takes none, so this read finds the one to give back.
+            let statuses = self.stores.pools.status().map_err(pool_err)?;
+            self.held_place(&item, &def, &statuses)
         } else {
             self.held_place(&item, &def, statuses)
         };
@@ -190,7 +197,7 @@ where
 
     /// Whether the gate's step row still waits, so it has no answer yet. False for a gate
     /// stored without its row's id.
-    fn gate_open(&self, gate: &GateWait) -> Result<bool, QueueError> {
+    pub(super) fn gate_open(&self, gate: &GateWait) -> Result<bool, QueueError> {
         let Some(step_id) = &gate.step_id else {
             return Ok(false);
         };
@@ -314,6 +321,7 @@ where
             Ok(events)
         })?;
         self.release_place(place)?;
+        self.leave_gate_line(item)?;
         self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)?;
         self.stores.runner.clear_resumes(run_id)?;
         report.advanced += 1;
@@ -331,6 +339,7 @@ where
         report: &mut PollReport,
     ) -> Result<(), QueueError> {
         tracing::info!("runner: item {}'s phase run failed: {why}", item.id);
+        self.leave_gate_line(item)?;
         self.fail_phase(&item.id, item.claim.as_ref(), place, why, now)?;
         report.advanced += 1;
         Ok(())
@@ -409,6 +418,7 @@ where
             Ok(events)
         })?;
         self.release_place(place)?;
+        self.leave_gate_line(item)?;
         // Parked on purpose, not a failed claim: no attempt.
         self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)
     }
@@ -501,6 +511,7 @@ where
             start_place: place.clone().filter(|_| def.runs_agents),
             agent_pool,
             pool_priority: current.position,
+            gate_place: current.gate_place(),
         };
         tracing::info!("runner: run {} is still pending; starting it again", run.id);
         self.mark_started(&run.id, now);
@@ -533,19 +544,24 @@ where
                 continue;
             }
             let root = self.root_of(&run_id)?;
-            let item = item_of_root(items, &root).map(|i| i.id);
+            let found = item_of_root(items, &root);
+            let item = found.map(|i| i.id);
+            // For the place its item gives back at gates, the item is in line, not the run.
+            let holder = found
+                .and_then(|i| i.gate_place())
+                .filter(|gate| gate.pool == pool)
+                .map_or_else(
+                    || Holder::run(run_id.clone(), step.clone()),
+                    |gate| gate.holder,
+                );
             self.notify(vec![
                 QueueEvent::RunSuspended {
-                    run_id: run_id.clone(),
+                    run_id,
                     pool: pool.clone(),
-                    step: step.clone(),
+                    step,
                     item,
                 },
-                QueueEvent::PoolWaiting {
-                    pool,
-                    holder: Holder::run(run_id, step),
-                    item,
-                },
+                QueueEvent::PoolWaiting { pool, holder, item },
             ]);
         }
         self.memory()

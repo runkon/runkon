@@ -440,6 +440,13 @@ pub struct ChildWorkflowContext {
     /// Set when the parent runs its `always` block: the child waits in-process for a full
     /// pool instead of suspending.
     pub never_suspend: bool,
+    /// The run tree's share of its root's
+    /// [`gate_place`](crate::types::WorkflowExecConfig::gate_place), empty when it has none.
+    /// [`FlowEngine::run_child`](crate::FlowEngine::run_child) and
+    /// [`FlowEngine::resume_child`](crate::FlowEngine::resume_child) copy it into the child
+    /// run. It works within one process only: a child run in another process neither keeps
+    /// the place while it works nor gives it back at a gate.
+    pub gate_hold: crate::pools::GateHold,
 }
 
 impl ChildWorkflowContext {
@@ -462,6 +469,7 @@ impl ChildWorkflowContext {
             event_sinks,
             held_pools: Vec::new(),
             never_suspend: false,
+            gate_hold: Default::default(),
         }
     }
 
@@ -476,6 +484,13 @@ impl ChildWorkflowContext {
     /// [`never_suspend`](Self::never_suspend)).
     pub fn with_never_suspend(mut self, never_suspend: bool) -> Self {
         self.never_suspend = never_suspend;
+        self
+    }
+
+    /// Set the run tree's share of its root's gate place (see
+    /// [`gate_hold`](Self::gate_hold)).
+    pub fn with_gate_hold(mut self, gate_hold: crate::pools::GateHold) -> Self {
+        self.gate_hold = gate_hold;
         self
     }
 }
@@ -705,15 +720,18 @@ impl ExecutionState {
             extra_plugin_dirs: self.extra_plugin_dirs.clone(),
             workflow_run_id: self.workflow_run_id.clone(),
             model: self.model.clone(),
-            // A start place belongs to the run it was given to, never to a child.
+            // A start place belongs to the run it was given to, never to a child. A gate
+            // place is shared through `gate_hold`.
             exec_config: crate::types::WorkflowExecConfig {
                 start_place: None,
+                gate_place: None,
                 ..self.exec_config.clone()
             },
             inputs: self.inputs.clone(),
             event_sinks: Arc::clone(&self.event_sinks),
             held_pools: self.pools.held_for_children(),
             never_suspend: self.pools.never_suspend(),
+            gate_hold: self.pools.gate_hold().clone(),
         }
     }
 
@@ -749,6 +767,7 @@ impl ExecutionState {
         child.lease_generation = None;
         child.pools = self.pools.fork();
         child.exec_config.start_place = None;
+        child.exec_config.gate_place = None;
         child
     }
 

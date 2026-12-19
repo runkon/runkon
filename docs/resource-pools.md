@@ -128,6 +128,31 @@ runkon-queue's runner sets both (see `docs/queue-runner.md`).
   queue's `check` phase sets it to `check`, so a check's agent steps never wait for the
   `agent` pool.
 
+## A place held for the whole run tree
+
+`WorkflowExecConfig::gate_place: Option<GatePlace>` names a place somebody else holds while the
+run works, such as the queue item whose phase it is: the `pool`, the `holder` and the
+`priority` to ask with. The run and its children work only while that holder has the place:
+
+- Before a step that does anything (`call`, `script`, `parallel`, `foreach`, a new
+  `call workflow` child, a quality gate, an automatic gate), the engine calls `acquire` for the
+  holder, which returns the place it has or grants one. When the pool is full the run suspends,
+  with the **holder** in the pool's line, not the run. In `always` it waits in-process.
+- While no run of the tree works and one waits at a gate for a person, the gate's poll loop
+  releases the place. A child that works, beside another that waits at its gate, keeps it.
+- A `call workflow` step that resumes its child asks for nothing itself, so a tree whose engine
+  died at a gate gets back to the gate without a place. A `foreach` step asks for the place
+  first, also when it resumes its children.
+- A step whose `resource` is the same pool uses this place and takes none of its own.
+
+The engine doesn't renew the place, nor release it when the run ends or suspends: its owner
+does. Set the field on every start **and resume** of the root run; without it the run goes on
+after a gate with no place. It does nothing without a pool store.
+
+The runs of a tree share the place through `ChildWorkflowContext::gate_hold`, an opaque
+`GateHold` that `FlowEngine::run_child` and `FlowEngine::resume_child` copy into the child. It
+works within one process only.
+
 ## The step boundary
 
 Before a step runs (after its resume skip check, so a completed step takes nothing), the
@@ -159,7 +184,8 @@ The pools travel in `ChildWorkflowContext::held_pools`. `FlowEngine::run_child` 
 them into a new child. To resume a child, a `ChildWorkflowRunner::resume_child`
 implementation calls **`FlowEngine::resume_child(def, state, parent_ctx)`**, not
 `FlowEngine::resume`: `resume` doesn't carry them, and the child could suspend on a pool
-its parent holds.
+its parent holds, or go on after a gate without the run tree's
+[gate place](#a-place-held-for-the-whole-run-tree).
 
 ## Suspending
 
@@ -186,7 +212,7 @@ after the resume. When several children suspend, the first one is reported.
 
 1. Your scheduler grants the place: when `grantable(pool)` names the waiting run's
    holder (`Holder::Run { run_id, .. }`), call `acquire` for it, so the place is held for
-   the run.
+   the run. A run that waits for its `gate_place` is in line as that place's holder.
 2. Resume the **root** of the run tree with `FlowEngine::resume`. It takes a new lease,
    skips completed steps and goes on from the waiting step; the step's first `acquire`
    returns the granted place. A `call workflow` or `foreach` step whose child suspended
