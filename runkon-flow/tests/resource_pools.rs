@@ -88,6 +88,12 @@ against_both_backends!(
     a_run_whose_gate_place_is_gone_suspends_at_the_step_after_the_gate,
     a_tree_resumed_at_an_open_gate_waits_there_and_not_for_the_gate_place,
     a_run_without_an_agent_pool_resumed_for_a_resource_goes_on_past_the_full_agent_pool,
+    a_resume_past_a_block_with_a_skipped_call_takes_no_place_for_it,
+    a_child_after_a_block_with_a_skipped_call_goes_on_at_its_first_grant,
+    a_suspending_root_gives_back_its_childs_place_when_the_host_cleared_its_wait,
+    a_suspending_root_gives_back_its_grandchilds_place,
+    a_suspending_root_gives_back_its_childs_place_when_it_last_waited_for_its_own,
+    a_suspending_run_leaves_the_place_of_an_unrelated_waiting_run,
 );
 
 // ---------------------------------------------------------------------------
@@ -244,6 +250,20 @@ impl ActionExecutor for Probe {
                 "the run's place is reaped once its lease runs out"
             );
         }
+        if params.name == "outsider_joins" {
+            // Another holder gets in the agent pool's line, ahead of this run's children.
+            let place = self
+                .store
+                .acquire(
+                    &PoolKey::new("agent"),
+                    &Holder::run("outsider", "elsewhere"),
+                    -1,
+                    chrono::Duration::minutes(5),
+                    chrono::Utc::now(),
+                )
+                .expect("acquire");
+            assert!(place.is_none(), "the block holds the only place");
+        }
         if params.name == "cancel" {
             let p = self
                 .persistence
@@ -358,6 +378,20 @@ fn parallel(calls: &[&str], resource: Option<&str>) -> WorkflowNode {
         call_require_output: HashMap::new(),
         resource: resource.map(str::to_string),
     })
+}
+
+/// [`parallel`] in the agent pool, where each call in `skipped` has an `if` that is never met.
+fn parallel_skipping(calls: &[&str], skipped: &[&str]) -> WorkflowNode {
+    let WorkflowNode::Parallel(mut node) = parallel(calls, None) else {
+        unreachable!("parallel() builds a parallel node");
+    };
+    for (i, call) in calls.iter().enumerate() {
+        if skipped.contains(call) {
+            let unmet = ("no_such_step".to_string(), "marker".to_string());
+            node.call_if.insert(i.to_string(), unmet);
+        }
+    }
+    WorkflowNode::Parallel(node)
 }
 
 fn foreach(workflow: &str, max_parallel: u32, resource: Option<&str>) -> WorkflowNode {
@@ -918,6 +952,118 @@ fn a_parallel_block_holds_one_place_in_its_pool_or_the_agent_pool() {
 }
 
 #[test]
+fn a_parallel_block_whose_calls_are_all_skipped_takes_no_place() {
+    let store = pool_store(&[("agent", 1)]);
+    occupy(&store, "agent", "other-run");
+    let h = Harness::new(memory(), &store, &[]);
+    let def = make_def("wf", vec![parallel_skipping(&["s1", "s2"], &["s1", "s2"])]);
+    let (run_id, result) = h.start(&def);
+
+    assert!(result.all_succeeded && result.suspended.is_none());
+    assert!(waiters(&store, "agent").is_empty(), "it never asked");
+    assert_eq!(
+        places(&store),
+        vec![("agent".to_string(), "other-run".to_string())]
+    );
+    let rows: Vec<_> = h
+        .steps(&run_id)
+        .into_iter()
+        .map(|s| (s.step_name, s.status))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("s1".to_string(), WorkflowStepStatus::Skipped),
+            ("s2".to_string(), WorkflowStepStatus::Skipped),
+        ]
+    );
+}
+
+#[test]
+fn a_parallel_block_with_one_call_to_run_takes_one_place() {
+    let store = pool_store(&[("agent", 2)]);
+    let h = Harness::new(memory(), &store, &[]);
+    let (run_id, result) = h.start(&make_def(
+        "wf",
+        vec![parallel_skipping(&["skipped", "p1"], &["skipped"])],
+    ));
+    assert!(result.all_succeeded);
+    assert_eq!(holders_of(&h.probe.seen("p1")[0], "agent"), vec![run_id]);
+    assert!(h.probe.seen("skipped").is_empty());
+    assert!(places(&store).is_empty());
+}
+
+fn a_resume_past_a_block_with_a_skipped_call_takes_no_place_for_it(
+    p: Arc<dyn WorkflowPersistence>,
+) {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    let x_blocker = occupy(&store, "x", "other-x");
+    let h = Harness::new(p, &store, &[]);
+    let def = make_def(
+        "wf",
+        vec![
+            parallel_skipping(&["p1", "skipped"], &["skipped"]),
+            call("b", Some("x")),
+        ],
+    );
+    let (run_id, result) = h.start(&def);
+    assert_eq!(result.suspended.expect("suspended at b").step, "b");
+
+    // The agent pool is full when the run resumes past the block.
+    occupy(&store, "agent", "other-agent");
+    assert!(store.release(&x_blocker).unwrap().is_applied());
+    assert_eq!(grant(&store, "x"), vec![Holder::run(run_id.clone(), "b")]);
+    let resumed = h.resume(&def, &run_id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert!(waiters(&store, "agent").is_empty(), "the block never asked");
+    assert_eq!(h.probe.seen("p1").len(), 1, "p1 is not run again");
+    assert_eq!(h.probe.seen("b").len(), 1);
+    assert_eq!(
+        places(&store),
+        vec![("agent".to_string(), "other-agent".to_string())]
+    );
+}
+
+fn a_child_after_a_block_with_a_skipped_call_goes_on_at_its_first_grant(
+    p: Arc<dyn WorkflowPersistence>,
+) {
+    let store = pool_store(&[("agent", 1)]);
+    let child = make_def("child", vec![call("a", None)]);
+    let parent = make_def(
+        "wf",
+        vec![
+            parallel_skipping(&["outsider_joins", "skipped"], &["skipped"]),
+            call_wf("child", None),
+        ],
+    );
+    let h = Harness::new(p, &store, &[child]);
+    // The outsider joins the line while the block runs, so the child has to wait.
+    let (run_id, result) = h.start(&parent);
+    let child_id = result.suspended.expect("the child suspended").run_id;
+    assert_ne!(child_id, run_id);
+
+    assert_eq!(
+        grant(&store, "agent"),
+        vec![Holder::run("outsider", "elsewhere")]
+    );
+    let outsider = h.probe.snapshot().remove(0);
+    assert!(store.release(&outsider).unwrap().is_applied());
+    assert_eq!(
+        grant(&store, "agent"),
+        vec![Holder::run(child_id.clone(), "a")]
+    );
+
+    let resumed = h.resume(&parent, &run_id);
+    assert!(
+        resumed.all_succeeded && resumed.suspended.is_none(),
+        "the finished block doesn't ask for the child's place"
+    );
+    assert_eq!(holders_of(&h.probe.seen("a")[0], "agent"), vec![child_id]);
+    assert!(places(&store).is_empty());
+    assert!(waiters(&store, "agent").is_empty());
+}
+
+#[test]
 fn a_foreach_with_a_resource_shares_its_place_with_its_children() {
     let store = pool_store(&[("agent", 4), ("lane", 1)]);
     let child = make_def("child", vec![call("work", Some("lane"))]);
@@ -1207,6 +1353,161 @@ fn a_resuming_root_gives_back_its_childs_place_when_its_own_pool_is_full(
         ),
         "the root waits on its own pool: {:?}",
         root.waiting_on
+    );
+}
+
+/// A run tree whose root needs `x` (full) to get to a descendant, which was granted `y`.
+struct GrantedChild {
+    store: Arc<InMemoryPoolStore>,
+    h: Harness,
+    parent: WorkflowDef,
+    run_id: String,
+    child_id: String,
+}
+
+impl GrantedChild {
+    /// The descendant granted `y` is the root's child.
+    fn new(p: Arc<dyn WorkflowPersistence>) -> Self {
+        Self::with_children(p, &[make_def("child", vec![call("a", Some("y"))])])
+    }
+
+    /// `children` are the workflows under the root: it calls `child`, and the one that
+    /// needs `y` is the descendant `child_id` names.
+    fn with_children(p: Arc<dyn WorkflowPersistence>, children: &[WorkflowDef]) -> Self {
+        let store = pool_store(&[("agent", 1), ("x", 1), ("y", 1)]);
+        let y_blocker = occupy(&store, "y", "other-y");
+        let parent = make_def("wf", vec![call_wf("child", Some("x"))]);
+        let h = Harness::new(p, &store, children);
+        let (run_id, result) = h.start(&parent);
+        let child_id = result
+            .suspended
+            .expect("suspended on the child's pool")
+            .run_id;
+        occupy(&store, "x", "other-x");
+        assert!(store.release(&y_blocker).unwrap().is_applied());
+        assert_eq!(grant(&store, "y"), vec![Holder::run(child_id.clone(), "a")]);
+        Self {
+            store,
+            h,
+            parent,
+            run_id,
+            child_id,
+        }
+    }
+
+    /// Resume the root, which suspends on `x`, and check that the child's place is free.
+    fn resume_gives_the_childs_place_back(&self) {
+        let resumed = self.h.resume(&self.parent, &self.run_id);
+        let suspension = resumed.suspended.expect("the root suspends again");
+        assert_eq!(suspension.run_id, self.run_id);
+        assert_eq!(suspension.pool.as_str(), "x");
+        assert_eq!(
+            places(&self.store),
+            vec![("x".to_string(), "other-x".to_string())],
+            "the child's y place was given back and the tree holds nothing"
+        );
+    }
+}
+
+fn a_suspending_root_gives_back_its_childs_place_when_the_host_cleared_its_wait(
+    p: Arc<dyn WorkflowPersistence>,
+) {
+    assert_cleared_root_gives_the_place_to_the_next_waiter(&GrantedChild::new(p));
+}
+
+fn a_suspending_root_gives_back_its_grandchilds_place(p: Arc<dyn WorkflowPersistence>) {
+    let tree = GrantedChild::with_children(
+        p,
+        &[
+            make_def("child", vec![call_wf("leaf", None)]),
+            make_def("leaf", vec![call("a", Some("y"))]),
+        ],
+    );
+    let middle = tree
+        .h
+        .run(&tree.child_id)
+        .parent_workflow_run_id
+        .expect("the granted run is nested");
+    assert_eq!(
+        tree.h.run(&middle).parent_workflow_run_id.as_deref(),
+        Some(tree.run_id.as_str()),
+        "the granted run is the root's grandchild"
+    );
+    assert_cleared_root_gives_the_place_to_the_next_waiter(&tree);
+}
+
+/// Queue another run for `y`, mark the root running, and check that its resume hands the
+/// descendant's place to that run.
+fn assert_cleared_root_gives_the_place_to_the_next_waiter(tree: &GrantedChild) {
+    let next = Holder::run("next-run", "elsewhere");
+    let lease = chrono::Duration::minutes(5);
+    let place = tree
+        .store
+        .acquire(&PoolKey::new("y"), &next, 0, lease, chrono::Utc::now())
+        .expect("acquire");
+    assert!(place.is_none(), "the descendant holds y");
+
+    // A host may mark the run running before it resumes it, which clears its wait.
+    let marked = tree
+        .h
+        .persistence
+        .update_run_status(
+            &tree.run_id,
+            WorkflowRunStatus::Running,
+            None,
+            None,
+            chrono::Utc::now(),
+        )
+        .expect("mark running");
+    assert_eq!(
+        marked,
+        runkon_flow::traits::persistence::RunStatusWrite::Applied
+    );
+    assert!(tree.h.run(&tree.run_id).waiting_on.is_none());
+
+    tree.resume_gives_the_childs_place_back();
+    assert_eq!(
+        grant(&tree.store, "y"),
+        vec![next],
+        "the next waiter gets y without waiting for a lease to run out"
+    );
+}
+
+fn a_suspending_root_gives_back_its_childs_place_when_it_last_waited_for_its_own(
+    p: Arc<dyn WorkflowPersistence>,
+) {
+    let tree = GrantedChild::new(p);
+    tree.resume_gives_the_childs_place_back();
+    let root = tree.h.run(&tree.run_id);
+    assert_eq!(
+        root.waiting_on.as_ref().map(WaitingOn::run_id),
+        Some(tree.run_id.as_str()),
+        "the root waits for its own place now"
+    );
+
+    // The child is granted y again before the root gets x.
+    occupy(&tree.store, "y", &tree.child_id);
+    tree.resume_gives_the_childs_place_back();
+}
+
+fn a_suspending_run_leaves_the_place_of_an_unrelated_waiting_run(p: Arc<dyn WorkflowPersistence>) {
+    let store = pool_store(&[("agent", 1), ("x", 1), ("y", 1)]);
+    let y_blocker = occupy(&store, "y", "other-y");
+    occupy(&store, "x", "other-x");
+    let h = Harness::new(p, &store, &[]);
+    let (unrelated, result) = h.start(&make_def("unrelated", vec![call("b", Some("y"))]));
+    assert!(result.suspended.is_some());
+    assert!(store.release(&y_blocker).unwrap().is_applied());
+    assert_eq!(
+        grant(&store, "y"),
+        vec![Holder::run(unrelated.clone(), "b")]
+    );
+
+    let (_, result) = h.start(&make_def("wf", vec![call("a", Some("x"))]));
+    assert_eq!(result.suspended.expect("x is full").pool.as_str(), "x");
+    assert!(
+        places(&store).contains(&("y".to_string(), unrelated)),
+        "a place granted to a run outside the tree stays"
     );
 }
 

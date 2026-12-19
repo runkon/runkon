@@ -51,6 +51,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 
 use chrono::{DateTime, Datelike, Utc};
 
@@ -128,9 +129,32 @@ pub(crate) fn refuse_waiting_status(status: &WorkflowRunStatus) -> Result<(), En
     Ok(())
 }
 
-/// How many ancestors a backend's ancestor-wait recompute walks before it stops, a guard
-/// against a `parent_workflow_run_id` cycle.
-pub(crate) const MAX_ANCESTOR_DEPTH: usize = 64;
+/// How many ancestors [`walk_ancestors`] visits before it stops.
+const MAX_ANCESTOR_DEPTH: usize = 64;
+
+/// Visit the ancestors of `run_id`, from its direct parent `parent` up. `visit` returns
+/// the ancestor's own parent to go on, or a value to stop with.
+///
+/// Returns that value, or `None` when the walk ends without one: at a run with no parent,
+/// at a `parent_workflow_run_id` cycle, or after [`MAX_ANCESTOR_DEPTH`] ancestors.
+pub(crate) fn walk_ancestors<B, E>(
+    run_id: &str,
+    parent: Option<String>,
+    mut visit: impl FnMut(&str) -> Result<ControlFlow<B, Option<String>>, E>,
+) -> Result<Option<B>, E> {
+    let mut visited = std::collections::HashSet::from([run_id.to_string()]);
+    let mut next = parent;
+    while let Some(id) = next {
+        if !visited.insert(id.clone()) || visited.len() > MAX_ANCESTOR_DEPTH {
+            break;
+        }
+        match visit(&id)? {
+            ControlFlow::Continue(parent) => next = parent,
+            ControlFlow::Break(value) => return Ok(Some(value)),
+        }
+    }
+    Ok(None)
+}
 
 /// What an ancestor-wait recompute writes on one ancestor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,32 +227,28 @@ pub(crate) trait AncestorWaitStore {
 }
 
 /// Recompute the waits of `run_id`'s ancestors after its wait changed, by the rule
-/// [`RunStore::set_run_waiting`] documents. Stops at a missing run or a
-/// `parent_workflow_run_id` cycle, and after [`MAX_ANCESTOR_DEPTH`] ancestors.
+/// [`RunStore::set_run_waiting`] documents. Walks them with [`walk_ancestors`], and stops
+/// at a missing run.
 pub(crate) fn recompute_ancestor_waits<S: AncestorWaitStore>(
     store: &mut S,
     run_id: &str,
 ) -> Result<(), EngineError> {
-    let mut visited = std::collections::HashSet::from([run_id.to_string()]);
-    let mut next = store.ancestor(run_id)?.and_then(|r| r.parent);
-    while let Some(id) = next {
-        if !visited.insert(id.clone()) || visited.len() > MAX_ANCESTOR_DEPTH {
-            break;
-        }
-        let Some(ancestor) = store.ancestor(&id)? else {
-            break;
+    let parent = store.ancestor(run_id)?.and_then(|r| r.parent);
+    walk_ancestors(run_id, parent, |id| {
+        let Some(ancestor) = store.ancestor(id)? else {
+            return Ok::<_, EngineError>(ControlFlow::Break(()));
         };
-        next = ancestor.parent.clone();
-        let child_waits = store.child_waits(&id)?;
+        let child_waits = store.child_waits(id)?;
         let decision = ancestor_wait(
-            &id,
+            id,
             &ancestor.status,
             ancestor.waiting_on.as_ref(),
             &child_waits,
-            || store.own_gate_waits(&id, &ancestor.started_at),
+            || store.own_gate_waits(id, &ancestor.started_at),
         )?;
-        store.apply(&id, decision)?;
-    }
+        store.apply(id, decision)?;
+        Ok(ControlFlow::Continue(ancestor.parent))
+    })?;
     Ok(())
 }
 
@@ -802,6 +822,38 @@ pub mod prelude {
 mod tests {
     use super::*;
     use crate::status::WorkflowStepStatus;
+
+    /// The ancestors a walk from `run_id` visits, where `parent_of` links the runs.
+    fn visited_from(run_id: &str, parent_of: impl Fn(&str) -> Option<String>) -> Vec<String> {
+        let mut seen = Vec::new();
+        let stopped = walk_ancestors(run_id, parent_of(run_id), |id| {
+            seen.push(id.to_string());
+            Ok::<_, EngineError>(ControlFlow::<(), _>::Continue(parent_of(id)))
+        })
+        .expect("walk");
+        assert_eq!(stopped, None);
+        seen
+    }
+
+    #[test]
+    fn an_ancestor_walk_stops_at_a_cycle() {
+        let seen = visited_from("a", |id| {
+            Some(match id {
+                "a" => "b".into(),
+                "b" => "c".into(),
+                _ => "a".into(),
+            })
+        });
+        assert_eq!(seen, ["b", "c"]);
+    }
+
+    #[test]
+    fn an_ancestor_walk_stops_at_the_depth_limit() {
+        let seen = visited_from("0", |id| {
+            Some((id.parse::<usize>().expect("number") + 1).to_string())
+        });
+        assert_eq!(seen.len(), MAX_ANCESTOR_DEPTH - 1);
+    }
 
     #[test]
     fn pending_when_status_is_waiting_and_no_approved_at() {
