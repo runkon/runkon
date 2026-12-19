@@ -18,6 +18,15 @@ pub enum PoolError {
     #[error("invalid pool spec: {0}")]
     InvalidSpec(String),
 
+    /// The text isn't the [`PoolId`](crate::PoolId) of any key.
+    #[error("invalid pool id {0:?}")]
+    InvalidPoolId(String),
+
+    /// The end time given for a capacity override isn't after `now`, or is past the year
+    /// 9999.
+    #[error("invalid until: {0}")]
+    InvalidUntil(String),
+
     /// The lease is zero, negative, or runs past the latest representable time.
     #[error("invalid lease: {0}")]
     InvalidLease(String),

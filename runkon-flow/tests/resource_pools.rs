@@ -124,7 +124,9 @@ fn occupy(store: &InMemoryPoolStore, pool: &str, holder: &str) -> Place {
 /// Grant `pool`'s free places to the holders next in line, as a host's scheduler does.
 fn grant(store: &InMemoryPoolStore, pool: &str) -> Vec<Holder> {
     let key = PoolKey::new(pool);
-    let holders = store.grantable(&key).expect("grantable");
+    let holders = store
+        .grantable(&key, chrono::Utc::now())
+        .expect("grantable");
     for h in &holders {
         store
             .acquire(&key, h, 0, chrono::Duration::minutes(5), chrono::Utc::now())
@@ -137,7 +139,7 @@ fn grant(store: &InMemoryPoolStore, pool: &str) -> Vec<Holder> {
 /// Every place in every pool, as `(pool, holder id)`.
 fn places(store: &InMemoryPoolStore) -> Vec<(String, String)> {
     store
-        .status()
+        .status(chrono::Utc::now())
         .expect("status")
         .into_iter()
         .flat_map(|p| p.places)
@@ -147,7 +149,7 @@ fn places(store: &InMemoryPoolStore) -> Vec<(String, String)> {
 
 fn waiters(store: &InMemoryPoolStore, pool: &str) -> Vec<runkon_pool::Waiter> {
     store
-        .status()
+        .status(chrono::Utc::now())
         .expect("status")
         .into_iter()
         .filter(|p| p.pool.as_str() == pool)
@@ -197,7 +199,7 @@ impl Probe {
 
     fn snapshot(&self) -> Vec<Place> {
         self.store
-            .status()
+            .status(chrono::Utc::now())
             .expect("status")
             .into_iter()
             .flat_map(|p| p.places)
@@ -1859,7 +1861,7 @@ fn without_a_pool_store_resource_keys_are_ignored() {
     ));
     assert!(result.all_succeeded && result.suspended.is_none());
     assert_eq!(h.probe.seen("a").len(), 1);
-    assert!(store.status().unwrap().is_empty());
+    assert!(store.status(chrono::Utc::now()).unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------

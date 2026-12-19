@@ -229,7 +229,7 @@ fn find_place(
 ) -> std::result::Result<Option<Place>, PoolError> {
     Ok(config
         .store
-        .status()?
+        .status(chrono::Utc::now())?
         .into_iter()
         .filter(|p| p.pool == *pool)
         .flat_map(|p| p.places)
@@ -797,7 +797,7 @@ fn release_waiting_descendants(state: &ExecutionState) {
     let Some(config) = state.pools.config.as_ref() else {
         return;
     };
-    let statuses = match config.store.status() {
+    let statuses = match config.store.status(chrono::Utc::now()) {
         Ok(statuses) => statuses,
         Err(e) => {
             tracing::warn!(
@@ -925,7 +925,7 @@ mod tests {
 
     fn places(store: &InMemoryPoolStore, pool: &str) -> Vec<Place> {
         store
-            .status()
+            .status(chrono::Utc::now())
             .expect("status")
             .into_iter()
             .filter(|p| p.pool.as_str() == pool)
@@ -1018,7 +1018,7 @@ mod tests {
             }
             other => panic!("expected Suspended, got {other:?}"),
         }
-        let status = store.status().expect("status");
+        let status = store.status(chrono::Utc::now()).expect("status");
         let waiters = &status[0].waiters;
         assert_eq!(waiters.len(), 1);
         assert_eq!(waiters[0].priority, 7);

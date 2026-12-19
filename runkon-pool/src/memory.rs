@@ -141,7 +141,7 @@ impl PoolStore for InMemoryPoolStore {
 
         let mut guard = self.lock()?;
         let State { capacities, pools } = &mut *guard;
-        let capacity = capacities.capacity_for(pool)?;
+        let capacity = capacities.capacity_for(pool, now)?;
         let state = pools.entry(pool.clone()).or_default();
         let key = holder_key(holder);
 
@@ -174,7 +174,7 @@ impl PoolStore for InMemoryPoolStore {
         let mut guard = self.lock()?;
         let State { capacities, pools } = &mut *guard;
         // Only whether the pool is known: its size doesn't matter here.
-        capacities.capacity_for(pool)?;
+        capacities.capacity_for(pool, now)?;
         let state = pools.entry(pool.clone()).or_default();
         let key = holder_key(holder);
         if let Some(place) = state.places.get_mut(&key) {
@@ -228,7 +228,7 @@ impl PoolStore for InMemoryPoolStore {
         let now = spec::truncate(now);
         let mut guard = self.lock()?;
         let State { capacities, pools } = &mut *guard;
-        capacities.capacity_for(pool)?;
+        capacities.capacity_for(pool, now)?;
         let state = pools.entry(pool.clone()).or_default();
         let key = holder_key(holder);
         if state.places.contains_key(&key) || state.waiters.contains_key(&key) {
@@ -303,11 +303,11 @@ impl PoolStore for InMemoryPoolStore {
         pool: &PoolKey,
         holder: &Holder,
         priority: i64,
-        _now: DateTime<Utc>,
+        now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
         let mut guard = self.lock()?;
         let State { capacities, pools } = &mut *guard;
-        capacities.capacity_for(pool)?;
+        capacities.capacity_for(pool, now)?;
         let Some(waiter) = pools
             .get_mut(pool)
             .and_then(|state| state.waiters.get_mut(&holder_key(holder)))
@@ -318,9 +318,9 @@ impl PoolStore for InMemoryPoolStore {
         Ok(true)
     }
 
-    fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
+    fn grantable(&self, pool: &PoolKey, now: DateTime<Utc>) -> Result<Vec<Holder>, PoolError> {
         let guard = self.lock()?;
-        let capacity = guard.capacities.capacity_for(pool)?;
+        let capacity = guard.capacities.capacity_for(pool, now)?;
         let Some(state) = guard.pools.get(pool) else {
             return Ok(Vec::new());
         };
@@ -356,14 +356,14 @@ impl PoolStore for InMemoryPoolStore {
         Ok(reaped)
     }
 
-    fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
+    fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError> {
         let guard = self.lock()?;
         let pools = &guard.pools;
         let stored = pools
             .iter()
             .filter(|(_, s)| !s.is_empty())
             .map(|(key, _)| key.clone());
-        guard.capacities.statuses(stored, |key| {
+        guard.capacities.statuses(now, stored, |key| {
             Ok(pools.get(key).map_or_else(Default::default, |state| {
                 (
                     state.places.values().cloned().collect(),
@@ -373,12 +373,20 @@ impl PoolStore for InMemoryPoolStore {
         })
     }
 
-    fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<(), PoolError> {
-        self.lock()?.capacities.set_override(key, capacity)
+    fn set_capacity(
+        &self,
+        key: &PoolKey,
+        capacity: u32,
+        until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<(), PoolError> {
+        self.lock()?
+            .capacities
+            .set_override(key, capacity, until, now)
     }
 
-    fn reset_capacity(&self, key: &PoolKey) -> Result<bool, PoolError> {
-        self.lock()?.capacities.clear_override(key)
+    fn reset_capacity(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<bool, PoolError> {
+        self.lock()?.capacities.clear_override(key, now)
     }
 }
 
@@ -409,7 +417,10 @@ mod tests {
             panic!("poison the mutex");
         })
         .join();
-        assert!(matches!(store.status(), Err(PoolError::Backend { .. })));
+        assert!(matches!(
+            store.status(Utc::now()),
+            Err(PoolError::Backend { .. })
+        ));
     }
 
     #[test]

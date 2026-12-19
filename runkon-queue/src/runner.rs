@@ -993,25 +993,25 @@ where
         }
     }
 
-    /// The pools' status, or `None` (logged) when it can't be read.
-    fn pool_statuses(&self) -> Option<Vec<PoolStatus>> {
+    /// The pools' status at `now`, or `None` (logged) when it can't be read.
+    fn pool_statuses(&self, now: DateTime<Utc>) -> Option<Vec<PoolStatus>> {
         self.stores
             .pools
-            .status()
+            .status(now)
             .map_err(|e| tracing::warn!("runner: could not read the pools: {e}"))
             .ok()
     }
 
-    /// The queue's open items and the pools' status, or `None` (logged) when either can't
-    /// be read.
-    fn snapshot(&self) -> Option<(Vec<StoredItem>, Vec<PoolStatus>)> {
+    /// The queue's open items and the pools' status at `now`, or `None` (logged) when either
+    /// can't be read.
+    fn snapshot(&self, now: DateTime<Utc>) -> Option<(Vec<StoredItem>, Vec<PoolStatus>)> {
         let items = self
             .stores
             .queue
             .list_open()
             .map_err(|e| tracing::warn!("runner: could not list the queue: {e}"))
             .ok()?;
-        Some((items, self.pool_statuses()?))
+        Some((items, self.pool_statuses(now)?))
     }
 
     /// Give `place` back, if there is one. A place already gone is fine.

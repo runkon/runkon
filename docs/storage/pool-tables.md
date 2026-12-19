@@ -19,12 +19,12 @@ The guarantees every backend gives (atomic methods, fencing by token and generat
 |---|---|
 | key | Text. A concrete pool key such as `agent` or `merge:conductor-ai/release/0.34.0`, never a pattern (except in `runkon_pool_specs.key`, which may also be a pattern such as `merge:*`). |
 | id | Text. A ULID (26 characters) made by the crate, never by the database. |
-| timestamp | A UTC time with microsecond precision, always the caller's `now` (or `now` plus a lease); a backend never fills one from its own clock. It must order the same way the times do. The SQLite backend stores fixed-width text, `YYYY-MM-DDTHH:MM:SS.ffffffZ`, which sorts lexicographically in time order. |
+| timestamp | A UTC time with microsecond precision, always the caller's `now` (or `now` plus a lease), or an override's `until` as the caller gave it; a backend never fills one from its own clock. It must order the same way the times do. The SQLite backend stores fixed-width text, `YYYY-MM-DDTHH:MM:SS.ffffffZ`, which sorts lexicographically in time order. |
 | text | Free text. |
 | integer | A 64-bit signed integer. |
 | enum | Text from a fixed set of values, given per column. A backend may enforce the set (SQLite uses a `CHECK`). |
 
-No column is nullable, except the two capacity columns of `runkon_pool_specs`, and no column has a default: the crate names every column on insert.
+No column is nullable, except the two capacity columns and `override_until` of `runkon_pool_specs`, and no column has a default: the crate names every column on insert.
 
 ## Holders
 
@@ -79,14 +79,17 @@ One row per key or pattern with a stored capacity: a default, an override, or bo
 | `key` | text | A concrete key (`agent`) or a pattern ending in `*` (`merge:*`), which sizes each concrete key it matches on its own. Primary key. |
 | `default_capacity` | integer, nullable | The default: the capacity in the specs of the latest open (or `migrate`) that listed this key. Null when only an override was set. Between 0 and 4294967295 (a `u32`). |
 | `override_capacity` | integer, nullable | The override written by `set_capacity`, or null when there is none. Between 0 and 4294967295. |
+| `override_until` | timestamp, nullable | When the override stops counting, truncated to whole microseconds, or null for no time limit. Means nothing when `override_capacity` is null. Added in version 3. |
 
-Every row has at least one of the two capacities (a `CHECK` in SQLite). These are the only nullable columns in the pool tables.
+Every row has at least one of the two capacities (a `CHECK` in SQLite). These two and `override_until` are the only nullable columns in the pool tables.
 
-**Writing defaults.** Opening a store and `migrate` record the specs they were given as defaults, an upsert per spec that sets `default_capacity` and never touches `override_capacity`: the last open wins. An open with no specs records nothing and takes no write lock, so a process that only reads the pools can open the store that way. A row whose key a later open no longer lists is kept, with its default still in force. Opening a store records defaults only when this table exists; it never creates it. On a database not yet migrated to version 2, the store sizes pools by the specs it was opened with.
+**Writing defaults.** Opening a store and `migrate` record the specs they were given as defaults, an upsert per spec that sets `default_capacity` and never touches `override_capacity` or `override_until`: the last open wins. An open with no specs records nothing and takes no write lock, so a process that only reads the pools can open the store that way. A row whose key a later open no longer lists is kept, with its default still in force. Opening a store records defaults only when this table exists; it never creates it. On a database not yet migrated to version 2, the store sizes pools by the specs it was opened with.
 
-**Writing overrides.** `set_capacity` upserts `override_capacity` (inserting a row with a null default for a key with none). `reset_capacity` sets it back to null, and deletes the row when its default is null too.
+**Writing overrides.** `set_capacity` upserts `override_capacity` and `override_until` together (inserting a row with a null default for a key with none), so a call with no `until` sets `override_until` to null. It refuses an `until` that isn't after `now`, or is past the year 9999, before it writes. `reset_capacity` sets both back to null, and deletes the row when its default is null. It returns whether the override counted at its `now`, read in the same atomic step, and removes one past its time limit all the same.
 
-**The capacity in force** for a key or pattern is `override_capacity` when it is not null, else `default_capacity`. A concrete pool is sized by its exact key's row, else by the row of the longest pattern whose prefix (the key without its `*`) the pool's key starts with. A pool no row matches is unknown (`PoolError::UnknownPool`); a pattern key is never a concrete pool. `status` lists every exact key with a row, and every pool with places or waiters, with the capacity in force and the default and override of the row that sizes it.
+**The override counts** at the caller's `now` (truncated to microseconds) when `override_capacity` is not null and `override_until` is null or after `now`. At exactly `override_until` it no longer does. Nothing needs to clear an expired override: every method works this out from the stored value, and `grantable` and `status` must not write.
+
+**The capacity in force** for a key or pattern is `override_capacity` when it counts, else `default_capacity`. A row with neither in force is passed over, as if it weren't there. A concrete pool is sized by its exact key's row, else by the row of the longest pattern whose prefix (the key without its `*`) the pool's key starts with. A pool no row matches is unknown (`PoolError::UnknownPool`); a pattern key is never a concrete pool. An exact key's row wins whatever the two rows hold, also when it has only a default and the pattern's has an override. `status` lists every exact key whose row has a capacity in force, and every pool with places or waiters, with the capacity in force, the `key` of the row that sizes it (`sized_by`), and that row's default, override and time limit, the last two only while the override counts.
 
 ## `runkon_pool_schema_versions`
 
@@ -102,6 +105,9 @@ One row per schema migration applied to the store.
 |---|---|---|
 | 1 | pool tables | `runkon_pool_places`, `runkon_pool_waiters`, `runkon_pool_schema_versions` |
 | 2 | pool capacities | `runkon_pool_specs`, seeded with the migrating store's specs as defaults |
+| 3 | capacity time limits | the column `runkon_pool_specs.override_until`, null in existing rows, so their overrides have no time limit |
+
+**Databases not yet migrated.** Opening never changes the schema, so a store must still read an older one. On version 2 it reads `override_until` as null; on version 1, with no `runkon_pool_specs`, it sizes pools by the specs it was opened with. `set_capacity` and `reset_capacity` fail on both until `migrate` has run. A process on an older build that opened the database before the migration keeps running: it ignores `override_until`, and its `set_capacity` leaves an old value there. So upgrade every process that opens the database.
 
 The store's pool schema version is the highest `version`. This build expects `runkon_pool::POOL_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
