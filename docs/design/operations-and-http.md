@@ -1,6 +1,6 @@
 # Design: shared operations and an HTTP layer
 
-Status: **draft for review** (2026-12-19). Covers #355. The owner agreed to the five decisions below on 2026-12-19; the rest is proposed. Signatures are sketches: they fix what goes in and out, not the exact Rust.
+Status: **draft for review** (2026-12-19). Covers #355. The owner agreed to the decisions below on 2026-12-19; the rest is proposed. Signatures are sketches: they fix what goes in and out, not the exact Rust.
 
 ## Problem
 
@@ -38,6 +38,11 @@ Non-goals:
 3. **Changing routes need an authorizer.** Without one a host gets a router with the reads only. Cross-origin writes are refused by default.
 4. **Live updates say what changed, and the client fetches it again.**
 5. **No MCP crate yet.** A host's MCP tools call `runkon-ops`. Revisit when the operations have settled.
+6. **Under `with_changes` the authorizer is asked about reads too,** so one login covers everything.
+7. **A pool's size can only be set when the pool is in the host's config or in use.** Anything else is refused as `unknown_pool`.
+8. **The reason a host holds an item's start is stored in `RunnerRecord`,** so another process can read it.
+9. **`runkon-pool` stores a size's time limit** ("2 places for an hour") with the override, so it ends on time with no runner live.
+10. **Every pool has an id that fits in a URL path** (*Pool ids*), so its routes are like those of items and runs.
 
 ## Layers
 
@@ -92,14 +97,33 @@ Conventions for all of them:
 
 | Operation | Request | Result | Refusals |
 |---|---|---|---|
-| `list` | none | `Vec<PoolView>`: key, capacity, default and override, `sized_by`, holders and waiters with label, step or phase, and since | none |
-| `set_capacity` | key or pattern, capacity | the pools it sizes, after the change | `unknown_pool`, `invalid_pool_key`, `capacity_too_large` |
-| `reset_capacity` | key or pattern | the pools, and whether there was an override | `unknown_pool`, `invalid_pool_key` |
+| `list` | none | `Vec<PoolView>`: id, key, capacity, default and override with its `until`, `sized_by`, holders and waiters with label, step or phase, and since | none |
+| `get` | pool id | `PoolView` | `unknown_pool`, `invalid_pool_id` |
+| `set_capacity` | pool id, capacity, until (optional) | the pools it sizes, after the change | `unknown_pool`, `invalid_pool_id`, `invalid_until`, `capacity_too_large` |
+| `reset_capacity` | pool id | the pools, and whether there was an override | `unknown_pool`, `invalid_pool_id` |
 
 - **`sized_by` is new in `runkon-pool`.** A concrete pool such as `merge:a` may get its size from the pattern `merge:*`, and `PoolStatus` doesn't say which key that is. Without it a caller can't tell which key to reset, or that a change also resizes other pools.
 - `PoolStore::set_capacity` accepts a key nothing knows, and makes it known. The operation refuses that as `unknown_pool`, so a typo doesn't create a pool.
 - A capacity of 0 is allowed: it holds the pool. Places already taken are kept, and the result shows more holders than places until they leave.
+- **An override may have an `until`.** The stores stop counting it once that passes, whichever process asks, as a pause does, so nothing has to reset it.
 - `capacity_too_large` is a limit the host sets when it builds `PoolOps`, with no default limit.
+
+#### Pool ids
+
+A queue item's id is a ULID, made by `runkon-queue`. A pool has no id, only the key its host chose (`agent`, `merge:shop/release/1.2`), and a key can contain `/`, so it can't be used in a path as it is.
+
+The proposal is a `PoolId` worked out from the key: letters, digits and `:`, `.`, `_`, `-` and `*` stay, and every other byte becomes `~` and two hex digits.
+
+| Key | Id |
+|---|---|
+| `agent` | `agent` |
+| `merge:*` | `merge:*` |
+| `merge:shop/release/1.2` | `merge:shop~2Frelease~2F1.2` |
+
+- It reads like the key, it can be turned back into it, and two keys never share an id.
+- It needs no storage, and it stays the same when a pool empties and fills again. A made-up id would not: a pool that exists only through a pattern has no row of its own when nobody uses it.
+- A pattern has an id too, because it can be resized: `PUT /pools/merge:*/capacity` sizes every merge pool without an override of its own.
+- Hosts keep choosing keys freely. Clients use the `id` they were given and don't build one.
 
 ### Queue (`QueueOps`)
 
@@ -121,7 +145,7 @@ Conventions for all of them:
 
 `remove` refuses an item whose run hasn't ended. An item whose run ended but that the runner hasn't noticed yet is removed: the operation ends the claim it read, and no newer one, and tries again.
 
-**One wait reason can't be read from another process today.** When `QueueHost::may_start` holds an item, the reason lives only in the runner's memory (`Runner::start_holds`). Pool holds are in the runner's record and these aren't. The proposal is to report them at the heartbeat as well, in `RunnerRecord`, so `list` can fill `WaitFacts` fully.
+**One wait reason can't be read from another process today.** When `QueueHost::may_start` holds an item, the reason lives only in the runner's memory (`Runner::start_holds`). Pool holds are in the runner's record and these aren't. The runner will report them at the heartbeat as well, in `RunnerRecord`, so `list` can fill `WaitFacts` fully (decision 8). This adds a step to the queue's schema.
 
 ### Runs (`RunOps`)
 
@@ -155,8 +179,8 @@ let app = Router::new().nest("/api", api).merge(my_routes);
 
 | Method and path | Operation |
 |---|---|
-| `GET /pools` | `pools.list` |
-| `PUT /pools/capacity`, `DELETE /pools/capacity` | `set_capacity`, `reset_capacity`; the key is in the body or query |
+| `GET /pools`, `GET /pools/{pool}` | `pools.list`, `pools.get` |
+| `PUT /pools/{pool}/capacity`, `DELETE /pools/{pool}/capacity` | `set_capacity`, `reset_capacity` |
 | `GET /queue`, `GET /queue/{item}` | `queue.list`, `queue.get` |
 | `POST /queue` | `add` |
 | `POST /queue/move`, `POST /queue/remove` | `move_items`, `remove` |
@@ -169,7 +193,7 @@ let app = Router::new().nest("/api", api).merge(my_routes);
 | `GET /needs-person` | `needs_person` |
 | `GET /events` | live updates |
 
-A pool key isn't in a path because it can contain `/` (`merge:owner/repo/main`), which proxies decode differently.
+`{pool}` is the pool's id, not its key (*Pool ids*).
 
 **Refusals** map to one status per kind: 404 for something that isn't there, 409 when the state doesn't allow it, 422 for a request that can't be right. The body has the same `code` and `message` as the operation. A `Failed` is a 500 with a generic message, and the detail goes to the log.
 
@@ -235,19 +259,11 @@ While the crates are alpha, the HTTP API has the crate's version. The OpenAPI de
 - Every operation that retries has a test where another writer gets in between, and one where it keeps losing.
 - For `runkon-http`: every changing route refuses without the authorizer's yes, and refuses a foreign `Origin` and a foreign `Host`. The test goes through the route table, so a new route is covered without adding it by hand.
 
-## Open questions for review
-
-1. **Reads under `with_changes`:** the authorizer is asked about reads too, so one login covers everything. The other way is to leave reads open and ask about changes only.
-2. **`unknown_pool` on `set_capacity`:** the refusal means a pool must be in the host's config, or in use, before its size can be set live.
-3. **Start holds in `RunnerRecord`:** this adds a stored field, and with it a step in the queue's schema. The other way is an `OpsHost` method that works the reason out again.
-
-4. **A pool size with a time limit** ("2 places for an hour"): conductor wants it (conductor-ai#4038), and it isn't in the table above. Either the host stores the end time and resets the size, or `runkon-pool` stores it with the override, as a pause stores its `until`. The second is proposed: it then holds with no runner live and every host gets it. It would go in sub-ticket 1.
-
 ## Sub-tickets
 
 To be filed after review, in this order. Each is one PR.
 
-1. **runkon-pool:** `sized_by` in `PoolStatus`; the `utoipa` feature.
+1. **runkon-pool:** `PoolId`, `sized_by` in `PoolStatus`, an override's `until`; the `utoipa` feature.
 2. **`runkon-ops` with `PoolOps`:** the crate, `OpError` and `Refusal`, holder labels.
 3. **`runkon-http` with the pool routes:** the router, `Authorizer`, the `Origin` and `Host` checks, OpenAPI.
 4. **`ChangeWatcher` and `GET /events`,** for pools.
