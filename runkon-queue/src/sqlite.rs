@@ -36,8 +36,8 @@ use crate::phase::PhaseName;
 use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::remember::RememberedResult;
 use crate::runner_store::{
-    acquire_runner_on, GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim,
-    RunnerInfo, RunnerLease, RunnerRecord, RunnerStore,
+    acquire_runner_on, GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
+    RunnerLease, RunnerRecord, RunnerStore,
 };
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::state::PhaseState;
