@@ -377,7 +377,7 @@ impl<P> QueueItem<P> {
         }];
         let before = self.phase.clone();
         let moved = match &result.outcome {
-            RememberedOutcome::Advance => {
+            RememberedOutcome::Advance { .. } => {
                 events.push(QueueEvent::PhaseDone {
                     item: self.id,
                     phase: result.phase.clone(),
@@ -651,6 +651,10 @@ mod tests {
         }
     }
 
+    fn advance() -> RememberedOutcome {
+        RememberedOutcome::Advance { note: None }
+    }
+
     fn questions() -> RememberedOutcome {
         RememberedOutcome::Park {
             kind: "questions".into(),
@@ -700,9 +704,7 @@ mod tests {
     #[test]
     fn reusing_an_advance_moves_the_item_on_with_no_run() {
         let mut it = waiting_item();
-        let events = it
-            .reuse_result(&remembered(RememberedOutcome::Advance), t0())
-            .unwrap();
+        let events = it.reuse_result(&remembered(advance()), t0()).unwrap();
         let names: Vec<_> = events.iter().map(QueueEvent::name).collect();
         assert_eq!(names, ["queue.phase_reused", "queue.phase_done"]);
         assert!(matches!(
@@ -714,9 +716,7 @@ mod tests {
         // The last phase: the item is done.
         let mut it = waiting_item();
         it.phases = vec!["check".into()];
-        let events = it
-            .reuse_result(&remembered(RememberedOutcome::Advance), t0())
-            .unwrap();
+        let events = it.reuse_result(&remembered(advance()), t0()).unwrap();
         assert_eq!(events[2].name(), "queue.item_done");
         assert!(it.is_done());
     }
@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn a_result_is_not_reused_where_it_does_not_apply() {
-        let advance = remembered(RememberedOutcome::Advance);
+        let advance = remembered(advance());
         let parked = {
             let mut it = waiting_item();
             it.park(held(), t0()).unwrap();
