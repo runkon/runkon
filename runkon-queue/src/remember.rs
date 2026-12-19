@@ -6,6 +6,10 @@
 //! the item works on ([`QueueHost::subject`](crate::QueueHost::subject)) and the phase.
 //! While the host's [`fingerprint`](crate::QueueHost::fingerprint) of the input stays the
 //! same, the [`Runner`](crate::Runner) reuses the ending instead of starting a run.
+//!
+//! The host can keep an ending out by answering [`RunVerdict::Advance`](crate::RunVerdict)
+//! with `remember: false`, for a run that gave no answer worth keeping. The item moves on,
+//! nothing is stored, and a result stored earlier stays as it was.
 
 use chrono::{DateTime, Utc};
 use runkon_pool::PoolKey;

@@ -228,7 +228,7 @@ where
         let Ended { run_id, run } = ended;
         // Stored before the item moves: should either fail, the next poll asks the host
         // again and stores the same ending over it. A missing run's ending isn't stored.
-        let remember = |outcome| match run {
+        let store_ending = |outcome| match run {
             Some(run) => self.remember_ending(item, def, run, outcome, now),
             None => Ok(false),
         };
@@ -237,7 +237,7 @@ where
             RunVerdict::Default
                 if run.is_some_and(|run| run.status == WorkflowRunStatus::Completed) =>
             {
-                RunVerdict::Advance { note: None }
+                RunVerdict::advance()
             }
             verdict => verdict,
         };
@@ -258,12 +258,14 @@ where
                     self.phase_failed(item, place, why, now, report)?;
                 }
             },
-            RunVerdict::Advance { note } => {
-                remember(RememberedOutcome::Advance { note })?;
+            RunVerdict::Advance { note, remember } => {
+                if remember {
+                    store_ending(RememberedOutcome::Advance { note })?;
+                }
                 self.phase_completed(item, place, run_id, now, report)?;
             }
             RunVerdict::Park { kind, reason } => {
-                let remembered = remember(RememberedOutcome::Park {
+                let remembered = store_ending(RememberedOutcome::Park {
                     kind: kind.clone(),
                     reason: reason.clone(),
                 })?;

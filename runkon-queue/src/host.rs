@@ -81,9 +81,21 @@ pub enum RunVerdict {
         /// Text for people about the ending, such as what a check looked at or assumed.
         /// Stored with the result when the phase is
         /// [remembered](PhaseDef::remembered()) and the run completed, and ignored
-        /// otherwise. The queue never acts on it.
+        /// otherwise, or when `remember` is false. The queue never acts on it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        /// Whether a [remembered](PhaseDef::remembered()) phase keeps this ending. `true`
+        /// when absent from JSON.
+        ///
+        /// `false` is for a completed run that gave no answer worth keeping, such as a check
+        /// that ended without a verdict. The item moves on, but nothing is stored and `note`
+        /// is dropped, so the same input runs the phase next time. A result stored earlier
+        /// stays as it was, and is still reused while its fingerprint matches.
+        ///
+        /// It changes nothing in a phase that isn't remembered, or for a run that didn't
+        /// complete: neither stores anything.
+        #[serde(default = "default_true", skip_serializing_if = "is_true")]
+        remember: bool,
     },
     /// Park the item for a person, as
     /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason` as its
@@ -105,6 +117,42 @@ pub enum RunVerdict {
     /// with its claim and place, start no other run, count no attempt, and ask again at
     /// every poll while the run stays ended.
     Wait,
+}
+
+impl RunVerdict {
+    /// An [`Advance`](Self::Advance) with no note, which a remembered phase keeps.
+    pub fn advance() -> Self {
+        Self::Advance {
+            note: None,
+            remember: true,
+        }
+    }
+
+    /// An [`Advance`](Self::Advance) with `note`, which a remembered phase keeps.
+    pub fn advance_with_note(note: impl Into<String>) -> Self {
+        Self::Advance {
+            note: Some(note.into()),
+            remember: true,
+        }
+    }
+
+    /// An [`Advance`](Self::Advance) that isn't remembered: the item moves on, and a
+    /// remembered phase stores nothing.
+    pub fn advance_unremembered() -> Self {
+        Self::Advance {
+            note: None,
+            remember: false,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Takes a reference because serde's `skip_serializing_if` passes one.
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 /// The host's answer to [`QueueHost::start_failed`]: what the runner does with an item whose
@@ -519,9 +567,12 @@ pub trait QueueHost<P>: Send + Sync {
     ///
     /// In a [remembered](PhaseDef::remembered()) phase, the runner stores the ending of a
     /// `completed` run when the answer moves the item on or parks it
-    /// ([`RunVerdict::Default`], [`RunVerdict::Advance`] or [`RunVerdict::Park`]). On a
-    /// failed, cancelled or stopped run the answer still acts on the item, but nothing is
-    /// stored, and the park isn't checked again when the fingerprint changes.
+    /// ([`RunVerdict::Default`], [`RunVerdict::Advance`] or [`RunVerdict::Park`]). The
+    /// exception is an [`RunVerdict::Advance`] with `remember: false`
+    /// ([`RunVerdict::advance_unremembered`]), which stores nothing and leaves an earlier
+    /// result as it was. On a failed, cancelled or stopped run the answer still acts on the
+    /// item, but nothing is stored, and the park isn't checked again when the fingerprint
+    /// changes.
     ///
     /// An error is logged and counts as [`RunVerdict::Wait`]: the runner neither retries
     /// nor advances the item, and asks again at the next poll. The default returns
@@ -545,7 +596,7 @@ pub trait QueueHost<P>: Send + Sync {
     /// [`RunVerdict::Park`] or [`RunVerdict::Fail`] instead: both park the item at once,
     /// record no attempt, and never offer to resume the run. [`RunVerdict::Advance`] moves
     /// the item on. Nothing is stored for a [remembered](PhaseDef::remembered()) phase, so
-    /// an advance's `note` is ignored.
+    /// an advance's `note` and `remember` are ignored.
     ///
     /// On [`RunVerdict::Wait`] the item keeps its claim, and any place it holds, until the
     /// host answers otherwise: nothing times it out. The runner asks at every poll while
@@ -788,15 +839,27 @@ mod tests {
     fn an_advance_verdict_reads_back_with_and_without_a_note() {
         let json = serde_json::json!({ "verdict": "advance" });
         let verdict: RunVerdict = serde_json::from_value(json.clone()).unwrap();
-        assert_eq!(verdict, RunVerdict::Advance { note: None });
+        assert_eq!(verdict, RunVerdict::advance());
         assert_eq!(serde_json::to_value(&verdict).unwrap(), json);
 
-        let noted = RunVerdict::Advance {
-            note: Some("read the body".into()),
-        };
+        let noted = RunVerdict::advance_with_note("read the body");
         let json = serde_json::to_value(&noted).unwrap();
         assert_eq!(json["note"], "read the body");
         assert_eq!(serde_json::from_value::<RunVerdict>(json).unwrap(), noted);
+    }
+
+    #[test]
+    fn an_advance_verdict_writes_remember_only_when_false() {
+        let unkept = RunVerdict::advance_unremembered();
+        let json = serde_json::json!({ "verdict": "advance", "remember": false });
+        assert_eq!(serde_json::to_value(&unkept).unwrap(), json);
+        assert_eq!(serde_json::from_value::<RunVerdict>(json).unwrap(), unkept);
+
+        let json = serde_json::json!({ "verdict": "advance", "remember": true });
+        assert_eq!(
+            serde_json::from_value::<RunVerdict>(json).unwrap(),
+            RunVerdict::advance()
+        );
     }
 
     #[test]
