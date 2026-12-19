@@ -79,21 +79,36 @@ the store enforces the same number.
 - **A default stays until you change it.** When a later open no longer lists a key or
   pattern, its default is kept and stays in force (`status()` shows it), because another
   process may still use it. Override it, or set it to 0, if it should no longer apply.
-- **Live changes.** `set_capacity(key_or_pattern, capacity)` writes the override, which
-  wins over the default; `reset_capacity(key_or_pattern)` clears it, so the stored
-  default applies again everywhere. An open never touches an override, so it survives
+- **Live changes.** `set_capacity(key_or_pattern, capacity, until, now)` writes the
+  override, which wins over the default; `reset_capacity(key_or_pattern, now)` clears it, so
+  the stored default applies again everywhere. An open never touches an override, so it survives
   restarts. Every call (`acquire`, `reinstate`, `join`, `set_priority`, `grantable`,
   `status`) reads the capacity in force inside its own atomic step.
 
 ```rust
-// Allow a second agent place for an hour, then drop back to the default.
-store.set_capacity(&PoolKey::new("agent"), 2)?;
-// ... later ...
-store.reset_capacity(&PoolKey::new("agent"))?;
+let now = Utc::now();
 
-// Hold all new merge work while a release runs.
-store.set_capacity(&PoolKey::new("merge:*"), 0)?;
+// Allow a second agent place for an hour. The default applies again after it by itself.
+let until = now + Duration::hours(1);
+store.set_capacity(&PoolKey::new("agent"), 2, Some(until), now)?;
+
+// Hold all new merge work while a release runs, until someone resets it.
+store.set_capacity(&PoolKey::new("merge:*"), 0, None, now)?;
+// ... later ...
+store.reset_capacity(&PoolKey::new("merge:*"), Utc::now())?;
 ```
+
+- **A time limit** (`until`) ends the override by itself. It counts while `now` is before
+  `until`, and no longer at exactly `until`. From then on every call, in every process, works
+  as if the override were cleared: no runner and no reset is needed, and no place is taken
+  back. `now` is the time the caller passes, so hosts on one store should have clocks that
+  agree.
+  - Each `set_capacity` replaces the whole override, so `until: None` removes an earlier
+    limit.
+  - An `until` that isn't after `now` is refused (`PoolError::InvalidUntil`) and changes
+    nothing.
+  - `reset_capacity` after the limit has passed returns `false`: there was no override left to
+    clear.
 
 - **Raising** capacity makes waiters grantable at once, in grant order: the host's next
   `grantable` (or the queue runner's next pass) names them, and `acquire` grants them.
@@ -104,16 +119,45 @@ store.set_capacity(&PoolKey::new("merge:*"), 0)?;
   or grants a new one whatever the capacity and the line. Don't start work with it; that is
   what `acquire` is for.
 - **0** is allowed: every new `acquire` waits.
-- An override on a pattern (`merge:*`) sizes each concrete key it matches; an exact key's
-  capacity still wins over it. `set_capacity` on a key with no default makes it known,
-  and `reset_capacity` forgets such a key again.
-- `status()` reports, per pool, `capacity` (in force), `default_capacity` and
-  `override_capacity`, so it says which applies.
+- An override on a pattern (`merge:*`) sizes each concrete key it matches. **An exact key
+  wins over any pattern, whatever each has:** when `merge:main` has only a default and
+  `merge:*` has an override, the default of `merge:main` sizes it. Among patterns the longest
+  wins.
+- `set_capacity` on a key with no default makes it known. `reset_capacity`, or the end of its
+  time limit, makes such a key unknown again unless a pattern matches it.
+- `status(now)` reports, per pool, `capacity` (in force), `default_capacity`,
+  `override_capacity` and `override_until`, so it says which applies and how long. `sized_by`
+  is the key or pattern they come from, and so the one to pass to `set_capacity` or
+  `reset_capacity`: for the pool `merge:a` it may be `merge:*`, and changing that resizes
+  every pool it sizes. It is `None` when nothing matches the pool.
 - **SQLite needs `migrate`.** Capacity lives in the `runkon_pool_specs` table, added by
-  pool schema version 2. `migrate` creates it and records the store's specs as defaults.
-  Opening a database never creates it; until a host migrates, a store sizes pools by the
-  specs it was opened with, and `set_capacity` fails. A migrated database is refused by
-  builds older than this schema, so upgrade every process that opens it.
+  pool schema version 2; version 3 added the time limit to it. `migrate` brings a database to
+  the current version, keeping its places, waiters and capacities, and records the store's
+  specs as defaults. Overrides set before version 3 have no time limit. Opening a database
+  never changes its schema. Until a host migrates, `set_capacity` and `reset_capacity` fail,
+  and a store sizes pools by the stored capacities (version 2) or by the specs it was opened
+  with (version 1).
+- **Upgrade every process that opens the database** along with the migration. An older build
+  refuses to open a migrated database, but one that already had it open goes on: it ignores
+  time limits, and its `set_capacity` leaves an earlier override's time limit in place.
+
+## Pool ids
+
+A pool key is whatever the host chose and may contain a `/`, so it can't go into a URL path as
+it is. `PoolKey::id()` gives a `PoolId` that can, and `PoolId::key()` gives the key back:
+
+```rust
+let id = PoolKey::new("merge:shop/release/1.2").id();
+assert_eq!(id.as_str(), "merge:shop~2Frelease~2F1.2");
+assert_eq!(PoolId::parse("merge:shop~2Frelease~2F1.2")?.key(), PoolKey::new("merge:shop/release/1.2"));
+```
+
+- ASCII letters, digits and `:`, `.`, `_`, `-`, `*` stay. Every other byte of the UTF-8 text,
+  `~` included, becomes `~` and two upper-case hex digits.
+- Each key has exactly one id. Parsing (and deserializing) refuses anything else with
+  `PoolError::InvalidPoolId`, such as `a~2fb` or `a/b`.
+- Nothing is stored: the id is worked out from the key.
+- Don't name a pool `.` or `..`: URL clients collapse those path segments.
 
 ## Starting a run with a place
 

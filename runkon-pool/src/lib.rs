@@ -11,10 +11,12 @@
 //!
 //! Pools are sized by stored capacities. The [`PoolSpec`]s a store is opened with are
 //! recorded as defaults (the last open wins), and a host changes capacity live with
-//! [`PoolStore::set_capacity`], an override that wins over the default until
-//! [`PoolStore::reset_capacity`] clears it. Every call reads the stored capacity, so every
-//! process on one database agrees. A key is a concrete key (`agent`) or a pattern
-//! (`merge:*`) that gives each concrete key it matches its own capacity.
+//! [`PoolStore::set_capacity`], an override that wins over the default until its optional
+//! time limit passes or [`PoolStore::reset_capacity`] clears it. Every call reads the stored
+//! capacity, so every process on one database agrees. A key is a concrete key (`agent`) or a
+//! pattern (`merge:*`) that gives each concrete key it matches its own capacity;
+//! [`PoolStatus::sized_by`] names the one that sizes a pool. [`PoolKey::id`] turns a key
+//! into a [`PoolId`], which fits in a URL path.
 //!
 //! # Storage boundary
 //!
@@ -47,19 +49,23 @@
 //!     .acquire(&agent, &Holder::run("run-2", "build"), 1, Duration::minutes(5), now)?
 //!     .is_none());
 //!
-//! // A second place, live: run-2 is next in line.
-//! store.set_capacity(&agent, 2)?;
-//! assert_eq!(store.grantable(&agent)?, vec![Holder::run("run-2", "build")]);
+//! // A second place, live, for an hour: run-2 is next in line.
+//! let until = now + Duration::hours(1);
+//! store.set_capacity(&agent, 2, Some(until), now)?;
+//! assert_eq!(store.grantable(&agent, now)?, vec![Holder::run("run-2", "build")]);
+//! // After the hour the default applies again by itself.
+//! assert!(store.grantable(&agent, until)?.is_empty());
 //!
-//! // Back to the default; the places already taken are kept.
-//! assert!(store.reset_capacity(&agent)?);
+//! // Back to the default early; the places already taken are kept.
+//! assert!(store.reset_capacity(&agent, now)?);
 //! assert!(store.release(&place)?.is_applied());
-//! assert_eq!(store.grantable(&agent)?, vec![Holder::run("run-2", "build")]);
+//! assert_eq!(store.grantable(&agent, now)?, vec![Holder::run("run-2", "build")]);
 //! # Ok(())
 //! # }
 //! ```
 
 pub mod error;
+pub mod id;
 pub mod memory;
 pub mod schema;
 mod spec;
@@ -69,6 +75,7 @@ pub mod store;
 pub mod types;
 
 pub use error::PoolError;
+pub use id::PoolId;
 pub use memory::InMemoryPoolStore;
 pub use schema::{SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
 #[cfg(feature = "sqlite")]

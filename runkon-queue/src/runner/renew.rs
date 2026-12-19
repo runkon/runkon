@@ -57,7 +57,7 @@ where
         if live.is_empty() {
             return reapable;
         }
-        let Some(statuses) = self.pool_statuses() else {
+        let Some(statuses) = self.pool_statuses(now) else {
             return unread;
         };
         for (item, (phase, _, run_id)) in live {

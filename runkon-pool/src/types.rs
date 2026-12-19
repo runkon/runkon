@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 /// is the `merge` pool scoped to one target branch. In a [`PoolSpec`] the key may also be
 /// a pattern ending in `*`, such as `merge:*`, which sizes every concrete key it matches.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(transparent)]
 pub struct PoolKey(String);
 
@@ -85,8 +86,10 @@ impl From<String> for PoolKey {
 /// Specs are the defaults: each open records the specs it is given as the stored default
 /// of each key or pattern (the last open wins), and never touches an override set live
 /// with [`set_capacity`](crate::PoolStore::set_capacity), which wins over the default
-/// until [`reset_capacity`](crate::PoolStore::reset_capacity) clears it.
+/// until its time limit passes or [`reset_capacity`](crate::PoolStore::reset_capacity)
+/// clears it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PoolSpec {
     /// A concrete key or a pattern ending in `*`.
     pub key: PoolKey,
@@ -110,6 +113,7 @@ impl PoolSpec {
 /// `item_id`). The step or phase is carried with it but is not part of the identity, so a
 /// run holds at most one place in a pool whichever step asks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Holder {
     /// A workflow run, at one of its steps.
@@ -197,6 +201,7 @@ impl Holder {
 /// [`release`](crate::PoolStore::release) change it only when both still match, so a
 /// holder whose place was reaped and granted again can't touch the new one.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Place {
     /// The pool the place is in.
     pub pool: PoolKey,
@@ -208,22 +213,26 @@ pub struct Place {
     pub generation: u64,
     /// The lease runs out after this time; [`reap_expired`](crate::PoolStore::reap_expired)
     /// frees the place once `now` is past it.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub lease_until: DateTime<Utc>,
 }
 
 /// A holder waiting for a place.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Waiter {
     /// Who waits, with the step or phase that asked.
     pub holder: Holder,
     /// Lower values are granted first.
     pub priority: i64,
     /// The caller's `now` when the holder first joined the waiters.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub waiting_since: DateTime<Utc>,
 }
 
 /// One pool's capacity, places and waiters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PoolStatus {
     /// The concrete pool key.
     pub pool: PoolKey,
@@ -235,9 +244,29 @@ pub struct PoolStatus {
     #[serde(default)]
     pub default_capacity: Option<u32>,
     /// The override set with [`set_capacity`](crate::PoolStore::set_capacity) on the key
-    /// or pattern that sizes the pool, or `None` when the default applies.
+    /// or pattern that sizes the pool, or `None` when the default applies. An override
+    /// whose time limit has passed isn't reported.
     #[serde(default)]
     pub override_capacity: Option<u32>,
+    /// When the override stops counting, or `None` when there is no override or it has no
+    /// time limit.
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "utoipa",
+        schema(value_type = Option<String>, format = DateTime)
+    )]
+    pub override_until: Option<DateTime<Utc>>,
+    /// The key or pattern that sizes the pool, whose override or default is the capacity
+    /// in force: the one to pass to [`set_capacity`](crate::PoolStore::set_capacity) or
+    /// [`reset_capacity`](crate::PoolStore::reset_capacity) to change it. `None` when
+    /// nothing matches the pool.
+    ///
+    /// An exact key beats a pattern whatever each of them has, so a pool whose exact key
+    /// has only a default is sized by that default even when a matching pattern has an
+    /// override. Among patterns the longest wins. This is the choice
+    /// [`acquire`](crate::PoolStore::acquire) enforces.
+    #[serde(default)]
+    pub sized_by: Option<PoolKey>,
     /// The places taken, expired ones not yet reaped included, ordered by holder.
     pub places: Vec<Place>,
     /// The waiters, in grant order.

@@ -141,17 +141,18 @@ pub trait PoolStore: Send + Sync {
     fn release(&self, place: &Place) -> Result<()>;                        // fenced; a stale holder's release is a no-op
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<()>;
     /// For the scheduler: holders that are next in line in a pool with a free place.
-    fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>>;
+    fn grantable(&self, pool: &PoolKey, now: DateTime<Utc>) -> Result<Vec<Holder>>;
     /// Places whose lease ran out: returned to the pool, holders reported so the host can resume or fail them.
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>>;
-    fn status(&self) -> Result<Vec<PoolStatus>>;                           // capacity (in force, default, override), holders, waiters per pool
-    /// Change capacity live: an override that wins over the default, for every process on the store.
-    fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<()>;
-    fn reset_capacity(&self, key: &PoolKey) -> Result<bool>;               // back to the default
+    /// Per pool: capacity (in force, default, override and its time limit), what sizes it, holders, waiters.
+    fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>>;
+    /// Change capacity live: an override that wins over the default, for every process on the store, until `until`.
+    fn set_capacity(&self, key: &PoolKey, capacity: u32, until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Result<()>;
+    fn reset_capacity(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<bool>;  // back to the default
 }
 ```
 
-- **Capacity** is stored per key or pattern as a default and an optional override (#302, which updates decision 3). The `PoolSpec`s the host passes in from its config are recorded as defaults at each open (the last open wins); `set_capacity` and `reset_capacity` change the override live. The capacity in force is the override, else the default, read inside each call's atomic step so every process agrees. A key that matches a pattern (`merge:*`) gets that pattern's size.
+- **Capacity** is stored per key or pattern as a default and an optional override (#302, which updates decision 3). The `PoolSpec`s the host passes in from its config are recorded as defaults at each open (the last open wins); `set_capacity` and `reset_capacity` change the override live. An override may have a time limit, after which every call ignores it (#367). The capacity in force is the override, else the default, read inside each call's atomic step so every process agrees. A key that matches a pattern (`merge:*`) gets that pattern's size.
 - **Fairness:** waiters are granted in priority order, then by when they started waiting. The queue passes its item order as the priority, so a pool never lets a later ticket overtake an earlier one.
 - **Leases and fencing** copy the model runkon-flow already uses for runs (`owner_token`, `lease_until`, `generation`, the #193 fence). A holder that dies stops renewing, its place returns to the pool by `reap_expired`, and a late `release` or `renew` from it does nothing.
 - **The first backend is SQLite,** behind the `sqlite` feature, with its tables (`runkon_pool_places`, `runkon_pool_waiters`, `runkon_pool_specs`) and migrations inside it (see *Storage boundary*).
@@ -162,10 +163,10 @@ pub trait PoolStore: Send + Sync {
 |---|---|---|
 | `runkon_pool_places` | `pool`, `holder_kind`, `holder_id`, `holder_part` (step or phase), `token`, `generation`, `lease_until`, `granted_at` | unique (`pool`, `holder_kind`, `holder_id`); `acquire` adds a row only below `capacity` per `pool`, checked inside the call; `reinstate` may go over it |
 | `runkon_pool_waiters` | `pool`, `holder_kind`, `holder_id`, `holder_part`, `priority`, `waiting_since` | unique (`pool`, `holder_kind`, `holder_id`); index on (`pool`, `priority`, `waiting_since`) for grant order |
-| `runkon_pool_specs` | `key` (a key or a pattern), `default_capacity`, `override_capacity` | unique (`key`); at least one capacity set; the capacity in force is the override, else the default |
+| `runkon_pool_specs` | `key` (a key or a pattern), `default_capacity`, `override_capacity`, `override_until` | unique (`key`); at least one capacity set; the capacity in force is the override while it has no `override_until` or that is after `now`, else the default |
 | `runkon_pool_schema_versions` | `version`, `description`, `applied_at` | one row per applied migration |
 
-Capacity is stored in `runkon_pool_specs` (schema version 2, #302): each open records the host's `PoolSpec`s as defaults, and `set_capacity` writes an override. Before #302 it came only from the specs given at open (decision 3).
+Capacity is stored in `runkon_pool_specs` (schema version 2, #302): each open records the host's `PoolSpec`s as defaults, and `set_capacity` writes an override. Schema version 3 (#367) added `override_until`. Before #302 it came only from the specs given at open (decision 3).
 
 ## runkon-flow changes
 

@@ -236,7 +236,7 @@ impl GateResolver for Checks {
 impl Shared {
     /// The items with a place in the merge pool.
     fn merging(&self) -> Vec<String> {
-        let pools = self.pools.status().expect("status").into_iter();
+        let pools = self.pools.status(Utc::now()).expect("status").into_iter();
         pools
             .filter(|p| p.pool.as_str() == MERGE)
             .flat_map(|p| p.places)
@@ -679,7 +679,7 @@ impl World {
 
     /// The holders of the agent pool's places, and of its line.
     fn agent_pool(&self) -> (Vec<String>, Vec<String>) {
-        let pools = self.shared.pools.status().expect("status");
+        let pools = self.shared.pools.status(Utc::now()).expect("status");
         let agent = pools.into_iter().find(|p| p.pool.as_str() == AGENT);
         let agent = agent.expect("the agent pool");
         let places = agent.places.iter().map(|p| p.holder.id().to_string());

@@ -224,7 +224,7 @@ where
         if unowned.is_empty() {
             return Ok(());
         }
-        let Some((items, statuses)) = self.snapshot() else {
+        let Some((items, statuses)) = self.snapshot(now) else {
             return Ok(());
         };
         for (run_id, pool, step) in unowned {
@@ -303,7 +303,7 @@ where
             .list_active_runs(&LIVE_STATUSES)
             .map_err(flow_err)?;
         let listed: HashMap<&str, &WorkflowRun> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
-        let statuses = self.stores.pools.status().map_err(pool_err)?;
+        let statuses = self.stores.pools.status(now).map_err(pool_err)?;
         let why = format!("its parent run {} was cancelled", run.id);
         for nested in runs.iter().filter(|r| self.is_abandoned(r, now)) {
             if self.is_under(nested, &run.id, &listed)? {
@@ -566,7 +566,7 @@ where
             WorkflowRunStatus::Cancelled
         };
         let why = format!("its parent run {} had ended ({})", root.id, root.status);
-        let statuses = self.stores.pools.status().map_err(pool_err)?;
+        let statuses = self.stores.pools.status(now).map_err(pool_err)?;
         for run in runs {
             if let Err(e) = self.end_run(
                 &run.id,
@@ -865,7 +865,7 @@ where
                 }
             };
             if !def.runs_agents {
-                let statuses = self.stores.pools.status().map_err(pool_err)?;
+                let statuses = self.stores.pools.status(now).map_err(pool_err)?;
                 self.release_place(self.held_place(item, &def, &statuses).as_ref())?;
                 self.leave_gate_line(item)?;
             }

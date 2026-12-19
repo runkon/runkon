@@ -138,7 +138,7 @@ fn flow_pool_and_queue_stores_share_one_connection_to_one_file() {
     assert_eq!(item.claim, None);
     assert_eq!(item.claim_generation, 1);
 
-    let status = pool.status().expect("pool status");
+    let status = pool.status(now).expect("pool status");
     assert_eq!(status.len(), 1);
     assert_eq!(status[0].places, vec![place]);
 

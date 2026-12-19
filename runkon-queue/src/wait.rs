@@ -632,6 +632,8 @@ mod tests {
             capacity: 1,
             default_capacity: Some(1),
             override_capacity: None,
+            override_until: None,
+            sized_by: Some(PoolKey::new("agent")),
             places: places
                 .iter()
                 .map(|id| Place {

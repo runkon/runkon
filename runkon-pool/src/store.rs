@@ -14,17 +14,22 @@
 //! - **Capacity.** Capacity is stored per key or pattern as a *default* and an optional
 //!   *override*. Each open records the [`PoolSpec`](crate::PoolSpec)s it is given as
 //!   defaults (an upsert: the last open wins) and never touches an override;
-//!   [`set_capacity`](PoolStore::set_capacity) writes the override and
-//!   [`reset_capacity`](PoolStore::reset_capacity) clears it. A default a later open
-//!   no longer lists stays. The capacity in force for a key or pattern is its override,
+//!   [`set_capacity`](PoolStore::set_capacity) writes the override, with its optional time
+//!   limit, and [`reset_capacity`](PoolStore::reset_capacity) clears both. A default a later
+//!   open no longer lists stays. The capacity in force for a key or pattern is its override,
 //!   else its default; a concrete pool is sized by its exact key, else by the longest
-//!   matching pattern (`merge:*` gives every `merge:…` key its own places). A key nothing
-//!   stored matches is [`PoolError::UnknownPool`]. Every method reads capacity inside
-//!   its own atomic step, so every store on the same data (every process on one
-//!   database) enforces the same number. Lowering capacity takes no place back, and a
-//!   capacity of 0 makes every new `acquire` wait. Only
-//!   [`reinstate`](PoolStore::reinstate) grants a place over capacity; nobody else is
-//!   then granted until the count is below it.
+//!   matching pattern (`merge:*` gives every `merge:…` key its own places). An exact key
+//!   with only a default still beats a pattern with an override;
+//!   [`PoolStatus::sized_by`] names the winner. A key nothing stored matches is
+//!   [`PoolError::UnknownPool`]. Every method reads capacity inside its own atomic step, so
+//!   every store on the same data (every process on one database) enforces the same number.
+//!   Lowering capacity takes no place back, and a capacity of 0 makes every new `acquire`
+//!   wait. Only [`reinstate`](PoolStore::reinstate) grants a place over capacity; nobody
+//!   else is then granted until the count is below it.
+//! - **Time limits.** An override with an `until` counts while the caller's `now` (truncated)
+//!   is before it, and no longer at exactly `until`. From then on every method, reads
+//!   included, works as if the override were cleared, with no other call needed. A backend
+//!   works this out from `now` at each call; a read must not remove the expired override.
 //! - **Fencing.** A place carries a `token` (a ULID the crate makes on every grant) and a
 //!   `generation` (one more than the highest generation among the pool's places at the
 //!   time, or 1 for an empty pool). `renew`, `release` and `transfer` compare both against
@@ -42,13 +47,14 @@
 //!   by a holder already waiting keeps its original waiter row; a second `release` or `transfer` of the same place is `Stale`; a second
 //!   `cancel_wait` returns `false`.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
-//!   microseconds. A backend never reads its own clock (no database time functions).
+//!   microseconds; an `until` is truncated the same way. A backend never reads its own clock
+//!   (no database time functions).
 //! - **Holder identity** is the holder's kind and id; the step or phase is stored with the
 //!   place but is not part of the identity, so a holder has at most one place and at most
 //!   one waiter row per pool.
 //! - **Expiry.** A place whose lease ran out still counts against capacity, and can still
 //!   be renewed or reinstated, until [`reap_expired`](PoolStore::reap_expired) removes it.
-//!   A lease still holds at exactly `lease_until`.
+//!   A lease still holds at exactly `lease_until`, unlike an override's `until`.
 //! - **No transactions across stores.** A pool store's methods never join a transaction of
 //!   another store (a workflow store, a queue store); a host orders the calls itself.
 
@@ -205,10 +211,10 @@ pub trait PoolStore: Send + Sync {
 
     /// The waiters next in line for `pool`'s free places: the first `capacity − places`
     /// waiters in grant order, or none when the pool is full. Reads only; the host
-    /// grants each by calling `acquire` for it.
+    /// grants each by calling `acquire` for it. `now` decides which overrides still count.
     ///
     /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`.
-    fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError>;
+    fn grantable(&self, pool: &PoolKey, now: DateTime<Utc>) -> Result<Vec<Holder>, PoolError>;
 
     /// Remove and return every place, in every pool, whose lease ran out before `now`
     /// (`lease_until < now`), ordered by pool and then token. Atomic; a second call at the
@@ -216,35 +222,51 @@ pub trait PoolStore: Send + Sync {
     /// [`Fenced::Stale`].
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError>;
 
-    /// Every pool with places or waiters, and every exact key with a stored default or
-    /// override, ordered by key; each with its capacity in force, the default and the
-    /// override of the key or pattern that sizes it, its places (ordered by holder) and
-    /// its waiters in grant order. A pattern appears only through the concrete keys in
-    /// use. A default a later open no longer lists stays in force and is listed. A pool
-    /// that holds rows but that nothing stored matches is listed with capacity 0 and
-    /// neither value.
-    fn status(&self) -> Result<Vec<PoolStatus>, PoolError>;
+    /// Every pool with places or waiters, and every exact key with a stored default or an
+    /// override that counts at `now`, ordered by key; each with its capacity in force, the
+    /// key or pattern that sizes it and that one's default, override and time limit, its
+    /// places (ordered by holder) and its waiters in grant order. A pattern appears only
+    /// through the concrete keys in use. A default a later open no longer lists stays in
+    /// force and is listed. An override past its time limit is reported as none. A pool that
+    /// holds rows but that nothing stored matches is listed with capacity 0 and `None` for
+    /// the rest.
+    fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError>;
 
     /// Set the override capacity of `key`, a concrete key or a pattern ending in `*`, so
-    /// every store on the same data enforces `capacity` from its next call.
+    /// every store on the same data enforces `capacity` from its next call, until `until` if
+    /// one is given.
+    ///
+    /// The override counts while `now` is before `until`. From `until` on, every call works
+    /// as if it were cleared: nothing has to reset it, and no place is taken back. A call
+    /// replaces the whole override, so `until: None` removes an earlier time limit.
     ///
     /// Atomic. It never touches places or waiters. Raising capacity makes waiters
     /// grantable at once, in grant order (the host's next [`grantable`](Self::grantable)
     /// names them); lowering it takes no place back, so current holders keep their places
     /// and `acquire` waits until the count is below the new capacity. 0 is allowed: every
-    /// new `acquire` waits. A key with no default becomes known. An open never changes an
-    /// override.
+    /// new `acquire` waits. A key with no default becomes known, and is
+    /// [`PoolError::UnknownPool`] again once its override ends, unless a pattern matches it.
+    /// An open never changes an override.
     ///
-    /// Errors: [`PoolError::InvalidSpec`] for an empty key or a `*` that isn't last,
-    /// changing nothing.
-    fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<(), PoolError>;
+    /// Errors: [`PoolError::InvalidSpec`] for an empty key or a `*` that isn't last, and
+    /// [`PoolError::InvalidUntil`] for an `until` that isn't after `now` (both truncated to
+    /// whole microseconds) or is past the year 9999. Neither changes anything, an earlier
+    /// override included.
+    fn set_capacity(
+        &self,
+        key: &PoolKey,
+        capacity: u32,
+        until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<(), PoolError>;
 
     /// Clear the override of `key` (a concrete key or a pattern), so its stored default
-    /// applies again in every store on the same data. Returns whether it had an override;
-    /// a second call returns `false`. A key left with no default is forgotten, and is
+    /// applies again in every store on the same data. Returns whether it had an override that
+    /// counted at `now`: a second call returns `false`, and so does a call once the
+    /// override's time limit has passed. A key left with no default is forgotten, and is
     /// [`PoolError::UnknownPool`] again unless a pattern matches it.
     ///
     /// Errors: [`PoolError::InvalidSpec`] for an empty key or a `*` that isn't last,
     /// changing nothing.
-    fn reset_capacity(&self, key: &PoolKey) -> Result<bool, PoolError>;
+    fn reset_capacity(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<bool, PoolError>;
 }

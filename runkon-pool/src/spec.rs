@@ -1,5 +1,5 @@
-//! Rules both backends share: capacity resolution, lease validation, time truncation and
-//! grant order.
+//! Rules both backends share: capacity resolution, lease and time limit validation, time
+//! truncation and grant order.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,19 +9,36 @@ use chrono::{DateTime, Datelike, Duration, DurationRound, Utc};
 use crate::error::PoolError;
 use crate::types::{Place, PoolKey, PoolSpec, PoolStatus, Waiter};
 
+/// A live override of a capacity, from `set_capacity`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Override {
+    pub(crate) capacity: u32,
+    /// When it stops counting (truncated), or `None` for no time limit.
+    pub(crate) until: Option<DateTime<Utc>>,
+}
+
 /// One key's or pattern's stored capacity: a default (from the specs of the latest open
 /// that listed it) and an optional override (from `set_capacity`). A stored entry always
-/// has at least one of the two.
+/// has at least one of the two. An override past its time limit stays stored and is ignored:
+/// expiry is worked out from the caller's `now` and never written, so a read needs no write
+/// and both backends agree whatever order the callers' times come in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) default: Option<u32>,
-    pub(crate) override_: Option<u32>,
+    pub(crate) override_: Option<Override>,
 }
 
 impl Entry {
-    /// The capacity in force: the override if there is one, else the default.
-    pub(crate) fn in_force(&self) -> Option<u32> {
-        self.override_.or(self.default)
+    /// The override, when it counts at `now`: it has no time limit, or `now` (truncated) is
+    /// before it.
+    fn live_override(&self, now: DateTime<Utc>) -> Option<Override> {
+        self.override_
+            .filter(|o| o.until.is_none_or(|until| truncate(now) < until))
+    }
+
+    /// The capacity in force at `now`: the live override if there is one, else the default.
+    fn in_force(&self, now: DateTime<Utc>) -> Option<u32> {
+        self.live_override(now).map(|o| o.capacity).or(self.default)
     }
 }
 
@@ -68,18 +85,16 @@ impl Capacities {
         Ok(capacities)
     }
 
-    /// Capacities from stored rows of `(key, default, override)`. The key is unique in
-    /// the store, so no duplicate check is needed; a row with neither value is skipped.
+    /// Capacities from stored rows. The key is unique in the store, so no duplicate check
+    /// is needed; a row with neither a default nor an override is skipped.
     #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
-    pub(crate) fn from_rows(
-        rows: impl IntoIterator<Item = (String, Option<u32>, Option<u32>)>,
-    ) -> Self {
+    pub(crate) fn from_rows(rows: impl IntoIterator<Item = (String, Entry)>) -> Self {
         let mut capacities = Self::default();
-        for (key, default, override_) in rows {
-            if default.is_none() && override_.is_none() {
+        for (key, entry) in rows {
+            if entry.default.is_none() && entry.override_.is_none() {
                 continue;
             }
-            *capacities.entry_mut(&key) = Entry { default, override_ };
+            *capacities.entry_mut(&key) = entry;
         }
         capacities
     }
@@ -117,20 +132,33 @@ impl Capacities {
         }
     }
 
-    /// Set `key`'s override to `capacity`, creating its entry if it has none.
+    /// Replace `key`'s override with `capacity` until `until`, creating its entry if it has
+    /// none.
     ///
-    /// Errors: [`PoolError::InvalidSpec`] for a bad key.
-    pub(crate) fn set_override(&mut self, key: &PoolKey, capacity: u32) -> Result<(), PoolError> {
+    /// Errors: [`PoolError::InvalidSpec`] for a bad key, and [`PoolError::InvalidUntil`].
+    /// Neither changes anything.
+    pub(crate) fn set_override(
+        &mut self,
+        key: &PoolKey,
+        capacity: u32,
+        until: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> Result<(), PoolError> {
         validate_key(key)?;
-        self.entry_mut(key.as_str()).override_ = Some(capacity);
+        let until = override_until(until, now)?;
+        self.entry_mut(key.as_str()).override_ = Some(Override { capacity, until });
         Ok(())
     }
 
-    /// Clear `key`'s override, returning whether it had one. An entry left with no
-    /// default is removed.
+    /// Clear `key`'s override, returning whether it had one that counted at `now`. One past
+    /// its time limit is removed too. An entry left with no default is removed.
     ///
     /// Errors: [`PoolError::InvalidSpec`] for a bad key.
-    pub(crate) fn clear_override(&mut self, key: &PoolKey) -> Result<bool, PoolError> {
+    pub(crate) fn clear_override(
+        &mut self,
+        key: &PoolKey,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
         validate_key(key)?;
         let text = key.as_str();
         let entry = if key.is_pattern() {
@@ -144,7 +172,8 @@ impl Capacities {
         let Some(entry) = entry else {
             return Ok(false);
         };
-        let had = entry.override_.take().is_some();
+        let had = entry.live_override(now).is_some();
+        entry.override_ = None;
         if entry.default.is_none() {
             if key.is_pattern() {
                 self.patterns.retain(|(p, _)| p != key);
@@ -155,55 +184,77 @@ impl Capacities {
         Ok(had)
     }
 
-    /// The entry that sizes a concrete key: its exact entry, else the longest matching
-    /// pattern's. A pattern key itself has none: places are taken in concrete pools only.
-    fn winner(&self, pool: &PoolKey) -> Option<&Entry> {
+    /// The entry that sizes a concrete key at `now`, with the key or pattern it is stored
+    /// under: its exact entry, else the longest matching pattern's. An entry with nothing in
+    /// force at `now` is passed over. A pattern key itself has none: places are taken in
+    /// concrete pools only.
+    fn winner<'a>(
+        &'a self,
+        pool: &'a PoolKey,
+        now: DateTime<Utc>,
+    ) -> Option<(&'a PoolKey, &'a Entry)> {
         let key = pool.as_str();
         if pool.is_pattern() {
             return None;
         }
         self.exact
             .get(key)
-            .filter(|e| e.in_force().is_some())
+            .filter(|e| e.in_force(now).is_some())
+            .map(|e| (pool, e))
             .or_else(|| {
                 self.patterns
                     .iter()
-                    .filter(|(_, e)| e.in_force().is_some())
-                    .find(|(p, _)| p.covers(pool))
-                    .map(|(_, e)| e)
+                    .filter(|(_, e)| e.in_force(now).is_some())
+                    .find_map(|(p, e)| p.covers(pool).then_some((p, e)))
             })
     }
 
-    /// The capacity in force for a concrete key: the winning entry's override, else its
+    /// The capacity in force for a concrete key at `now`: the winning entry's override, else its
     /// default (exact beats pattern, the longest pattern wins), else
     /// [`PoolError::UnknownPool`].
-    pub(crate) fn capacity_for(&self, pool: &PoolKey) -> Result<u32, PoolError> {
-        self.winner(pool)
-            .and_then(Entry::in_force)
+    pub(crate) fn capacity_for(
+        &self,
+        pool: &PoolKey,
+        now: DateTime<Utc>,
+    ) -> Result<u32, PoolError> {
+        self.winner(pool, now)
+            .and_then(|(_, entry)| entry.in_force(now))
             .ok_or_else(|| PoolError::UnknownPool(pool.clone()))
     }
 
-    /// What `status` reports: every exact-key entry and every pool in `stored` (those with
-    /// places or waiters), in key order, each with the capacity in force and the default
-    /// and override of the entry that sizes it. A stored pool that no entry matches has
-    /// capacity 0 and neither value. `load` returns a pool's places (ordered by holder)
-    /// and waiters (in grant order).
+    /// What `status` reports at `now`: every exact-key entry with a capacity in force and
+    /// every pool in `stored` (those with places or waiters), in key order, each with the
+    /// capacity in force, the entry that sizes it and that entry's default and live
+    /// override. A stored pool that no entry matches has capacity 0 and none of these.
+    /// `load` returns a pool's places (ordered by holder) and waiters (in grant order).
     pub(crate) fn statuses(
         &self,
+        now: DateTime<Utc>,
         stored: impl IntoIterator<Item = PoolKey>,
         mut load: impl FnMut(&PoolKey) -> Result<(Vec<Place>, Vec<Waiter>), PoolError>,
     ) -> Result<Vec<PoolStatus>, PoolError> {
-        let mut keys: BTreeSet<PoolKey> =
-            self.exact.keys().map(|k| PoolKey::new(k.clone())).collect();
+        let mut keys: BTreeSet<PoolKey> = self
+            .exact
+            .iter()
+            .filter(|(_, e)| e.in_force(now).is_some())
+            .map(|(k, _)| PoolKey::new(k.clone()))
+            .collect();
         keys.extend(stored);
         keys.into_iter()
             .map(|pool| {
                 let (places, waiters) = load(&pool)?;
-                let entry = self.winner(&pool).copied().unwrap_or_default();
+                let (sized_by, entry) = self
+                    .winner(&pool, now)
+                    .map(|(key, entry)| (key.clone(), *entry))
+                    .unzip();
+                let entry = entry.unwrap_or_default();
+                let live = entry.live_override(now);
                 Ok(PoolStatus {
-                    capacity: entry.in_force().unwrap_or(0),
+                    capacity: entry.in_force(now).unwrap_or(0),
                     default_capacity: entry.default,
-                    override_capacity: entry.override_,
+                    override_capacity: live.map(|o| o.capacity),
+                    override_until: live.and_then(|o| o.until),
+                    sized_by,
                     places,
                     waiters,
                     pool,
@@ -243,6 +294,28 @@ pub(crate) fn lease_until(now: DateTime<Utc>, lease: Duration) -> Result<DateTim
     Ok(truncate(until))
 }
 
+/// The time limit of an override set at `now`, truncated, or [`PoolError::InvalidUntil`]
+/// when it isn't after `now` (truncated too) or is past the year 9999.
+pub(crate) fn override_until(
+    until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, PoolError> {
+    let Some(until) = until.map(truncate) else {
+        return Ok(None);
+    };
+    if until <= truncate(now) {
+        return Err(PoolError::InvalidUntil(format!(
+            "{until} is not after now ({now})"
+        )));
+    }
+    if until.year() > MAX_YEAR {
+        return Err(PoolError::InvalidUntil(format!(
+            "{until} is past the year {MAX_YEAR}"
+        )));
+    }
+    Ok(Some(until))
+}
+
 /// Grant order: lower priority first, then earlier `waiting_since`, then holder id, then
 /// holder kind, so the order is total.
 pub(crate) fn grant_order(a: &Waiter, b: &Waiter) -> Ordering {
@@ -273,12 +346,16 @@ mod tests {
     use crate::types::Holder;
     use chrono::TimeZone;
 
+    fn t0() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2031, 1, 1, 0, 0, 0).unwrap()
+    }
+
     fn caps(specs: &[(&str, u32)]) -> Result<Capacities, PoolError> {
         Capacities::new(specs.iter().map(|(k, c)| PoolSpec::new(*k, *c)).collect())
     }
 
     fn cap(c: &Capacities, key: &str) -> Option<u32> {
-        c.capacity_for(&PoolKey::new(key)).ok()
+        c.capacity_for(&PoolKey::new(key), t0()).ok()
     }
 
     #[test]
@@ -299,7 +376,7 @@ mod tests {
     fn unknown_key() {
         let c = caps(&[("agent", 2), ("merge:*", 1)]).unwrap();
         assert!(matches!(
-            c.capacity_for(&PoolKey::new("simulator")),
+            c.capacity_for(&PoolKey::new("simulator"), t0()),
             Err(PoolError::UnknownPool(_))
         ));
         assert_eq!(cap(&c, "merge:*"), None, "a pattern is not a concrete pool");
@@ -310,9 +387,12 @@ mod tests {
         let mut c = caps(&[("agent", 2), ("merge:*", 1)]).unwrap();
         for key in ["agent", "merge:*", "simulator", "check:*"] {
             let key = PoolKey::new(key);
-            c.set_override(&key, 5).unwrap();
-            assert!(c.clear_override(&key).unwrap(), "{key}");
-            assert!(!c.clear_override(&key).unwrap(), "{key} is already clear");
+            c.set_override(&key, 5, None, t0()).unwrap();
+            assert!(c.clear_override(&key, t0()).unwrap(), "{key}");
+            assert!(
+                !c.clear_override(&key, t0()).unwrap(),
+                "{key} is already clear"
+            );
         }
         assert_eq!(cap(&c, "agent"), Some(2));
         assert_eq!(cap(&c, "merge:main"), Some(1));
@@ -344,7 +424,7 @@ mod tests {
         let c = caps(&[("agent", 2), ("check", 1), ("merge:*", 3)]).unwrap();
         let stored = ["merge:a", "agent", "gone"].map(PoolKey::new);
         let listed: Vec<(String, u32)> = c
-            .statuses(stored, |_| Ok((Vec::new(), Vec::new())))
+            .statuses(t0(), stored, |_| Ok((Vec::new(), Vec::new())))
             .unwrap()
             .into_iter()
             .map(|s| (s.pool.to_string(), s.capacity))
@@ -356,7 +436,8 @@ mod tests {
     #[test]
     fn override_beats_default_then_exact_beats_pattern() {
         let mut c = caps(&[("merge:*", 1), ("merge:main", 3)]).unwrap();
-        c.set_override(&PoolKey::new("merge:*"), 0).unwrap();
+        c.set_override(&PoolKey::new("merge:*"), 0, None, t0())
+            .unwrap();
         assert_eq!(
             cap(&c, "merge:other"),
             Some(0),
@@ -367,17 +448,19 @@ mod tests {
             Some(3),
             "the exact default still wins"
         );
-        c.set_override(&PoolKey::new("merge:main"), 5).unwrap();
+        c.set_override(&PoolKey::new("merge:main"), 5, None, t0())
+            .unwrap();
         assert_eq!(cap(&c, "merge:main"), Some(5));
     }
 
     #[test]
     fn record_defaults_keeps_overrides() {
         let mut c = caps(&[("agent", 1)]).unwrap();
-        c.set_override(&PoolKey::new("agent"), 4).unwrap();
+        c.set_override(&PoolKey::new("agent"), 4, None, t0())
+            .unwrap();
         c.record_defaults(&[PoolSpec::new("agent", 2), PoolSpec::new("check", 1)]);
         assert_eq!(cap(&c, "agent"), Some(4));
-        assert!(c.clear_override(&PoolKey::new("agent")).unwrap());
+        assert!(c.clear_override(&PoolKey::new("agent"), t0()).unwrap());
         assert_eq!(
             cap(&c, "agent"),
             Some(2),
@@ -389,16 +472,18 @@ mod tests {
     #[test]
     fn clear_override_drops_an_entry_with_no_default() {
         let mut c = caps(&[("agent", 1)]).unwrap();
-        c.set_override(&PoolKey::new("lane:*"), 2).unwrap();
-        c.set_override(&PoolKey::new("simulator"), 2).unwrap();
+        c.set_override(&PoolKey::new("lane:*"), 2, None, t0())
+            .unwrap();
+        c.set_override(&PoolKey::new("simulator"), 2, None, t0())
+            .unwrap();
         assert_eq!(cap(&c, "lane:a"), Some(2));
         assert_eq!(cap(&c, "simulator"), Some(2));
-        assert!(c.clear_override(&PoolKey::new("lane:*")).unwrap());
-        assert!(c.clear_override(&PoolKey::new("simulator")).unwrap());
-        assert!(!c.clear_override(&PoolKey::new("simulator")).unwrap());
+        assert!(c.clear_override(&PoolKey::new("lane:*"), t0()).unwrap());
+        assert!(c.clear_override(&PoolKey::new("simulator"), t0()).unwrap());
+        assert!(!c.clear_override(&PoolKey::new("simulator"), t0()).unwrap());
         assert_eq!(cap(&c, "lane:a"), None);
         assert_eq!(cap(&c, "simulator"), None);
-        assert!(!c.clear_override(&PoolKey::new("agent")).unwrap());
+        assert!(!c.clear_override(&PoolKey::new("agent"), t0()).unwrap());
         assert_eq!(cap(&c, "agent"), Some(1), "an entry with a default stays");
     }
 
@@ -407,11 +492,11 @@ mod tests {
         let mut c = caps(&[]).unwrap();
         for bad in ["", "me*rge"] {
             assert!(matches!(
-                c.set_override(&PoolKey::new(bad), 1),
+                c.set_override(&PoolKey::new(bad), 1, None, t0()),
                 Err(PoolError::InvalidSpec(_))
             ));
             assert!(matches!(
-                c.clear_override(&PoolKey::new(bad)),
+                c.clear_override(&PoolKey::new(bad), t0()),
                 Err(PoolError::InvalidSpec(_))
             ));
         }
@@ -419,11 +504,18 @@ mod tests {
 
     #[test]
     fn from_rows_resolves_like_new() {
+        let row = |key: &str, default, override_: Option<u32>| {
+            let override_ = override_.map(|capacity| Override {
+                capacity,
+                until: None,
+            });
+            (key.to_string(), Entry { default, override_ })
+        };
         let c = Capacities::from_rows([
-            ("merge:*".to_string(), Some(1), None),
-            ("merge:repo/*".to_string(), None, Some(2)),
-            ("agent".to_string(), Some(3), Some(0)),
-            ("empty".to_string(), None, None),
+            row("merge:*", Some(1), None),
+            row("merge:repo/*", None, Some(2)),
+            row("agent", Some(3), Some(0)),
+            row("empty", None, None),
         ]);
         assert_eq!(cap(&c, "merge:repo/main"), Some(2));
         assert_eq!(cap(&c, "merge:elsewhere"), Some(1));
@@ -434,9 +526,10 @@ mod tests {
     #[test]
     fn statuses_report_capacity_default_and_override() {
         let mut c = caps(&[("agent", 2), ("merge:*", 1)]).unwrap();
-        c.set_override(&PoolKey::new("agent"), 5).unwrap();
+        c.set_override(&PoolKey::new("agent"), 5, None, t0())
+            .unwrap();
         let listed: Vec<(String, u32, Option<u32>, Option<u32>)> = c
-            .statuses(["merge:a", "gone"].map(PoolKey::new), |_| {
+            .statuses(t0(), ["merge:a", "gone"].map(PoolKey::new), |_| {
                 Ok((Vec::new(), Vec::new()))
             })
             .unwrap()
@@ -458,6 +551,136 @@ mod tests {
                 ("merge:a".to_string(), 1, Some(1), None),
             ]
         );
+    }
+
+    /// The capacity of `pool` at `now`, and what sizes it, as `status` reports them.
+    fn sized(c: &Capacities, pool: &str, now: DateTime<Utc>) -> (u32, Option<String>) {
+        let pool = PoolKey::new(pool);
+        let statuses = c
+            .statuses(now, [pool.clone()], |_| Ok((Vec::new(), Vec::new())))
+            .unwrap();
+        let status = statuses.into_iter().find(|s| s.pool == pool).unwrap();
+        assert_eq!(
+            c.capacity_for(&pool, now).ok(),
+            status.sized_by.as_ref().map(|_| status.capacity),
+            "status and acquire agree"
+        );
+        (status.capacity, status.sized_by.map(|k| k.to_string()))
+    }
+
+    #[test]
+    fn sized_by_names_the_key_or_pattern_in_force() {
+        let mut c = caps(&[
+            ("agent", 2),
+            ("check", 1),
+            ("merge:*", 3),
+            ("lane:*", 4),
+        ])
+        .unwrap();
+        c.set_override(&PoolKey::new("check"), 5, None, t0())
+            .unwrap();
+        c.set_override(&PoolKey::new("lane:*"), 6, None, t0())
+            .unwrap();
+        for (pool, capacity, sized_by) in [
+            ("agent", 2, Some("agent")),
+            ("check", 5, Some("check")),
+            ("merge:a", 3, Some("merge:*")),
+            ("lane:a", 6, Some("lane:*")),
+            ("gone", 0, None),
+        ] {
+            let expected = (capacity, sized_by.map(str::to_string));
+            assert_eq!(sized(&c, pool, t0()), expected, "{pool}");
+        }
+    }
+
+    #[test]
+    fn an_exact_default_beats_a_patterns_override_in_sized_by() {
+        let mut c = caps(&[("merge:*", 1), ("merge:main", 3)]).unwrap();
+        c.set_override(&PoolKey::new("merge:*"), 7, None, t0())
+            .unwrap();
+        assert_eq!(sized(&c, "merge:main", t0()), (3, Some("merge:main".into())));
+        assert_eq!(sized(&c, "merge:a", t0()), (7, Some("merge:*".into())));
+    }
+
+    #[test]
+    fn an_override_counts_until_just_before_its_limit() {
+        let mut c = caps(&[("agent", 1)]).unwrap();
+        let agent = PoolKey::new("agent");
+        let until = t0() + Duration::hours(1);
+        c.set_override(&agent, 2, Some(until), t0()).unwrap();
+        let at = |now| {
+            let s = c
+                .statuses(now, [], |_| Ok((Vec::new(), Vec::new())))
+                .unwrap()
+                .remove(0);
+            assert_eq!(c.capacity_for(&agent, now).unwrap(), s.capacity);
+            (s.capacity, s.override_capacity, s.override_until)
+        };
+        let live = (2, Some(2), Some(until));
+        assert_eq!(at(t0()), live);
+        assert_eq!(at(until - Duration::microseconds(1)), live);
+        assert_eq!(
+            at(until - Duration::nanoseconds(1)),
+            live,
+            "now is truncated to microseconds"
+        );
+        assert_eq!(at(until), (1, None, None));
+        assert_eq!(at(until + Duration::days(1)), (1, None, None));
+    }
+
+    #[test]
+    fn an_expired_exact_override_falls_through_to_a_pattern() {
+        let mut c = caps(&[("merge:*", 3)]).unwrap();
+        let until = t0() + Duration::hours(1);
+        for key in ["merge:a", "simulator"] {
+            c.set_override(&PoolKey::new(key), 1, Some(until), t0())
+                .unwrap();
+        }
+        assert_eq!(sized(&c, "merge:a", t0()), (1, Some("merge:a".into())));
+        assert_eq!(sized(&c, "merge:a", until), (3, Some("merge:*".into())));
+        assert_eq!(sized(&c, "simulator", until), (0, None));
+        let listed = c
+            .statuses(until, [], |_| Ok((Vec::new(), Vec::new())))
+            .unwrap();
+        assert!(listed.is_empty(), "nothing is in force: {listed:?}");
+    }
+
+    #[test]
+    fn clearing_an_expired_override_removes_it_and_returns_false() {
+        let mut c = caps(&[]).unwrap();
+        let lane = PoolKey::new("lane");
+        let until = t0() + Duration::hours(1);
+        c.set_override(&lane, 1, Some(until), t0()).unwrap();
+        assert!(!c.clear_override(&lane, until).unwrap());
+        assert!(c.exact.is_empty());
+        c.set_override(&lane, 1, Some(until), t0()).unwrap();
+        assert!(c.clear_override(&lane, t0()).unwrap());
+    }
+
+    #[test]
+    fn until_validation() {
+        let now = t0() + Duration::nanoseconds(500);
+        for bad in [
+            t0() - Duration::seconds(1),
+            t0(),
+            now,
+            t0() + Duration::nanoseconds(900),
+            t0() + Duration::days(365 * 8000),
+            DateTime::<Utc>::MAX_UTC,
+        ] {
+            assert!(
+                matches!(
+                    override_until(Some(bad), now),
+                    Err(PoolError::InvalidUntil(_))
+                ),
+                "{bad}"
+            );
+        }
+        let next = t0() + Duration::microseconds(1);
+        assert_eq!(override_until(Some(next), now).unwrap(), Some(next));
+        let finer = next + Duration::nanoseconds(1);
+        assert_eq!(override_until(Some(finer), now).unwrap(), Some(next));
+        assert_eq!(override_until(None, now).unwrap(), None);
     }
 
     #[test]
