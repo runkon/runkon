@@ -32,7 +32,10 @@
 //!    it. A death while the run tree waited at a gate for a person isn't counted, as long as
 //!    the resume brings the tree back to a gate. When the root has ended
 //!    (completed, failed, cancelled or stopped), nothing is resumed or counted: the dead runs
-//!    under it are ended, their places given back, and the item is left as it is. A
+//!    under it are ended, their places given back, and the item is left as it is. The
+//!    suspended and pending runs under such a root are ended too once no engine holds any run
+//!    of the tree, also when none of them is dead; a pending run then only once it is older
+//!    than [`start_grace`](RunnerConfig::start_grace). A
 //!    `cancelling` run that no engine holds is finished as `cancelled`, with the runs under it
 //!    that no engine holds, and its item goes on as for any cancelled run; one with a live
 //!    engine is left to finish by itself.
