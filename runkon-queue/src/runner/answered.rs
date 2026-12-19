@@ -177,12 +177,9 @@ where
             return Ok(Wants::Nothing);
         }
         // A live engine goes on under a pause, so one that waits in-process keeps its turn.
-        if !is_held(run, now) {
-            if let Some(def) = self.phase_def_of(item)? {
-                if self.pause_holds(&def, now) {
-                    return Ok(Wants::Nothing);
-                }
-            }
+        // The run has started, so what counts is whether the pause holds runs, not starts.
+        if !is_held(run, now) && self.pause_holds_run(Some(item), now)? {
+            return Ok(Wants::Nothing);
         }
         if suspended_for(run, pool) {
             return Ok(Wants::Resume);

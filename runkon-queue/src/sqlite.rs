@@ -138,7 +138,9 @@ CREATE TABLE IF NOT EXISTS runkon_queue_runner (
     lease_until    TEXT    NOT NULL,
     stopped_at     TEXT,
     stop_requested INTEGER NOT NULL CHECK (stop_requested IN (0, 1)),
-    holds          TEXT    NOT NULL
+    holds          TEXT    NOT NULL,
+    stop_delivered INTEGER NOT NULL DEFAULT 0 CHECK (stop_delivered IN (0, 1)),
+    drop_holds_requested INTEGER NOT NULL DEFAULT 0 CHECK (drop_holds_requested IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS runkon_queue_run_resumes (
@@ -152,7 +154,8 @@ CREATE TABLE IF NOT EXISTS runkon_queue_runner_pause (
     reason TEXT NOT NULL,
     since  TEXT NOT NULL,
     until  TEXT,
-    allow  TEXT NOT NULL CHECK (allow IN ('nothing', 'finish_phases'))
+    allow  TEXT NOT NULL CHECK (allow IN ('nothing', 'finish_phases')),
+    allow_started_runs INTEGER NOT NULL DEFAULT 0 CHECK (allow_started_runs IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS runkon_queue_results (
@@ -175,17 +178,43 @@ CREATE TABLE IF NOT EXISTS runkon_queue_gate_deaths (
 
 /// The migrations [`SchemaStore::migrate`] records, by version. Every table in
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
-/// adds only the tables of the later versions.
-const MIGRATIONS: [(i64, &str); 5] = [
+/// adds only the tables of the later versions. Columns a later version added to a table are
+/// in [`ADDED_COLUMNS`].
+const MIGRATIONS: [(i64, &str); 6] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
     (4, "remembered results"),
     (5, "gate deaths"),
+    (
+        6,
+        "started runs under a pause, stop delivery, dropped holds",
+    ),
+];
+
+/// The columns added to a table after the version that created it (all in version 6): the
+/// table, the column and its definition, the same as in [`QUEUE_SCHEMA_DDL`]. Each has a
+/// default, so stored rows are kept and a write by an older build still open works.
+const ADDED_COLUMNS: [(&str, &str, &str); 3] = [
+    (
+        "runkon_queue_runner",
+        "stop_delivered",
+        "INTEGER NOT NULL DEFAULT 0 CHECK (stop_delivered IN (0, 1))",
+    ),
+    (
+        "runkon_queue_runner",
+        "drop_holds_requested",
+        "INTEGER NOT NULL DEFAULT 0 CHECK (drop_holds_requested IN (0, 1))",
+    ),
+    (
+        "runkon_queue_runner_pause",
+        "allow_started_runs",
+        "INTEGER NOT NULL DEFAULT 0 CHECK (allow_started_runs IN (0, 1))",
+    ),
 ];
 
 const RUNNER_COLUMNS: &str = "runner_id, label, token, generation, started_at, heartbeat_at, \
-     lease_until, stopped_at, stop_requested, holds";
+     lease_until, stopped_at, stop_requested, holds, stop_delivered, drop_holds_requested";
 
 const ITEM_COLUMNS: &str = "id, position, payload, phases, phase, depends_on, max_attempts, \
      claim_generation, revision, created_at, updated_at";
@@ -889,6 +918,29 @@ fn schema_versions(conn: &Connection, op: &str) -> Result<SchemaVersions, QueueE
     })
 }
 
+/// Whether `table` has the column `column`; `false` when there is no such table.
+fn has_column(conn: &Connection, op: &str, table: &str, column: &str) -> Result<bool, QueueError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        params![table, column],
+        |r| r.get(0),
+    )
+    .map_err(db_err(op, "look for a column"))
+}
+
+/// Add each of [`ADDED_COLUMNS`] that its table, created by an older version, lacks.
+fn add_missing_columns(conn: &Connection, op: &str) -> Result<(), QueueError> {
+    for (table, column, definition) in ADDED_COLUMNS {
+        if !has_column(conn, op, table, column)? {
+            conn.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+            ))
+            .map_err(db_err(op, "add a column"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Refuse a database whose queue schema is newer than this build's.
 fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), QueueError> {
     let versions = schema_versions(conn, op)?;
@@ -1361,6 +1413,8 @@ fn record_from_row(
     let stopped: Option<String> = r.get("stopped_at")?;
     let stop_requested = r.get("stop_requested")?;
     let holds: String = r.get("holds")?;
+    let stop_delivered = r.get("stop_delivered")?;
+    let drop_holds_requested = r.get("drop_holds_requested")?;
     let parse = || {
         let at = format!("runner row of {runner_id:?}");
         let record = RunnerRecord {
@@ -1370,7 +1424,9 @@ fn record_from_row(
             lease_until: parse_time(&until, &at)?,
             stopped_at: stopped.map(|s| parse_time(&s, &at)).transpose()?,
             stop_requested,
+            stop_delivered,
             holds: from_json::<Vec<PoolHold>>(&holds, &at)?,
+            drop_holds_requested,
             // Kept in its own table: the caller fills it.
             paused: None,
             runner_id,
@@ -1394,19 +1450,24 @@ fn runner_row(conn: &Connection, op: &str) -> Result<Option<(RunnerRecord, Strin
     rows.into_iter().next().transpose()
 }
 
-/// A [`PauseAllow`] as stored.
-fn allow_text(allow: PauseAllow) -> &'static str {
-    match allow {
-        PauseAllow::Nothing => "nothing",
-        PauseAllow::FinishPhases => "finish_phases",
-    }
+/// A [`PauseAllow`] as stored: the columns `allow` (which phases may start) and
+/// `allow_started_runs`.
+fn allow_columns(allow: PauseAllow) -> (&'static str, bool) {
+    let phases = if allow.finish_phases() {
+        "finish_phases"
+    } else {
+        "nothing"
+    };
+    (phases, allow.started_runs())
 }
 
-fn allow_from(text: &str, at: &str) -> Result<PauseAllow, QueueError> {
-    match text {
-        "nothing" => Ok(PauseAllow::Nothing),
-        "finish_phases" => Ok(PauseAllow::FinishPhases),
-        other => Err(QueueError::backend(format!(
+fn allow_from(phases: &str, started_runs: bool, at: &str) -> Result<PauseAllow, QueueError> {
+    match (phases, started_runs) {
+        ("nothing", false) => Ok(PauseAllow::Nothing),
+        ("finish_phases", false) => Ok(PauseAllow::FinishPhases),
+        ("nothing", true) => Ok(PauseAllow::StartedRuns),
+        ("finish_phases", true) => Ok(PauseAllow::StartedRunsAndFinishPhases),
+        (other, _) => Err(QueueError::backend(format!(
             "{at}: unknown pause allow {other:?}"
         ))),
     }
@@ -1447,7 +1508,8 @@ fn pause_row(conn: &Connection, op: &str) -> Result<Option<Pause>, QueueError> {
         conn,
         op,
         "read the pause",
-        "SELECT reason, since, until, allow FROM runkon_queue_runner_pause WHERE id = 'pause'",
+        "SELECT reason, since, until, allow, allow_started_runs \
+         FROM runkon_queue_runner_pause WHERE id = 'pause'",
         [],
         |r| {
             Ok((
@@ -1455,10 +1517,11 @@ fn pause_row(conn: &Connection, op: &str) -> Result<Option<Pause>, QueueError> {
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, bool>(4)?,
             ))
         },
     )?;
-    let Some((reason, since, until, allow)) = rows.into_iter().next() else {
+    let Some((reason, since, until, allow, started_runs)) = rows.into_iter().next() else {
         return Ok(None);
     };
     let at = "runner pause row";
@@ -1466,7 +1529,7 @@ fn pause_row(conn: &Connection, op: &str) -> Result<Option<Pause>, QueueError> {
         reason,
         since: parse_time(&since, at)?,
         until: until.map(|u| parse_time(&u, at)).transpose()?,
-        allow: allow_from(&allow, at)?,
+        allow: allow_from(&allow, started_runs, at)?,
     }))
 }
 
@@ -1492,7 +1555,7 @@ fn save_runner(
     conn.execute(
         &format!(
             "INSERT OR REPLACE INTO runkon_queue_runner (id, {RUNNER_COLUMNS}) \
-             VALUES ('runner', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+             VALUES ('runner', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
         ),
         params![
             record.runner_id,
@@ -1505,6 +1568,8 @@ fn save_runner(
             record.stopped_at.map(sqlite_time),
             record.stop_requested,
             to_json(&record.holds, op, "holds")?,
+            record.stop_delivered,
+            record.drop_holds_requested,
         ],
     )
     .map_err(db_err(op, "write the runner"))?;
@@ -1530,6 +1595,27 @@ impl SqliteQueueStore {
             let value = body(&mut record);
             save_runner(conn, op, &record, &token)?;
             Ok(Fenced::Applied(value))
+        })
+    }
+
+    /// Apply `ask` to the runner record at `now`, in a write transaction, and write the
+    /// record back when it returns `true`. `false`, writing nothing, with no record.
+    fn ask_runner(
+        &self,
+        op: &str,
+        now: DateTime<Utc>,
+        ask: impl FnOnce(&mut RunnerRecord, DateTime<Utc>) -> bool,
+    ) -> Result<bool, QueueError> {
+        let now = truncate(now);
+        self.write(op, |conn| {
+            let Some((mut record, token)) = runner_row(conn, op)? else {
+                return Ok(false);
+            };
+            if !ask(&mut record, now) {
+                return Ok(false);
+            }
+            save_runner(conn, op, &record, &token)?;
+            Ok(true)
         })
     }
 }
@@ -1574,18 +1660,15 @@ impl RunnerStore for SqliteQueueStore {
     }
 
     fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
-        let op = "request_stop";
-        let now = truncate(now);
-        self.write(op, |conn| {
-            let Some((mut record, token)) = runner_row(conn, op)? else {
-                return Ok(false);
-            };
-            if !record.ask_stop(now) {
-                return Ok(false);
-            }
-            save_runner(conn, op, &record, &token)?;
-            Ok(true)
-        })
+        self.ask_runner("request_stop", now, RunnerRecord::ask_stop)
+    }
+
+    fn cancel_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        self.ask_runner("cancel_stop", now, RunnerRecord::cancel_stop)
+    }
+
+    fn drop_holds(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        self.ask_runner("drop_holds", now, RunnerRecord::ask_drop_holds)
     }
 
     fn release_runner(
@@ -1616,18 +1699,22 @@ impl RunnerStore for SqliteQueueStore {
         self.write(op, |conn| {
             let previous = pause_row(conn, op)?;
             match &paused {
-                Some(pause) => conn
-                    .execute(
+                Some(pause) => {
+                    let (allow, started_runs) = allow_columns(pause.allow);
+                    conn.execute(
                         "INSERT OR REPLACE INTO runkon_queue_runner_pause \
-                         (id, reason, since, until, allow) VALUES ('pause', ?1, ?2, ?3, ?4)",
+                         (id, reason, since, until, allow, allow_started_runs) \
+                         VALUES ('pause', ?1, ?2, ?3, ?4, ?5)",
                         params![
                             pause.reason,
                             sqlite_time(pause.since),
                             pause.until.map(sqlite_time),
-                            allow_text(pause.allow),
+                            allow,
+                            started_runs,
                         ],
                     )
-                    .map_err(db_err(op, "write the pause"))?,
+                    .map_err(db_err(op, "write the pause"))?
+                }
                 None => conn
                     .execute(
                         "DELETE FROM runkon_queue_runner_pause WHERE id = 'pause'",
@@ -1746,15 +1833,18 @@ impl SchemaStore for SqliteQueueStore {
         schema_versions(&conn, "schema_version")
     }
 
-    /// Refuse a newer schema, then create the tables and record versions 1 (the queue
-    /// tables), 2 (the runner tables), 3 (the runner pause), 4 (the remembered results) and 5
-    /// (the gate deaths), in one transaction. Upgrades a database of any earlier version. Idempotent.
+    /// Refuse a newer schema, then create the tables, add the columns an older database's
+    /// tables lack, and record versions 1 (the queue tables), 2 (the runner tables), 3 (the
+    /// runner pause), 4 (the remembered results), 5 (the gate deaths) and 6 (the columns for
+    /// started runs under a pause, a delivered stop and dropped holds), in one transaction.
+    /// Upgrades a database of any earlier version and keeps its rows. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
         self.write(op, |conn| {
             refuse_newer_schema(conn, op)?;
             conn.execute_batch(QUEUE_SCHEMA_DDL)
                 .map_err(db_err(op, "create the tables"))?;
+            add_missing_columns(conn, op)?;
             for (version, description) in MIGRATIONS {
                 conn.execute(
                     "INSERT OR IGNORE INTO runkon_queue_schema_versions \
@@ -1835,6 +1925,16 @@ mod tests {
                 expected -= 1;
             }
         }
+        if version < 6 {
+            let conn = conn.lock().unwrap();
+            for (table, column, _) in ADDED_COLUMNS {
+                // Gone already when the older version lacks the table.
+                if has_column(&conn, "test", table, column).unwrap() {
+                    conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
+                        .unwrap();
+                }
+            }
+        }
         conn.lock()
             .unwrap()
             .execute(
@@ -1848,9 +1948,33 @@ mod tests {
         assert!(!versions.is_current());
     }
 
-    /// Every table is there and every version is recorded, once each.
+    /// The columns of `table`: name, type, whether it is `NOT NULL`, and its default.
+    fn columns(
+        conn: &Arc<Mutex<Connection>>,
+        table: &str,
+    ) -> Vec<(String, String, bool, Option<String>)> {
+        query_all(
+            &conn.lock().unwrap(),
+            "test",
+            "read the columns",
+            "SELECT name, type, \"notnull\", dflt_value FROM pragma_table_info(?1) ORDER BY cid",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .unwrap()
+    }
+
+    /// Every table is there, with the columns of a fresh database, and every version is
+    /// recorded, once each.
     fn assert_current(conn: &Arc<Mutex<Connection>>, store: &SqliteQueueStore) {
         assert_eq!(table_count(conn), CURRENT_TABLES);
+        let fresh = in_memory();
+        migrated(&fresh);
+        for (table, column, _) in ADDED_COLUMNS {
+            let found = columns(conn, table);
+            assert!(found.iter().any(|(name, ..)| name == column), "{found:?}");
+            assert_eq!(found, columns(&fresh, table), "{table}");
+        }
         let all: Vec<i64> = (1..=QUEUE_SCHEMA_VERSION).collect();
         assert_eq!(version_rows(conn), all);
         assert!(store.schema_version().unwrap().is_current());
@@ -2012,6 +2136,41 @@ mod tests {
             .unwrap();
         assert_eq!(store.gate_death("r").unwrap(), Some(GateDeath::Waiting));
         assert_eq!(store.run_resumes("r").unwrap(), 2);
+    }
+
+    #[test]
+    fn migrate_upgrades_a_version_5_database_and_keeps_its_runner_and_pause() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let info = RunnerInfo::new("host");
+        let claim = store.acquire_runner(&info, Duration::seconds(60), t0());
+        let Ok(RunnerClaim::Granted(lease)) = claim else {
+            panic!("expected a grant, got {claim:?}");
+        };
+        let pause = Pause::new("release", t0()).allowing(PauseAllow::FinishPhases);
+        store.set_paused(Some(pause.clone()), t0()).unwrap();
+        roll_back(&conn, &store, 5);
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        let record = store.runner().unwrap().expect("the runner row is kept");
+        assert_eq!(record.runner_id, info.id);
+        assert!(!record.stop_delivered && !record.drop_holds_requested);
+        assert_eq!(record.paused, Some(pause));
+
+        let pause = Pause::new("release", t0()).allowing(PauseAllow::StartedRunsAndFinishPhases);
+        store.set_paused(Some(pause.clone()), t0()).unwrap();
+        assert_eq!(store.pause().unwrap(), Some(pause));
+        assert!(store.request_stop(t0()).unwrap());
+        assert!(store.drop_holds(t0()).unwrap());
+        assert!(store.runner().unwrap().unwrap().drop_holds_requested);
+        let beat = store
+            .heartbeat(&lease, Duration::seconds(60), &[], t0())
+            .unwrap()
+            .applied()
+            .expect("the lease still holds");
+        assert!(beat.stop_requested && beat.drop_holds);
+        assert!(store.runner().unwrap().unwrap().stop_delivered);
     }
 
     #[test]

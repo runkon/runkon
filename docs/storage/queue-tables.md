@@ -173,7 +173,7 @@ These four tables belong to `runkon_queue::RunnerStore`, which the runner (`runk
 
 ### `runkon_queue_runner`
 
-The one runner allowed per database: its lease, its stop flag and its pool holds. The table holds at most one row, keyed `id = 'runner'`. A row stays after its runner stops, so `RunnerStore::runner` can report the last runner.
+The one runner allowed per database: its lease, its stop flag, its pool holds and what was asked of it. The table holds at most one row, keyed `id = 'runner'`. A row stays after its runner stops, so `RunnerStore::runner` can report the last runner.
 
 | Column | Type | Meaning |
 |---|---|---|
@@ -186,8 +186,10 @@ The one runner allowed per database: its lease, its stop flag and its pool holds
 | `heartbeat_at` | timestamp | Its last heartbeat. |
 | `lease_until` | timestamp | When its lease runs out. A runner is live while `stopped_at` is null and `lease_until` is after `now`; another runner may take over once it isn't. |
 | `stopped_at` | timestamp, nullable | When the runner released the lease. |
-| `stop_requested` | boolean (integer 0 or 1) | Set by `request_stop` from any process; the runner sees it at its next heartbeat and stops. Cleared on release and on acquire. |
+| `stop_requested` | boolean (integer 0 or 1) | Set by `request_stop` from any process; the runner sees it at its next heartbeat and stops. Cleared on release, on acquire, and by `cancel_stop` while `stop_delivered` is 0. |
 | `holds` | JSON | An array of `PoolHold`s, `{"pool": …, "until": …, "reason": …}`: the pools whose grants the runner holds after a refused admission, written with each heartbeat so another process (a status command) can show why a pool waits. A runner starts with none and asks admission again. |
+| `stop_delivered` | boolean (integer 0 or 1), default 0 | Set by the first heartbeat that reports `stop_requested`, in the same step: the runner acts on the stop, and `cancel_stop` no longer withdraws it. Cleared on release and on acquire. Came with version 6. |
+| `drop_holds_requested` | boolean (integer 0 or 1), default 0 | Set by `drop_holds` from any process. The next heartbeat writes an empty `holds`, reports the request to the runner and clears this, in one step. Cleared on release and on acquire too. Came with version 6. |
 
 ### `runkon_queue_run_resumes`
 
@@ -220,6 +222,7 @@ The runner's pause, set by `RunnerStore::set_paused` from any process: the runne
 | `since` | timestamp | When it was set. |
 | `until` | timestamp, nullable | When it lifts by itself; null holds until cleared. Always after the `now` it was set at. |
 | `allow` | text | What may still start: `nothing`, or `finish_phases` (phases marked finishing). |
+| `allow_started_runs` | boolean (integer 0 or 1), default 0 | Whether suspended runs that already started may be granted places and resume. With `allow` it gives the four `PauseAllow` values: 0 is `Nothing` or `FinishPhases`, 1 is `StartedRuns` or `StartedRunsAndFinishPhases`. Came with version 6. |
 
 ## `runkon_queue_schema_versions`
 
@@ -231,6 +234,6 @@ One row per schema migration applied to the store.
 | `description` | text | |
 | `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
 
-The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, and version 5 adds `runkon_queue_gate_deaths`; `migrate` on an older database adds each without touching the other rows. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, version 5 adds `runkon_queue_gate_deaths`, and version 6 adds the columns `stop_delivered` and `drop_holds_requested` to `runkon_queue_runner` and `allow_started_runs` to `runkon_queue_runner_pause`; `migrate` on an older database adds each table and column without losing a row, and the columns' defaults leave a stored runner and pause with their meaning. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
 These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.

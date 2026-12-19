@@ -219,7 +219,7 @@ pub enum QueueEvent {
     },
     /// The runner saw a pause ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)):
     /// at its start, or at the poll after the pause was set or changed. It starts nothing
-    /// new but keeps the queue's books.
+    /// new, except what `allow` permits, but keeps the queue's books.
     #[serde(rename = "queue.paused")]
     Paused {
         /// The runner's id.
@@ -230,7 +230,7 @@ pub enum QueueEvent {
         since: DateTime<Utc>,
         /// When it lifts by itself, if it does.
         until: Option<DateTime<Utc>>,
-        /// What may still start.
+        /// What may still go on.
         allow: PauseAllow,
     },
     /// The runner saw the pause cleared, or its `until` pass, and starts work again.
