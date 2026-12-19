@@ -9,8 +9,8 @@ use runkon_pool::{Holder, PoolKey};
 use serde::de::DeserializeOwned;
 
 use super::{
-    flow_err, is_waiting, item_of_root, item_place, lease_ran_out, own_resource_wait, pool_err,
-    PollReport, Runner,
+    flow_err, is_waiting, item_of_root, lease_ran_out, own_resource_wait, pool_err, PollReport,
+    Runner,
 };
 use crate::claim::ClaimEnd;
 use crate::error::QueueError;
@@ -119,6 +119,9 @@ where
         if self.pause_holds_run(item, now)? {
             return Ok(());
         }
+        // Its grant needs the host's answer: the run stays out of line until there is one,
+        // rather than join and leave at every poll.
+        self.run_agent_pool(item)?;
         let priority = item.map_or(0, |i| i.position);
         if self
             .stores
@@ -206,13 +209,18 @@ where
             Some(item) => self.phase_def_of(item)?,
             None => None,
         };
-        let agent_pool = def.as_ref().and_then(|d| d.agent_pool());
 
         let resumes = self.stores.runner.run_resumes(root)?;
         if resumes >= self.config.max_resumes {
             return self.give_up(root, dead, item.zip(def), resumes, now, report);
         }
 
+        // After the cap, so an error from the host can't keep a run from being given up, and
+        // before the resume is counted, so it uses none up.
+        let agent_pool = match item.zip(def.as_ref()) {
+            Some((item, def)) => self.item_agent_pool(item, def)?,
+            None => None,
+        };
         // Admission: a dead run of an agent-running phase resumes only when its pool
         // admits it; it stays `needs_resume` until then.
         if let Some(pool) = &agent_pool {
@@ -306,7 +314,7 @@ where
             };
             if !def.runs_agents {
                 let statuses = self.stores.pools.status().map_err(pool_err)?;
-                self.release_place(item_place(&statuses, &def.pool, &item.id).as_ref())?;
+                self.release_place(self.held_place(item, &def, &statuses).as_ref())?;
             }
             let why = message.clone();
             self.end_claim(parked.claim.as_ref(), ClaimEnd::Failed { why }, now)?;

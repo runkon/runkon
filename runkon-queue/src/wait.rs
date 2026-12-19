@@ -159,7 +159,8 @@ pub struct WaitFacts {
     /// `None` with a hold counts as holding.
     pub after: Option<AfterStatus>,
     /// The item's line for the pool of its next phase, when it waits for a place there
-    /// ([`place_in_line`]); `None` when it holds one or needs none.
+    /// ([`pool_line`], with the pool [`QueueHost::pool`](crate::QueueHost::pool) answers);
+    /// `None` when it holds one or needs none.
     pub pool_line: Option<PoolLine>,
     /// Whether the runner is going.
     pub runner: RunnerState,
@@ -268,6 +269,21 @@ pub fn place_in_line(status: &PoolStatus, item: &ItemId) -> Option<PoolLine> {
         pool: status.pool.clone(),
         place_in_line: place,
     })
+}
+
+/// `item`'s line in `pool`, the host's answer to
+/// [`QueueHost::pool`](crate::QueueHost::pool) for its next phase, from a
+/// [`PoolStore::status`](runkon_pool::PoolStore::status) read: as [`place_in_line`], and
+/// also for a pool `statuses` doesn't list, such as a `merge:*` key nobody uses yet, where
+/// the item hasn't joined the line.
+pub fn pool_line(statuses: &[PoolStatus], pool: &PoolKey, item: &ItemId) -> Option<PoolLine> {
+    match statuses.iter().find(|status| &status.pool == pool) {
+        Some(status) => place_in_line(status, item),
+        None => Some(PoolLine {
+            pool: pool.clone(),
+            place_in_line: None,
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -654,6 +670,24 @@ mod tests {
             Some(line(None))
         );
         assert_eq!(place_in_line(&status(&[&mine], &[]), &me), None);
+    }
+
+    #[test]
+    fn pool_line_names_a_pool_that_is_listed_or_not() {
+        let me = ItemId::new();
+        let mine = me.to_string();
+        let agent = PoolKey::new("agent");
+        let waits = [status(&["other"], &[&mine])];
+        assert_eq!(pool_line(&waits, &agent, &me), Some(line(Some(1))));
+        let holds = [status(&[&mine], &[])];
+        assert_eq!(pool_line(&holds, &agent, &me), None);
+
+        let unused = PoolKey::new("merge:a");
+        let expected = PoolLine {
+            pool: unused.clone(),
+            place_in_line: None,
+        };
+        assert_eq!(pool_line(&holds, &unused, &me), Some(expected));
     }
 
     #[test]

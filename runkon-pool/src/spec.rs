@@ -45,8 +45,8 @@ pub(crate) fn validate_key(key: &PoolKey) -> Result<(), PoolError> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Capacities {
     exact: BTreeMap<String, Entry>,
-    /// Pattern prefixes (the key without its trailing `*`), longest first.
-    patterns: Vec<(String, Entry)>,
+    /// Pattern keys, longest first.
+    patterns: Vec<(PoolKey, Entry)>,
 }
 
 impl Capacities {
@@ -86,29 +86,27 @@ impl Capacities {
 
     /// The entry for `key` (a concrete key or a pattern), created empty if missing.
     fn entry_mut(&mut self, key: &str) -> &mut Entry {
-        match key.strip_suffix('*') {
-            Some(prefix) => {
-                let at = match self.patterns.iter().position(|(p, _)| p == prefix) {
-                    Some(at) => at,
-                    None => {
-                        // Keep the patterns longest first, then in key order.
-                        let at = self
-                            .patterns
-                            .iter()
-                            .position(|(p, _)| {
-                                p.len() < prefix.len()
-                                    || (p.len() == prefix.len() && p.as_str() > prefix)
-                            })
-                            .unwrap_or(self.patterns.len());
-                        self.patterns
-                            .insert(at, (prefix.to_string(), Entry::default()));
-                        at
-                    }
-                };
-                &mut self.patterns[at].1
-            }
-            None => self.exact.entry(key.to_string()).or_default(),
+        let pattern = PoolKey::new(key);
+        if !pattern.is_pattern() {
+            return self.exact.entry(key.to_string()).or_default();
         }
+        let at = match self.patterns.iter().position(|(p, _)| *p == pattern) {
+            Some(at) => at,
+            None => {
+                // Keep the patterns longest first, then in key order.
+                let at = self
+                    .patterns
+                    .iter()
+                    .position(|(p, _)| {
+                        p.as_str().len() < key.len()
+                            || (p.as_str().len() == key.len() && p.as_str() > key)
+                    })
+                    .unwrap_or(self.patterns.len());
+                self.patterns.insert(at, (pattern, Entry::default()));
+                at
+            }
+        };
+        &mut self.patterns[at].1
     }
 
     /// Record `specs` as defaults: an upsert of each spec's default that keeps any
@@ -135,25 +133,23 @@ impl Capacities {
     pub(crate) fn clear_override(&mut self, key: &PoolKey) -> Result<bool, PoolError> {
         validate_key(key)?;
         let text = key.as_str();
-        let prefix = text.strip_suffix('*');
-        let entry = match prefix {
-            Some(prefix) => self
-                .patterns
+        let entry = if key.is_pattern() {
+            self.patterns
                 .iter_mut()
-                .find(|(p, _)| p == prefix)
-                .map(|(_, e)| e),
-            None => self.exact.get_mut(text),
+                .find(|(p, _)| p == key)
+                .map(|(_, e)| e)
+        } else {
+            self.exact.get_mut(text)
         };
         let Some(entry) = entry else {
             return Ok(false);
         };
         let had = entry.override_.take().is_some();
         if entry.default.is_none() {
-            match prefix {
-                Some(prefix) => self.patterns.retain(|(p, _)| p != prefix),
-                None => {
-                    self.exact.remove(text);
-                }
+            if key.is_pattern() {
+                self.patterns.retain(|(p, _)| p != key);
+            } else {
+                self.exact.remove(text);
             }
         }
         Ok(had)
@@ -173,7 +169,7 @@ impl Capacities {
                 self.patterns
                     .iter()
                     .filter(|(_, e)| e.in_force().is_some())
-                    .find(|(p, _)| key.starts_with(p.as_str()))
+                    .find(|(p, _)| p.covers(pool))
                     .map(|(_, e)| e)
             })
     }

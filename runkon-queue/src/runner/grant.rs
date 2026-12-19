@@ -8,12 +8,9 @@ use runkon_flow::types::WaitingOn;
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
-use super::{
-    is_waiting, item_of_root, item_place, phase_run, pool_err, with_causes, Next, PollReport,
-    Runner, StartHold,
-};
+use super::{item_of_root, phase_run, pool_err, with_causes, Next, PollReport, Runner, StartHold};
 use crate::after::{after_status, AfterStatus};
-use crate::claim::{claim_with_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
+use crate::claim::{check_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{QueueHost, ResumeReason, RunResume, RunStart, StartGate};
@@ -91,7 +88,8 @@ where
         // Replaced whole, so a reader never sees a half-built list.
         self.memory().start_holds = holds;
         for (item, def, place) in held_starts {
-            if let Err(e) = self.start_phase(&item, &def, Some(place), now, report) {
+            let pool = place.pool.clone();
+            if let Err(e) = self.start_phase(&item, &def, &pool, Some(place), now, report) {
                 tracing::warn!(
                     "runner: could not start item {}'s phase {}: {e}",
                     item.id,
@@ -157,6 +155,13 @@ where
             }
         }
         Ok(())
+    }
+
+    /// Take `holder` out of the line of each of `pools`.
+    fn leave_lines(&self, pools: &[&PoolKey], holder: &Holder) -> Result<(), QueueError> {
+        pools
+            .iter()
+            .try_for_each(|pool| self.leave_line(pool, holder))
     }
 
     /// Take `holder` out of `pool`'s line.
@@ -238,7 +243,8 @@ where
 
     /// Bring a pending item, or one whose phase is done, into its next phase; then put an
     /// item waiting to start a phase in its pool's line when nothing holds it back, or take
-    /// it out of line when something does (the pause among them). An item the host holds is
+    /// it out of line when something does (the pause among them). An item whose pool the host
+    /// changed moves to the new line. An item the host holds, or can't name a pool for, is
     /// added to `holds`, and one whose phase has a remembered result that still holds ends
     /// the phase with it. Returns the item, its phase and its place when it already holds the
     /// place.
@@ -279,15 +285,39 @@ where
             .claim
             .as_ref()
             .is_some_and(|c| c.claimant != self.claimant() && c.lease_until >= now);
-        // Join and leave the line only on a change: each is a write on a database backend.
-        let waiting = is_waiting(statuses, &def.pool, &holder);
+        // Join and leave a line only on a change: each is a write on a database backend.
+        let waiting_in: Vec<&PoolKey> = statuses
+            .iter()
+            .filter(|s| s.waiters.iter().any(|w| w.holder.same_as(&holder)))
+            .map(|s| &s.pool)
+            .collect();
         if claimed_by_other || !self.ready(&item, by_id, now)? || self.pause_holds(&def, now) {
-            if waiting {
-                self.leave_line(&def.pool, &holder)?;
-            }
+            self.leave_lines(&waiting_in, &holder)?;
             return Ok(None);
         }
-        let place = item_place(statuses, &def.pool, &item.id);
+        let (pool, place) = match self.pool_and_place(&item, &def, statuses) {
+            Ok(found) => found,
+            Err(e) => {
+                let reason = with_causes(&e);
+                tracing::warn!(
+                    "runner: could not ask the host for item {}'s pool in phase {}: {reason}",
+                    item.id,
+                    def.name
+                );
+                holds.insert(
+                    item.id,
+                    StartHold {
+                        item: item.id,
+                        phase: def.name.clone(),
+                        reason,
+                    },
+                );
+                self.leave_lines(&waiting_in, &holder)?;
+                // Its place, if any, can't be known from here: it runs out.
+                self.give_back_start(&item, None, now)?;
+                return Ok(None);
+            }
+        };
         let on_hold = |hold| {
             holds.insert(item.id, hold);
         };
@@ -295,23 +325,24 @@ where
             .check_start(&item, &def, place.as_ref(), on_hold, now)?
             .is_none()
         {
-            if waiting {
-                self.leave_line(&def.pool, &holder)?;
-            }
+            self.leave_lines(&waiting_in, &holder)?;
             return Ok(None);
         }
+        let (here, elsewhere): (Vec<&PoolKey>, Vec<&PoolKey>) =
+            waiting_in.into_iter().partition(|waits| **waits == pool);
+        self.leave_lines(&elsewhere, &holder)?;
         if let Some(place) = place {
             return Ok(Some((item, def, place)));
         }
-        if !waiting
+        if here.is_empty()
             && self
                 .stores
                 .pools
-                .join(&def.pool, &holder, item.position, now)
+                .join(&pool, &holder, item.position, now)
                 .map_err(pool_err)?
         {
             self.notify(vec![QueueEvent::PoolWaiting {
-                pool: def.pool.clone(),
+                pool,
                 holder,
                 item: Some(item.id),
             }]);
@@ -508,7 +539,22 @@ where
             self.leave_line(pool, holder)?;
             return Ok(Next::Continue);
         }
-        if self.is_agent_pool(pool) && !self.admit_resume(item, run_id, pool, now)? {
+        let agent_pool = match self.run_agent_pool(item) {
+            Ok(agent_pool) => agent_pool,
+            Err(e) => {
+                tracing::warn!(
+                    "runner: could not find the agent pool of run {root}, which waits for pool \
+                     {pool}: {}",
+                    with_causes(&e)
+                );
+                // Out of line, so it doesn't block the holders behind it: `rejoin_orphans`
+                // puts it back once the host answers.
+                self.leave_line(pool, holder)?;
+                return Ok(Next::PassedOver);
+            }
+        };
+        let runs_agents = agent_pool.as_ref() == Some(pool) || self.is_agent_pool(pool);
+        if runs_agents && !self.admit_resume(item, run_id, pool, now)? {
             return Ok(Next::StopPool);
         }
         let Some(place) = self
@@ -518,10 +564,6 @@ where
             .map_err(pool_err)?
         else {
             return Ok(Next::StopPool);
-        };
-        let agent_pool = match item {
-            Some(item) => self.phase_def_of(item)?.and_then(|def| def.agent_pool()),
-            None => None,
         };
         let reason = ResumeReason::Granted { pool: pool.clone() };
         let resume = RunResume::new(reason.clone(), priority, agent_pool);
@@ -584,17 +626,18 @@ where
             self.leave_line(pool, holder)?;
             return Ok(Next::Continue);
         }
-        self.start_phase(item, &def, None, now, report)
+        self.start_phase(item, &def, pool, None, now, report)
     }
 
-    /// Claim `item` (through the host's admission check), take its place (or use `held`),
-    /// and start its phase's run. The host is asked first whether it may start, and whether a
-    /// remembered result holds: it was asked when the item lined up, but items started since
-    /// may have changed the answer.
+    /// Claim `item` (through the host's admission check), take its place in `pool` (or use
+    /// `held`, a place there), and start its phase's run. The host is asked first whether it
+    /// may start, and whether a remembered result holds: it was asked when the item lined up,
+    /// but items started since may have changed the answer.
     fn start_phase(
         &self,
         item: &StoredItem,
         def: &PhaseDef,
+        pool: &PoolKey,
         held: Option<Place>,
         now: DateTime<Utc>,
         report: &mut PollReport,
@@ -605,30 +648,33 @@ where
         };
         let Some(fingerprint) = self.check_start(item, def, held.as_ref(), on_hold, now)? else {
             if held.is_none() {
-                self.leave_line(&def.pool, &holder)?;
+                self.leave_line(pool, &holder)?;
             }
             return Ok(Next::PassedOver);
         };
-        let claimed = claim_with_admission::<P, H, _>(
-            self.stores.queue.as_ref(),
-            self.host.as_ref(),
-            &item.id,
-            &self.claimant(),
-            self.config.claim_lease,
-            now,
-        )?;
+        self.learn_agent_pool(def, pool);
+        let refused = if def.runs_agents {
+            check_admission::<P, H>(self.host.as_ref(), item, pool, now)?
+        } else {
+            None
+        };
+        let (queue, lease) = (&self.stores.queue, self.config.claim_lease);
+        let claimed = match refused {
+            Some(refused) => refused,
+            None => queue.claim(&item.id, &self.claimant(), lease, now)?,
+        };
         if let Some(expired) = &claimed.expired {
             self.notify(expired.events());
         }
         let claim = match claimed.outcome {
             ClaimOutcome::Granted(claim) => claim,
             ClaimOutcome::Refused(ClaimRefusal::NotAdmitted { until, reason }) => {
-                self.set_hold(&def.pool, until, reason);
+                self.set_hold(pool, until, reason);
                 return Ok(Next::StopPool);
             }
             ClaimOutcome::Refused(refusal) => {
                 tracing::info!("runner: item {} can't be claimed: {refusal:?}", item.id);
-                self.leave_line(&def.pool, &holder)?;
+                self.leave_line(pool, &holder)?;
                 return Ok(Next::Continue);
             }
         };
@@ -645,13 +691,7 @@ where
             None => match self
                 .stores
                 .pools
-                .acquire(
-                    &def.pool,
-                    &holder,
-                    item.position,
-                    self.config.place_lease,
-                    now,
-                )
+                .acquire(pool, &holder, item.position, self.config.place_lease, now)
                 .map_err(pool_err)?
             {
                 Some(place) => place,
@@ -664,7 +704,7 @@ where
         };
         if granted_now {
             self.notify(vec![QueueEvent::PoolGranted {
-                pool: def.pool.clone(),
+                pool: pool.clone(),
                 holder,
                 item: Some(item.id),
             }]);
@@ -724,7 +764,7 @@ where
         };
         let new_run = resume_from.is_none();
         let start_place = def.runs_agents.then(|| place.clone());
-        let agent_pool = def.agent_pool();
+        let agent_pool = def.runs_agents.then(|| place.pool.clone());
 
         let extra = match self.host.prepare(&item, def) {
             Err(e @ QueueError::Transient { .. }) => return Ok(Launched::NotYet(e)),

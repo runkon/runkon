@@ -9,7 +9,7 @@ use runkon_flow::types::{WaitingOn, WorkflowRun};
 use runkon_pool::{Holder, Place, PoolStatus};
 use serde::de::DeserializeOwned;
 
-use super::{flow_err, item_of_root, item_place, pool_err, PollReport, Runner};
+use super::{flow_err, item_of_root, pool_err, PollReport, Runner};
 use crate::claim::{Claim, ClaimEnd};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
@@ -71,7 +71,7 @@ where
         let place = if def.runs_agents {
             None
         } else {
-            item_place(statuses, &def.pool, &item.id)
+            self.held_place(&item, &def, statuses)
         };
 
         let Some(run) = self.get_run(&run_id)? else {
@@ -349,18 +349,20 @@ where
         {
             return Ok(());
         }
+        let (start_place, agent_pool) = if def.runs_agents {
+            let (pool, place) = self.pool_and_place(item, def, statuses)?;
+            (place, Some(pool))
+        } else {
+            (None, None)
+        };
         let decoded = self.decode(item)?;
         let extra = self.host.prepare(&decoded, def)?;
         let mut launch = self.host.launch(&decoded, def)?;
         launch.inputs.extend(extra);
         let start = RunStart {
             launch,
-            start_place: if def.runs_agents {
-                item_place(statuses, &def.pool, &item.id)
-            } else {
-                None
-            },
-            agent_pool: def.agent_pool(),
+            start_place,
+            agent_pool,
             pool_priority: item.position,
         };
         tracing::info!("runner: run {} is still pending; starting it again", run.id);

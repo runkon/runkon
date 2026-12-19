@@ -13,9 +13,10 @@
 //!    item parked with [`ParkReason::RunDied`](crate::ParkReason::RunDied).
 //! 2. **Grant:** put items parked on a remembered answer whose
 //!    [`fingerprint`](QueueHost::fingerprint) changed back in their phase, then put ready
-//!    items in their phase pool's line ([`PoolStore::join`]), then, for each pool with a free place, take its
-//!    [`grantable`](PoolStore::grantable) holders in order: a suspended run is granted the
-//!    place and its root resumed; an item is claimed through the host's admission check
+//!    items in the line ([`PoolStore::join`]) of the pool the host chooses for them
+//!    ([`QueueHost::pool`], the phase's own by default), then, for each pool with a free
+//!    place, take its [`grantable`](PoolStore::grantable) holders in order: a
+//!    suspended run is granted the place and its root resumed; an item is claimed through the host's admission check
 //!    and its phase's run created and started. A refused admission holds every grant in
 //!    that pool (an agent-running pool) until the host's time, while other pools go on. An
 //!    item the host holds with [`may_start`](QueueHost::may_start) stays out of line,
@@ -115,7 +116,13 @@ pub struct RunnerConfig {
     pub start_grace: Duration,
     /// Pools that run agents besides the pools of the phases that
     /// [run agents](crate::PhaseDef::runs_agents): admission is asked before a run
-    /// resumes in them, and a refusal holds them.
+    /// resumes in them, and a refusal holds them. A pattern (`agent:*`) covers every key it
+    /// matches.
+    ///
+    /// The runner learns the keys [`QueueHost::pool`] answers for such phases as items use
+    /// them. A host that answers its own keys, and also has runs outside the queue waiting
+    /// in those pools, lists their pattern here, so a key no item has used since the runner
+    /// started counts too.
     pub extra_agent_pools: Vec<PoolKey>,
 }
 
@@ -185,7 +192,7 @@ pub struct PollReport {
 }
 
 /// One item whose start the host holds ([`QueueHost::may_start`], or a failed
-/// [`QueueHost::fingerprint`]), as of the runner's last
+/// [`QueueHost::pool`] or [`QueueHost::fingerprint`]), as of the runner's last
 /// poll. See [`Runner::start_holds`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartHold {
@@ -193,7 +200,7 @@ pub struct StartHold {
     pub item: ItemId,
     /// The phase it waits to start.
     pub phase: PhaseName,
-    /// Why, in the host's words, or the text of the error: from `may_start`, from
+    /// Why, in the host's words, or the text of the error: from `pool`, `may_start` or
     /// `fingerprint`, or from the store when it couldn't read a remembered result.
     pub reason: String,
 }
@@ -215,6 +222,9 @@ struct Memory {
     reopening: HashMap<String, DateTime<Utc>>,
     /// The root of each run that waits for a pool place, kept between polls.
     waiter_roots: HashMap<String, String>,
+    /// The pools [`QueueHost::pool`] answered for phases that run agents, beyond the ones
+    /// known at the start.
+    agent_pools: HashSet<PoolKey>,
     /// The pause active at the last heartbeat (or at the start), as announced with
     /// `queue.paused`.
     pause: Option<Pause>,
@@ -231,6 +241,8 @@ pub struct Runner<P, H> {
     host: Arc<H>,
     config: RunnerConfig,
     info: RunnerInfo,
+    /// The pools known to run agents at the start, patterns among them: see
+    /// [`is_agent_pool`](Self::is_agent_pool).
     agent_pools: HashSet<PoolKey>,
     memory: Mutex<Memory>,
     stop: RunnerStop,
@@ -305,6 +317,7 @@ where
                 start_holds: HashMap::new(),
                 suspended_seen: HashSet::new(),
                 waiter_roots: HashMap::new(),
+                agent_pools: HashSet::new(),
                 started_at: HashMap::new(),
                 reopening: HashMap::new(),
                 pause: None,
@@ -330,6 +343,7 @@ where
             Ok(pause) => runner.see_pause(pause.filter(|p| p.is_active(now))),
             Err(e) => tracing::warn!("runner: could not read the pause: {e}"),
         }
+        runner.learn_agent_pools();
         Ok(runner)
     }
 
@@ -367,8 +381,9 @@ where
         holds
     }
 
-    /// The items whose start the host held ([`QueueHost::may_start`]) at the last poll, by
-    /// item id, with the reason it gave: the per-item counterpart of [`holds`](Self::holds).
+    /// The items whose start the host held ([`QueueHost::may_start`]), or couldn't answer
+    /// about, at the last poll, by item id, with the reason it gave: the per-item
+    /// counterpart of [`holds`](Self::holds).
     pub fn start_holds(&self) -> Vec<StartHold> {
         let mut holds: Vec<StartHold> = self.memory().start_holds.values().cloned().collect();
         holds.sort_by_key(|hold| hold.item);
@@ -520,8 +535,114 @@ where
         item.decode::<P>()
     }
 
+    /// Whether agents run in `pool`: known at the start, by key or by a pattern, or learned
+    /// since from the host's answers.
     fn is_agent_pool(&self, pool: &PoolKey) -> bool {
-        self.agent_pools.contains(pool)
+        self.agent_pools.iter().any(|known| known.covers(pool))
+            || self.memory().agent_pools.contains(pool)
+    }
+
+    /// Remember that agents run in `pool`, an item's pool for the phase `def`, when the
+    /// phase runs agents.
+    fn learn_agent_pool(&self, def: &PhaseDef, pool: &PoolKey) {
+        if def.runs_agents && !self.is_agent_pool(pool) {
+            self.memory().agent_pools.insert(pool.clone());
+        }
+    }
+
+    /// Learn the agent pools of the items already in a phase that runs agents, so a run of
+    /// an earlier runner that waits in one is known to wait for an agent place. Each failure
+    /// is logged.
+    fn learn_agent_pools(&self) {
+        let items = match self.stores.queue.list_open() {
+            Ok(items) => items,
+            Err(e) => return tracing::warn!("runner: could not list the queue: {e}"),
+        };
+        for item in &items {
+            if let Err(e) = self.run_agent_pool(Some(item)) {
+                tracing::warn!(
+                    "runner: could not find the agent pool of item {}: {}",
+                    item.id,
+                    with_causes(&e)
+                );
+            }
+        }
+    }
+
+    /// The pool `item` takes its place in for the phase `def`, as the host answers now. A
+    /// payload that can't be read gives the phase's own pool: the start reports it.
+    fn item_pool(&self, item: &StoredItem, def: &PhaseDef) -> Result<PoolKey, QueueError> {
+        let Ok(decoded) = self.decode(item) else {
+            return Ok(def.pool.clone());
+        };
+        let pool = self.host.pool(&decoded, def)?;
+        self.learn_agent_pool(def, &pool);
+        Ok(pool)
+    }
+
+    /// The pool a run of `item`'s phase `def` takes its agent places from: `None`, without
+    /// asking the host, for a phase that runs no agents.
+    fn item_agent_pool(
+        &self,
+        item: &StoredItem,
+        def: &PhaseDef,
+    ) -> Result<Option<PoolKey>, QueueError> {
+        def.runs_agents
+            .then(|| self.item_pool(item, def))
+            .transpose()
+    }
+
+    /// [`item_agent_pool`](Self::item_agent_pool) for the phase `item` is in; `None` for a
+    /// run of no item.
+    fn run_agent_pool(&self, item: Option<&StoredItem>) -> Result<Option<PoolKey>, QueueError> {
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        match self.phase_def_of(item)? {
+            Some(def) => self.item_agent_pool(item, &def),
+            None => Ok(None),
+        }
+    }
+
+    /// `item`'s pool for the phase `def`, and its place there if it holds one. A place taken
+    /// for this phase decides the pool, and the host isn't asked, so the place keeps the key
+    /// it was taken with. Otherwise the host chooses, and a place the item holds there counts
+    /// whatever phase it was taken for: a pool knows a holder by its item only.
+    fn pool_and_place(
+        &self,
+        item: &StoredItem,
+        def: &PhaseDef,
+        statuses: &[PoolStatus],
+    ) -> Result<(PoolKey, Option<Place>), QueueError> {
+        if let Some(place) = phase_place(statuses, &item.id, &def.name) {
+            return Ok((place.pool.clone(), Some(place)));
+        }
+        let pool = self.item_pool(item, def)?;
+        let place = item_place(statuses, &pool, &item.id);
+        Ok((pool, place))
+    }
+
+    /// The place `item` holds for the phase `def`. When the host has to be asked for the
+    /// pool and can't answer, that is logged and no place is found.
+    fn held_place(
+        &self,
+        item: &StoredItem,
+        def: &PhaseDef,
+        statuses: &[PoolStatus],
+    ) -> Option<Place> {
+        match self.pool_and_place(item, def, statuses) {
+            Ok((_, place)) => place,
+            Err(e) => {
+                tracing::warn!(
+                    "runner: could not ask the host which pool item {}'s place for phase {} is \
+                     in: {}",
+                    item.id,
+                    def.name,
+                    with_causes(&e)
+                );
+                None
+            }
+        }
     }
 
     /// Remember `pause` (the one active now, if any), announcing a change: `queue.paused`
@@ -822,7 +943,20 @@ fn own_resource_wait(run: &WorkflowRun) -> Option<(String, PoolKey, String)> {
     }
 }
 
-/// The place `item` holds in `pool`, from a `status()` read.
+/// The place `item` took for `phase`, in any pool, from a `status()` read.
+fn phase_place(statuses: &[PoolStatus], item: &ItemId, phase: &PhaseName) -> Option<Place> {
+    let id = item.to_string();
+    statuses
+        .iter()
+        .flat_map(|s| s.places.iter())
+        .find(|p| {
+            matches!(&p.holder, Holder::QueueItem { item_id, phase: taken_for }
+                if *item_id == id && taken_for == phase.as_str())
+        })
+        .cloned()
+}
+
+/// The place `item` holds in `pool`, whatever phase took it, from a `status()` read.
 fn item_place(statuses: &[PoolStatus], pool: &PoolKey, item: &ItemId) -> Option<Place> {
     let id = item.to_string();
     statuses

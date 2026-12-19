@@ -51,7 +51,8 @@ pub struct PhaseDef {
     pub name: PhaseName,
     /// The workflow an item runs in this phase.
     pub workflow: String,
-    /// The pool a phase start takes a place in.
+    /// The pool a phase start takes a place in, unless the host chooses another for the item
+    /// with [`QueueHost::pool`](crate::QueueHost::pool).
     pub pool: PoolKey,
     /// Whether the phase runs agents, so a claim by an agent goes through the host's
     /// admission check ([`QueueHost::admit`](crate::QueueHost::admit)) and a usage hold
@@ -73,11 +74,6 @@ pub struct PhaseDef {
 }
 
 impl PhaseDef {
-    /// The pool this phase's run takes its agent places from, when it runs agents.
-    pub(crate) fn agent_pool(&self) -> Option<PoolKey> {
-        self.runs_agents.then(|| self.pool.clone())
-    }
-
     /// A required phase that runs no agents.
     pub fn new(
         name: impl Into<PhaseName>,
