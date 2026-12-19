@@ -26,9 +26,10 @@
 //!   attempts listed. An agent's claim goes through the host's admission check
 //!   ([`claim_with_admission`]).
 //! - **Waits.** [`wait_for`] works out what an item waits for, in a fixed order, from plain
-//!   [`WaitFacts`].
+//!   [`WaitFacts`]; [`pool_line`] finds its place in a pool's line.
 //! - **The host.** [`QueueHost`] is what the queue asks of the application that embeds it.
-//!   It may hold one item's start ([`QueueHost::may_start`]) without holding the pool.
+//!   It may choose the pool an item takes its place in ([`QueueHost::pool`]), and hold one
+//!   item's start ([`QueueHost::may_start`]) without holding the pool.
 //! - **The runner.** [`Runner`] is the one scheduler per database: each poll it reaps
 //!   expired places, claims and dead runs (resuming a dead run up to
 //!   [`RunnerConfig::max_resumes`] times), grants free pool places in queue order (starting
@@ -141,8 +142,8 @@ pub use sqlite::{SqliteQueueStore, QUEUE_SCHEMA_DDL};
 pub use state::{PhaseState, PhaseStep, ResumeFrom};
 pub use store::QueueStore;
 pub use wait::{
-    place_in_line, wait_for, Blocker, BlockerStatus, PersonRequest, PoolLine, RunnerState,
-    UsageHold, Wait, WaitFacts,
+    place_in_line, pool_line, wait_for, Blocker, BlockerStatus, PersonRequest, PoolLine,
+    RunnerState, UsageHold, Wait, WaitFacts,
 };
 
 /// Fixtures for the unit tests: plain values, no host or store.

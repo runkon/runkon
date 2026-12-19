@@ -46,6 +46,15 @@ impl PoolKey {
     pub fn is_pattern(&self) -> bool {
         self.0.ends_with('*')
     }
+
+    /// Whether this key covers `other`: a pattern covers every key that starts with the
+    /// text before its `*`, and a concrete key covers only itself.
+    pub fn covers(&self, other: &PoolKey) -> bool {
+        match self.0.strip_suffix('*') {
+            Some(prefix) => other.0.starts_with(prefix),
+            None => self == other,
+        }
+    }
 }
 
 impl fmt::Display for PoolKey {
@@ -287,6 +296,20 @@ mod tests {
     fn key_pattern() {
         assert!(PoolKey::new("merge:*").is_pattern());
         assert!(!PoolKey::new("merge:a").is_pattern());
+    }
+
+    #[test]
+    fn key_covers() {
+        let pattern = PoolKey::new("merge:*");
+        assert!(pattern.covers(&PoolKey::new("merge:a")));
+        assert!(pattern.covers(&PoolKey::new("merge:")));
+        assert!(!pattern.covers(&PoolKey::new("merge")));
+        assert!(!pattern.covers(&PoolKey::new("agent:a")));
+
+        let concrete = PoolKey::new("merge:a");
+        assert!(concrete.covers(&concrete));
+        assert!(!concrete.covers(&PoolKey::new("merge:ab")));
+        assert!(!concrete.covers(&pattern));
     }
 
     #[test]

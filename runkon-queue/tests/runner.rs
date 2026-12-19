@@ -60,6 +60,8 @@ struct FakeHost {
     /// The answers to `fingerprint` per item, in order, the last one repeated; `None` for an
     /// item not listed.
     inputs: Mutex<HashMap<ItemId, VecDeque<String>>>,
+    /// The answers to `pool` per item and phase; the phase's pool for one not listed.
+    pools: Mutex<HashMap<(ItemId, PhaseName), PoolKey>>,
     /// The host methods that fail transiently, by name and item.
     transient: Mutex<HashSet<(&'static str, ItemId)>>,
     /// When set, the failures above carry a source error, itself caused by this.
@@ -250,6 +252,13 @@ impl QueueHost<Value> for FakeHost {
             .unwrap_or(Admission::Admitted))
     }
 
+    fn pool(&self, item: &QueueItem<Value>, phase: &PhaseDef) -> Result<PoolKey, QueueError> {
+        self.check_item("pool", item.id)?;
+        let pools = self.pools.lock().unwrap();
+        let chosen = pools.get(&(item.id, phase.name.clone()));
+        Ok(chosen.unwrap_or(&phase.pool).clone())
+    }
+
     fn blocker(
         &self,
         _item: &QueueItem<Value>,
@@ -316,6 +325,7 @@ fn world_with(agent_capacity: u32, phases: Phases) -> World {
     let pools = Arc::new(
         InMemoryPoolStore::new(vec![
             PoolSpec::new("agent", agent_capacity),
+            PoolSpec::new("agent:*", 1),
             PoolSpec::new("check", 1),
             PoolSpec::new("merge:*", 1),
         ])
@@ -336,6 +346,7 @@ fn world_with(agent_capacity: u32, phases: Phases) -> World {
         gates: Mutex::default(),
         subjects: Mutex::default(),
         inputs: Mutex::default(),
+        pools: Mutex::default(),
         transient: Mutex::default(),
         cause: Mutex::default(),
     });
@@ -1623,6 +1634,26 @@ fn a_run_still_pending_after_the_start_grace_is_started_again() {
         assert_eq!(again.start_place, first.start_place);
         assert_eq!(again.agent_pool, Some(PoolKey::new("agent")));
     }
+}
+
+#[test]
+fn a_run_still_pending_is_started_again_in_its_items_pool() {
+    let key = PoolKey::new("agent:a");
+    let w = world(1);
+    let a = w.enqueue_in("run", "agent:a");
+    let runner = w.runner();
+    w.poll(&runner);
+    let run = w.run_of(a);
+    assert_eq!(w.start_count(), 1);
+
+    // The place is already held, so a changed answer doesn't move the run.
+    w.choose_pool(a, "run", "agent:b");
+    w.clock.advance(11);
+    w.poll(&runner);
+    assert_eq!(w.start_count(), 2);
+    let again = w.start_of(&run);
+    assert_eq!(again.start_place.expect("a start place").pool, key);
+    assert_eq!(again.agent_pool, Some(key));
 }
 
 #[test]
@@ -3900,4 +3931,408 @@ fn a_pause_holds_a_reuse_but_not_the_check_of_a_parked_item() {
     assert!(w.poll(&runner).started.is_empty());
     w.assert_untouched(a, "check");
     assert_eq!(w.count("queue.phase_rechecked"), 1);
+}
+
+// ---------------------------------------------------------------------------
+// An item's own pool
+// ---------------------------------------------------------------------------
+
+impl World {
+    /// The host answers `pool` for the item in `phase`.
+    fn choose_pool(&self, id: ItemId, phase: &str, pool: &str) {
+        self.host
+            .pools
+            .lock()
+            .unwrap()
+            .insert((id, phase.into()), PoolKey::new(pool));
+    }
+
+    /// An item of one phase, whose pool for it is `pool`.
+    fn enqueue_in(&self, phase: &str, pool: &str) -> ItemId {
+        let id = self.enqueue(&[phase]);
+        self.choose_pool(id, phase, pool);
+        id
+    }
+
+    /// The run waits at a gate for a person, and its engine ends.
+    fn wait_at_gate(&self, run: &str, engine: &Engine) {
+        let gate = GateWait {
+            run_id: run.to_string(),
+            gate_name: "approve".into(),
+            kind: GateKind::HumanApproval,
+            prompt: None,
+            options: vec![],
+            approvals_needed: None,
+            since: self.clock.now().to_rfc3339(),
+        };
+        assert!(self
+            .runs
+            .set_run_waiting(
+                run,
+                &engine.token,
+                engine.generation,
+                &WaitingOn::Person(gate)
+            )
+            .expect("set_run_waiting"));
+        assert!(self
+            .runs
+            .release_lease(run, &engine.token, engine.generation)
+            .expect("release_lease"));
+    }
+
+    /// The pools named by the `pool.waiting` and `pool.granted` events of the item.
+    fn pools_announced(&self, id: ItemId) -> Vec<(&'static str, String)> {
+        self.host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                QueueEvent::PoolWaiting { pool, item, .. }
+                | QueueEvent::PoolGranted { pool, item, .. }
+                    if *item == Some(id) =>
+                {
+                    Some((event.name(), pool.to_string()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn items_with_different_pools_run_the_same_phase_at_once() {
+    let w = world(1);
+    let a = w.enqueue_in("finish", "merge:a");
+    let b = w.enqueue_in("finish", "merge:b");
+    let runner = w.runner();
+    assert_eq!(w.poll(&runner).started.len(), 2);
+    assert!(is_item(&w.holders("merge:a")[0], a));
+    assert!(is_item(&w.holders("merge:b")[0], b));
+    assert!(w.places("merge:main").is_empty());
+}
+
+#[test]
+fn items_with_the_same_pool_run_one_after_the_other_in_queue_order() {
+    let w = world(1);
+    let a = w.enqueue_in("finish", "merge:a");
+    let b = w.enqueue_in("finish", "merge:a");
+    let runner = w.runner();
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+    assert!(is_item(&w.waiters("merge:a")[0], b));
+
+    let run = w.run_of(a);
+    w.engine_takes(&run);
+    w.complete(&run);
+    w.poll(&runner);
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    let expected = vec![
+        ("pool.waiting", "merge:a".to_string()),
+        ("pool.granted", "merge:a".to_string()),
+    ];
+    assert_eq!(w.pools_announced(a), expected);
+    assert_eq!(w.pools_announced(b), expected);
+}
+
+#[test]
+fn an_admission_hold_on_one_key_does_not_hold_another() {
+    let w = world(1);
+    let a = w.enqueue_in("run", "agent:a");
+    let b = w.enqueue_in("run", "agent:b");
+    w.refuse_admission("agent:a", 60);
+    let runner = w.runner();
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+    let held: Vec<PoolKey> = runner.holds().into_iter().map(|h| h.pool).collect();
+    assert_eq!(held, vec![PoolKey::new("agent:a")]);
+}
+
+#[test]
+fn a_gated_items_place_keeps_its_key_until_the_phase_ends() {
+    // With a steady answer, and with one that changes during the phase.
+    for later in ["merge:a", "merge:b"] {
+        let w = world(1);
+        let a = w.enqueue_in("finish", "merge:a");
+        let runner = w.runner();
+        let (run, engine) = w.start_phase(&runner, a);
+        w.wait_at_gate(&run, &engine);
+        w.choose_pool(a, "finish", later);
+
+        // Past the lease the place was taken with.
+        for _ in 0..4 {
+            w.clock.advance(60);
+            w.poll(&runner);
+            assert!(matches!(w.step_of(a), Some(PhaseStep::Gated { .. })));
+            let holders = w.holders("merge:a");
+            assert!(holders.len() == 1 && is_item(&holders[0], a), "{holders:?}");
+            assert!(w.places("merge:b").is_empty());
+        }
+
+        w.complete(&run);
+        w.poll(&runner);
+        assert!(w.item(a).is_done());
+        assert!(w.places("merge:a").is_empty());
+    }
+}
+
+#[test]
+fn an_item_in_line_moves_when_its_pool_changes() {
+    let w = world(1);
+    w.occupy("merge:a", "outside-a");
+    w.occupy("merge:b", "outside-b");
+    let a = w.enqueue_in("finish", "merge:a");
+    let runner = w.runner();
+    w.poll(&runner);
+    assert!(is_item(&w.waiters("merge:a")[0], a));
+
+    w.choose_pool(a, "finish", "merge:b");
+    w.poll(&runner);
+    assert!(w.waiters("merge:a").is_empty());
+    assert!(is_item(&w.waiters("merge:b")[0], a));
+}
+
+#[test]
+fn an_interrupted_start_goes_on_with_the_place_it_took() {
+    let w = world(1);
+    let a = w.enqueue_in("run", "agent:a");
+    // What a runner that crashed before it recorded the run leaves.
+    w.pools
+        .acquire(
+            &PoolKey::new("agent:a"),
+            &Holder::queue_item(a.to_string(), "run"),
+            0,
+            Duration::seconds(600),
+            w.clock.now(),
+        )
+        .expect("acquire")
+        .expect("the pool has room");
+    w.choose_pool(a, "run", "agent:b");
+    w.poll(&w.runner());
+    let start = w.start_of(&w.run_of(a));
+    assert_eq!(
+        start.start_place.expect("a start place").pool,
+        PoolKey::new("agent:a")
+    );
+    assert_eq!(start.agent_pool, Some(PoolKey::new("agent:a")));
+    assert!(w.places("agent:b").is_empty());
+}
+
+#[test]
+fn an_agent_phase_in_the_items_pool_is_admitted_and_its_suspended_run_granted_again() {
+    let key = PoolKey::new("agent:a");
+    // The suspended run is granted by the runner that started it, or by a new one.
+    for restarted in [false, true] {
+        let w = world(1);
+        let a = w.enqueue_in("run", "agent:a");
+        w.refuse_admission("agent:a", 30);
+        let mut runner = w.runner();
+        assert!(w.poll(&runner).started.is_empty());
+        assert_eq!(runner.holds()[0].pool, key);
+
+        w.host.admission.lock().unwrap().clear();
+        w.clock.advance(31);
+        let (run, engine) = w.start_phase(&runner, a);
+        let start = w.start_of(&run);
+        assert_eq!(start.start_place.expect("a start place").pool, key);
+        assert_eq!(start.agent_pool, Some(key.clone()));
+
+        w.release_run_places(&run);
+        let other = w.occupy("agent:a", "outside-run");
+        w.suspend(&run, &engine, "agent:a", "review");
+        assert!(w.pools.release(&other).expect("release").is_applied());
+        if restarted {
+            runner.shutdown(w.clock.now()).expect("shutdown");
+            runner = w.runner();
+        }
+        w.refuse_admission("agent:a", 30);
+        assert!(w.poll(&runner).resumed.is_empty());
+        assert_eq!(runner.holds()[0].pool, key);
+
+        w.host.admission.lock().unwrap().clear();
+        w.clock.advance(31);
+        assert_eq!(w.poll(&runner).resumed, vec![run.clone()]);
+        let (_, resume) = w.resumes().pop().expect("a resume");
+        assert_eq!(resume.agent_pool, Some(key.clone()));
+        assert_eq!(resume.reason, ResumeReason::Granted { pool: key.clone() });
+        assert!(is_run(&w.holders("agent:a")[0], &run));
+    }
+}
+
+#[test]
+fn a_dead_run_is_admitted_in_its_items_pool() {
+    let w = world(1);
+    let a = w.enqueue_in("run", "agent:a");
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    run_dies(&w);
+    w.refuse_admission("agent:a", 100);
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    assert_eq!(runner.holds()[0].pool, PoolKey::new("agent:a"));
+
+    w.host.admission.lock().unwrap().clear();
+    w.clock.advance(101);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run]);
+    assert_eq!(w.resumes()[0].1.agent_pool, Some(PoolKey::new("agent:a")));
+}
+
+#[test]
+fn wait_for_names_the_items_pool_and_its_place_in_line() {
+    let w = world(1);
+    let key = PoolKey::new("merge:a");
+    w.enqueue_in("finish", "merge:a");
+    let b = w.enqueue_in("finish", "merge:a");
+    let wait = || {
+        let statuses = w.pools.status().expect("status");
+        let facts = WaitFacts {
+            pool_line: runkon_queue::pool_line(&statuses, &key, &b),
+            ..WaitFacts::default()
+        };
+        runkon_queue::wait_for(&w.item(b), &facts, w.clock.now())
+    };
+    let slot = |place_in_line| {
+        Some(Wait::Slot {
+            pool: key.clone(),
+            place_in_line,
+        })
+    };
+    assert_eq!(wait(), slot(None), "nobody uses the pool yet");
+    w.poll(&w.runner());
+    assert_eq!(wait(), slot(Some(1)));
+}
+
+// The only test in which lining an item up meets an error from `pool`: the warning is
+// logged only under its subscriber, so no parallel test can register the log call as
+// disabled first.
+#[test]
+fn an_error_from_pool_is_logged_and_holds_only_that_item() {
+    let warnings = Warnings::default();
+    tracing::subscriber::with_default(warnings.clone(), || {
+        let w = world(1);
+        let other = w.occupy("agent", "outside-run");
+        let a = w.enqueue(&["run"]);
+        let b = w.enqueue(&["run"]);
+        let runner = w.runner();
+        w.poll(&runner);
+        assert!(is_item(&w.waiters("agent")[0], a));
+        // What an interrupted start leaves.
+        let claimant = Claimant::agent(RUNNER_CLAIMANT);
+        let lease = Duration::seconds(600);
+        let claimed = w.queue.claim(&a, &claimant, lease, w.clock.now());
+        assert!(claimed.expect("claim").into_granted().is_some());
+        assert!(w.pools.release(&other).expect("release").is_applied());
+
+        w.fail_transiently("pool", a);
+        assert_eq!(w.poll(&runner).started, vec![w.run_of(b)]);
+        w.assert_untouched(a, "agent");
+        let run_b = w.run_of(b);
+        w.engine_takes(&run_b);
+        w.complete(&run_b);
+        assert!(w.poll(&runner).started.is_empty());
+        w.assert_untouched(a, "agent");
+
+        let logged = warnings.0.lock().unwrap().clone();
+        assert_eq!(logged.len(), 2, "one per poll: {logged:?}");
+        assert!(
+            logged
+                .iter()
+                .all(|m| m.contains(&a.to_string()) && m.contains("pool timed out")),
+            "{logged:?}"
+        );
+        let holds = runner.start_holds();
+        assert_eq!(holds.len(), 1);
+        assert_eq!(holds[0].item, a);
+        assert!(holds[0].reason.contains("pool timed out"), "{holds:?}");
+
+        w.heal_host();
+        assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+        assert!(w.item(a).attempts.is_empty());
+        assert!(runner.start_holds().is_empty());
+    });
+}
+
+#[test]
+fn an_error_from_pool_holds_a_suspended_run_but_not_those_behind_it() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (run_a, engine) = w.start_phase(&runner, a);
+    w.release_run_places(&run_a);
+    let other = w.occupy("agent", "outside-run");
+    w.suspend(&run_a, &engine, "agent", "review");
+    let b = w.enqueue(&["run"]);
+    w.poll(&runner);
+    assert!(is_run(&w.waiters("agent")[0], &run_a), "a's run is first");
+
+    w.fail_transiently("pool", a);
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    let report = w.poll(&runner);
+    assert_eq!(report.started, vec![w.run_of(b)]);
+    assert!(report.resumed.is_empty());
+    w.poll(&runner);
+    assert!(w.waiters("agent").is_empty(), "out of line until it heals");
+
+    let run_b = w.run_of(b);
+    w.engine_takes(&run_b);
+    w.complete(&run_b);
+    w.heal_host();
+    assert_eq!(w.poll(&runner).resumed, vec![run_a]);
+    assert!(w.item(a).attempts.is_empty());
+}
+
+#[test]
+fn an_error_from_pool_uses_up_no_resume_of_a_dead_run() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    run_dies(&w);
+    w.fail_transiently("pool", a);
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    assert_eq!(w.queue.run_resumes(&run).unwrap(), 0);
+    assert_eq!(w.status(&run), WorkflowRunStatus::NeedsResume);
+
+    w.heal_host();
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run]);
+}
+
+#[test]
+fn an_error_from_pool_does_not_keep_a_dead_run_from_being_given_up() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner_with(RunnerConfig {
+        max_resumes: 0,
+        ..config()
+    });
+    let (run, _) = w.start_phase(&runner, a);
+    run_dies(&w);
+    w.fail_transiently("pool", a);
+    assert_eq!(w.poll(&runner).failed_dead, vec![run.clone()]);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Failed);
+    let item = w.item(a);
+    let reason = &item.park.as_ref().expect("parked").reason;
+    assert!(matches!(reason, ParkReason::RunDied { .. }), "{reason:?}");
+}
+
+#[test]
+fn a_pattern_in_extra_agent_pools_covers_its_keys() {
+    let w = world(1);
+    let runner = w.runner_with(RunnerConfig {
+        extra_agent_pools: vec![PoolKey::new("agent:*")],
+        ..config()
+    });
+    let other = w.occupy("agent:x", "outside-run");
+    let run = w.manual_run();
+    let engine = w.engine_takes(&run);
+    w.suspend(&run, &engine, "agent:x", "review");
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    w.refuse_admission("agent:x", 30);
+
+    w.poll(&runner);
+    assert!(w.resumes().is_empty());
+    assert_eq!(runner.holds()[0].pool, PoolKey::new("agent:x"));
+
+    w.host.admission.lock().unwrap().clear();
+    w.clock.advance(31);
+    assert_eq!(w.poll(&runner).resumed, vec![run]);
 }
