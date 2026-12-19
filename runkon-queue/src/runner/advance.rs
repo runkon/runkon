@@ -494,7 +494,7 @@ where
             Ok(launch)
         });
         // Whatever the host answered: another runner may be starting the run by now.
-        self.check_lease()?;
+        self.check_lease_after(item.id, &def.name, &planned)?;
         let launch = match planned {
             Ok(launch) => launch,
             Err(e @ QueueError::Transient { .. }) => {

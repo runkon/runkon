@@ -16,6 +16,7 @@ use super::{phase_run, with_causes, PollReport, Runner};
 use crate::error::QueueError;
 use crate::host::QueueHost;
 use crate::item::ItemId;
+use crate::phase::PhaseName;
 use crate::runner_store::{PoolHold, RunnerBeat};
 use crate::Fenced;
 
@@ -115,6 +116,26 @@ where
             Fenced::Applied(_) => Ok(()),
             Fenced::Stale => Err(self.runner_held()),
         }
+    }
+
+    /// [`check_lease`](Self::check_lease) after the host calls that start `item`'s `phase`.
+    /// When it fails, the caller returns the lease's error, so the host's own error in
+    /// `answer` is logged here.
+    pub(super) fn check_lease_after<T>(
+        &self,
+        item: ItemId,
+        phase: &PhaseName,
+        answer: &Result<T, QueueError>,
+    ) -> Result<(), QueueError> {
+        let checked = self.check_lease();
+        if let (Err(_), Err(e)) = (&checked, answer) {
+            tracing::warn!(
+                "runner: could not start item {item}'s phase {phase}, and the runner lease \
+                 could not be confirmed: {}",
+                with_causes(e)
+            );
+        }
+        checked
     }
 
     /// Whether the runner is known to have no lease any more: another runner took it over, or

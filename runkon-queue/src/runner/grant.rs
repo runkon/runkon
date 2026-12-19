@@ -945,7 +945,7 @@ where
                     }))
                 }
             });
-        if let Err(e) = self.check_lease() {
+        if let Err(e) = self.check_lease_after(claim.item, &def.name, &prepared) {
             return Ok(Launched::NotRunner(e));
         }
         let planned = prepared.and_then(|start| {
@@ -957,7 +957,7 @@ where
         });
         let yields = planned.is_ok() && self.yields_place(&item, def);
         let gate_pool = yields.then(|| place.pool.clone());
-        if let Err(e) = self.check_lease() {
+        if let Err(e) = self.check_lease_after(claim.item, &def.name, &planned) {
             if let Ok((run_id, Launch::Start(_))) = &planned {
                 self.cancel_unrecorded(&claim.item, run_id, now);
             }
