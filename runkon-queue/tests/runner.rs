@@ -7062,6 +7062,9 @@ fn answered_runs_go_on_in_queue_order_ahead_of_items_still_to_start() {
     assert!(w.resumes().is_empty(), "c has the place");
 
     w.complete(&run_c);
+    // A poll grants before it moves ended runs on, so c's place is free from the next one.
+    let report = w.poll(&runner);
+    assert!(report.started.is_empty() && report.resumed.is_empty());
     assert_eq!(w.poll(&runner).resumed, vec![run_a.clone()]);
     assert_eq!(w.merging(), ids(&[a]));
     let (resumed, resume) = w.resumes().remove(0);
@@ -7072,6 +7075,8 @@ fn answered_runs_go_on_in_queue_order_ahead_of_items_still_to_start() {
 
     w.engine_takes(&run_a);
     w.complete(&run_a);
+    let report = w.poll(&runner);
+    assert!(report.started.is_empty() && report.resumed.is_empty());
     let report = w.poll(&runner);
     assert_eq!(report.resumed, vec![run_b]);
     assert!(report.started.is_empty(), "d waits behind b");
@@ -7117,6 +7122,8 @@ fn a_pause_that_lets_phases_finish_lets_an_answered_run_go_on() {
     w.pause(PauseAllow::FinishPhases);
     w.poll(&runner);
     w.complete(&run_b);
+    // b's item moves on in this poll; its place is granted in the next.
+    w.poll(&runner);
     assert_eq!(w.poll(&runner).resumed, vec![run_a]);
 }
 
