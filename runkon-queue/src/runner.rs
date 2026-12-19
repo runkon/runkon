@@ -24,15 +24,20 @@
 //!    that pool (an agent-running pool) until the host's time, while other pools go on. An
 //!    item the host holds with [`may_start`](QueueHost::may_start) stays out of line,
 //!    unclaimed, and later items go ahead of it. A start whose
-//!    [`prepare`](QueueHost::prepare) fails with [`QueueError::Transient`] is given back
-//!    and tried again next poll. A [remembered](crate::PhaseDef::remembered()) phase with a
-//!    stored result for the same fingerprint ends as that result says, with no run, place,
+//!    [`prepare`](QueueHost::prepare), [`launch`](QueueHost::launch) or
+//!    [`create_run`](QueueHost::create_run) fails with [`QueueError::Transient`] is given back
+//!    and tried again next poll; for any other failed start the host's
+//!    [`start_failed`](QueueHost::start_failed) verdict decides. A
+//!    [remembered](crate::PhaseDef::remembered()) phase with a stored result for the same fingerprint ends as that result says, with no run, place,
 //!    claim or attempt.
 //! 3. **Advance:** items whose phase run ended move to the next phase, done,
 //!    another attempt, or parked, or wait for the run to come back, as the host's
 //!    [`run_ended`](QueueHost::run_ended) verdict says, or its
 //!    [`run_missing`](QueueHost::run_missing) verdict for a run the store no longer has (a
-//!    remembered phase's ending is stored first); suspensions are reported; claims and
+//!    remembered phase's ending is stored first); a run still `pending` with no engine
+//!    after [`start_grace`](RunnerConfig::start_grace) is a failed start, and is started again
+//!    unless the host says otherwise or the failed starts reach the item's `max_attempts`;
+//!    suspensions are reported; claims and
 //!    item-held places are renewed; `queue.empty` fires when nothing is left.
 //!
 //! # Pausing vs stopping
@@ -55,8 +60,9 @@
 //! A phase that [runs agents](crate::PhaseDef::runs_agents) hands its item's place to its
 //! run ([`RunStart::start_place`](crate::RunStart::start_place)): the engine takes it over
 //! when the run starts, so two runs never hold more places in the pool than it has. Any other phase (`merge:*`) keeps
-//! its item's place for the whole phase. The runner never holds a place itself, and never
-//! cancels a run: stopping it leaves runs going.
+//! its item's place for the whole phase. The runner never holds a place itself, and stopping
+//! it leaves runs going. The only runs it cancels are those that were created and never
+//! started, once their item is parked or moves on.
 //!
 //! `docs/queue-runner.md` is the guide for a host adopting the runner.
 
@@ -65,6 +71,7 @@ mod busy;
 mod grant;
 mod reap;
 mod remember;
+mod start;
 
 pub use busy::queue_busy;
 
@@ -131,8 +138,11 @@ pub struct RunnerConfig {
     /// run that returns to its gate and is answered between two polls, then dies in a later
     /// step, has its resume from the gate counted too.
     pub max_resumes: u32,
-    /// How long a run the runner started or resumed may take to show its engine (a run
-    /// still `pending` and unleased after it is started again). Default 2 minutes.
+    /// How long a run the runner started or resumed may take to show its engine. A run still
+    /// `pending` and unleased after it counts as a failed start: it is started again, or,
+    /// when [`QueueHost::start_failed`] says so or its failed starts reach the item's
+    /// `max_attempts`, cancelled as its item is parked or moves on. So set this above the time
+    /// the host's slowest start takes to lease its run. Default 2 minutes.
     pub start_grace: Duration,
     /// Pools that run agents besides the pools of the phases that
     /// [run agents](crate::PhaseDef::runs_agents): admission is asked before a run
@@ -206,7 +216,7 @@ pub struct PollReport {
     pub started: Vec<String>,
     /// Runs (roots) resumed after a place was granted to them.
     pub resumed: Vec<String>,
-    /// Items moved on because their phase run ended.
+    /// Items moved on because their phase run ended, or was created and never started.
     pub advanced: usize,
     /// Whether the runner stops: a stop was asked for. Nothing else ran.
     pub stop: bool,
@@ -558,6 +568,19 @@ where
 
     fn decode(&self, item: &StoredItem) -> Result<QueueItem<P>, QueueError> {
         item.decode::<P>()
+    }
+
+    /// Ask the host `question` about `item`. An error (the host's, or a payload the host
+    /// can't be shown) goes to `on_error`, whose answer stands in for the host's.
+    fn ask_host<T>(
+        &self,
+        item: &StoredItem,
+        question: impl FnOnce(&QueueItem<P>) -> Result<T, QueueError>,
+        on_error: impl FnOnce(QueueError) -> T,
+    ) -> T {
+        self.decode(item)
+            .and_then(|decoded| question(&decoded))
+            .unwrap_or_else(on_error)
     }
 
     /// Whether agents run in `pool`: known at the start, by key or by a pattern, or learned

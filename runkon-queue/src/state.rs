@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::QueueError;
 use crate::event::QueueEvent;
-use crate::item::QueueItem;
+use crate::item::{truncate, QueueItem};
 use crate::park::{options_without_resume, ParkReason};
 use crate::phase::PhaseName;
-use crate::remember::{PhaseMemo, RememberedOutcome, RememberedResult};
+use crate::remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries};
 
 /// How far an item got in its current phase.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +59,17 @@ pub struct ResumeFrom {
     pub step: Option<String>,
 }
 
+/// How a start of a phase's run went, for [`QueueItem::record_start`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartOutcome {
+    /// The host started it; an engine has yet to take the run.
+    Started,
+    /// It failed for a reason that should pass: not counted.
+    Transient,
+    /// It failed, or timed out: counted.
+    Failed,
+}
+
 /// Which phase an item is in, and how far it got.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -75,7 +86,8 @@ pub enum PhaseState {
         run_id: Option<String>,
         /// When a person chose to resume, the run and step the next start resumes.
         resume: Option<ResumeFrom>,
-        /// What the queue keeps for a [remembered](crate::PhaseDef::remembered()) phase.
+        /// What the queue keeps about the phase: what is
+        /// [remembered](crate::PhaseDef::remembered()) of it, and its run's failed starts.
         #[serde(default, skip_serializing_if = "PhaseMemo::is_empty")]
         memo: PhaseMemo,
     },
@@ -207,7 +219,7 @@ impl<P> QueueItem<P> {
     }
 
     /// The waiting phase started run `run_id`: waiting → running. Clears the phase's
-    /// `resume`, which the start used.
+    /// `resume`, which the start used, and any count of failed starts.
     ///
     /// Returns [`QueueEvent::PhaseStarted`]. Errors: [`QueueError::InvalidTransition`]
     /// unless the item is waiting in a phase and not parked.
@@ -222,10 +234,11 @@ impl<P> QueueItem<P> {
             step: step @ PhaseStep::Waiting,
             run_id: run,
             resume,
-            ..
+            memo,
         } = &mut self.phase
         {
             let run_id = run_id.into();
+            memo.starts = None;
             *step = PhaseStep::Running;
             *run = Some(run_id.clone());
             *resume = None;
@@ -359,6 +372,105 @@ impl<P> QueueItem<P> {
         Err(self.refuse("record a fingerprint"))
     }
 
+    /// The starts of the phase's run, when one failed or was made again and no engine has
+    /// been seen to take the run since.
+    pub(crate) fn starts(&self) -> Option<&StartTries> {
+        match &self.phase {
+            PhaseState::InPhase { memo, .. } => memo.starts.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Record how a start of the phase's run `run_id`, made at `at`, went. No event.
+    ///
+    /// Errors: [`QueueError::InvalidTransition`] unless `run_id` is the run of the running
+    /// phase and the item isn't parked.
+    pub(crate) fn record_start(
+        &mut self,
+        run_id: &str,
+        outcome: StartOutcome,
+        at: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        const ACTION: &str = "record a start of its run";
+        self.ensure_movable(ACTION)?;
+        if let PhaseState::InPhase {
+            step: PhaseStep::Running | PhaseStep::Gated { .. },
+            run_id: Some(current),
+            memo,
+            ..
+        } = &mut self.phase
+        {
+            if current == run_id {
+                let failed = memo.starts.as_ref().map_or(0, |starts| starts.failed);
+                memo.starts = Some(StartTries {
+                    failed: failed + u32::from(outcome == StartOutcome::Failed),
+                    settled: outcome != StartOutcome::Started,
+                    at: truncate(at),
+                });
+                return Ok(());
+            }
+        }
+        Err(self.refuse(ACTION))
+    }
+
+    /// An engine took the phase's run `run_id`, or the run ended: drop the count of its
+    /// failed starts. Does nothing when the phase has another run. No event.
+    pub(crate) fn clear_starts(&mut self, run_id: &str) {
+        if let PhaseState::InPhase {
+            run_id: Some(current),
+            memo,
+            ..
+        } = &mut self.phase
+        {
+            if current == run_id {
+                memo.starts = None;
+            }
+        }
+    }
+
+    /// Go past a phase whose run could not be started because of `error`: waiting, running
+    /// or gated → the next planned phase, or done. `run_id` is the run that was created for
+    /// it, if any, and `note` the host's.
+    ///
+    /// Returns [`QueueEvent::PhaseSkipped`], then the events of the move. Errors:
+    /// [`QueueError::InvalidTransition`] when the item is parked, or not in a phase that is
+    /// still to finish; and those of [`advance`](Self::advance). Nothing changes on error.
+    pub(crate) fn skip_phase(
+        &mut self,
+        run_id: Option<&str>,
+        error: &str,
+        note: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
+        const ACTION: &str = "skip a phase";
+        self.ensure_movable(ACTION)?;
+        let name = match &self.phase {
+            PhaseState::InPhase {
+                name,
+                step: PhaseStep::Waiting | PhaseStep::Running | PhaseStep::Gated { .. },
+                ..
+            } => name.clone(),
+            _ => return Err(self.refuse(ACTION)),
+        };
+        let mut events = vec![QueueEvent::PhaseSkipped {
+            item: self.id,
+            phase: name.clone(),
+            run_id: run_id.map(str::to_string),
+            error: error.to_string(),
+            note,
+        }];
+        let done = PhaseState::in_phase(name, PhaseStep::Done);
+        let before = std::mem::replace(&mut self.phase, done);
+        match self.advance(now) {
+            Ok(more) => events.extend(more),
+            Err(e) => {
+                self.phase = before;
+                return Err(e);
+            }
+        }
+        Ok(events)
+    }
+
     /// End the waiting phase as the stored `result` did, with no run: the item moves on, or
     /// is parked as [`ParkReason::NeedsPerson`] and checked again when its fingerprint
     /// changes.
@@ -414,16 +526,16 @@ impl<P> QueueItem<P> {
             RememberedOutcome::Park { kind, reason } => {
                 let memo = PhaseMemo {
                     fingerprint: Some(result.fingerprint.clone()),
-                    forced: false,
                     parked: true,
+                    ..PhaseMemo::default()
                 };
                 self.phase = PhaseState::waiting(result.phase.clone(), None, memo);
-                let reason = ParkReason::NeedsPerson {
-                    phase: Some(result.phase.clone()),
-                    run_id: result.run_id.clone(),
-                    kind: kind.clone(),
-                    message: reason.clone(),
-                };
+                let reason = ParkReason::needs_person(
+                    &result.phase,
+                    result.run_id.clone(),
+                    kind.clone(),
+                    reason.clone(),
+                );
                 let options = options_without_resume(&reason, &self.phase);
                 self.park_with_options(reason, options, now)
             }
@@ -884,6 +996,101 @@ mod tests {
         assert_eq!(json["memo"]["fingerprint"], "v1");
         let back: PhaseState = serde_json::from_value(json).unwrap();
         assert_eq!(back, it.phase);
+    }
+
+    #[test]
+    fn starts_are_counted_for_the_phases_run_until_it_starts() {
+        let mut it = waiting_item();
+        assert!(it.record_start("r", StartOutcome::Failed, t0()).is_err());
+        it.phase_started("r", t0()).unwrap();
+        assert_eq!(it.starts(), None);
+        assert!(it
+            .record_start("other", StartOutcome::Failed, t0())
+            .is_err());
+
+        let later = t0() + chrono::Duration::seconds(5);
+        for (outcome, failed, settled) in [
+            (StartOutcome::Failed, 1, true),
+            (StartOutcome::Started, 1, false),
+            (StartOutcome::Transient, 1, true),
+            (StartOutcome::Failed, 2, true),
+        ] {
+            it.record_start("r", outcome, later).unwrap();
+            let expected = StartTries {
+                failed,
+                settled,
+                at: later,
+            };
+            assert_eq!(it.starts(), Some(&expected), "{outcome:?}");
+        }
+
+        it.clear_starts("other");
+        assert!(it.starts().is_some(), "another run's start changes nothing");
+        it.clear_starts("r");
+        assert_eq!(it.starts(), None);
+
+        // A new run of the phase, and the next phase, begin at zero.
+        it.record_start("r", StartOutcome::Failed, t0()).unwrap();
+        let mut next = it.clone();
+        it.phase_retry(t0()).unwrap();
+        assert_eq!(it.starts(), None);
+        next.phase_done(t0()).unwrap();
+        next.advance(t0()).unwrap();
+        assert_eq!(next.starts(), None);
+    }
+
+    #[test]
+    fn a_skipped_phase_moves_the_item_on_with_its_note() {
+        let mut waiting = waiting_item();
+        let mut running = waiting.clone();
+        running.phase_started("r", t0()).unwrap();
+        let mut gated = running.clone();
+        gated.phase_gated(None, t0()).unwrap();
+        for (it, run_id) in [
+            (&mut waiting, None),
+            (&mut running, Some("r")),
+            (&mut gated, Some("r")),
+        ] {
+            let note = Some("going on".to_string());
+            let events = it
+                .skip_phase(run_id, "no such workflow", note.clone(), t0())
+                .unwrap();
+            assert_eq!(
+                events,
+                [QueueEvent::PhaseSkipped {
+                    item: it.id,
+                    phase: "check".into(),
+                    run_id: run_id.map(str::to_string),
+                    error: "no such workflow".into(),
+                    note,
+                }]
+            );
+            assert_eq!(it.phase, PhaseState::in_phase("run", PhaseStep::Waiting));
+        }
+
+        // The last phase: the item is done.
+        let mut it = waiting_item();
+        it.phases = vec!["check".into()];
+        let events = it.skip_phase(None, "e", None, t0()).unwrap();
+        assert_eq!(events[1].name(), "queue.item_done");
+        assert!(it.is_done());
+    }
+
+    #[test]
+    fn a_phase_that_cannot_be_skipped_is_left_as_it_is() {
+        let mut parked = waiting_item();
+        parked.park(held(), t0()).unwrap();
+        let mut done = waiting_item();
+        done.phase_started("r", t0()).unwrap();
+        done.phase_done(t0()).unwrap();
+        // A phase outside the plan: the move itself fails.
+        let mut unplanned = waiting_item();
+        unplanned.phases = vec!["run".into()];
+        for mut it in [item(), parked, done, unplanned] {
+            let before = it.clone();
+            assert!(it.skip_phase(None, "e", None, t0()).is_err(), "{before:?}");
+            assert_eq!(it, before);
+        }
     }
 
     #[test]

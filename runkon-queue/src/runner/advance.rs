@@ -9,7 +9,8 @@ use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun};
 use runkon_pool::{Holder, Place, PoolStatus};
 use serde::de::DeserializeOwned;
 
-use super::{flow_err, item_of_root, pool_err, PollReport, Runner};
+use super::start::{AfterFailure, FailedStart};
+use super::{flow_err, item_of_root, pool_err, with_causes, PollReport, Runner};
 use crate::claim::{Claim, ClaimEnd};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
@@ -18,7 +19,7 @@ use crate::item::{ItemId, StoredItem};
 use crate::park::{options_without_resume, recommended_options, ParkReason};
 use crate::phase::PhaseDef;
 use crate::remember::RememberedOutcome;
-use crate::state::{PhaseState, PhaseStep};
+use crate::state::{PhaseState, PhaseStep, StartOutcome};
 
 /// A phase's run that ended, or that the store no longer has.
 #[derive(Clone, Copy)]
@@ -72,8 +73,10 @@ where
         else {
             return Ok(());
         };
+        // Owned: `item` is replaced below, when its failed starts are cleared.
+        let step = step.clone();
         let gated = matches!(step, PhaseStep::Gated { .. });
-        let stored_gate = match step {
+        let stored_gate = match &step {
             PhaseStep::Gated { gate } => gate.as_deref(),
             _ => None,
         };
@@ -86,6 +89,19 @@ where
             None
         } else {
             self.held_place(&item, &def, statuses)
+        };
+        // Once an engine took the run, or it ended, its earlier failed starts are over.
+        let began = run.as_ref().is_some_and(|run| {
+            run.status != WorkflowRunStatus::Pending || run.owner_token.is_some()
+        });
+        let item = if began && item.starts().is_some() {
+            self.update_item(&item, now, |it| {
+                it.clear_starts(&run_id);
+                Ok(Vec::new())
+            })?
+            .unwrap_or(item)
+        } else {
+            item
         };
 
         match run.as_ref().map(|run| (run, &run.status)) {
@@ -152,13 +168,19 @@ where
             }
             Some((run, WorkflowRunStatus::Pending)) => {
                 // A failure must not skip the renewals below.
-                if let Err(e) = self.restart_if_stuck(&item, &def, run, statuses, now) {
-                    tracing::warn!(
+                match self.restart_if_stuck(&item, &def, run, place.as_ref(), statuses, now) {
+                    Ok(false) => {}
+                    // The item left the run, and gave back what is renewed below.
+                    Ok(true) => {
+                        report.advanced += 1;
+                        return Ok(());
+                    }
+                    Err(e) => tracing::warn!(
                         "runner: could not start item {}'s run {} (phase {}) again: {e}",
                         item.id,
                         run.id,
                         def.name
-                    );
+                    ),
                 }
             }
         }
@@ -258,21 +280,13 @@ where
                     kind: kind.clone(),
                     reason: reason.clone(),
                 })?;
-                let reason = ParkReason::NeedsPerson {
-                    phase: Some(def.name.clone()),
-                    run_id: Some(run_id.to_string()),
-                    kind,
-                    message: reason,
-                };
+                let reason =
+                    ParkReason::needs_person(&def.name, Some(run_id.to_string()), kind, reason);
                 self.park_ended(item, place, resumable, reason, remembered, now)?;
                 report.advanced += 1;
             }
             RunVerdict::Fail { error } => {
-                let reason = ParkReason::Failed {
-                    phase: Some(def.name.clone()),
-                    run_id: Some(run_id.to_string()),
-                    error,
-                };
+                let reason = ParkReason::failed(&def.name, Some(run_id.to_string()), error);
                 self.park_ended(item, place, resumable, reason, false, now)?;
                 report.advanced += 1;
             }
@@ -286,12 +300,13 @@ where
     /// [`RunVerdict::Wait`]; it isn't returned, so the caller still renews the item's claim
     /// and place.
     fn run_verdict(&self, item: &StoredItem, def: &PhaseDef, ended: Ended<'_>) -> RunVerdict {
-        self.decode(item)
-            .and_then(|decoded| match ended.run {
-                Some(run) => self.host.run_ended(&decoded, def, run),
-                None => self.host.run_missing(&decoded, def, ended.run_id),
-            })
-            .unwrap_or_else(|e| {
+        self.ask_host(
+            item,
+            |decoded| match ended.run {
+                Some(run) => self.host.run_ended(decoded, def, run),
+                None => self.host.run_missing(decoded, def, ended.run_id),
+            },
+            |e| {
                 tracing::warn!(
                     "runner: could not ask the host about item {}'s {} run {} (phase {}); \
                      asking again next poll: {e}",
@@ -305,7 +320,8 @@ where
                     def.name
                 );
                 RunVerdict::Wait
-            })
+            },
+        )
     }
 
     /// The phase is done (its run completed, or the host said so) and the item moves to
@@ -383,23 +399,22 @@ where
         run: &WorkflowRun,
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
-        let reason = ParkReason::NeedsPerson {
-            phase: Some(def.name.clone()),
-            run_id: Some(run.id.clone()),
-            kind: "stopped".to_string(),
-            message: run
-                .error
+        let reason = ParkReason::needs_person(
+            &def.name,
+            Some(run.id.clone()),
+            "stopped".to_string(),
+            run.error
                 .clone()
                 .unwrap_or_else(|| "the run stopped".to_string()),
-        };
+        );
         self.park_ended(item, place, true, reason, false, now)
     }
 
-    /// Park the item for `reason` because its phase's run ended or is missing, giving back
-    /// its place and claim without recording an attempt. The phase keeps its run, and
-    /// resuming it is offered only when it is `resumable`. `remembered` says the ending was
-    /// stored, so the park is checked again when the phase's fingerprint changes.
-    fn park_ended(
+    /// Park the item for `reason` because its phase's run ended, is missing or could not be
+    /// started, giving back its place and claim without recording an attempt. The phase keeps
+    /// its run, and resuming it is offered only when it is `resumable`. `remembered` says the
+    /// ending was stored, so the park is checked again when the phase's fingerprint changes.
+    pub(super) fn park_ended(
         &self,
         item: &StoredItem,
         place: Option<&Place>,
@@ -424,44 +439,106 @@ where
         self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)
     }
 
-    /// A run the runner started is still `pending` with no engine after `start_grace`
-    /// (its start was lost, or the runner crashed before starting it): start it again.
+    /// A run the runner started may still be `pending` with no engine after `start_grace`
+    /// (its start was lost, or the runner crashed before starting it): count that as a failed
+    /// start, unless the last start is dealt with already, and start the run again. `held` is
+    /// the place of a phase that runs no agents. True when the item left the run instead:
+    /// parked, moved on, or waiting to start the phase with a new run.
     fn restart_if_stuck(
         &self,
         item: &StoredItem,
         def: &PhaseDef,
         run: &WorkflowRun,
+        held: Option<&Place>,
         statuses: &[PoolStatus],
         now: DateTime<Utc>,
-    ) -> Result<(), QueueError> {
-        if run.owner_token.is_some() || self.recently_started(&run.id, now) {
-            return Ok(());
+    ) -> Result<bool, QueueError> {
+        if run.owner_token.is_some() {
+            return Ok(false);
         }
-        let started = WorkflowRun::parse_stored_time(&run.started_at);
-        if !self.memory().started_at.contains_key(&run.id)
-            && started.is_some_and(|t| now - t < self.config.start_grace)
-        {
-            return Ok(());
+        let in_memory = self.memory().started_at.get(&run.id).copied();
+        // What another runner last did with the run is only on the item.
+        let on_item = item.starts().map(|starts| starts.at);
+        let created = WorkflowRun::parse_stored_time(&run.started_at);
+        let last_start = [in_memory, on_item, created].into_iter().flatten().max();
+        if last_start.is_some_and(|t| now - t < self.config.start_grace) {
+            return Ok(false);
         }
-        let (start_place, agent_pool) = if def.runs_agents {
+        let (place, agent_pool) = if def.runs_agents {
             let (pool, place) = self.pool_and_place(item, def, statuses)?;
             (place, Some(pool))
         } else {
-            (None, None)
+            (held.cloned(), None)
         };
-        let decoded = self.decode(item)?;
-        let extra = self.host.prepare(&decoded, def)?;
-        let mut launch = self.host.launch(&decoded, def)?;
-        launch.inputs.extend(extra);
-        let start = RunStart {
+
+        let mut current = item.clone();
+        if !current.starts().is_some_and(|starts| starts.settled) {
+            let error = QueueError::StartTimedOut {
+                run_id: run.id.clone(),
+            };
+            let start = FailedStart {
+                item: &current,
+                def,
+                place: place.as_ref(),
+                created: Some(&run.id),
+            };
+            // Counted at the time of that start, so the grace isn't waited out again.
+            let at = last_start.unwrap_or(now);
+            match self.run_not_started(start, &run.id, &error, at, now)? {
+                AfterFailure::Retry(counted) => current = *counted,
+                AfterFailure::Taken => return Ok(false),
+                AfterFailure::Left | AfterFailure::Attempt => return Ok(true),
+            }
+        }
+
+        let start = FailedStart {
+            item: &current,
+            def,
+            place: place.as_ref(),
+            created: Some(&run.id),
+        };
+        let decoded = self.decode(&current)?;
+        let planned = self.host.prepare(&decoded, def).and_then(|extra| {
+            let mut launch = self.host.launch(&decoded, def)?;
+            launch.inputs.extend(extra);
+            Ok(launch)
+        });
+        let launch = match planned {
+            Ok(launch) => launch,
+            Err(e @ QueueError::Transient { .. }) => {
+                tracing::warn!(
+                    "runner: could not start item {}'s run {} (phase {}) again for now; trying \
+                     next poll: {}",
+                    item.id,
+                    run.id,
+                    def.name,
+                    with_causes(&e)
+                );
+                return Ok(false);
+            }
+            Err(e) => {
+                let after = self.cannot_start(start, &e, now)?;
+                return Ok(!matches!(after, AfterFailure::Taken));
+            }
+        };
+        let run_start = RunStart {
             launch,
-            start_place,
+            // A phase that runs no agents keeps its place on the item.
+            start_place: place.clone().filter(|_| def.runs_agents),
             agent_pool,
-            pool_priority: item.position,
+            pool_priority: current.position,
         };
         tracing::info!("runner: run {} is still pending; starting it again", run.id);
         self.mark_started(&run.id, now);
-        self.host.start_run(&decoded, def, &run.id, &start)
+        if let Err(e) = self.host.start_run(&decoded, def, &run.id, &run_start) {
+            let after = self.run_not_started(start, &run.id, &e, now, now)?;
+            return Ok(matches!(after, AfterFailure::Left));
+        }
+        self.update_item(&current, now, |it| {
+            it.record_start(&run.id, StartOutcome::Started, now)?;
+            Ok(Vec::new())
+        })?;
+        Ok(false)
     }
 
     /// Report each run that newly suspended on a full pool, once per suspension.

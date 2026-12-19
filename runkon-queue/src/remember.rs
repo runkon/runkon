@@ -53,9 +53,9 @@ pub struct RememberedResult {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// What an item keeps about remembering its current phase, in
-/// [`PhaseState::InPhase`](crate::PhaseState::InPhase). The queue sets it; leaving the phase
-/// clears it.
+/// What an item keeps about its current phase, in
+/// [`PhaseState::InPhase`](crate::PhaseState::InPhase): what is remembered about it, and the
+/// failed starts of its run. The queue sets it; leaving the phase clears it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct PhaseMemo {
@@ -70,6 +70,25 @@ pub struct PhaseMemo {
     /// fingerprint changed.
     #[serde(default)]
     pub parked: bool,
+    /// The starts of the phase's run, once one of them failed or had to be made again.
+    /// `None` again once the run starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts: Option<StartTries>,
+}
+
+/// How starting a phase's run has gone while no engine has taken it. Stored with the item, so
+/// another runner goes on from it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct StartTries {
+    /// How many starts of the run failed. Apart from the item's attempts; at `max_attempts`
+    /// the runner parks the item.
+    pub failed: u32,
+    /// Whether the last start is dealt with already, because it returned an error or was
+    /// counted as timed out. The grace after it then counts nothing.
+    pub settled: bool,
+    /// When the run was last started. Truncated to whole microseconds.
+    pub at: DateTime<Utc>,
 }
 
 impl PhaseMemo {
@@ -84,7 +103,7 @@ impl PhaseMemo {
         Self {
             fingerprint,
             forced: true,
-            parked: false,
+            ..Self::default()
         }
     }
 }
@@ -143,6 +162,19 @@ mod tests {
         let empty: PhaseMemo = serde_json::from_str("{}").unwrap();
         assert!(empty.is_empty());
         let memo = PhaseMemo::forced(Some("v1".into()));
+        assert!(!memo.is_empty());
+        let json = serde_json::to_string(&memo).unwrap();
+        assert!(!json.contains("starts"), "{json}");
+        assert_eq!(serde_json::from_str::<PhaseMemo>(&json).unwrap(), memo);
+
+        let memo = PhaseMemo {
+            starts: Some(StartTries {
+                failed: 2,
+                settled: true,
+                at: t0(),
+            }),
+            ..PhaseMemo::default()
+        };
         assert!(!memo.is_empty());
         let json = serde_json::to_string(&memo).unwrap();
         assert_eq!(serde_json::from_str::<PhaseMemo>(&json).unwrap(), memo);
