@@ -20,6 +20,8 @@ A store doesn't reimplement the queue's rules in its query language. Each method
 
 `reposition` and `enqueue_at` are each one transaction too. They read every item's `id` and `position` (in `position`, then `id` order), compute the new positions with the crate's one placement function, then update `position`, `revision` and `updated_at` of only the rows whose position changed (and insert the new items, for `enqueue_at`). A reader on another connection sees the whole move or none of it. They never touch the child tables, so a claim, a park or an `after` hold is kept.
 
+For `Placement::BeforeUnstarted`, the same transaction also reads the items that aren't done, with their claims, and asks `QueueItem::has_started` of each in order to find the first that hasn't started. The transaction must exclude a concurrent `claim` or `update`, so that the item found still hasn't started when the positions are written.
+
 `remove_unchanged` is one transaction: it loads each item given, checks every revision and claim with the crate's one function, and then deletes the rows of all of them, or of none. The transaction must also exclude a concurrent `claim` of one of the items, so that a claim is either seen by the check or finds its item gone.
 
 `enqueue`, `enqueue_at` and `update` look for a `unique_key` among the items whose `phase_state` isn't `done`, in the same transaction as their write. The unique index on it backs that check; a backend whose transactions let two writers pass the check at once must turn the index's refusal into the same answer (the item that has the key, or `KeyTaken`).

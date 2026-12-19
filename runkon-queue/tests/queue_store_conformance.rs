@@ -254,6 +254,22 @@ mod sqlite {
             }
         }
     }
+
+    /// A claim on one connection racing a `BeforeUnstarted` move on another gives one order
+    /// or the other, the one that fits the claim the move saw, and the claim is kept.
+    #[test]
+    fn a_claim_on_another_connection_races_before_unstarted() {
+        use runkon_queue::SchemaStore;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("queue.db");
+        let mover = SqliteQueueStore::open(&path).expect("open");
+        mover.migrate().expect("migrate");
+        let runner = SqliteQueueStore::open(&path).expect("open");
+        let now = runkon_test_support::FakeClock::new().now();
+
+        runkon_test_support::queue_claim_races_before_unstarted!(&mover, &runner, 25, now);
+    }
 }
 
 /// A `reposition` on one connection is seen whole or not at all from others: while one
