@@ -2781,9 +2781,11 @@ fn fail_verdict() -> RunVerdict {
     }
 }
 
-/// `park_verdict` and `fail_verdict`, each with why it parks an item in `finish`, given the
-/// phase's run.
-fn parking_verdicts() -> [(RunVerdict, fn(&str) -> ParkReason); 2] {
+/// Why a verdict parks an item, given the phase's run.
+type ExpectedPark = fn(&str) -> ParkReason;
+
+/// `park_verdict` and `fail_verdict`, each with why it parks an item in `finish`.
+fn parking_verdicts() -> [(RunVerdict, ExpectedPark); 2] {
     [
         (park_verdict(), |run| ParkReason::NeedsPerson {
             phase: Some("finish".into()),
