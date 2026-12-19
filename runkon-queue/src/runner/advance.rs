@@ -37,7 +37,7 @@ where
     /// Move every item whose phase run ended, report new suspensions, and fire
     /// `queue.empty` once nothing is left. Each failure is logged.
     pub(super) fn advance(&self, now: DateTime<Utc>, report: &mut PollReport) {
-        let Some((items, statuses)) = self.snapshot() else {
+        let Some((items, statuses)) = self.snapshot(now) else {
             return;
         };
         for item in &items {
@@ -89,7 +89,7 @@ where
         {
             // The run may have taken its place again, or another one, since `statuses` was
             // read. Now that it ended it takes none, so this read finds the one to give back.
-            let statuses = self.stores.pools.status().map_err(pool_err)?;
+            let statuses = self.stores.pools.status(now).map_err(pool_err)?;
             self.held_place(&item, &def, &statuses)
         } else {
             self.held_place(&item, &def, statuses)

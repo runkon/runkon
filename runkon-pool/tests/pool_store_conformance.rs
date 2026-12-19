@@ -93,21 +93,25 @@ mod sqlite {
         assert!(acquire(&first, "b").is_some(), "the stored default is 2");
         assert!(acquire(&second, "c").is_none());
         assert_eq!(
-            first.status().expect("status"),
-            second.status().expect("status")
+            first.status(now).expect("status"),
+            second.status(now).expect("status")
         );
 
-        second.set_capacity(&agent, 3).expect("set_capacity");
+        second
+            .set_capacity(&agent, 3, None, now)
+            .expect("set_capacity");
         assert_eq!(
-            first.grantable(&agent).expect("grantable"),
+            first.grantable(&agent, now).expect("grantable"),
             vec![Holder::run("c", "step")]
         );
         assert!(acquire(&first, "c").is_some());
 
-        first.set_capacity(&agent, 0).expect("set_capacity");
+        first
+            .set_capacity(&agent, 0, None, now)
+            .expect("set_capacity");
         assert!(acquire(&second, "d").is_none(), "0 holds every new acquire");
-        assert!(second.reset_capacity(&agent).expect("reset_capacity"));
-        let status = first.status().expect("status");
+        assert!(second.reset_capacity(&agent, now).expect("reset_capacity"));
+        let status = first.status(now).expect("status");
         assert_eq!(status[0].capacity, 2);
         assert_eq!(status[0].default_capacity, Some(2));
         assert_eq!(status[0].override_capacity, None);
@@ -154,7 +158,7 @@ mod sqlite {
             .filter_map(|h| h.join().expect("acquire thread"))
             .count();
         assert_eq!(granted, 2);
-        let status = stores[0].status().expect("status");
+        let status = stores[0].status(now).expect("status");
         assert_eq!(status[0].places.len(), 2);
         assert_eq!(status[0].waiters.len(), 6);
     }

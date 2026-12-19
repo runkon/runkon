@@ -832,6 +832,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "ulid",
+ "utoipa",
 ]
 
 [[package]]

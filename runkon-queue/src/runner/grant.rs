@@ -112,7 +112,7 @@ where
     /// Put ready items in line, then grant each pool's free places to the holders next in
     /// line. Each failure is logged.
     pub(super) fn grant(&self, now: DateTime<Utc>, report: &mut PollReport) {
-        let Some((mut items, statuses)) = self.snapshot() else {
+        let Some((mut items, statuses)) = self.snapshot(now) else {
             return;
         };
         // First, so an item whose input changed lines up in this poll, and no later check
@@ -184,13 +184,13 @@ where
         }
 
         // Lining up and the held starts changed the pools: read them again.
-        let Some(mut statuses) = self.pool_statuses() else {
+        let Some(mut statuses) = self.pool_statuses(now) else {
             return;
         };
         // Waiters follow the queue's order: an item moved since its waiter joined is set
         // to its new position, then the pools are read again so grants use it.
         if self.reconcile_priorities(&items, &by_id, &statuses, now) {
-            let Some(again) = self.pool_statuses() else {
+            let Some(again) = self.pool_statuses(now) else {
                 return;
             };
             statuses = again;
@@ -570,7 +570,7 @@ where
             let holders = self
                 .stores
                 .pools
-                .grantable(&status.pool)
+                .grantable(&status.pool, now)
                 .map_err(pool_err)?;
             reread.saw(holders.iter());
             let mut passed_over = false;

@@ -662,7 +662,7 @@ impl World {
 
     fn places(&self, pool: &str) -> Vec<Place> {
         self.pools
-            .status()
+            .status(self.clock.now())
             .expect("status")
             .into_iter()
             .filter(|s| s.pool.as_str() == pool)
@@ -676,7 +676,7 @@ impl World {
 
     fn waiters(&self, pool: &str) -> Vec<Holder> {
         self.pools
-            .status()
+            .status(self.clock.now())
             .expect("status")
             .into_iter()
             .filter(|s| s.pool.as_str() == pool)
@@ -756,7 +756,7 @@ impl World {
 
     /// Release every place `run_id` holds, as its engine does when the run ends.
     fn release_run_places(&self, run_id: &str) {
-        for status in self.pools.status().expect("status") {
+        for status in self.pools.status(self.clock.now()).expect("status") {
             for place in status.places {
                 if matches!(&place.holder, Holder::Run { run_id: r, .. } if r == run_id) {
                     let _ = self.pools.release(&place).expect("release");
@@ -1085,7 +1085,7 @@ fn a_suspended_run_is_resumed_when_a_place_frees_up() {
 /// The priority `holder` waits with in `pool`.
 fn waiter_priority(w: &World, pool: &str, holder: impl Fn(&Holder) -> bool) -> i64 {
     w.pools
-        .status()
+        .status(w.clock.now())
         .expect("status")
         .into_iter()
         .filter(|s| s.pool.as_str() == pool)
@@ -2424,26 +2424,40 @@ impl PoolStore for CountingPools {
         self.line_writes.fetch_add(1, Ordering::SeqCst);
         self.inner.set_priority(pool, holder, priority, now)
     }
-    fn grantable(&self, pool: &PoolKey) -> Result<Vec<Holder>, PoolError> {
-        self.inner.grantable(pool)
+    fn grantable(
+        &self,
+        pool: &PoolKey,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<Holder>, PoolError> {
+        self.inner.grantable(pool, now)
     }
     fn reap_expired(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<Place>, PoolError> {
         self.inner.reap_expired(now)
     }
-    fn status(&self) -> Result<Vec<PoolStatus>, PoolError> {
+    fn status(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<PoolStatus>, PoolError> {
         if self.unreadable.load(Ordering::SeqCst) {
             return Err(PoolError::Backend {
                 message: "status refused".into(),
                 source: None,
             });
         }
-        self.inner.status()
+        self.inner.status(now)
     }
-    fn set_capacity(&self, key: &PoolKey, capacity: u32) -> Result<(), PoolError> {
-        self.inner.set_capacity(key, capacity)
+    fn set_capacity(
+        &self,
+        key: &PoolKey,
+        capacity: u32,
+        until: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), PoolError> {
+        self.inner.set_capacity(key, capacity, until, now)
     }
-    fn reset_capacity(&self, key: &PoolKey) -> Result<bool, PoolError> {
-        self.inner.reset_capacity(key)
+    fn reset_capacity(
+        &self,
+        key: &PoolKey,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, PoolError> {
+        self.inner.reset_capacity(key, now)
     }
 }
 
@@ -6131,7 +6145,7 @@ fn wait_for_names_the_items_pool_and_its_place_in_line() {
     w.enqueue_in("finish", "merge:a");
     let b = w.enqueue_in("finish", "merge:a");
     let wait = || {
-        let statuses = w.pools.status().expect("status");
+        let statuses = w.pools.status(w.clock.now()).expect("status");
         let facts = WaitFacts {
             pool_line: runkon_queue::pool_line(&statuses, &key, &b),
             ..WaitFacts::default()
