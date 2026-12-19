@@ -28,7 +28,8 @@ pub struct GateParams {
     pub options: HashMap<String, String>,
     /// The gate's time limit in seconds. `None` means the gate has no time limit
     /// (`timeout = none`, human gates only): it waits until it is answered, the run is
-    /// cancelled, or its lease is lost.
+    /// cancelled, or its lease is lost. This is the whole limit, counted from when the gate
+    /// began to wait, not what remains of it after a resume.
     pub timeout_secs: Option<u64>,
     /// When `Some`, names the identity this gate should resolve as.
     /// Resolver implementations use it to select harness-defined auth

@@ -26,7 +26,7 @@ use crate::traits::persistence::RunStatusWrite;
 use crate::traits::run_context::RunContext;
 use crate::traits::script_env_provider::ScriptEnvProvider;
 use crate::traits::workflow_resolver::WorkflowResolver;
-use crate::types::{WorkflowExecConfig, WorkflowResult};
+use crate::types::{WaitingOn, WorkflowExecConfig, WorkflowResult};
 use crate::workflow_resolver_directory::DirectoryWorkflowResolver;
 
 // ---------------------------------------------------------------------------
@@ -825,10 +825,21 @@ impl FlowEngine {
                     state.workflow_run_id
                 ))
             })?;
-        let ctx = crate::engine::ResumeContext::from_steps(steps);
+        // The gate this run waited at, read before the run is set to running again. A wait
+        // inherited from a child run, or for a pool, is not this run's gate.
+        let waited_gate = match run.waiting_on.as_ref() {
+            Some(WaitingOn::Person(w) | WaitingOn::Automatic(w))
+                if w.run_id == state.workflow_run_id =>
+            {
+                w.step_id.as_deref()
+            }
+            _ => None,
+        };
+        let ctx = crate::engine::ResumeContext::from_steps_waiting_at(steps, waited_gate);
         // A run whose only recorded steps failed still resumes when one of them left an
         // agent run to recover output from (#143), and a run that stopped at a gate
-        // resumes so the gate reuses its waiting row.
+        // resumes so the gate reuses its waiting row (or its rejected one, when it was
+        // rejected while no engine ran).
         if !ctx.is_empty() || ctx.has_prior_failed() || ctx.has_waiting() {
             state.resume_ctx = Some(ctx);
         }

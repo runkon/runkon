@@ -391,8 +391,8 @@ pub fn extract_workflow_title(snapshot: Option<&str>) -> Option<String> {
 }
 
 impl WorkflowRun {
-    /// Read a time a persistence backend wrote on a run (`started_at`, `lease_until`):
-    /// RFC 3339, or `YYYY-MM-DD HH:MM:SS[.f]` in UTC. `None` for anything else.
+    /// Read a time a persistence backend wrote on a run (`started_at`, `lease_until`) or on
+    /// a step (`started_at`, from which a resumed gate's time limit counts): RFC 3339, or `YYYY-MM-DD HH:MM:SS[.f]` in UTC. `None` for anything else.
     pub fn parse_stored_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         if let Ok(t) = chrono::DateTime::parse_from_rfc3339(value) {
             return Some(t.with_timezone(&chrono::Utc));
