@@ -37,7 +37,8 @@
 //!   or resuming a suspended run, through the host and its admission check), and moves items
 //!   whose run ended to their next phase, done or parked. Its lease, stop flag, [`Pause`],
 //!   resume counts and gate deaths live in a [`RunnerStore`]. A paused runner keeps the
-//!   queue's books but starts nothing new; [`queue_busy`] says when a paused queue is idle.
+//!   queue's books but starts nothing new, except what its [`PauseAllow`] permits;
+//!   [`queue_busy`] says when a paused queue is idle.
 //!   `docs/queue-runner.md` is the guide for a host adopting it.
 //!
 //! # Storage boundary

@@ -128,6 +128,24 @@ impl RunnerStore for InMemoryQueueStore {
             .is_some_and(|(record, _)| record.ask_stop(now)))
     }
 
+    fn cancel_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        let now = truncate(now);
+        let mut tables = self.lock_runner()?;
+        Ok(tables
+            .record
+            .as_mut()
+            .is_some_and(|(record, _)| record.cancel_stop(now)))
+    }
+
+    fn drop_holds(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        let now = truncate(now);
+        let mut tables = self.lock_runner()?;
+        Ok(tables
+            .record
+            .as_mut()
+            .is_some_and(|(record, _)| record.ask_drop_holds(now)))
+    }
+
     fn release_runner(
         &self,
         lease: &RunnerLease,

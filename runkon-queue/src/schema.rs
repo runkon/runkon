@@ -13,7 +13,9 @@ use crate::error::QueueError;
 /// - 3: the runner pause, kept in its own table so it exists with no runner.
 /// - 4: the remembered results of phases, by subject and phase.
 /// - 5: the gate deaths: which dead runs waited for a person.
-pub const QUEUE_SCHEMA_VERSION: i64 = 5;
+/// - 6: columns for whether a pause lets started runs go on, whether a stop was delivered
+///   to the runner, and whether it was asked to drop its holds.
+pub const QUEUE_SCHEMA_VERSION: i64 = 6;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

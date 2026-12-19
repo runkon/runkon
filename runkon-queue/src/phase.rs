@@ -62,7 +62,8 @@ pub struct PhaseDef {
     pub optional: bool,
     /// Whether the phase drains approved work (a host's merge): it may still start, and
     /// its suspended runs may still be granted a place, while the runner is paused with
-    /// [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases).
+    /// [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases) or
+    /// [`PauseAllow::StartedRunsAndFinishPhases`](crate::PauseAllow::StartedRunsAndFinishPhases).
     #[serde(default)]
     pub finishing: bool,
     /// Whether the phase's ending is remembered by the host's
@@ -117,7 +118,8 @@ impl PhaseDef {
     }
 
     /// The phase, marked as [finishing](Self::finishing()): it may still start while the
-    /// runner is paused with [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases).
+    /// runner is paused with an `allow` that permits
+    /// [finishing phases](crate::PauseAllow::finish_phases).
     pub fn finishing(mut self) -> Self {
         self.finishing = true;
         self

@@ -61,15 +61,24 @@
 //! the runner's lease, survives a restart, and keeps the runner polling: it heartbeats,
 //! reaps, resumes dead runs (a resume isn't new work), records ended runs and moves items
 //! on, and renews claims and places. It takes no new claim and grants no place to a
-//! suspended run, except, under [`PauseAllow::FinishPhases`](crate::PauseAllow::FinishPhases),
-//! in phases marked [`finishing`](crate::PhaseDef::finishing()). Waiters it holds leave
+//! suspended run, except what the pause allows ([`PauseAllow`](crate::PauseAllow)):
+//! `FinishPhases` lets phases marked [`finishing`](crate::PhaseDef::finishing()) start and
+//! their suspended runs go on, `StartedRuns` lets every suspended run that already started,
+//! in the queue or outside it, go on while no phase starts, and `StartedRunsAndFinishPhases`
+//! does both. An item's next phase, another attempt, a person's retry and an item with a
+//! place but no run yet are starts. Waiters it holds leave
 //! their pool's line, so they don't block finishing work or runs already going, and line
 //! up again once the pause clears. A remembered result is reused only once the pause lets
 //! the phase start, but a parked item whose input changed goes back to its phase while
 //! paused: that starts nothing. The runner emits `queue.paused` when it sees a pause
 //! (at its start, or at the next poll after it is set or changed) and `queue.resumed` when
 //! it sees the pause cleared or its `until` pass. [`queue_busy`] says when a paused queue is
-//! idle.
+//! idle; it doesn't count suspended runs, which may go on later when the pause allows
+//! started runs.
+//!
+//! [`RunnerStore::cancel_stop`] withdraws a stop made with `request_stop` that no heartbeat
+//! has delivered yet. [`RunnerStore::drop_holds`] makes the runner drop its admission holds
+//! at its next poll, before it grants, and so ask admission again in that poll.
 //!
 //! A phase that [runs agents](crate::PhaseDef::runs_agents) hands its item's place to its
 //! run ([`RunStart::start_place`](crate::RunStart::start_place)): the engine takes it over
@@ -93,8 +102,8 @@
 //! One whose resume was lost, because the runner stopped in between, is resumed again. Where
 //! such a run stands is stored with the item
 //! ([`PhaseMemo::gate_pool`](crate::PhaseMemo::gate_pool)), in the pool and in the run, so
-//! another runner goes on from there. A pause that holds the phase takes its suspended runs
-//! out of line.
+//! another runner goes on from there. A pause that holds the phase's runs
+//! ([`Pause::holds_run`]) takes the suspended ones out of line.
 //!
 //! `docs/queue-runner.md` is the guide for a host adopting the runner.
 
@@ -440,7 +449,8 @@ where
 
     /// Whether any item's phase run is working: `pending`, `running` or `cancelling`, or
     /// dead and waiting for a resume. A run at a gate or suspended for a pool place
-    /// doesn't count. See [`queue_busy`].
+    /// doesn't count, though it may go on while paused when the pause allows started runs.
+    /// See [`queue_busy`].
     pub fn busy(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
         queue_busy(self.stores.queue.as_ref(), self.stores.runs.as_ref(), now)
     }
@@ -488,7 +498,18 @@ where
             .heartbeat(&lease, self.config.runner_lease, &holds, now)?
         {
             Fenced::Applied(beat) => {
-                self.memory().lease = beat.lease;
+                {
+                    let mut memory = self.memory();
+                    memory.lease = beat.lease;
+                    if beat.drop_holds {
+                        tracing::info!(
+                            "runner {}: asked to drop its admission holds ({})",
+                            self.info.id,
+                            memory.holds.len()
+                        );
+                        memory.holds.clear();
+                    }
+                }
                 if beat.stop_requested {
                     tracing::info!("runner {}: a stop was asked for", self.info.id);
                     report.stop = true;
@@ -775,8 +796,8 @@ where
         self.active_pause(now).is_some_and(|p| p.holds(def))
     }
 
-    /// Whether the pause holds back a grant to a suspended run of `item` (or of no queue
-    /// item) at `now`. A run outside the queue is never in a finishing phase.
+    /// Whether the pause holds back a grant to, and the resume of, a suspended run of `item`
+    /// (or of no queue item) at `now` ([`Pause::holds_run`]).
     fn pause_holds_run(
         &self,
         item: Option<&StoredItem>,
@@ -789,7 +810,7 @@ where
             Some(item) => self.phase_def_of(item)?,
             None => None,
         };
-        Ok(def.is_none_or(|def| pause.holds(&def)))
+        Ok(pause.holds_run(def.as_ref()))
     }
 
     /// Whether grants in `pool` are held by an admission refusal at `now`.

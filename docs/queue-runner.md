@@ -52,6 +52,18 @@ A runner stops at its next poll when:
 - another process calls `RunnerStore::request_stop` (a `queue stop` command); the runner
   sees the flag at its next heartbeat.
 
+`RunnerStore::cancel_stop(now)` takes such a request back, from any process, as long as the
+runner hasn't seen it. It returns `true` when it withdrew one: the runner goes on as if it was
+never asked. `false` changes nothing: no runner is live, no stop was pending, or a heartbeat
+already delivered the stop and the runner is stopping. A stop made with `RunnerStop::stop` isn't
+stored and can't be taken back. So a `queue start` command:
+
+1. calls `cancel_stop(now)`, and is done when it returns `true`;
+2. otherwise reads `RunnerStore::runner()`. A record that is live, with `stop_delivered`
+   false, is a runner that goes on;
+3. when it is live with `stop_delivered` true, waits until it isn't live any more;
+4. starts a runner.
+
 Stopping gives the lease up and emits `queue.runner_stopped`. Stopping never cancels a run and
 never releases a place a run holds: runs keep going, and the next runner picks them up.
 A stopped runner keeps no books, though: ended runs aren't recorded and items don't move
@@ -83,7 +95,15 @@ While paused, the runner keeps polling and does everything but start new work:
   `allow` permits. `PauseAllow::Nothing` (the default) starts nothing.
   `PauseAllow::FinishPhases` still starts phases marked `PhaseDef::finishing` (a host's
   merge phase, built with `.finishing()`) and still grants places to their suspended
-  runs, so approved work drains.
+  runs, so approved work drains. `PauseAllow::StartedRuns` starts no phase, not even a
+  finishing one, but grants places to suspended runs that already started and resumes them, in
+  the queue or outside it, so what is running goes on to its end.
+  `PauseAllow::StartedRunsAndFinishPhases` does both.
+
+Under `StartedRuns`, what counts as started is a run that exists and is suspended. An item's
+next phase, another attempt, a person's retry (also one that resumes an earlier run) and an item
+that holds a place but has no run yet are starts, and stay held. Resumes still go through
+admission.
 
 A run already going keeps going: when it reaches its next step, its engine may take a
 free place itself, as it does unpaused. Waiters the pause holds (items about to start a
@@ -112,7 +132,10 @@ To do something exclusive (install a new build of the host, say), pause, then wa
 `Runner::busy(now)` (or `runkon_queue::queue_busy(queue, runs, now)` from a process with
 no runner) is false: no item's phase run is `pending`, `running` or `cancelling`, or dead
 and awaiting a resume. Runs at a gate or suspended for a pool place don't count; they
-wait, and stay put while paused.
+wait. A suspended run stays put only while the pause holds it: under `PauseAllow::StartedRuns`
+or `StartedRunsAndFinishPhases` the runner may resume it at a later poll, and `FinishPhases`
+still starts finishing phases, so "not busy" doesn't mean the queue stays idle. For exclusive
+work, pause with `PauseAllow::Nothing`.
 
 Items are claimed as `Claimant::agent(RUNNER_CLAIMANT)`, the same for every runner, so a
 restarted runner goes on with the claims the last one held.
@@ -534,7 +557,8 @@ What the host must do:
   `docs/resource-pools.md`).
 
 Under a pause that holds the phase, a suspended answered run leaves the line and joins it again
-when the pause clears; `PauseAllow::FinishPhases` lets it go on in a finishing phase. If the
+when the pause clears; `PauseAllow::FinishPhases` lets it go on in a finishing phase, and
+`PauseAllow::StartedRuns` in any phase. If the
 place of such a run is lost while a step runs, the run takes it again at its next step: the
 runner never takes one over the pool's capacity for it. The mark has no effect on a phase that
 runs agents, whose runs give their own places back at every gate.
@@ -566,6 +590,11 @@ runner asks admission (`admit`, or `admit_run`). `Admission::Held { until, reaso
 that pool's grants and resumes until `until`; every other pool goes on. The runner keeps
 its holds (`Runner::holds`) and writes them with each heartbeat, so a status command can
 read them from `RunnerStore::runner`. A new runner starts with none and asks again.
+
+When the reason for a hold is gone before its time, for example because the user switched
+accounts, call `RunnerStore::drop_holds(now)` from any process. The live runner drops all its
+holds at its next poll and asks admission again in that poll; a pool the host refuses again is
+held again. It returns `false`, changing nothing, when no runner is live.
 
 ## Holding one item's start
 

@@ -167,7 +167,8 @@ pub struct WaitFacts {
     /// A usage hold, set by the caller only when the item's next phase runs agents.
     pub usage_hold: Option<UsageHold>,
     /// The runner's pause, set by the caller only when it holds the item's next phase
-    /// ([`Pause::holds`]). One that isn't active at `now` is ignored.
+    /// ([`Pause::holds`], which is about starts; a suspended run's own wait isn't reported
+    /// here). One that isn't active at `now` is ignored.
     #[serde(default)]
     pub pause: Option<Pause>,
     /// Why the host holds the item's next phase, when it does: the reason of the
