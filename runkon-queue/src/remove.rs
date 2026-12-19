@@ -5,8 +5,8 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::claim::Claimant;
-use crate::item::{truncate, ItemId, QueueItem, StoredItem};
+use crate::claim::{Claim, Claimant};
+use crate::item::{truncate, ItemId, QueueItem};
 
 /// An item and the revision the caller read it at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,13 +86,14 @@ pub enum RemoveBlocked {
 }
 
 /// The items of `items` that stand in the way of removing them all at `now`, in the order
-/// given; empty when they can all go. `stored` looks up an item in the store.
+/// given; empty when they can all go. `stored` looks up an item in the store: its revision
+/// and its claim, which is all the check needs.
 ///
 /// Claims don't bump the revision, so the claim is checked as well as the revision.
 pub(crate) fn remove_blocks<'a>(
     items: &[ItemRevision],
     now: DateTime<Utc>,
-    stored: impl Fn(&ItemId) -> Option<&'a StoredItem>,
+    stored: impl Fn(&ItemId) -> Option<(u64, Option<&'a Claim>)>,
 ) -> Vec<RemoveBlock> {
     // As claim_on does, so both agree on whether a lease still holds.
     let now = truncate(now);
@@ -101,14 +102,12 @@ pub(crate) fn remove_blocks<'a>(
         .filter_map(|given| {
             let why = match stored(&given.id) {
                 None => RemoveBlocked::Gone,
-                Some(item) => match &item.claim {
-                    Some(claim) if item.has_live_claim(now) => RemoveBlocked::Claimed {
+                Some((revision, claim)) => match claim {
+                    Some(claim) if claim.is_live(now) => RemoveBlocked::Claimed {
                         by: claim.claimant.clone(),
                         lease_until: claim.lease_until,
                     },
-                    _ if item.revision != given.revision => RemoveBlocked::Changed {
-                        revision: item.revision,
-                    },
+                    _ if revision != given.revision => RemoveBlocked::Changed { revision },
                     _ => return None,
                 },
             };
@@ -123,6 +122,7 @@ pub(crate) fn remove_blocks<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::item::StoredItem;
     use crate::test_util::{claim_until, item, t0};
     use chrono::Duration;
 
@@ -131,7 +131,10 @@ mod tests {
     }
 
     fn check(items: &[ItemRevision], now: DateTime<Utc>, all: &[StoredItem]) -> Vec<RemoveBlock> {
-        remove_blocks(items, now, |id| all.iter().find(|i| i.id == *id))
+        remove_blocks(items, now, |id| {
+            let item = all.iter().find(|i| i.id == *id)?;
+            Some((item.revision, item.claim.as_ref()))
+        })
     }
 
     #[test]

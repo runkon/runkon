@@ -480,6 +480,8 @@ enum Select<'a> {
     One(&'a str),
     /// The items whose claim's lease ran out before this stored time.
     Expired(&'a str),
+    /// The items with the ids in this JSON array.
+    Among(&'a str),
 }
 
 impl<'a> Select<'a> {
@@ -496,13 +498,14 @@ impl<'a> Select<'a> {
                 "WHERE {column} IN \
                  (SELECT item_id FROM runkon_queue_claims WHERE lease_until < ?1)"
             ),
+            Select::Among(_) => format!("WHERE {column} IN (SELECT value FROM json_each(?1))"),
         }
     }
 
     fn param(self) -> Option<&'a str> {
         match self {
             Select::All | Select::Open => None,
-            Select::One(value) | Select::Expired(value) => Some(value),
+            Select::One(value) | Select::Expired(value) | Select::Among(value) => Some(value),
         }
     }
 
@@ -513,6 +516,7 @@ impl<'a> Select<'a> {
             Select::Open => "read the open items",
             Select::One(_) => "read the item",
             Select::Expired(_) => "read expired claims",
+            Select::Among(_) => "read the given items",
         }
     }
 }
@@ -732,23 +736,67 @@ fn key_holder(conn: &Connection, op: &str, key: &str) -> Result<Option<ItemId>, 
     .transpose()
 }
 
-/// The unique key of every item that isn't done, with its item.
-fn read_open_keys(conn: &Connection, op: &str) -> Result<HashMap<String, ItemId>, QueueError> {
+/// The item that isn't done and has each of `keys`, for the keys one has.
+fn read_open_keys(
+    conn: &Connection,
+    op: &str,
+    keys: &[&str],
+) -> Result<HashMap<String, ItemId>, QueueError> {
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
     query_all(
         conn,
         op,
         "read the unique keys",
         "SELECT unique_key, id FROM runkon_queue_items \
-         WHERE unique_key IS NOT NULL AND phase_state <> 'done'",
-        [],
+         WHERE unique_key IN (SELECT value FROM json_each(?1)) AND phase_state <> 'done'",
+        params![to_json(keys, op, "the unique keys")?],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
     )?
     .into_iter()
     .map(|(key, id)| {
-        let at = child_at(op, "items row", &id);
-        Ok((key, item_id_from(&id, &at)?))
+        let id = ItemId::from_str(&id).map_or_else(
+            |_| item_id_from(&id, &child_at(op, "items row", &id)),
+            Ok,
+        )?;
+        Ok((key, id))
     })
     .collect()
+}
+
+/// The revision and claim of each stored item among `ids`: what a conditional removal
+/// checks, read without the rest of the item.
+fn read_standings(
+    conn: &Connection,
+    op: &str,
+    ids: &[ItemId],
+) -> Result<HashMap<ItemId, (u64, Option<Claim>)>, QueueError> {
+    let ids = to_json(ids, op, "the item ids")?;
+    let select = Select::Among(&ids);
+    let filter = select.filter("id");
+    let rows = query_all(
+        conn,
+        op,
+        select.step(),
+        &format!("SELECT id, revision FROM runkon_queue_items {filter}"),
+        params_from_iter(select.param()),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    let mut claims: HashMap<String, ClaimRow> =
+        claim_rows(conn, op, select)?.into_iter().collect();
+    rows.into_iter()
+        .map(|(key, revision)| {
+            let at = child_at(op, "items row", &key);
+            let id = item_id_from(&key, &at)?;
+            let claim = claims
+                .remove(&key)
+                .map(|row| claim_from(id, row, &child_at(op, "claim row", &key)))
+                .transpose()?;
+            let revision = u64_from_sql(revision, &format!("{at}: revision"))?;
+            Ok((id, (revision, claim)))
+        })
+        .collect()
 }
 
 /// Every item's id and position.
@@ -1230,7 +1278,8 @@ impl QueueStore for SqliteQueueStore {
         let op = format!("enqueue_at {} items", batch.size());
         self.write(&op, |conn| {
             let stored = read_positions(conn, &op)?;
-            let plan = batch.plan(&stored, read_open_keys(conn, &op)?, &place, now)?;
+            let open_keys = read_open_keys(conn, &op, &batch.keys())?;
+            let plan = batch.plan(&stored, open_keys, &place, now)?;
             move_items(conn, &op, &plan.moved, now)?;
             for item in &plan.new {
                 save_item(conn, &op, item)?;
@@ -1321,13 +1370,12 @@ impl QueueStore for SqliteQueueStore {
         }
         let op = format!("remove_unchanged {} items", items.len());
         self.write(&op, |conn| {
-            let mut stored: HashMap<ItemId, StoredItem> = HashMap::new();
-            for given in items {
-                if let Some(item) = load_item(conn, &op, &given.id)? {
-                    stored.insert(item.id, item);
-                }
-            }
-            let blocks = remove_blocks(items, now, |id| stored.get(id));
+            let ids: Vec<ItemId> = items.iter().map(|given| given.id).collect();
+            let stored = read_standings(conn, &op, &ids)?;
+            let blocks = remove_blocks(items, now, |id| {
+                let (revision, claim) = stored.get(id)?;
+                Some((*revision, claim.as_ref()))
+            });
             if !blocks.is_empty() {
                 return Ok(RemoveOutcome::Blocked(blocks));
             }

@@ -183,7 +183,7 @@ impl<P> QueueItem<P> {
     /// Whether the item has a claim whose lease still holds at `now` (a lease holds up to
     /// and including `lease_until`).
     pub fn has_live_claim(&self, now: DateTime<Utc>) -> bool {
-        self.claim.as_ref().is_some_and(|c| c.lease_until >= now)
+        self.claim.as_ref().is_some_and(|c| c.is_live(now))
     }
 
     /// Check the item's shape: a non-empty phase plan, a `max_attempts` of at least 1, and

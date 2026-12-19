@@ -231,9 +231,18 @@ impl EnqueueBatch {
         self.items.len()
     }
 
+    /// The unique keys the batch's items give, which may repeat.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn keys(&self) -> Vec<&str> {
+        self.items
+            .iter()
+            .filter_map(|item| item.unique_key.as_deref())
+            .collect()
+    }
+
     /// The writes that place the batch at `place`, given every stored item as
-    /// `(id, position)` and the unique key of every stored item that isn't done, with its
-    /// item: the stored items that move, and the new items to insert.
+    /// `(id, position)` and, for each of the batch's [`keys`](Self::keys) that a stored item
+    /// which isn't done has, that item: the stored items that move, and the new items to insert.
     ///
     /// Each item given is, in this order: the stored item with its id, the item that has
     /// its key (stored, or new earlier in the batch), or new. Only new items are placed.

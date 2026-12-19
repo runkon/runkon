@@ -1584,6 +1584,15 @@ macro_rules! queue_store_conformance {
                 let fourth = update(p, &fourth, now);
                 assert_eq!(get(p, &done.id), done);
                 assert_eq!(get(p, &fourth.id), fourth);
+
+                // `enqueue_at` looks the keys up itself.
+                let got = p
+                    .enqueue_at(vec![keyed("t-1")], Placement::Last, now)
+                    .expect("enqueue_at");
+                assert!(got[0].id != done.id && got[0].id != fourth.id);
+                assert_eq!(get(p, &got[0].id), got[0]);
+                assert_eq!(get(p, &done.id), done);
+                assert_eq!(get(p, &fourth.id), fourth);
             }
 
             /// `enqueue_at` returns the item that has a key, whether it was stored or comes

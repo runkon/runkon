@@ -412,7 +412,10 @@ impl QueueStore for InMemoryQueueStore {
         now: DateTime<Utc>,
     ) -> Result<RemoveOutcome, QueueError> {
         let mut stored = self.lock()?;
-        let blocks = remove_blocks(items, now, |id| stored.get(id));
+        let blocks = remove_blocks(items, now, |id| {
+            let item = stored.get(id)?;
+            Some((item.revision, item.claim.as_ref()))
+        });
         if !blocks.is_empty() {
             return Ok(RemoveOutcome::Blocked(blocks));
         }
