@@ -1,5 +1,23 @@
 # Changelog — runkon-flow
 
+## 0.20.0 — Breaking
+
+- **Changed (breaking):** `GateWait` has the new public field `step_id: Option<String>`, the id of the gate's step row. Add it to struct literals and to patterns that name every field. The engine always sets it; a value stored before this change reads as `None`. A store backend that rebuilds an ancestor's own gate wait from its waiting row sets it to that row's id.
+- **Added:** `GateWait::is_same_gate`, which tells whether two waits are at the same gate, by `step_id`. A later round of the same step is another gate, and a gate resumed after a takeover is the same one. When either wait has no `step_id`, it compares `run_id`, `gate_name` and `since`.
+
+- **Fixed:** A resumed gate's time limit counts from when the gate began to wait (its waiting row's `started_at`) instead of starting again at each resume, so time with no engine running counts. A gate whose limit passed meanwhile times out right after the resume, by its `on_timeout` rule and without polling its resolver; a decision already recorded is used instead. Gates already waiting past their limit time out on their first resume after the upgrade. A row with no readable `started_at` counts from the resume.
+- **Fixed:** A gate rejected while no engine was running is rejected when its run is resumed, by its `on_reject` rule. Before, the rejection was lost and the gate asked again. Resuming a run that already failed on a rejection still asks again.
+- **Changed:** A gate past its time limit applies `on_timeout` only after it has read that no decision is recorded. If that read fails several times in a row, the gate returns the persistence error instead.
+
+- **Changed (breaking):** `WorkflowExecConfig` has the new public field `gate_place: Option<GatePlace>`. Add it to struct literals that name every field; `None` keeps today's behaviour.
+- **Added:** `GatePlace` (`pool`, `holder`, `priority`), a pool place somebody else holds for a whole run tree, such as a queue item. With `WorkflowExecConfig::gate_place` set and a pool store, the engine gives the place back while the tree only waits at gates for a person, and takes it again for the holder before the next step that does anything. When the pool is full the run suspends with the holder in line (an `always` step waits in-process). Automatic gates keep the place. Set it on every start and resume of the root run; the engine neither renews the place nor releases it when the run ends.
+- **Added:** `ChildWorkflowContext::gate_hold` and the opaque `GateHold`, through which a child run shares its root's gate place. `FlowEngine::run_child` and `FlowEngine::resume_child` copy it; a child runner that calls `FlowEngine::resume` instead loses it.
+
+- **Added:** `types::NO_AGENT_POOL`, a value for `WorkflowExecConfig::agent_pool` (and `FlowEngineBuilder::agent_pool`) that means "no agent pool": `call` steps and `parallel` blocks with no `resource` then take no place, in the run and its children. `None` still means the engine's agent pool, also for a run with a `gate_place`, and a step's own `resource` still takes a place in the pool it names.
+
+- **Fixed:** A `parallel` block with no call left to run, because each one completed before a resume or is skipped by its `if`, takes no pool place. Before, a call skipped by its `if` counted as one that will run, so the block could ask for a place and suspend the run for nothing, on its first pass and on every resume.
+- **Fixed:** A resumed run that suspends for a place of its own gives back the places granted to descendants it hasn't resumed, also when the host set the run to running before the resume or the run last waited for its own place. Before, such a place stayed unused until its lease ran out.
+
 ## 0.19.0 — Breaking
 
 - **Fixed:** cancelling a run during a step with `retries` no longer starts the retry. After each attempt of a `call`, `script`, `parallel` branch or `call workflow` step, including those in child runs, the engine checks whether the run (or an ancestor run) is cancelled, reading the store directly rather than waiting for the 5-second poll. If it is, no retry or `on_fail` starts, and the attempt rows of `call`, `script` and `parallel` steps, including those in child runs, are recorded `failed` with `step_error = "cancelled"`, as gate rows of a cancelled run already are. An attempt that finishes after the cancel is recorded that way too, not `completed`. The `call workflow` step's own row starts no retry but, like a `foreach` step row, is still `failed` with no `step_error`. Agent and script attempts interrupted by a cancel used to have no `step_error`; hosts that tell a cancel from a failure can read `step_error = "cancelled"`. No step status is added.
