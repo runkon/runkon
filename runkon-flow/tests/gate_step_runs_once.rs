@@ -561,6 +561,8 @@ fn a_run_that_already_failed_on_its_rejection_asks_again() {
     let (run_id, gate_id) = seed_expired_gate(&persistence, &count);
     reject(&persistence, &gate_id);
     assert!(!resume_run(&persistence, &count, &run_id, &def()));
+    // Only a suspended run releases its lease, so free the failed run for another engine.
+    persistence.clear_lease_owner(&run_id, 0);
 
     // A zero limit that continues ends the second wait without a person.
     let def = def_with(|g| {
