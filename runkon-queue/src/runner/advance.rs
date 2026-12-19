@@ -280,12 +280,8 @@ where
                     kind: kind.clone(),
                     reason: reason.clone(),
                 })?;
-                let reason = ParkReason::needs_person(
-                    &def.name,
-                    Some(run_id.to_string()),
-                    kind,
-                    reason,
-                );
+                let reason =
+                    ParkReason::needs_person(&def.name, Some(run_id.to_string()), kind, reason);
                 self.park_ended(item, place, resumable, reason, remembered, now)?;
                 report.advanced += 1;
             }

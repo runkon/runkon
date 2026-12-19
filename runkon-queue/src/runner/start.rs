@@ -80,7 +80,13 @@ where
         if !self.cancel_created(start, error, now)? {
             return Ok(AfterFailure::Taken);
         }
-        self.fail_phase(&item.id, item.claim.as_ref(), place, with_causes(error), now)?;
+        self.fail_phase(
+            &item.id,
+            item.claim.as_ref(),
+            place,
+            with_causes(error),
+            now,
+        )?;
         Ok(AfterFailure::Attempt)
     }
 
