@@ -1006,9 +1006,8 @@ mod tests {
         node.min_approvals = 2;
         let p = || Some("ship it?".to_string());
         let t = "2026-01-01T00:00:00+00:00";
-        let wait = |node: &GateNode| {
-            waiting_on_for("run-1", "step-1", node, p(), &opts, t.to_string())
-        };
+        let wait =
+            |node: &GateNode| waiting_on_for("run-1", "step-1", node, p(), &opts, t.to_string());
 
         node.gate_type = GateKind::HumanApproval;
         assert!(matches!(
