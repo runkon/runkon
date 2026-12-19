@@ -86,6 +86,30 @@ pub enum ParkReason {
 }
 
 impl ParkReason {
+    /// [`NeedsPerson`](Self::NeedsPerson) in `phase`.
+    pub(crate) fn needs_person(
+        phase: &PhaseName,
+        run_id: Option<String>,
+        kind: String,
+        message: String,
+    ) -> Self {
+        Self::NeedsPerson {
+            phase: Some(phase.clone()),
+            run_id,
+            kind,
+            message,
+        }
+    }
+
+    /// [`Failed`](Self::Failed) in `phase`.
+    pub(crate) fn failed(phase: &PhaseName, run_id: Option<String>, error: String) -> Self {
+        Self::Failed {
+            phase: Some(phase.clone()),
+            run_id,
+            error,
+        }
+    }
+
     /// The run the reason names, if any: the failed or asking run, or the last attempt's.
     pub fn run_id(&self) -> Option<&str> {
         match self {

@@ -280,21 +280,17 @@ where
                     kind: kind.clone(),
                     reason: reason.clone(),
                 })?;
-                let reason = ParkReason::NeedsPerson {
-                    phase: Some(def.name.clone()),
-                    run_id: Some(run_id.to_string()),
+                let reason = ParkReason::needs_person(
+                    &def.name,
+                    Some(run_id.to_string()),
                     kind,
-                    message: reason,
-                };
+                    reason,
+                );
                 self.park_ended(item, place, resumable, reason, remembered, now)?;
                 report.advanced += 1;
             }
             RunVerdict::Fail { error } => {
-                let reason = ParkReason::Failed {
-                    phase: Some(def.name.clone()),
-                    run_id: Some(run_id.to_string()),
-                    error,
-                };
+                let reason = ParkReason::failed(&def.name, Some(run_id.to_string()), error);
                 self.park_ended(item, place, resumable, reason, false, now)?;
                 report.advanced += 1;
             }
@@ -308,12 +304,13 @@ where
     /// [`RunVerdict::Wait`]; it isn't returned, so the caller still renews the item's claim
     /// and place.
     fn run_verdict(&self, item: &StoredItem, def: &PhaseDef, ended: Ended<'_>) -> RunVerdict {
-        self.decode(item)
-            .and_then(|decoded| match ended.run {
-                Some(run) => self.host.run_ended(&decoded, def, run),
-                None => self.host.run_missing(&decoded, def, ended.run_id),
-            })
-            .unwrap_or_else(|e| {
+        self.ask_host(
+            item,
+            |decoded| match ended.run {
+                Some(run) => self.host.run_ended(decoded, def, run),
+                None => self.host.run_missing(decoded, def, ended.run_id),
+            },
+            |e| {
                 tracing::warn!(
                     "runner: could not ask the host about item {}'s {} run {} (phase {}); \
                      asking again next poll: {e}",
@@ -327,7 +324,8 @@ where
                     def.name
                 );
                 RunVerdict::Wait
-            })
+            },
+        )
     }
 
     /// The phase is done (its run completed, or the host said so) and the item moves to
@@ -405,15 +403,14 @@ where
         run: &WorkflowRun,
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
-        let reason = ParkReason::NeedsPerson {
-            phase: Some(def.name.clone()),
-            run_id: Some(run.id.clone()),
-            kind: "stopped".to_string(),
-            message: run
-                .error
+        let reason = ParkReason::needs_person(
+            &def.name,
+            Some(run.id.clone()),
+            "stopped".to_string(),
+            run.error
                 .clone()
                 .unwrap_or_else(|| "the run stopped".to_string()),
-        };
+        );
         self.park_ended(item, place, true, reason, false, now)
     }
 

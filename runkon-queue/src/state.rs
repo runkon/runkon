@@ -530,12 +530,12 @@ impl<P> QueueItem<P> {
                     ..PhaseMemo::default()
                 };
                 self.phase = PhaseState::waiting(result.phase.clone(), None, memo);
-                let reason = ParkReason::NeedsPerson {
-                    phase: Some(result.phase.clone()),
-                    run_id: result.run_id.clone(),
-                    kind: kind.clone(),
-                    message: reason.clone(),
-                };
+                let reason = ParkReason::needs_person(
+                    &result.phase,
+                    result.run_id.clone(),
+                    kind.clone(),
+                    reason.clone(),
+                );
                 let options = options_without_resume(&reason, &self.phase);
                 self.park_with_options(reason, options, now)
             }

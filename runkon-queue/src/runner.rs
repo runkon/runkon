@@ -570,6 +570,19 @@ where
         item.decode::<P>()
     }
 
+    /// Ask the host `question` about `item`. An error (the host's, or a payload the host
+    /// can't be shown) goes to `on_error`, whose answer stands in for the host's.
+    fn ask_host<T>(
+        &self,
+        item: &StoredItem,
+        question: impl FnOnce(&QueueItem<P>) -> Result<T, QueueError>,
+        on_error: impl FnOnce(QueueError) -> T,
+    ) -> T {
+        self.decode(item)
+            .and_then(|decoded| question(&decoded))
+            .unwrap_or_else(on_error)
+    }
+
     /// Whether agents run in `pool`: known at the start, by key or by a pattern, or learned
     /// since from the host's answers.
     fn is_agent_pool(&self, pool: &PoolKey) -> bool {

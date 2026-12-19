@@ -80,7 +80,7 @@ where
         if !self.cancel_created(start, error, now)? {
             return Ok(AfterFailure::Taken);
         }
-        self.fail_phase(&item.id, item.claim.as_ref(), place, error.to_string(), now)?;
+        self.fail_phase(&item.id, item.claim.as_ref(), place, with_causes(error), now)?;
         Ok(AfterFailure::Attempt)
     }
 
@@ -114,8 +114,9 @@ where
                     1 => "once".to_string(),
                     n => format!("{n} times"),
                 };
-                let leave = Leave::Park(failed_reason(
-                    start,
+                let leave = Leave::Park(ParkReason::failed(
+                    &start.def.name,
+                    named_run(start),
                     format!(
                         "run {run_id} failed to start {times}: {}",
                         with_causes(error)
@@ -143,10 +144,10 @@ where
     /// the host can't be shown) is logged and counts as `Default`.
     fn ask_start_failed(&self, start: FailedStart<'_>, error: &QueueError) -> Option<Leave> {
         let FailedStart { item, def, .. } = start;
-        let verdict = self
-            .decode(item)
-            .and_then(|decoded| self.host.start_failed(&decoded, def, error))
-            .unwrap_or_else(|e| {
+        let verdict = self.ask_host(
+            item,
+            |decoded| self.host.start_failed(decoded, def, error),
+            |e| {
                 tracing::warn!(
                     "runner: could not ask the host about item {}'s failed start of phase {}; \
                      counting it: {}",
@@ -155,16 +156,21 @@ where
                     with_causes(&e)
                 );
                 StartVerdict::Default
-            });
+            },
+        );
         match verdict {
             StartVerdict::Default => None,
-            StartVerdict::Fail { error } => Some(Leave::Park(failed_reason(start, error))),
-            StartVerdict::Park { kind, reason } => Some(Leave::Park(ParkReason::NeedsPerson {
-                phase: Some(def.name.clone()),
-                run_id: named_run(start),
+            StartVerdict::Fail { error } => Some(Leave::Park(ParkReason::failed(
+                &def.name,
+                named_run(start),
+                error,
+            ))),
+            StartVerdict::Park { kind, reason } => Some(Leave::Park(ParkReason::needs_person(
+                &def.name,
+                named_run(start),
                 kind,
-                message: reason,
-            })),
+                reason,
+            ))),
             StartVerdict::Skip { note } => Some(Leave::Skip(note)),
         }
     }
@@ -202,9 +208,17 @@ where
                     note.as_deref().unwrap_or("the host gave no note")
                 );
                 let why = with_causes(error);
-                self.update_item(item, now, |it| {
+                let skipped = self.update_item(item, now, |it| {
                     it.skip_phase(created, &why, note.clone(), now)
                 })?;
+                if skipped.is_none() {
+                    return Err(QueueError::backend(format!(
+                        "item {} changed while its phase {} was skipped{}",
+                        item.id,
+                        def.name,
+                        created.map_or_else(String::new, |run| format!(" after run {run}"))
+                    )));
+                }
                 self.release_place(place)?;
                 self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)?;
             }
@@ -303,13 +317,4 @@ fn named_run(start: FailedStart<'_>) -> Option<String> {
         _ => None,
     };
     start.created.or(resuming).map(str::to_string)
-}
-
-/// Why an item is parked as failed because of `start`.
-fn failed_reason(start: FailedStart<'_>, error: String) -> ParkReason {
-    ParkReason::Failed {
-        phase: Some(start.def.name.clone()),
-        run_id: named_run(start),
-        error,
-    }
 }

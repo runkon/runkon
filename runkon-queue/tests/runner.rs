@@ -3800,6 +3800,63 @@ fn a_start_that_fails_before_a_run_exists_is_tried_up_to_the_attempt_cap() {
 }
 
 #[test]
+fn a_counted_failed_start_keeps_the_errors_causes() {
+    for method in BEFORE_A_RUN {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let runner = w.runner();
+        *w.host.cause.lock().unwrap() = Some("disk on fire");
+        w.fail_host(method);
+        w.poll(&runner);
+        match w.item(a).park.expect("parked").reason {
+            ParkReason::AttemptsExhausted { attempts } => {
+                let stored = format!("{attempts:?}");
+                assert!(stored.contains("disk on fire"), "{method}: {stored}");
+            }
+            other => panic!("{method}: parked for {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_skip_that_is_not_stored_keeps_the_claim_and_place() {
+    let w = world(1);
+    let a = w.enqueue(&["run", "finish"]);
+    let queue = Arc::new(StaleQueue {
+        inner: Arc::clone(&w.queue),
+        stale: AtomicBool::new(false),
+        unreadable: AtomicBool::new(false),
+        lists: AtomicUsize::new(0),
+    });
+    let runner = Runner::start(
+        RunnerStores {
+            queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        config(),
+        w.clock.now(),
+    )
+    .expect("start");
+    // Into the phase while writes still apply, with the start held back.
+    w.gate(a, &[not_yet()]);
+    w.poll(&runner);
+    w.gate(a, &[StartGate::Go]);
+    w.fail_host("prepare");
+    w.answer_start(skip_verdict());
+    queue.stale.store(true, Ordering::SeqCst);
+
+    // The poll logs the error and goes on; nothing is given back.
+    w.poll(&runner);
+    assert_eq!(w.start_errors().len(), 1);
+    assert!(w.item(a).claim.is_some());
+    assert!(w.holders("agent").iter().any(|h| is_item(h, a)));
+    assert!(w.skipped().is_empty());
+    assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+}
+
+#[test]
 fn a_park_or_fail_start_verdict_parks_at_once_with_no_attempt() {
     for method in BEFORE_A_RUN {
         for (verdict, expected) in parking_start_verdicts("run", None) {
