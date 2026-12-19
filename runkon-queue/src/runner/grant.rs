@@ -58,10 +58,11 @@ struct Reread {
 impl Reread {
     /// Note the runs among `holders`, each seen in a pool's line.
     fn saw<'a>(&mut self, holders: impl Iterator<Item = &'a Holder>) {
-        self.in_line.extend(holders.filter_map(|holder| match holder {
-            Holder::Run { run_id, .. } => Some(run_id.clone()),
-            Holder::QueueItem { .. } => None,
-        }));
+        self.in_line
+            .extend(holders.filter_map(|holder| match holder {
+                Holder::Run { run_id, .. } => Some(run_id.clone()),
+                Holder::QueueItem { .. } => None,
+            }));
     }
 
     /// The open items, read with `list` unless the last read covers `run_id`.
@@ -672,9 +673,7 @@ where
             // Back in line. Should the join fail, `rejoin_orphans` (for a run's place) or
             // `line_up_answered` (for an item's) does it next poll.
             self.release_place(Some(&place))?;
-            pools
-                .join(pool, holder, priority, now)
-                .map_err(pool_err)?;
+            pools.join(pool, holder, priority, now).map_err(pool_err)?;
             return Ok(Next::Continue);
         }
         report.resumed.push(root.to_string());
