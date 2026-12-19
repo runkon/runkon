@@ -36,6 +36,9 @@
 //!   items whose position changed; never a claim, a phase, a park, `after` or attempts. The
 //!   store may renumber the whole queue to make room (`0, 1, 2, …` in the new order), and
 //!   positions it writes are never negative. A block already in its place is a no-op.
+//!   For [`Placement::BeforeUnstarted`], the same atomic step finds the first item that
+//!   [hasn't started](crate::QueueItem::has_started), from the items and claims stored at
+//!   that moment, so a `claim` racing it comes wholly before or wholly after.
 //!   Both backends compute positions with the crate's one placement function, so they agree.
 //! - **Idempotency.** Enqueuing an id already stored (with `enqueue` or `enqueue_at`)
 //!   returns the stored item unchanged and doesn't move it; a second `remove` returns `false`; a second `end_claim` is `Stale`; a second
@@ -109,7 +112,8 @@ pub trait QueueStore: Send + Sync {
     /// Each new item is stored as [`enqueue`](Self::enqueue) stores it (pending, revision
     /// 1, `created_at = updated_at = now`), except that its `position` comes from `place`:
     /// each [`NewItem::position`] is ignored. [`Placement::Last`] gives what `enqueue` with
-    /// a `position` of `None` gives. Making room may renumber stored items, which bumps
+    /// a `position` of `None` gives. [`Placement::BeforeUnstarted`] puts the batch ahead of
+    /// every stored item that hasn't started, as of this step. Making room may renumber stored items, which bumps
     /// their `revision` and `updated_at`, as [`reposition`](Self::reposition) does.
     ///
     /// Idempotent by id: an item whose id is already stored is not written or moved; the
@@ -133,8 +137,9 @@ pub trait QueueStore: Send + Sync {
     ) -> Result<Vec<StoredItem>, QueueError>;
 
     /// Move `items` as one block, in the order given, to `place`: directly before or after
-    /// the anchor, or ahead of or behind every other item. Every other item keeps its
-    /// relative order.
+    /// the anchor, ahead of or behind every other item, or directly ahead of the first item
+    /// that hasn't started ([`Placement::BeforeUnstarted`], worked out in this same step from
+    /// what is stored). Every other item keeps its relative order.
     ///
     /// One atomic step, so no other write comes between the moves. It changes only
     /// `position`, and `revision` (plus one) and `updated_at` (`now`) of the items whose

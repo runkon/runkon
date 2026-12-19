@@ -254,6 +254,55 @@ mod sqlite {
             }
         }
     }
+
+    /// A claim on one connection racing a `BeforeUnstarted` move on another gives one order
+    /// or the other, the one that fits the claim the move saw, and the claim is kept.
+    #[test]
+    fn a_claim_on_another_connection_races_before_unstarted() {
+        use chrono::Duration;
+        use runkon_queue::{Claimant, ItemId, NewItem, Placement, QueueStore, SchemaStore};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("queue.db");
+        let mover = SqliteQueueStore::open(&path).expect("open");
+        mover.migrate().expect("migrate");
+        let runner = SqliteQueueStore::open(&path).expect("open");
+        let now = runkon_test_support::FakeClock::new().now();
+
+        for _ in 0..25 {
+            let [a, b, c] = [1, 2, 3].map(|n| {
+                let item = NewItem::new(serde_json::json!({ "n": n }), vec!["run".into()]);
+                mover.enqueue(item, now).expect("enqueue").id
+            });
+            let barrier = std::sync::Barrier::new(2);
+            let (claimed, moved) = std::thread::scope(|scope| {
+                let claiming = scope.spawn(|| {
+                    barrier.wait();
+                    runner.claim(&a, &Claimant::agent("runner"), Duration::seconds(60), now)
+                });
+                barrier.wait();
+                let place = Placement::BeforeUnstarted {
+                    preparatory: vec![],
+                };
+                let moved = mover.reposition(&[c], place, now);
+                (claiming.join().expect("claim thread"), moved)
+            });
+            let held = claimed.expect("claim").into_granted().expect("granted");
+            let moved = moved.expect("reposition");
+            let claim_seen = moved.iter().any(|i| i.id == a && i.claim.is_some());
+            let expected = if claim_seen { [a, c, b] } else { [c, a, b] };
+            let order: Vec<ItemId> = moved.iter().map(|i| i.id).collect();
+            assert_eq!(order, expected);
+            let stored = runner.list().expect("list");
+            let order: Vec<ItemId> = stored.iter().map(|i| i.id).collect();
+            assert_eq!(order, expected);
+            let kept = runner.get(&a).expect("get").expect("stored").claim;
+            assert_eq!(kept, Some(held));
+            for id in [a, b, c] {
+                assert!(mover.remove(&id).expect("remove"));
+            }
+        }
+    }
 }
 
 /// A `reposition` on one connection is seen whole or not at all from others: while one

@@ -51,7 +51,10 @@
 /// block in the order given, keeping the rest's order and positions non-negative, with every
 /// error changing nothing, a moved item's old copy stale while an untouched one still
 /// applies, and a moved item's claim, park and `after` kept; `enqueue_at` with each
-/// placement, idempotent for stored ids, and validated; remembered results replaced by
+/// placement, idempotent for stored ids, and validated; `BeforeUnstarted` for both, ahead of
+/// the first item that hasn't started (also when it is in the block) or last with none,
+/// following each phase state, the claims and the preparatory phases it names, also with a
+/// claim racing it; remembered results replaced by
 /// `remember`, read by subject and phase, whole (an advance with or without
 /// its note) and with times truncated, removed for every phase of a subject by `forget`,
 /// and outliving the removal of their item; `remove_unchanged` removing every item or none,
@@ -71,7 +74,7 @@ macro_rules! queue_store_conformance {
                 ClaimRefusal, Claimant, Claimed, ItemId, ItemRevision, NewItem, ParkReason,
                 PhaseMemo, PhaseState, Placement, PoolKey, QueueError, QueueStore,
                 RememberedOutcome, RememberedResult, RemoveBlock, RemoveBlocked,
-                RemoveOutcome, SchemaStore, StoredItem,
+                RemoveOutcome, RetryOption, SchemaStore, StoredItem,
             };
             use $crate::FakeClock;
 
@@ -979,11 +982,13 @@ macro_rules! queue_store_conformance {
                     (vec![id(1), id(1)], Placement::Last),
                     (vec![id(1), id(2)], Placement::Before(id(2))),
                     (vec![id(3)], Placement::After(id(3))),
+                    (vec![], before_unstarted(&[])),
+                    (vec![id(3), id(3)], before_unstarted(&[])),
                 ];
                 for (items, place) in invalid {
                     assert!(
                         matches!(
-                            p.reposition(&items, place, later),
+                            p.reposition(&items, place.clone(), later),
                             Err(QueueError::InvalidPlacement(_))
                         ),
                         "{items:?} {place:?}"
@@ -994,11 +999,12 @@ macro_rules! queue_store_conformance {
                     (vec![id(99)], Placement::First),
                     (vec![id(1), id(99)], Placement::Before(id(3))),
                     (vec![id(1)], Placement::After(id(99))),
+                    (vec![id(3), id(99)], before_unstarted(&[])),
                 ];
                 for (items, place) in not_found {
                     assert!(
                         matches!(
-                            p.reposition(&items, place, later),
+                            p.reposition(&items, place.clone(), later),
                             Err(QueueError::NotFound(missing)) if missing == id(99)
                         ),
                         "{items:?} {place:?}"
@@ -1140,11 +1146,15 @@ macro_rules! queue_store_conformance {
                         vec![new_item().with_id(id(7)), new_item().with_id(id(1))],
                         Placement::Before(id(1)),
                     ),
+                    (
+                        vec![new_item().with_id(id(5)), new_item().with_id(id(5))],
+                        before_unstarted(&[]),
+                    ),
                 ];
                 for (items, place) in refused {
                     assert!(
                         matches!(
-                            p.enqueue_at(items, place, later),
+                            p.enqueue_at(items, place.clone(), later),
                             Err(QueueError::InvalidPlacement(_))
                         ),
                         "{place:?}"
@@ -1167,6 +1177,309 @@ macro_rules! queue_store_conformance {
                     Err(QueueError::InvalidItem(_))
                 ));
                 assert_eq!(p.list().expect("list"), before);
+            }
+
+            fn before_unstarted(preparatory: &[&str]) -> Placement {
+                Placement::BeforeUnstarted {
+                    preparatory: preparatory.iter().map(|name| (*name).into()).collect(),
+                }
+            }
+
+            /// Change the stored item `id(n)` with `change`, and write it back.
+            fn edit(p: &dyn QueueStore, n: u128, now: Time, change: impl FnOnce(&mut StoredItem)) {
+                let mut item = get(p, &id(n));
+                change(&mut item);
+                update(p, &item, now);
+            }
+
+            /// Takes an item to a state.
+            type Change = fn(&mut StoredItem, Time);
+
+            /// Move `item` to its next phase and start a run there.
+            fn run_next(item: &mut StoredItem, now: Time) {
+                item.advance(now).expect("advance");
+                item.phase_started("run-1", now).expect("phase_started");
+            }
+
+            fn held() -> ParkReason {
+                ParkReason::Held { note: "wait".into() }
+            }
+
+            /// `BeforeUnstarted` puts the block, in the order given, directly ahead of the
+            /// first item that hasn't started, for `reposition` and `enqueue_at`, with room
+            /// between the positions and without.
+            #[test]
+            fn before_unstarted_places_a_block_ahead_of_the_first_unstarted_item() {
+                for step in [10, 1] {
+                    let ids = |ns: &[u128]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+                    let now = FakeClock::new().now();
+                    // 1 and 3 have started.
+                    let fill = |p: &dyn QueueStore| {
+                        queue_of(p, 5, step, now);
+                        for n in [1, 3] {
+                            edit(p, n, now, |item| run_next(item, now));
+                        }
+                    };
+
+                    let store = ($make_store)();
+                    let p: &dyn QueueStore = &store;
+                    fill(p);
+                    let others = [1, 2, 3].map(|n| get(p, &id(n)));
+                    let got = reposition(p, &ids(&[5, 4]), before_unstarted(&[]), now);
+                    assert_eq!(got, ids(&[1, 5, 4, 2, 3]));
+                    if step == 10 {
+                        assert_eq!([1, 2, 3].map(|n| get(p, &id(n))), others, "there is room");
+                    }
+
+                    let store = ($make_store)();
+                    let p: &dyn QueueStore = &store;
+                    fill(p);
+                    let batch = vec![new_item().with_id(id(7)), new_item().with_id(id(6))];
+                    let stored = p
+                        .enqueue_at(batch, before_unstarted(&[]), now)
+                        .expect("enqueue_at");
+                    assert_eq!(ids_of(&stored), ids(&[7, 6]));
+                    assert_eq!(order(p), ids(&[1, 7, 6, 2, 3, 4, 5]));
+                }
+            }
+
+            /// When the first unstarted item is in the block, the block goes where it stood:
+            /// moving it alone is a no-op, also with a started item behind it.
+            #[test]
+            fn before_unstarted_with_the_first_unstarted_item_in_the_block() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                queue_of(p, 3, 1, now);
+                edit(p, 2, now, |item| run_next(item, now));
+
+                let before = p.list().expect("list");
+                reposition(p, &[id(1)], before_unstarted(&[]), now);
+                assert_eq!(p.list().expect("list"), before, "a no-op");
+                let got = reposition(p, &[id(3), id(1)], before_unstarted(&[]), now);
+                assert_eq!(got, vec![id(3), id(1), id(2)]);
+                // A started item given in the block moves with it.
+                let got = reposition(p, &[id(2)], before_unstarted(&[]), now);
+                assert_eq!(got, vec![id(2), id(3), id(1)]);
+            }
+
+            /// Started items scattered among unstarted ones keep their order.
+            #[test]
+            fn before_unstarted_keeps_the_order_of_scattered_started_items() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let ids = |ns: &[u128]| ns.iter().map(|n| id(*n)).collect::<Vec<_>>();
+                queue_of(p, 8, 1, now);
+                for n in [1, 3, 4, 6, 8] {
+                    edit(p, n, now, |item| run_next(item, now));
+                }
+                let got = reposition(p, &ids(&[7, 5]), before_unstarted(&[]), now);
+                assert_eq!(got, ids(&[1, 7, 5, 2, 3, 4, 6, 8]));
+                p.enqueue_at(vec![new_item().with_id(id(9))], before_unstarted(&[]), now)
+                    .expect("enqueue_at");
+                assert_eq!(order(p), ids(&[1, 9, 7, 5, 2, 3, 4, 6, 8]));
+            }
+
+            /// With no unstarted item (all running, done or closed by a person, or no item
+            /// at all), `BeforeUnstarted` does what `Last` does.
+            #[test]
+            fn before_unstarted_with_no_unstarted_item_is_last() {
+                let now = FakeClock::new().now();
+                let placed = |place: Placement| {
+                    let store = ($make_store)();
+                    let p: &dyn QueueStore = &store;
+                    queue_of(p, 3, 1, now);
+                    edit(p, 1, now, |item| run_next(item, now));
+                    edit(p, 2, now, |item| {
+                        run_next(item, now);
+                        item.phase_done(now).expect("phase_done");
+                        item.advance(now).expect("advance");
+                        assert!(item.is_done());
+                    });
+                    edit(p, 3, now, |item| {
+                        item.close_as_done(now).expect("close");
+                    });
+                    let got = reposition(p, &[id(1)], place.clone(), now);
+                    assert_eq!(got, vec![id(2), id(3), id(1)]);
+                    p.enqueue_at(vec![new_item().with_id(id(4))], place.clone(), now)
+                        .expect("enqueue_at");
+                    assert_eq!(order(p), vec![id(2), id(3), id(1), id(4)]);
+
+                    let empty = ($make_store)();
+                    let first = empty
+                        .enqueue_at(vec![new_item().with_id(id(5))], place, now)
+                        .expect("enqueue_at");
+                    (p.list().expect("list"), first)
+                };
+                assert_eq!(placed(before_unstarted(&[])), placed(Placement::Last));
+            }
+
+            /// Two items planned through `check`, `run` and `finish`: `id(1)`, changed with
+            /// `change`, then `id(2)`, pending.
+            fn with_first_item(p: &dyn QueueStore, now: Time, change: impl FnOnce(&mut StoredItem)) {
+                for n in [1, 2] {
+                    let plan = vec!["check".into(), "run".into(), "finish".into()];
+                    let item = NewItem::new(::serde_json::json!({ "n": n }), plan);
+                    enqueue(p, item.with_id(id(n)), now);
+                }
+                edit(p, 1, now, change);
+            }
+
+            /// Whether `BeforeUnstarted` takes `id(1)` of [`with_first_item`] as started, for
+            /// `reposition` and `enqueue_at` alike. Leaves the order as it was.
+            fn first_item_started(p: &dyn QueueStore, preparatory: &[&str], now: Time) -> bool {
+                let place = before_unstarted(preparatory);
+                let moved = reposition(p, &[id(2)], place.clone(), now);
+                reposition(p, &[id(2)], Placement::Last, now);
+                p.enqueue_at(vec![new_item().with_id(id(3))], place, now)
+                    .expect("enqueue_at");
+                let enqueued = order(p);
+                assert!(p.remove(&id(3)).expect("remove"));
+
+                let started = moved == vec![id(1), id(2)];
+                if started {
+                    assert_eq!(enqueued, vec![id(1), id(3), id(2)]);
+                } else {
+                    assert_eq!(moved, vec![id(2), id(1)]);
+                    assert_eq!(enqueued, vec![id(3), id(1), id(2)]);
+                }
+                started
+            }
+
+            /// An item that has only been in phases named as preparatory hasn't started, at
+            /// any step and claimed or not. With none named, any run or claim is a start.
+            #[test]
+            fn before_unstarted_does_not_count_preparatory_phases() {
+                let now = FakeClock::new().now();
+                let states: [(&str, Change); 3] = [
+                    ("running", run_next),
+                    ("gated", |item, now| {
+                        run_next(item, now);
+                        item.phase_gated(None, now).expect("phase_gated");
+                    }),
+                    ("done", |item, now| {
+                        run_next(item, now);
+                        item.phase_done(now).expect("phase_done");
+                    }),
+                ];
+                for (state, change) in states {
+                    let store = ($make_store)();
+                    let p: &dyn QueueStore = &store;
+                    with_first_item(p, now, |item| change(item, now));
+                    assert!(!first_item_started(p, &["check"], now), "{state} in check");
+                    assert!(first_item_started(p, &[], now), "{state}, with no mark");
+                }
+
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                with_first_item(p, now, |_| {});
+                assert!(!first_item_started(p, &[], now), "pending");
+                granted(p, &id(1), "a", now);
+                assert!(!first_item_started(p, &["check"], now), "claimed for check");
+                assert!(first_item_started(p, &[], now), "claimed, with no mark");
+            }
+
+            /// In the first phase that counts, an item has started unless it waits there
+            /// with no run and nothing to resume; in a later phase it has always started. A
+            /// parked item follows its phase state.
+            #[test]
+            fn before_unstarted_follows_the_stored_phase_state() {
+                /// Through `check`, to waiting in `run`.
+                fn to_run(item: &mut StoredItem, now: Time) {
+                    run_next(item, now);
+                    item.phase_done(now).expect("phase_done");
+                    item.advance(now).expect("advance");
+                }
+                /// Running in `run`.
+                fn running(item: &mut StoredItem, now: Time) {
+                    to_run(item, now);
+                    item.phase_started("run-2", now).expect("phase_started");
+                }
+                /// Parked while running in `run`, then retried with `option`.
+                fn retried(item: &mut StoredItem, option: RetryOption, now: Time) {
+                    running(item, now);
+                    item.park(held(), now).expect("park");
+                    item.retry(option, now).expect("retry");
+                }
+
+                let now = FakeClock::new().now();
+                let states: [(&str, bool, Change); 9] = [
+                    ("waiting", false, to_run),
+                    ("running", true, running),
+                    ("gated", true, |item, now| {
+                        running(item, now);
+                        item.phase_gated(None, now).expect("phase_gated");
+                    }),
+                    ("in a later phase", true, |item, now| {
+                        running(item, now);
+                        item.phase_done(now).expect("phase_done");
+                        item.advance(now).expect("advance");
+                    }),
+                    ("set to resume", true, |item, now| {
+                        let run_id = "run-2".to_string();
+                        retried(item, RetryOption::ResumeFrom { run_id, step: None }, now);
+                    }),
+                    ("set to run again", false, |item, now| {
+                        retried(item, RetryOption::RunPhaseAgain, now);
+                    }),
+                    ("started over", false, |item, now| {
+                        retried(item, RetryOption::StartOver, now);
+                    }),
+                    ("parked waiting", false, |item, now| {
+                        to_run(item, now);
+                        item.park(held(), now).expect("park");
+                    }),
+                    ("parked running", true, |item, now| {
+                        running(item, now);
+                        item.park(held(), now).expect("park");
+                    }),
+                ];
+                for (state, started, change) in states {
+                    let store = ($make_store)();
+                    let p: &dyn QueueStore = &store;
+                    with_first_item(p, now, |item| change(item, now));
+                    assert_eq!(first_item_started(p, &["check"], now), started, "{state}");
+                }
+
+                // A claim counts while its lease holds, at exactly `lease_until` too.
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                with_first_item(p, now, |item| to_run(item, now));
+                let until = granted(p, &id(1), "a", now).lease_until;
+                assert!(first_item_started(p, &["check"], until), "claimed");
+                assert!(!first_item_started(p, &["check"], until + micros(1)), "lease over");
+            }
+
+            /// A claim racing a `BeforeUnstarted` move of the last item gives one order or
+            /// the other, the one that fits the claim the move saw, and the claim is kept.
+            #[test]
+            fn a_claim_racing_before_unstarted_gives_one_order_or_the_other() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                for _ in 0..50 {
+                    let [a, b, c] = [(); 3].map(|()| enqueue(p, new_item(), now).id);
+                    let barrier = ::std::sync::Barrier::new(2);
+                    let (held, moved) = ::std::thread::scope(|scope| {
+                        let claiming = scope.spawn(|| {
+                            barrier.wait();
+                            granted(p, &a, "a", now)
+                        });
+                        barrier.wait();
+                        let moved = p.reposition(&[c], before_unstarted(&[]), now);
+                        (claiming.join().expect("claim thread"), moved)
+                    });
+                    let moved = moved.expect("reposition");
+                    let claim_seen = moved.iter().any(|i| i.id == a && i.claim.is_some());
+                    let expected = if claim_seen { [a, c, b] } else { [c, a, b] };
+                    assert_eq!(ids_of(&moved), expected);
+                    assert_eq!(order(p), expected);
+                    assert_eq!(get(p, &a).claim, Some(held));
+                    for id in [a, b, c] {
+                        assert!(p.remove(&id).expect("remove"));
+                    }
+                }
             }
 
             /// An advance of `subject` in `phase` for `fingerprint`, with no note and no run.

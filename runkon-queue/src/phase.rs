@@ -7,6 +7,7 @@ use runkon_pool::PoolKey;
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueueError;
+use crate::placement::Placement;
 
 /// The name of a phase, such as `check`, `run` or `finish`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -84,6 +85,12 @@ pub struct PhaseDef {
     /// gives its place back at every gate already.
     #[serde(default)]
     pub yields_at_gates: bool,
+    /// Whether the phase comes before the item's real work, so that being in it doesn't count
+    /// as a start for [`Placement::BeforeUnstarted`]
+    /// ([`Phases::before_unstarted`] collects the marks). The runner treats the phase as any
+    /// other. No effect on a phase that comes after one without the mark.
+    #[serde(default)]
+    pub preparatory: bool,
 }
 
 impl PhaseDef {
@@ -102,6 +109,7 @@ impl PhaseDef {
             finishing: false,
             remembered: false,
             yields_at_gates: false,
+            preparatory: false,
         }
     }
 
@@ -136,6 +144,13 @@ impl PhaseDef {
     /// at a gate for a person.
     pub fn yielding_at_gates(mut self) -> Self {
         self.yields_at_gates = true;
+        self
+    }
+
+    /// The phase, marked as [preparatory](Self::preparatory()): an item that has only been in
+    /// such phases hasn't started, for [`Placement::BeforeUnstarted`].
+    pub fn preparatory(mut self) -> Self {
+        self.preparatory = true;
         self
     }
 }
@@ -183,6 +198,19 @@ impl Phases {
     /// The phases, in order.
     pub fn as_slice(&self) -> &[PhaseDef] {
         &self.0
+    }
+
+    /// The placement directly ahead of the first item that hasn't started, where the phases
+    /// marked [preparatory](PhaseDef::preparatory()) don't count as a start.
+    pub fn before_unstarted(&self) -> Placement {
+        Placement::BeforeUnstarted {
+            preparatory: self
+                .0
+                .iter()
+                .filter(|d| d.preparatory)
+                .map(|d| d.name.clone())
+                .collect(),
+        }
     }
 
     /// An item's phase plan: every phase in order, minus the optional ones in `skip`.
@@ -322,6 +350,46 @@ mod tests {
             .is_some());
         let def: PhaseDef = serde_json::from_value(json).unwrap();
         assert!(!def.yields_at_gates);
+    }
+
+    #[test]
+    fn a_phase_counts_as_a_start_unless_marked_preparatory() {
+        let def = PhaseDef::new("check", "wf", "check");
+        assert!(!def.preparatory);
+        let mut json = serde_json::to_value(def.preparatory()).unwrap();
+        let def: PhaseDef = serde_json::from_value(json.clone()).unwrap();
+        assert!(def.preparatory);
+
+        // Stored before the field existed.
+        assert!(json
+            .as_object_mut()
+            .unwrap()
+            .remove("preparatory")
+            .is_some());
+        let def: PhaseDef = serde_json::from_value(json).unwrap();
+        assert!(!def.preparatory);
+    }
+
+    #[test]
+    fn before_unstarted_names_the_preparatory_phases() {
+        assert_eq!(
+            phases().before_unstarted(),
+            Placement::BeforeUnstarted {
+                preparatory: vec![]
+            }
+        );
+        let marked = Phases::new(vec![
+            PhaseDef::new("check", "w", "p").preparatory(),
+            PhaseDef::new("prepare", "w", "p").preparatory(),
+            PhaseDef::new("run", "w", "p"),
+        ])
+        .unwrap();
+        assert_eq!(
+            marked.before_unstarted(),
+            Placement::BeforeUnstarted {
+                preparatory: names(&["check", "prepare"])
+            }
+        );
     }
 
     #[test]

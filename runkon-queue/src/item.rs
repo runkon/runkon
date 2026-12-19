@@ -186,6 +186,58 @@ impl<P> QueueItem<P> {
         self.claim.as_ref().is_some_and(|c| c.is_live(now))
     }
 
+    /// Whether the item has started, for
+    /// [`Placement::BeforeUnstarted`](crate::Placement::BeforeUnstarted): worked out from
+    /// what is stored now, not from the item's history. The phases in `preparatory` don't
+    /// count as a start; every other phase does.
+    ///
+    /// An item has *not* started when it has no live claim at `now` to work in a phase that
+    /// counts ([`next_phase`](Self::next_phase)), and it is:
+    ///
+    /// - pending;
+    /// - in a preparatory phase ahead of the first planned phase that counts, at any step; or
+    /// - waiting in that first phase that counts, with no run and nothing to resume. An item
+    ///   started over, or put back to waiting after a failed start or run, hasn't started.
+    ///
+    /// Everything else has started: a run or a gate in a phase that counts, a chosen resume,
+    /// any later phase (a preparatory one too), and a done item, also one a person closed. A
+    /// park changes nothing: a parked item follows the phase state it keeps.
+    ///
+    /// The runner moves an item from its last preparatory phase to the next phase just before
+    /// it ends its claim. In between, the item reads as started, as one about to start does.
+    ///
+    /// An outside [`QueueStore`](crate::QueueStore) calls this on the items it reads inside
+    /// its atomic step.
+    pub fn has_started(&self, preparatory: &[PhaseName], now: DateTime<Utc>) -> bool {
+        let counts = |phase: &PhaseName| !preparatory.contains(phase);
+        if self.has_live_claim(truncate(now)) && self.next_phase().is_some_and(counts) {
+            return true;
+        }
+        match &self.phase {
+            PhaseState::Pending => false,
+            PhaseState::Done { .. } => true,
+            PhaseState::InPhase {
+                name,
+                step,
+                run_id,
+                resume,
+                ..
+            } => {
+                let Some(current) = self.phases.iter().position(|p| p == name) else {
+                    // Not in the plan: never put a block ahead of an item we can't place.
+                    return true;
+                };
+                match self.phases.iter().position(counts) {
+                    None => false,
+                    Some(first) if current == first => {
+                        *step != PhaseStep::Waiting || run_id.is_some() || resume.is_some()
+                    }
+                    Some(first) => current > first,
+                }
+            }
+        }
+    }
+
     /// Check the item's shape: a non-empty phase plan, a `max_attempts` of at least 1, and
     /// a `unique_key` that isn't empty.
     ///
@@ -387,7 +439,9 @@ pub(crate) fn truncate(t: DateTime<Utc>) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{item, t0, TestPayload};
+    use crate::park::ParkReason;
+    use crate::state::ResumeFrom;
+    use crate::test_util::{claim_until, item, t0, TestPayload};
 
     #[test]
     fn item_ids_are_ulids_and_parse_back() {
@@ -570,5 +624,113 @@ mod tests {
         it.claim = Some(crate::test_util::claim_until(&it, t0()));
         assert!(it.has_live_claim(t0()));
         assert!(!it.has_live_claim(t0() + chrono::Duration::microseconds(1)));
+    }
+
+    /// `item()` in `phase` at `step`.
+    fn at(phase: &str, step: PhaseStep) -> QueueItem<()> {
+        let mut it = item();
+        it.phase = PhaseState::in_phase(phase, step);
+        it
+    }
+
+    #[test]
+    fn started_follows_the_phase_state() {
+        let check: &[PhaseName] = &["check".into()];
+        let started = |it: &QueueItem<()>, preparatory: &[PhaseName]| {
+            it.has_started(preparatory, t0())
+        };
+        assert!(!started(&item(), &[]) && !started(&item(), check));
+
+        // In the preparatory phase, at any step.
+        let gated = || PhaseStep::Gated { gate: None };
+        for step in [
+            PhaseStep::Waiting,
+            PhaseStep::Running,
+            gated(),
+            PhaseStep::Done,
+        ] {
+            assert!(!started(&at("check", step.clone()), check), "{step:?}");
+            // With no mark, `check` is the first phase that counts.
+            let waiting = step == PhaseStep::Waiting;
+            assert_eq!(started(&at("check", step), &[]), !waiting);
+        }
+
+        // In the first phase that counts.
+        assert!(!started(&at("run", PhaseStep::Waiting), check));
+        for step in [PhaseStep::Running, gated(), PhaseStep::Done] {
+            assert!(started(&at("run", step.clone()), check), "{step:?}");
+        }
+        let with = |with_run: Option<&str>, with_resume: Option<ResumeFrom>| {
+            let mut it = at("run", PhaseStep::Waiting);
+            if let PhaseState::InPhase { run_id, resume, .. } = &mut it.phase {
+                *run_id = with_run.map(str::to_string);
+                *resume = with_resume;
+            }
+            it
+        };
+        assert!(started(&with(Some("r"), None), check));
+        let resume = ResumeFrom {
+            run_id: "r".into(),
+            step: None,
+        };
+        assert!(started(&with(None, Some(resume)), check));
+
+        // A later phase, marked or not.
+        assert!(started(&at("finish", PhaseStep::Waiting), check));
+        assert!(started(
+            &at("finish", PhaseStep::Waiting),
+            &["check".into(), "finish".into()]
+        ));
+        assert!(started(&at("run", PhaseStep::Waiting), &[]));
+
+        // A plan with no phase that counts, and a phase that isn't in the plan.
+        let all: &[PhaseName] = &["check".into(), "run".into(), "finish".into()];
+        assert!(!started(&at("finish", PhaseStep::Running), all));
+        assert!(started(&at("deploy", PhaseStep::Waiting), all));
+
+        for closed_by_person in [false, true] {
+            let mut done = item();
+            done.phase = PhaseState::Done {
+                closed_by_person,
+                at: t0(),
+            };
+            assert!(started(&done, all));
+        }
+    }
+
+    #[test]
+    fn a_live_claim_on_a_phase_that_counts_is_a_start() {
+        let check: &[PhaseName] = &["check".into()];
+        let claimed = |mut it: QueueItem<()>| {
+            it.claim = Some(claim_until(&it, t0()));
+            it
+        };
+        // Pending: the claim is to work in `check`.
+        assert!(claimed(item()).has_started(&[], t0()));
+        assert!(!claimed(item()).has_started(check, t0()));
+        assert!(!claimed(at("check", PhaseStep::Running)).has_started(check, t0()));
+        // With `check` done, the claim is to work in `run`.
+        assert!(claimed(at("check", PhaseStep::Done)).has_started(check, t0()));
+
+        let waiting = claimed(at("run", PhaseStep::Waiting));
+        assert!(waiting.has_started(check, t0()));
+        // The lease holds through its last microsecond, then no longer counts.
+        assert!(waiting.has_started(check, t0() + chrono::Duration::nanoseconds(999)));
+        assert!(!waiting.has_started(check, t0() + chrono::Duration::microseconds(1)));
+    }
+
+    #[test]
+    fn a_parked_item_follows_the_phase_state_it_keeps() {
+        for (step, started) in [(PhaseStep::Waiting, false), (PhaseStep::Running, true)] {
+            let mut it = at("run", step);
+            it.park(
+                ParkReason::Held {
+                    note: "wait".into(),
+                },
+                t0(),
+            )
+            .unwrap();
+            assert_eq!(it.has_started(&["check".into()], t0()), started);
+        }
     }
 }

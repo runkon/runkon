@@ -33,7 +33,7 @@ use crate::error::QueueError;
 use crate::item::{truncate, ItemId, NewItem, StoredItem};
 use crate::park::Park;
 use crate::phase::PhaseName;
-use crate::placement::{reposition_moves, EnqueueBatch, Placement};
+use crate::placement::{first_unstarted, reposition_moves, EnqueueBatch, Placement};
 use crate::remember::RememberedResult;
 use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
@@ -803,6 +803,18 @@ fn read_positions(conn: &Connection, op: &str) -> Result<Vec<(ItemId, i64)>, Que
     .collect()
 }
 
+/// The first item in list order that hasn't started. Reads only the items that aren't done:
+/// a done item has always started.
+fn find_first_unstarted(
+    conn: &Connection,
+    op: &str,
+    preparatory: &[PhaseName],
+    now: DateTime<Utc>,
+) -> Result<Option<ItemId>, QueueError> {
+    let open = list_items(conn, op, Select::Open)?;
+    Ok(first_unstarted(&open, preparatory, now))
+}
+
 /// Give each item in `moves` its new position, bumping its revision and `updated_at`.
 /// Writes only the items row's `position`, `revision` and `updated_at`.
 fn move_items(
@@ -1265,7 +1277,9 @@ impl QueueStore for SqliteQueueStore {
         self.write(&op, |conn| {
             let stored = read_positions(conn, &op)?;
             let open_keys = read_open_keys(conn, &op, &batch.keys())?;
-            let plan = batch.plan(&stored, open_keys, &place, now)?;
+            let plan = batch.plan(&stored, open_keys, &place, now, |preparatory| {
+                find_first_unstarted(conn, &op, preparatory, now)
+            })?;
             move_items(conn, &op, &plan.moved, now)?;
             for item in &plan.new {
                 save_item(conn, &op, item)?;
@@ -1289,7 +1303,10 @@ impl QueueStore for SqliteQueueStore {
     ) -> Result<Vec<StoredItem>, QueueError> {
         let op = format!("reposition {} items", items.len());
         self.write(&op, |conn| {
-            let moves = reposition_moves(&read_positions(conn, &op)?, items, &place)?;
+            let stored = read_positions(conn, &op)?;
+            let moves = reposition_moves(&stored, items, &place, |preparatory| {
+                find_first_unstarted(conn, &op, preparatory, now)
+            })?;
             move_items(conn, &op, &moves, now)?;
             list_items(conn, &op, Select::All)
         })
