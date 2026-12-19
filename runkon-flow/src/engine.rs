@@ -35,7 +35,8 @@ struct Occurrence {
     /// The latest `waiting` row, kept only when the occurrence did not complete: a gate
     /// (one that carries a `gate_type`), or a `call workflow` or `foreach` step whose child
     /// run suspended. A gate resumed after a takeover, or a resumed `call workflow` or
-    /// `foreach`, reuses it.
+    /// `foreach`, reuses it. It is also the `failed` row of a gate whose rejection no
+    /// engine has acted on yet (see [`is_unhandled_rejection`]).
     waiting: Option<WorkflowRunStep>,
 }
 
@@ -73,6 +74,17 @@ impl ResumeContext {
     /// interruption point. After a `while` fast-forward later positions shift, so
     /// only their rank is used, never the absolute value.
     pub fn from_steps(steps: Vec<WorkflowRunStep>) -> Self {
+        Self::from_steps_waiting_at(steps, None)
+    }
+
+    /// [`from_steps`](Self::from_steps) for a run whose stored `waiting_on` names one of its
+    /// own gates: `gate_step_id` is that gate's step row. When the gate was rejected while no
+    /// engine ran, its row is kept as the occurrence's waiting row, so the resumed gate acts
+    /// on the rejection instead of asking again.
+    pub(crate) fn from_steps_waiting_at(
+        steps: Vec<WorkflowRunStep>,
+        gate_step_id: Option<&str>,
+    ) -> Self {
         let mut grouped: HashMap<String, HashMap<u32, BTreeMap<i64, Vec<WorkflowRunStep>>>> =
             HashMap::new();
         for s in steps {
@@ -97,7 +109,10 @@ impl ResumeContext {
                                 let last_failed = latest_failed_attempt(&rows);
                                 let waiting = rows
                                     .iter()
-                                    .filter(|r| r.status == WorkflowStepStatus::Waiting)
+                                    .filter(|r| {
+                                        r.status == WorkflowStepStatus::Waiting
+                                            || is_unhandled_rejection(r, gate_step_id)
+                                    })
                                     .max_by(|a, b| {
                                         (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id))
                                     })
@@ -166,7 +181,8 @@ impl ResumeContext {
     }
 
     /// True when any recorded occurrence is still waiting: a gate (its run stopped, or its
-    /// engine lost the lease, at the gate), or a step whose child run suspended.
+    /// engine lost the lease, at the gate), or a step whose child run suspended. A gate
+    /// rejected while no engine ran counts too.
     pub(crate) fn has_waiting(&self) -> bool {
         self.any_occurrence(|o| o.waiting.is_some())
     }
@@ -211,7 +227,7 @@ impl ResumeContext {
 
     /// The waiting row of the next unclaimed occurrence (one that did not complete), without
     /// claiming it. A resumed gate, `call workflow` or `foreach` reuses this row instead of
-    /// inserting another.
+    /// inserting another. For a gate rejected while no engine ran, it is the rejected row.
     pub(crate) fn next_waiting(&self, name: &str, iteration: u32) -> Option<&WorkflowRunStep> {
         self.next_slot(name, iteration)?.waiting.as_ref()
     }
@@ -292,6 +308,18 @@ pub(crate) fn peek_prior_failed_attempt(
         .as_ref()?
         .next_prior_failed(step_key, iteration)
         .cloned()
+}
+
+/// Whether `row` is a gate's rejection that no engine has acted on. `gate_step_id` is the
+/// gate row the run still says it waits at: an engine clears that wait when it acts on a
+/// decision, so a rejection that already failed the run doesn't match. `gate_approved_by`
+/// without `gate_approved_at` tells a rejection from a timeout or a cancel.
+fn is_unhandled_rejection(row: &WorkflowRunStep, gate_step_id: Option<&str>) -> bool {
+    gate_step_id == Some(row.id.as_str())
+        && row.status == WorkflowStepStatus::Failed
+        && row.gate_type.is_some()
+        && row.gate_approved_by.is_some()
+        && row.gate_approved_at.is_none()
 }
 
 /// Last completed row per `(name, iteration)`, for the deprecated `step_map` view.
@@ -3256,6 +3284,27 @@ mod tests {
         assert!(ctx.next_prior_failed("a", 0).is_none());
         ctx.claim("a", 0);
         assert_eq!(ctx.next_prior_failed("a", 0).unwrap().child_run_id, "run-1");
+    }
+
+    #[test]
+    fn resume_context_reuses_a_rejected_gate_row_only_when_the_run_waits_at_it() {
+        let mut rejected = row("g", 0, 0, WorkflowStepStatus::Failed, "gate-1");
+        rejected.gate_type = Some("human_approval".to_string());
+        rejected.gate_approved_by = Some("alice".to_string());
+        let reusable = |row: &WorkflowRunStep, id: Option<&str>| {
+            let ctx = ResumeContext::from_steps_waiting_at(vec![row.clone()], id);
+            assert_eq!(ctx.has_waiting(), ctx.next_waiting("g", 0).is_some());
+            ctx.has_waiting()
+        };
+        assert!(reusable(&rejected, Some("gate-1")));
+        assert!(!reusable(&rejected, Some("gate-2")));
+        assert!(!reusable(&rejected, None));
+        assert!(!ResumeContext::from_steps(vec![rejected.clone()]).has_waiting());
+
+        // A timed-out row, or one settled by a cancel, records nobody's decision.
+        let mut undecided = rejected.clone();
+        undecided.gate_approved_by = None;
+        assert!(!reusable(&undecided, Some("gate-1")));
     }
 
     #[test]

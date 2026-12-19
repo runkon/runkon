@@ -3,6 +3,9 @@
 //! Covers approval while the engine polls, approval followed by `resume`, a concurrent
 //! `resume` refused by the lease, and a host that clears the lease owner and resumes a run
 //! whose original engine is still polling the gate (conductor's `mark_run_resuming`).
+//!
+//! #334: a decision recorded while no engine ran is used on resume, also when the gate's
+//! time limit has passed.
 
 mod common;
 
@@ -11,7 +14,7 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use runkon_flow::cancellation_reason::CancellationReason;
-use runkon_flow::dsl::{GateNode, WorkflowNode};
+use runkon_flow::dsl::{GateKind, GateNode, OnReject, OnTimeout, WorkflowDef, WorkflowNode};
 use runkon_flow::engine_error::EngineError;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
@@ -22,7 +25,7 @@ use runkon_flow::traits::persistence::{
     GateAnswer, GateStepInfo, NewStep, RunStatusWrite, StepUpdate,
 };
 use runkon_flow::traits::run_context::RunContext;
-use runkon_flow::types::WorkflowExecConfig;
+use runkon_flow::types::{GateWait, WaitingOn, WorkflowExecConfig, WorkflowRunStep};
 use runkon_flow::{FlowEngine, FlowEngineBuilder};
 
 use common::{call_node, gate_node, make_def, make_persistence, make_state, named_executors};
@@ -387,4 +390,189 @@ fn lease_verification_error_fails_the_run_and_skips_next_step() {
     assert_eq!(count.load(Ordering::SeqCst), 0, "next step must not run");
     let run = persistence.get_run(&run_id).unwrap().unwrap();
     assert_eq!(run.status, WorkflowRunStatus::Failed);
+}
+
+// ---- decisions recorded while no engine runs (#334) ----
+
+/// `def()` with its gate changed by `edit`.
+fn def_with(edit: impl FnOnce(&mut GateNode)) -> WorkflowDef {
+    let mut def = def();
+    match &mut def.body[0] {
+        WorkflowNode::Gate(g) => edit(g),
+        _ => unreachable!(),
+    }
+    def
+}
+
+/// A run whose engine died an hour ago at the gate of `def()`, which has a 60 s limit: a
+/// waiting row, a run that says it waits there, and no lease owner. Returns the run's id and
+/// the gate row's.
+fn seed_expired_gate(
+    persistence: &Arc<InMemoryWorkflowPersistence>,
+    count: &Arc<AtomicUsize>,
+) -> (String, String) {
+    let run_id = state_for(persistence, count, None, Duration::from_millis(1)).workflow_run_id;
+    let began = chrono::Utc::now() - chrono::Duration::hours(1);
+    let generation = persistence
+        .acquire_lease(&run_id, "dead-engine", 60, chrono::Utc::now())
+        .unwrap()
+        .expect("the run is free");
+    let gate_type = GateKind::parse("human_approval");
+    let gate_id = persistence
+        .insert_step(
+            NewStep {
+                generation,
+                workflow_run_id: run_id.clone(),
+                step_name: GATE.to_string(),
+                role: "gate".to_string(),
+                can_commit: false,
+                position: 0,
+                iteration: 0,
+                retry_count: None,
+                gate: Some(GateStepInfo {
+                    gate_type: gate_type.clone(),
+                    prompt: None,
+                    timeout_secs: Some(60),
+                    options: vec![],
+                }),
+            },
+            began,
+        )
+        .unwrap();
+    persistence
+        .update_step(
+            &gate_id,
+            StepUpdate {
+                generation,
+                status: WorkflowStepStatus::Waiting,
+                child_run_id: None,
+                result_text: None,
+                context_out: None,
+                markers_out: None,
+                retry_count: None,
+                structured_output: None,
+                step_error: None,
+                output_file: None,
+            },
+            began,
+        )
+        .unwrap();
+    let wait = WaitingOn::for_gate(GateWait {
+        run_id: run_id.clone(),
+        step_id: Some(gate_id.clone()),
+        gate_name: GATE.to_string(),
+        kind: gate_type,
+        prompt: None,
+        options: vec![],
+        approvals_needed: None,
+        since: began.to_rfc3339(),
+    });
+    assert!(persistence
+        .set_run_waiting(&run_id, "dead-engine", generation, &wait)
+        .unwrap());
+    persistence.clear_lease_owner(&run_id, 60);
+    (run_id, gate_id)
+}
+
+/// Resume `run_id` on a new engine; returns whether every step succeeded.
+fn resume_run(
+    persistence: &Arc<InMemoryWorkflowPersistence>,
+    count: &Arc<AtomicUsize>,
+    run_id: &str,
+    def: &WorkflowDef,
+) -> bool {
+    let mut state = state_for(persistence, count, Some(run_id), Duration::from_millis(1));
+    build_engine(count)
+        .resume(def, &mut state)
+        .expect("resume should return a result")
+        .all_succeeded
+}
+
+fn reject(persistence: &InMemoryWorkflowPersistence, gate_id: &str) {
+    assert_eq!(
+        persistence
+            .reject_gate(gate_id, "tester", Some("not yet"), chrono::Utc::now())
+            .unwrap(),
+        GateAnswer::Recorded
+    );
+}
+
+fn gate_rows(persistence: &InMemoryWorkflowPersistence, run_id: &str) -> Vec<WorkflowRunStep> {
+    let mut rows = persistence.get_steps(run_id).unwrap();
+    rows.retain(|s| s.step_name == GATE);
+    rows
+}
+
+#[test]
+fn an_expired_gate_approved_with_no_engine_running_goes_on() {
+    let persistence = make_persistence();
+    let count = Arc::new(AtomicUsize::new(0));
+    let (run_id, gate_id) = seed_expired_gate(&persistence, &count);
+    assert_eq!(
+        persistence
+            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .unwrap(),
+        GateAnswer::Recorded
+    );
+
+    assert!(resume_run(&persistence, &count, &run_id, &def()));
+    assert_ran_once(&persistence, &run_id, &count);
+    assert_eq!(gate_rows(&persistence, &run_id).len(), 1);
+}
+
+#[test]
+fn an_expired_gate_rejected_with_no_engine_running_fails_the_run() {
+    let persistence = make_persistence();
+    let count = Arc::new(AtomicUsize::new(0));
+    let (run_id, gate_id) = seed_expired_gate(&persistence, &count);
+    reject(&persistence, &gate_id);
+
+    assert!(!resume_run(&persistence, &count, &run_id, &def()));
+    assert_eq!(count.load(Ordering::SeqCst), 0, "next step must not run");
+    let run = persistence.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Failed);
+    let error = run.error.unwrap_or_default();
+    assert!(error.contains("not yet"), "the rejection's reason: {error}");
+    let gates = gate_rows(&persistence, &run_id);
+    assert_eq!(gates.len(), 1, "the gate must not ask again: {gates:?}");
+    assert_eq!(gates[0].status, WorkflowStepStatus::Failed);
+}
+
+#[test]
+fn an_expired_gate_rejected_with_no_engine_running_continues_when_told_to() {
+    let persistence = make_persistence();
+    let count = Arc::new(AtomicUsize::new(0));
+    let (run_id, gate_id) = seed_expired_gate(&persistence, &count);
+    reject(&persistence, &gate_id);
+
+    let def = def_with(|g| g.on_reject = OnReject::Continue);
+    assert!(resume_run(&persistence, &count, &run_id, &def));
+    assert_ran_once(&persistence, &run_id, &count);
+    let gates = gate_rows(&persistence, &run_id);
+    assert_eq!(gates.len(), 1, "the gate must not ask again: {gates:?}");
+    let markers = gates[0].markers_out.as_deref().unwrap_or_default();
+    assert!(markers.contains("rejected"), "{markers}");
+}
+
+#[test]
+fn a_run_that_already_failed_on_its_rejection_asks_again() {
+    let persistence = make_persistence();
+    let count = Arc::new(AtomicUsize::new(0));
+    let (run_id, gate_id) = seed_expired_gate(&persistence, &count);
+    reject(&persistence, &gate_id);
+    assert!(!resume_run(&persistence, &count, &run_id, &def()));
+    // Only a suspended run releases its lease, so free the failed run for another engine.
+    persistence.clear_lease_owner(&run_id, 0);
+
+    // A zero limit that continues ends the second wait without a person.
+    let def = def_with(|g| {
+        g.timeout_secs = Some(0);
+        g.on_timeout = OnTimeout::Continue;
+    });
+    resume_run(&persistence, &count, &run_id, &def);
+    let gates = gate_rows(&persistence, &run_id);
+    assert_eq!(gates.len(), 2, "the gate asks on a new row: {gates:?}");
+    let asked_again = gates.iter().find(|g| g.id != gate_id).unwrap();
+    assert_eq!(asked_again.status, WorkflowStepStatus::TimedOut);
+    assert_eq!(count.load(Ordering::SeqCst), 1, "the run goes on");
 }
