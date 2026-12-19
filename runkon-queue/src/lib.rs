@@ -120,14 +120,14 @@ pub use error::QueueError;
 pub use event::QueueEvent;
 pub use host::{
     Admission, ItemLabel, PhaseLaunch, QueueHost, ResumeReason, RunResume, RunStart, RunVerdict,
-    StartGate,
+    StartGate, StartVerdict,
 };
 pub use item::{ItemId, ItemRef, NewItem, QueueItem, StoredItem, DEFAULT_MAX_ATTEMPTS};
 pub use memory::InMemoryQueueStore;
 pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
 pub use phase::{PhaseDef, PhaseName, Phases};
 pub use placement::Placement;
-pub use remember::{PhaseMemo, RememberedOutcome, RememberedResult};
+pub use remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries};
 pub use runkon_pool::{Fenced, PoolKey};
 pub use runner::{
     queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, StartHold,

@@ -25,7 +25,7 @@ use runkon_queue::{
     Placement, PollReport, QueueError, QueueEvent, QueueHost, QueueItem, QueueStore,
     RememberedOutcome, RememberedResult, ResumeReason, RetryOption, RunResume, RunStart,
     RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate, StartHold,
-    StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
+    StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -53,6 +53,12 @@ struct FakeHost {
     verdicts_asked: AtomicUsize,
     /// The run ids `run_missing` was asked about.
     missing_asked: Mutex<Vec<String>>,
+    /// The answer to `start_failed`; `None` answers `StartVerdict::Default`.
+    start_verdict: Mutex<Option<StartVerdict>>,
+    /// The errors `start_failed` was asked about, as text.
+    start_errors: Mutex<Vec<String>>,
+    /// Whether an engine takes the run's lease in `start_run`, also when that then fails.
+    engine_on_start: AtomicBool,
     /// The host methods that fail, by name.
     failing: Mutex<HashSet<&'static str>>,
     /// The answers to `may_start` per item, in order, the last one repeated; `Go` for an
@@ -120,6 +126,14 @@ impl QueueHost<Value> for FakeHost {
         &self.phases
     }
 
+    fn launch(&self, item: &QueueItem<Value>, phase: &PhaseDef) -> Result<PhaseLaunch, QueueError> {
+        self.check_item("launch", item.id)?;
+        Ok(PhaseLaunch {
+            workflow: phase.workflow.clone(),
+            inputs: HashMap::new(),
+        })
+    }
+
     fn create_run(
         &self,
         item: &QueueItem<Value>,
@@ -145,12 +159,18 @@ impl QueueHost<Value> for FakeHost {
 
     fn start_run(
         &self,
-        _item: &QueueItem<Value>,
+        item: &QueueItem<Value>,
         _phase: &PhaseDef,
         run_id: &str,
         start: &RunStart,
     ) -> Result<(), QueueError> {
-        self.check("start_run")?;
+        if self.engine_on_start.load(Ordering::SeqCst) {
+            let taken = self
+                .runs
+                .acquire_lease(run_id, "engine", RUN_TTL, self.clock.now());
+            assert!(taken.expect("acquire_lease").is_some());
+        }
+        self.check_item("start_run", item.id)?;
         self.starts
             .lock()
             .unwrap()
@@ -193,6 +213,18 @@ impl QueueHost<Value> for FakeHost {
         self.check("run_missing")?;
         let verdict = self.verdict.lock().unwrap().clone();
         Ok(verdict.unwrap_or(RunVerdict::Default))
+    }
+
+    fn start_failed(
+        &self,
+        _item: &QueueItem<Value>,
+        _phase: &PhaseDef,
+        error: &QueueError,
+    ) -> Result<StartVerdict, QueueError> {
+        self.start_errors.lock().unwrap().push(error.to_string());
+        self.check("start_failed")?;
+        let verdict = self.start_verdict.lock().unwrap().clone();
+        Ok(verdict.unwrap_or(StartVerdict::Default))
     }
 
     fn prepare(
@@ -358,6 +390,9 @@ fn world_with(agent_capacity: u32, phases: Phases) -> World {
         verdict: Mutex::default(),
         verdicts_asked: AtomicUsize::new(0),
         missing_asked: Mutex::default(),
+        start_verdict: Mutex::default(),
+        start_errors: Mutex::default(),
+        engine_on_start: AtomicBool::new(false),
         failing: Mutex::default(),
         gates: Mutex::default(),
         subjects: Mutex::default(),
@@ -1629,7 +1664,7 @@ fn events_come_in_the_order_things_happen() {
 fn a_run_still_pending_after_the_start_grace_is_started_again() {
     for fresh_runner in [false, true] {
         let w = world(1);
-        let a = w.enqueue(&["run"]);
+        let a = w.enqueue_tries(&["run"], 2);
         let mut runner = w.runner();
         w.poll(&runner);
         let run_a = w.run_of(a);
@@ -1657,7 +1692,8 @@ fn a_run_still_pending_after_the_start_grace_is_started_again() {
 fn a_run_still_pending_is_started_again_in_its_items_pool() {
     let key = PoolKey::new("agent:a");
     let w = world(1);
-    let a = w.enqueue_in("run", "agent:a");
+    let a = w.enqueue_tries(&["run"], 2);
+    w.choose_pool(a, "run", "agent:a");
     let runner = w.runner();
     w.poll(&runner);
     let run = w.run_of(a);
@@ -1691,10 +1727,10 @@ fn a_pending_run_an_engine_holds_is_not_started_again() {
 #[test]
 fn a_restart_that_fails_still_renews_the_claim_and_place() {
     let w = world(1);
-    let a = w.enqueue(&["finish"]);
+    let a = w.enqueue_tries(&["finish"], 2);
     let runner = w.runner();
     w.poll(&runner);
-    w.fail_host("prepare");
+    w.fail_transiently("prepare", a);
     // Past the claim's lease and the place's.
     for _ in 0..11 {
         w.clock.advance(61);
@@ -1905,7 +1941,7 @@ fn a_start_that_fails_before_the_run_is_recorded_is_a_failed_attempt() {
 #[test]
 fn a_failed_start_keeps_the_recorded_run_for_a_restart() {
     let w = world(1);
-    let a = w.enqueue(&["run"]);
+    let a = w.enqueue_tries(&["run"], 2);
     let runner = w.runner();
     w.fail_host("start_run");
     let report = w.poll(&runner);
@@ -1963,6 +1999,7 @@ fn a_failed_resume_of_a_retried_run_fails_the_attempt_with_the_hosts_error() {
     assert!(w.places("agent").is_empty());
     let park = w.item(a).park.expect("parked");
     assert!(format!("{:?}", park.reason).contains("resume_run refused"));
+    assert!(w.start_errors().is_empty(), "a resume isn't a start");
 }
 
 #[test]
@@ -3606,14 +3643,566 @@ fn the_cause_of_a_may_start_or_transient_prepare_error_is_reported() {
 }
 
 #[test]
-fn a_transient_error_from_create_run_is_still_a_failed_attempt() {
+fn a_transient_error_before_a_run_exists_is_no_attempt_and_the_item_starts_later() {
+    for method in ["prepare", "launch", "create_run"] {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let runner = w.runner();
+        // Not asked: the verdict would park the item.
+        w.answer_start(start_park_verdict());
+        w.fail_transiently(method, a);
+        for _ in 0..3 {
+            assert!(w.poll(&runner).started.is_empty(), "{method}");
+            assert!(w.places("agent").is_empty(), "{method}");
+            w.assert_untouched(a, "agent");
+        }
+        assert!(w.start_errors().is_empty(), "{method}");
+
+        w.heal_host();
+        assert_eq!(w.poll(&runner).started, vec![w.run_of(a)], "{method}");
+        assert!(w.item(a).attempts.is_empty(), "{method}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Starts that fail
+// ---------------------------------------------------------------------------
+
+/// The host methods that fail a start before its run exists.
+const BEFORE_A_RUN: [&str; 3] = ["prepare", "launch", "create_run"];
+
+impl World {
+    fn enqueue_tries(&self, phases: &[&str], max_attempts: u32) -> ItemId {
+        self.enqueue_item(NewItem::new(Value::Null, plan(phases)).with_max_attempts(max_attempts))
+    }
+
+    fn answer_start(&self, verdict: StartVerdict) {
+        *self.host.start_verdict.lock().unwrap() = Some(verdict);
+    }
+
+    fn start_errors(&self) -> Vec<String> {
+        self.host.start_errors.lock().unwrap().clone()
+    }
+
+    /// The stored count of the phase's failed starts, and whether the last one is settled.
+    fn failed_starts(&self, id: ItemId) -> Option<(u32, bool)> {
+        match self.item(id).phase {
+            PhaseState::InPhase { memo, .. } => memo.starts.map(|s| (s.failed, s.settled)),
+            _ => None,
+        }
+    }
+
+    /// Past the start grace, then a poll.
+    fn poll_after_grace(&self, runner: &Runner<Value, FakeHost>) -> PollReport {
+        self.clock.advance(11);
+        self.poll(runner)
+    }
+
+    /// The item holds no claim, and no place in any of the pools.
+    fn assert_gave_back(&self, id: ItemId) {
+        assert_eq!(self.item(id).claim, None);
+        for pool in ["check", "agent", "merge:main"] {
+            let holders = self.holders(pool);
+            assert!(holders.iter().all(|h| !is_item(h, id)), "{holders:?}");
+        }
+    }
+
+    /// The `queue.phase_skipped` events: the phase, the run, the error and the note.
+    fn skipped(&self) -> Vec<(String, Option<String>, String, Option<String>)> {
+        let events = self.host.events.lock().unwrap();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueueEvent::PhaseSkipped {
+                    phase,
+                    run_id,
+                    error,
+                    note,
+                    ..
+                } => Some((
+                    phase.as_str().to_string(),
+                    run_id.clone(),
+                    error.clone(),
+                    note.clone(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn start_park_verdict() -> StartVerdict {
+    StartVerdict::Park {
+        kind: "setup".into(),
+        reason: "the checkout is gone".into(),
+    }
+}
+
+fn start_fail_verdict() -> StartVerdict {
+    StartVerdict::Fail {
+        error: "no such workflow".into(),
+    }
+}
+
+fn skip_verdict() -> StartVerdict {
+    StartVerdict::Skip {
+        note: Some("going on without it".into()),
+    }
+}
+
+/// The verdicts that park an item, each with the reason expected in `phase` for `run`.
+fn parking_start_verdicts(phase: &str, run: Option<&str>) -> [(StartVerdict, ParkReason); 2] {
+    let (phase, run_id) = (Some(PhaseName::new(phase)), run.map(str::to_string));
+    [
+        (
+            start_park_verdict(),
+            ParkReason::NeedsPerson {
+                phase: phase.clone(),
+                run_id: run_id.clone(),
+                kind: "setup".into(),
+                message: "the checkout is gone".into(),
+            },
+        ),
+        (
+            start_fail_verdict(),
+            ParkReason::Failed {
+                phase,
+                run_id,
+                error: "no such workflow".into(),
+            },
+        ),
+    ]
+}
+
+#[test]
+fn a_start_that_fails_before_a_run_exists_is_tried_up_to_the_attempt_cap() {
+    for method in BEFORE_A_RUN {
+        let w = world(1);
+        let a = w.enqueue_tries(&["run"], 2);
+        let runner = w.runner();
+        w.fail_host(method);
+        assert!(w.poll(&runner).started.is_empty(), "{method}");
+        assert_eq!(w.item(a).attempts.len(), 1, "{method}");
+        assert!(!w.item(a).is_parked(), "{method}");
+        assert_eq!(w.step_of(a), Some(PhaseStep::Waiting), "{method}");
+
+        w.poll(&runner);
+        let park = w.item(a).park.expect("parked");
+        match park.reason {
+            ParkReason::AttemptsExhausted { attempts } => assert_eq!(attempts.len(), 2),
+            other => panic!("{method}: parked for {other:?}"),
+        }
+        w.assert_gave_back(a);
+        let asked = w.start_errors();
+        assert_eq!(asked.len(), 2, "{method}");
+        assert!(asked.iter().all(|e| e.contains(method)), "{asked:?}");
+    }
+}
+
+#[test]
+fn a_park_or_fail_start_verdict_parks_at_once_with_no_attempt() {
+    for method in BEFORE_A_RUN {
+        for (verdict, expected) in parking_start_verdicts("run", None) {
+            let w = world(1);
+            let a = w.enqueue_tries(&["run"], 3);
+            let runner = w.runner();
+            w.fail_host(method);
+            w.answer_start(verdict);
+            assert!(w.poll(&runner).started.is_empty(), "{method}");
+            let item = w.item(a);
+            assert!(item.attempts.is_empty(), "{method}");
+            let park = item.park.expect("parked");
+            assert_eq!(park.reason, expected, "{method}");
+            assert_eq!(park.options, options_without_resume(), "{method}");
+            w.assert_gave_back(a);
+            w.poll(&runner);
+            assert_eq!(w.start_errors().len(), 1, "{method}: a parked item rests");
+        }
+    }
+}
+
+#[test]
+fn a_skip_start_verdict_moves_the_item_on_with_no_run() {
+    for method in BEFORE_A_RUN {
+        let w = world(1);
+        let a = w.enqueue(&["run", "finish"]);
+        let runner = w.runner();
+        w.fail_host(method);
+        w.answer_start(skip_verdict());
+        assert!(w.poll(&runner).started.is_empty(), "{method}");
+        let item = w.item(a);
+        assert_eq!(
+            item.phase,
+            PhaseState::in_phase("finish", PhaseStep::Waiting),
+            "{method}"
+        );
+        assert!(item.attempts.is_empty() && !item.is_parked(), "{method}");
+        w.assert_gave_back(a);
+        let skipped = w.skipped();
+        assert_eq!(skipped.len(), 1, "{method}");
+        let (phase, run, error, note) = &skipped[0];
+        assert_eq!((phase.as_str(), run), ("run", &None));
+        assert!(error.contains(&format!("{method} refused")), "{error}");
+        assert_eq!(note.as_deref(), Some("going on without it"));
+        assert_eq!(w.count("queue.phase_done"), 0, "{method}");
+
+        // Skipping the last phase finishes the item.
+        w.poll(&runner);
+        assert!(w.item(a).is_done(), "{method}");
+        w.assert_gave_back(a);
+        assert_eq!(w.start_count(), 0, "{method}");
+    }
+}
+
+#[test]
+fn a_start_run_that_always_fails_parks_the_item_at_the_cap() {
+    for phase in ["run", "finish"] {
+        let w = world(1);
+        let a = w.enqueue_tries(&[phase], 3);
+        let runner = w.runner();
+        // An ordinary attempt, which the failed starts don't add to.
+        w.fail_host("create_run");
+        w.poll(&runner);
+        assert_eq!(w.item(a).attempts.len(), 1);
+        w.heal_host();
+
+        w.fail_host("start_run");
+        let report = w.poll(&runner);
+        let run = w.run_of(a);
+        assert_eq!(report.started, vec![run.clone()]);
+        assert_eq!(w.failed_starts(a), Some((1, true)));
+        w.poll(&runner);
+        assert_eq!(w.failed_starts(a), Some((1, true)), "within the grace");
+
+        // The error and the grace after it are one failed start.
+        w.poll_after_grace(&runner);
+        assert_eq!(w.failed_starts(a), Some((2, true)));
+        assert!(!w.item(a).is_parked());
+        assert_eq!(w.status(&run), WorkflowRunStatus::Pending);
+
+        assert_eq!(w.poll_after_grace(&runner).advanced, 1);
+        let item = w.item(a);
+        assert_eq!(item.attempts.len(), 1, "not attempts");
+        let park = item.park.expect("parked");
+        match &park.reason {
+            ParkReason::Failed { run_id, error, .. } => {
+                assert_eq!(run_id.as_ref(), Some(&run));
+                assert!(
+                    error.contains("3 times") && error.contains("start_run refused"),
+                    "{error}"
+                );
+            }
+            other => panic!("parked for {other:?}"),
+        }
+        assert_eq!(park.options, options_without_resume());
+        assert_eq!(w.status(&run), WorkflowRunStatus::Cancelled);
+        w.assert_gave_back(a);
+        assert_eq!(w.start_errors().len(), 4);
+    }
+}
+
+#[test]
+fn one_failed_start_parks_an_item_with_the_default_cap() {
     let w = world(1);
-    let a = w.enqueue_item(NewItem::new(Value::Null, plan(&["run"])).with_max_attempts(2));
+    let a = w.enqueue(&["run"]);
     let runner = w.runner();
-    w.fail_transiently("create_run", a);
+    w.fail_host("start_run");
     assert!(w.poll(&runner).started.is_empty());
-    assert!(w.places("agent").is_empty());
+    assert!(w.item(a).is_parked());
+    assert_eq!(w.status(&w.run_of(a)), WorkflowRunStatus::Cancelled);
+    w.assert_gave_back(a);
+}
+
+#[test]
+fn a_run_that_stays_pending_without_an_error_parks_the_item_at_the_cap() {
+    for phase in ["run", "finish"] {
+        let w = world(1);
+        let a = w.enqueue_tries(&[phase], 2);
+        let runner = w.runner();
+        w.poll(&runner);
+        let run = w.run_of(a);
+        assert_eq!(w.failed_starts(a), None);
+
+        w.poll_after_grace(&runner);
+        assert_eq!(w.failed_starts(a), Some((1, false)), "started again");
+        assert_eq!(w.start_count(), 2);
+
+        w.poll_after_grace(&runner);
+        let item = w.item(a);
+        assert!(item.is_parked() && item.attempts.is_empty());
+        assert_eq!(w.start_count(), 2);
+        assert_eq!(w.status(&run), WorkflowRunStatus::Cancelled);
+        w.assert_gave_back(a);
+        let asked = w.start_errors();
+        assert_eq!(asked.len(), 2);
+        assert!(asked.iter().all(|e| e.contains(&run)), "{asked:?}");
+    }
+}
+
+#[test]
+fn a_new_runner_goes_on_with_the_count_and_knows_the_last_start() {
+    let w = world(1);
+    let a = w.enqueue_tries(&["run"], 2);
+    let first = w.runner();
+    w.poll(&first);
+    let run = w.run_of(a);
+    w.poll_after_grace(&first);
+    assert_eq!(w.failed_starts(a), Some((1, false)));
+    first.shutdown(w.clock.now()).expect("shutdown");
+
+    // The run was started again just now, though it was created long ago.
+    let second = w.runner();
+    w.poll(&second);
+    assert_eq!(w.failed_starts(a), Some((1, false)));
+    assert_eq!(w.start_count(), 2);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Pending);
+
+    w.poll_after_grace(&second);
+    assert!(w.item(a).is_parked());
+    assert_eq!(w.status(&run), WorkflowRunStatus::Cancelled);
+}
+
+#[test]
+fn a_run_that_starts_on_a_later_try_drops_its_failed_starts() {
+    let w = world(1);
+    let a = w.enqueue_tries(&["run", "finish"], 2);
+    let runner = w.runner();
+    w.fail_host("start_run");
+    w.poll(&runner);
+    let run = w.run_of(a);
+    assert_eq!(w.failed_starts(a), Some((1, true)));
+
+    w.heal_host();
+    w.poll_after_grace(&runner);
+    assert_eq!(w.failed_starts(a), Some((1, false)));
+    w.engine_takes(&run);
+    w.poll(&runner);
+    assert_eq!(w.failed_starts(a), None);
+    assert_eq!(w.run_of(a), run);
+    assert!(!w.item(a).is_parked());
+
+    // The next phase begins at zero: its first failed start doesn't park the item.
+    w.complete(&run);
+    w.poll(&runner);
+    w.fail_host("start_run");
+    w.poll(&runner);
+    assert_ne!(w.run_of(a), run);
+    assert_eq!(w.failed_starts(a), Some((1, true)));
+    assert!(!w.item(a).is_parked());
+}
+
+#[test]
+fn a_run_that_never_started_is_cancelled_when_its_item_parks() {
+    for phase in ["run", "finish"] {
+        for which in 0..2 {
+            let w = world(1);
+            let a = w.enqueue_tries(&[phase], 3);
+            let runner = w.runner();
+            w.fail_host("start_run");
+            let (verdict, _) = parking_start_verdicts(phase, None)[which].clone();
+            w.answer_start(verdict);
+            assert!(w.poll(&runner).started.is_empty());
+
+            let run = w.run_of(a);
+            let (reason, options) = w.parked_with_run(a, &run);
+            let (_, expected) = parking_start_verdicts(phase, Some(&run))[which].clone();
+            assert_eq!(reason, expected);
+            assert_eq!(options, options_without_resume());
+            assert_eq!(w.status(&run), WorkflowRunStatus::Cancelled);
+            let stored = w.runs.get_run(&run).expect("get_run").expect("the run");
+            assert_eq!(stored.owner_token, None, "the runner let its lease go");
+            w.assert_gave_back(a);
+        }
+    }
+}
+
+#[test]
+fn a_run_that_never_started_is_cancelled_when_its_phase_is_skipped() {
+    // Right at the failed start, and after the grace.
+    for lost in [false, true] {
+        for phases in [&["run", "finish"][..], &["finish"][..]] {
+            let w = world(1);
+            let a = w.enqueue(phases);
+            let runner = w.runner();
+            w.answer_start(skip_verdict());
+            if lost {
+                w.poll(&runner);
+                assert_eq!(w.poll_after_grace(&runner).advanced, 1);
+            } else {
+                w.fail_host("start_run");
+                assert!(w.poll(&runner).started.is_empty());
+            }
+
+            let skipped = w.skipped();
+            assert_eq!(skipped.len(), 1);
+            assert_eq!(skipped[0].0, phases[0]);
+            let run = skipped[0].1.clone().expect("the run is named");
+            assert_eq!(w.status(&run), WorkflowRunStatus::Cancelled);
+            let item = w.item(a);
+            match phases.len() {
+                1 => assert!(item.is_done()),
+                _ => assert_eq!(
+                    item.phase,
+                    PhaseState::in_phase("finish", PhaseStep::Waiting)
+                ),
+            }
+            assert!(item.attempts.is_empty());
+            w.assert_gave_back(a);
+        }
+    }
+}
+
+#[test]
+fn an_engine_that_took_the_run_although_its_start_failed_keeps_it() {
+    for verdict in [
+        StartVerdict::Default,
+        start_fail_verdict(),
+        start_park_verdict(),
+        skip_verdict(),
+    ] {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let runner = w.runner();
+        w.host.engine_on_start.store(true, Ordering::SeqCst);
+        w.fail_host("start_run");
+        w.answer_start(verdict);
+        let report = w.poll(&runner);
+        let run = w.run_of(a);
+        assert_eq!(report.started, vec![run.clone()]);
+
+        w.poll_after_grace(&runner);
+        let item = w.item(a);
+        assert_eq!(w.run_of(a), run);
+        assert!(!item.is_parked() && item.claim.is_some());
+        assert_eq!(w.status(&run), WorkflowRunStatus::Pending);
+        assert_eq!(w.start_errors().len(), 1);
+        assert!(w.skipped().is_empty());
+
+        w.complete(&run);
+        w.poll(&runner);
+        assert!(w.item(a).is_done());
+    }
+}
+
+#[test]
+fn a_transient_start_run_error_is_never_counted() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let first = w.runner();
+    // Not asked: the verdict would park the item.
+    w.answer_start(start_park_verdict());
+    w.fail_transiently("start_run", a);
+    let report = w.poll(&first);
+    let run = w.run_of(a);
+    assert_eq!(report.started, vec![run.clone()]);
+    for _ in 0..3 {
+        w.poll_after_grace(&first);
+        assert_eq!(w.failed_starts(a), Some((0, true)));
+    }
+
+    // A new runner knows the last start failed in passing.
+    first.shutdown(w.clock.now()).expect("shutdown");
+    let second = w.runner();
+    w.poll_after_grace(&second);
+    assert_eq!(w.failed_starts(a), Some((0, true)));
+    assert!(w.start_errors().is_empty());
+    assert!(!w.item(a).is_parked() && w.item(a).attempts.is_empty());
+
+    w.heal_host();
+    w.poll_after_grace(&second);
+    assert_eq!(w.start_count(), 1);
+    assert_eq!(w.run_of(a), run);
+    w.engine_takes(&run);
+    w.poll(&second);
+    assert_eq!(w.failed_starts(a), None);
+}
+
+#[test]
+fn a_restart_that_fails_before_its_start_gives_the_old_run_up() {
+    for method in ["prepare", "launch"] {
+        let w = world(1);
+        let a = w.enqueue_tries(&["run"], 3);
+        let runner = w.runner();
+        w.poll(&runner);
+        let old = w.run_of(a);
+
+        w.fail_host(method);
+        assert_eq!(w.poll_after_grace(&runner).advanced, 1, "{method}");
+        // The start that timed out, then the one that failed.
+        assert_eq!(w.start_errors().len(), 2, "{method}");
+        assert_eq!(w.item(a).attempts.len(), 1, "{method}");
+        assert_eq!(w.step_of(a), Some(PhaseStep::Waiting), "{method}");
+        assert_eq!(w.status(&old), WorkflowRunStatus::Cancelled, "{method}");
+        w.assert_gave_back(a);
+
+        w.heal_host();
+        w.poll(&runner);
+        assert_ne!(w.run_of(a), old, "{method}");
+        assert_eq!(w.failed_starts(a), None, "{method}");
+    }
+}
+
+#[test]
+fn an_error_from_start_failed_counts_as_default() {
+    let w = world(1);
+    let a = w.enqueue_tries(&["run"], 2);
+    let runner = w.runner();
+    w.answer_start(skip_verdict());
+    w.fail_host("start_failed");
+    w.fail_host("create_run");
+    w.poll(&runner);
     assert_eq!(w.item(a).attempts.len(), 1);
+    assert!(!w.item(a).is_parked());
+
+    w.heal_host();
+    w.fail_host("start_failed");
+    w.fail_host("start_run");
+    w.poll(&runner);
+    assert_eq!(w.failed_starts(a), Some((1, true)));
+    assert_eq!(w.item(a).attempts.len(), 1);
+    assert!(w.skipped().is_empty());
+}
+
+#[test]
+fn a_retry_that_fails_in_prepare_still_offers_to_resume_its_run() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (run, _) = w.start_phase(&runner, a);
+    w.fail(&run);
+    w.poll(&runner);
+    let resume = RetryOption::ResumeFrom {
+        run_id: run.clone(),
+        step: None,
+    };
+    w.retry(a, resume.clone());
+
+    w.fail_host("prepare");
+    w.answer_start(start_park_verdict());
+    w.poll(&runner);
+    let park = w.item(a).park.expect("parked");
+    assert_eq!(park.reason.run_id(), Some(run.as_str()));
+    assert_eq!(park.options[0], resume);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Failed, "left as it was");
+}
+
+#[test]
+fn a_skipped_remembered_phase_stores_nothing() {
+    for method in ["create_run", "start_run"] {
+        let w = world(1);
+        let a = w.ticket(&["check", "run"]);
+        let runner = w.runner();
+        w.fail_host(method);
+        w.answer_start(skip_verdict());
+        w.poll(&runner);
+        assert_eq!(w.stored(), None, "{method}");
+        assert_eq!(w.skipped().len(), 1, "{method}");
+        assert_eq!(
+            w.item(a).phase,
+            PhaseState::in_phase("run", PhaseStep::Waiting),
+            "{method}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

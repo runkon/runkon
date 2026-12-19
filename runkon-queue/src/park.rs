@@ -31,11 +31,11 @@ pub struct Park {
 #[serde(tag = "reason", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ParkReason {
-    /// A phase's run failed.
+    /// A phase's run failed or could not be started.
     Failed {
         /// The phase, when the item was in one.
         phase: Option<PhaseName>,
-        /// The run that failed, when there was one.
+        /// The run that failed or never started, when there was one.
         run_id: Option<String>,
         /// What went wrong.
         error: String,

@@ -109,10 +109,16 @@ pub enum QueueError {
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
 
-    /// A [`QueueHost::prepare`](crate::QueueHost::prepare) failure that should pass on its
-    /// own (a network error, a busy lock): the runner gives the start back, counts no
-    /// attempt, and tries again next poll. From any other host method it is treated like
-    /// [`Host`](Self::Host).
+    /// A start that failed for a reason that should pass on its own (a network error, a busy
+    /// lock). From [`QueueHost::prepare`](crate::QueueHost::prepare),
+    /// [`launch`](crate::QueueHost::launch) or [`create_run`](crate::QueueHost::create_run),
+    /// the runner gives the start back, counts no attempt, and tries again next poll. From
+    /// [`start_run`](crate::QueueHost::start_run), it starts the same run again after its
+    /// `start_grace` and counts no failed start. From any other host method it is treated
+    /// like [`Host`](Self::Host).
+    ///
+    /// Nothing limits the tries: the host says what is transient, and one that wants a limit
+    /// stops answering this.
     #[error("transient queue host error: {message}")]
     Transient {
         /// What failed.
@@ -120,6 +126,15 @@ pub enum QueueError {
         /// The host's own error, when there is one.
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+
+    /// A phase's run was created and started, but was still `pending` with no engine after
+    /// the runner's [`start_grace`](crate::RunnerConfig::start_grace). The runner passes it to
+    /// [`QueueHost::start_failed`](crate::QueueHost::start_failed).
+    #[error("run {run_id} was started, but no engine took it in time")]
+    StartTimedOut {
+        /// The run.
+        run_id: String,
     },
 
     /// The backend failed, or returned data the crate can't read.
