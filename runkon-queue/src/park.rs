@@ -64,8 +64,10 @@ pub enum ParkReason {
         end: AfterEnd,
         /// Why the other item was parked when the hold ended. A copy: retrying or removing
         /// that item later doesn't change it. It nests when the other item was itself
-        /// parked with `AfterEnded`. `None` when the other item left the queue, and for a
-        /// park stored before this field existed.
+        /// parked with `AfterEnded`, keeping at most
+        /// [`MAX_AFTER_REASONS`](Self::MAX_AFTER_REASONS) reasons below this one; the
+        /// deepest ones in a longer chain are dropped. `None` when the other item left the
+        /// queue, for a park stored before this field existed, and at that limit.
         ///
         /// Serialized as `other_reason`, because `reason` is this enum's tag.
         #[serde(
@@ -98,6 +100,22 @@ pub enum ParkReason {
 }
 
 impl ParkReason {
+    /// How many nested reasons [`end_after`](QueueItem::end_after) keeps in an
+    /// [`AfterEnded`](Self::AfterEnded). Each one is a level of JSON, and `serde_json`
+    /// refuses to read more than 128, so an unbounded chain could be stored and never
+    /// read again.
+    pub const MAX_AFTER_REASONS: usize = 32;
+
+    /// Drop the reasons nested more than `keep` deep below this one.
+    pub(crate) fn keep_after_reasons(&mut self, keep: usize) {
+        if let Self::AfterEnded { reason, .. } = self {
+            match reason {
+                Some(inner) if keep > 0 => inner.keep_after_reasons(keep - 1),
+                _ => *reason = None,
+            }
+        }
+    }
+
     /// [`NeedsPerson`](Self::NeedsPerson) in `phase`.
     pub(crate) fn needs_person(
         phase: &PhaseName,

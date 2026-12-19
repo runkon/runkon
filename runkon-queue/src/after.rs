@@ -230,7 +230,8 @@ impl<P> QueueItem<P> {
     /// [`ParkReason::AfterEnded`].
     ///
     /// `reason` is why the other item is parked, kept in the park; pass `None` when it left
-    /// the queue.
+    /// the queue. Of a chain of `AfterEnded` reasons, the park keeps the first
+    /// [`ParkReason::MAX_AFTER_REASONS`].
     ///
     /// Returns [`QueueEvent::ItemParked`]. Errors: [`QueueError::InvalidTransition`] when
     /// the item has no hold or is parked or done.
@@ -248,11 +249,15 @@ impl<P> QueueItem<P> {
                 "end a hold",
             ));
         };
+        let reason = reason.map(|mut reason| {
+            reason.keep_after_reasons(ParkReason::MAX_AFTER_REASONS - 1);
+            Box::new(reason)
+        });
         self.park(
             ParkReason::AfterEnded {
                 item: after.item,
                 end,
-                reason: reason.map(Box::new),
+                reason,
             },
             now,
         )

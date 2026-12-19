@@ -743,6 +743,51 @@ macro_rules! queue_store_conformance {
                 }
             }
 
+            /// A chain of ended holds longer than the limit still reads back, keeping
+            /// [`ParkReason::MAX_AFTER_REASONS`] nested reasons.
+            #[test]
+            fn a_long_chain_of_ended_holds_still_reads() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let mut other = enqueue(p, new_item(), clock.now());
+                let mut reason = ParkReason::Failed {
+                    phase: None,
+                    run_id: None,
+                    error: "boom".into(),
+                };
+                // More links than `serde_json` can read nested in one another.
+                for _ in 0..150 {
+                    let mut waiting = enqueue(p, new_item(), clock.now());
+                    let lookup = |id: &ItemId| {
+                        p.get(id).map(|item| item.as_ref().map(AfterTarget::of))
+                    };
+                    waiting
+                        .set_after(other.id, lookup, clock.now())
+                        .expect("set_after");
+                    let mut waiting = update(p, &waiting, clock.advance(1));
+                    waiting
+                        .end_after(AfterEnd::OtherFailed, Some(reason), clock.now())
+                        .expect("end_after");
+                    update(p, &waiting, clock.advance(1));
+                    other = get(p, &waiting.id);
+                    reason = other.park.as_ref().expect("parked").reason.clone();
+                }
+
+                let mut nested = 0;
+                let mut link = &reason;
+                while let ParkReason::AfterEnded {
+                    reason: Some(inner),
+                    ..
+                } = link
+                {
+                    nested += 1;
+                    link = inner;
+                }
+                assert_eq!(nested, ParkReason::MAX_AFTER_REASONS);
+                assert_eq!(p.list().expect("list").len(), 151);
+            }
+
             /// `remove` returns whether the item was stored; a second call returns false.
             #[test]
             fn removing_twice_is_a_no_op() {
