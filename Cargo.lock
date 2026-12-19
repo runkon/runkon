@@ -747,7 +747,7 @@ dependencies = [
 
 [[package]]
 name = "runkon-anthropic"
-version = "0.19.0-alpha"
+version = "0.20.0-alpha"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow"
-version = "0.19.0-alpha"
+version = "0.20.0-alpha"
 dependencies = [
  "chrono",
  "runkon-pool",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "runkon-flow-executors"
-version = "0.19.0-alpha"
+version = "0.20.0-alpha"
 dependencies = [
  "runkon-flow",
  "runkon-runtimes",
@@ -796,7 +796,7 @@ dependencies = [
 
 [[package]]
 name = "runkon-google"
-version = "0.19.0-alpha"
+version = "0.20.0-alpha"
 dependencies = [
  "runkon-flow",
  "runkon-flow-executors",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "runkon-notify"
-version = "0.19.0-alpha"
+version = "0.20.0-alpha"
 dependencies = [
  "serde",
  "serde_json",
@@ -823,7 +823,7 @@ dependencies = [
 
 [[package]]
 name = "runkon-pool"
-version = "0.19.0-alpha"
+version = "0.20.0-alpha"
 dependencies = [
  "chrono",
  "runkon-test-support",
@@ -836,7 +836,7 @@ dependencies = [
 
 [[package]]
 name = "runkon-queue"
-version = "0.19.0-alpha"
+version = "0.20.0-alpha"
 dependencies = [
  "chrono",
  "runkon-flow",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "runkon-runtimes"
-version = "0.19.0-alpha"
+version = "0.20.0-alpha"
 dependencies = [
  "libc",
  "runkon-test-support",
@@ -868,7 +868,7 @@ dependencies = [
 
 [[package]]
 name = "runkon-test-support"
-version = "0.19.0-alpha"
+version = "0.20.0-alpha"
 dependencies = [
  "chrono",
  "runkon-flow",

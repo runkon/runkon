@@ -1,5 +1,13 @@
 # Changelog — runkon-pool
 
+## 0.20.0 — Breaking
+
+- **Added:** `PoolKey::covers(other)`, which says whether a key covers another: a pattern such as `merge:*` covers every key with its prefix, and a concrete key only itself.
+
+- **Changed (breaking):** `PoolStore` has a new required method, `reinstate(pool, holder, lease, now)`, for a holder whose work is already going. It renews the place the holder has in the pool, also an expired one that hasn't been reaped, keeping its token and generation. Otherwise it grants a new place whatever the pool's capacity and line, so the pool may hold more places than its capacity until holders leave. Either way it removes the holder's own waiter row. `InMemoryPoolStore` and `SqlitePoolStore` implement it, and the database schema doesn't change. An outside `PoolStore` must implement it too, as one atomic step, and passes `runkon_test_support::pool_store_conformance!`'s new cases when it does. Keep using `acquire` to start work.
+
+- **Fixed:** `SqlitePoolStore::status` and `grantable`, and opening a `SqlitePoolStore` with no specs, no longer take SQLite's write lock. Before, each waited for a writer up to the busy timeout and then failed, and held up writers in turn; on a WAL database they now do neither. `status` and `grantable` still each read one committed state. A process that only reads the pools, such as a status command, can open the store with empty specs: that records nothing, and pools are sized by the stored capacities. Opening with specs records them as before.
+
 ## 0.19.0 — Breaking
 
 - **Changed (breaking):** `PoolStore` has a new required method, `set_priority(pool, holder, priority, now)`, which changes a waiter's priority (never its `waiting_since` or a place) and returns whether the holder was waiting. `InMemoryPoolStore` and `SqlitePoolStore` implement it, and `runkon_test_support::pool_store_conformance!` checks it. An outside `PoolStore` must implement it.
