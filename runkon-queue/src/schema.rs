@@ -15,7 +15,8 @@ use crate::error::QueueError;
 /// - 5: the gate deaths: which dead runs waited for a person.
 /// - 6: columns for whether a pause lets started runs go on, whether a stop was delivered
 ///   to the runner, and whether it was asked to drop its holds.
-pub const QUEUE_SCHEMA_VERSION: i64 = 6;
+/// - 7: the items' unique key, and a unique index on it over the items that aren't done.
+pub const QUEUE_SCHEMA_VERSION: i64 = 7;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

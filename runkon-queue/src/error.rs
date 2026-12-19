@@ -31,9 +31,20 @@ pub enum QueueError {
         action: &'static str,
     },
 
-    /// The item is malformed: an empty phase plan, or a `max_attempts` of 0.
+    /// The item is malformed: an empty phase plan, a `max_attempts` of 0, or an empty
+    /// unique key.
     #[error("invalid queue item: {0}")]
     InvalidItem(String),
+
+    /// An [`update`](crate::QueueStore::update) would give an item that isn't done a unique
+    /// key that another item that isn't done has. Nothing changed.
+    #[error("unique key {key:?} is taken by queue item {holder}")]
+    KeyTaken {
+        /// The key.
+        key: String,
+        /// The item that has it.
+        holder: ItemId,
+    },
 
     /// A placement that can't be made, for
     /// [`QueueStore::reposition`](crate::QueueStore::reposition) and

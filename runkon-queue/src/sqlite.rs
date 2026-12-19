@@ -35,6 +35,7 @@ use crate::park::Park;
 use crate::phase::PhaseName;
 use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::remember::RememberedResult;
+use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
     acquire_runner_on, GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
     RunnerLease, RunnerRecord, RunnerStore,
@@ -52,6 +53,7 @@ use crate::Fenced;
 /// `runkon_queue_after.after_item_id` is deliberately not a foreign key: the other item may
 /// be removed, which ends the hold ([`AfterEnd::OtherLeft`](crate::AfterEnd::OtherLeft)).
 /// `runkon_queue_results` refers to no item: a remembered result outlives the item.
+/// The unique index on `unique_key` leaves out done items, whose keys are free again.
 pub const QUEUE_SCHEMA_DDL: &str = "
 CREATE TABLE IF NOT EXISTS runkon_queue_items (
     id               TEXT    NOT NULL PRIMARY KEY,
@@ -67,10 +69,14 @@ CREATE TABLE IF NOT EXISTS runkon_queue_items (
     revision         INTEGER NOT NULL,
     created_at       TEXT    NOT NULL,
     updated_at       TEXT    NOT NULL,
+    unique_key       TEXT,
     CHECK ((phase_state = 'in_phase') = (phase_name IS NOT NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_runkon_queue_items_order
     ON runkon_queue_items (position, id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_runkon_queue_items_unique_key
+    ON runkon_queue_items (unique_key)
+    WHERE unique_key IS NOT NULL AND phase_state <> 'done';
 
 CREATE TABLE IF NOT EXISTS runkon_queue_parks (
     item_id     TEXT NOT NULL PRIMARY KEY
@@ -178,9 +184,9 @@ CREATE TABLE IF NOT EXISTS runkon_queue_gate_deaths (
 
 /// The migrations [`SchemaStore::migrate`] records, by version. Every table in
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
-/// adds only the tables of the later versions. Columns a later version added to a table are
-/// in [`ADDED_COLUMNS`].
-const MIGRATIONS: [(i64, &str); 6] = [
+/// adds only the tables and indexes of the later versions. Columns a later version added to
+/// a table are in [`ADDED_COLUMNS`], and are added first: an index may need one.
+const MIGRATIONS: [(i64, &str); 7] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
@@ -190,34 +196,40 @@ const MIGRATIONS: [(i64, &str); 6] = [
         6,
         "started runs under a pause, stop delivery, dropped holds",
     ),
+    (7, "unique keys"),
 ];
 
-/// The columns added to a table after the version that created it (all in version 6): the
-/// table, the column and its definition, the same as in [`QUEUE_SCHEMA_DDL`]. Each has a
-/// default, so stored rows are kept and a write by an older build still open works.
-const ADDED_COLUMNS: [(&str, &str, &str); 3] = [
+/// The columns added to a table after the version that created it: the version that added
+/// it, the table, the column and its definition, the same as in [`QUEUE_SCHEMA_DDL`]. Each
+/// has a default or may be null, so stored rows are kept and a write by an older build still
+/// open works.
+const ADDED_COLUMNS: [(i64, &str, &str, &str); 4] = [
     (
+        6,
         "runkon_queue_runner",
         "stop_delivered",
         "INTEGER NOT NULL DEFAULT 0 CHECK (stop_delivered IN (0, 1))",
     ),
     (
+        6,
         "runkon_queue_runner",
         "drop_holds_requested",
         "INTEGER NOT NULL DEFAULT 0 CHECK (drop_holds_requested IN (0, 1))",
     ),
     (
+        6,
         "runkon_queue_runner_pause",
         "allow_started_runs",
         "INTEGER NOT NULL DEFAULT 0 CHECK (allow_started_runs IN (0, 1))",
     ),
+    (7, "runkon_queue_items", "unique_key", "TEXT"),
 ];
 
 const RUNNER_COLUMNS: &str = "runner_id, label, token, generation, started_at, heartbeat_at, \
      lease_until, stopped_at, stop_requested, holds, stop_delivered, drop_holds_requested";
 
 const ITEM_COLUMNS: &str = "id, position, payload, phases, phase, depends_on, max_attempts, \
-     claim_generation, revision, created_at, updated_at";
+     claim_generation, revision, created_at, updated_at, unique_key";
 
 /// The child tables, each keyed by `item_id`, in the order their rows are deleted.
 const CHILD_TABLES: [&str; 4] = [
@@ -299,6 +311,12 @@ fn item_id_from(s: &str, at: &str) -> Result<ItemId, QueueError> {
     ItemId::from_str(s).map_err(|_| QueueError::backend(format!("{at}: unreadable item id {s:?}")))
 }
 
+/// The id of an items row, read from its `id` column. The error names the row, and its text
+/// is built only when the id is unreadable.
+fn item_id_at(op: &str, raw: &str) -> Result<ItemId, QueueError> {
+    ItemId::from_str(raw).or_else(|_| item_id_from(raw, &child_at(op, "items row", raw)))
+}
+
 /// The `phase_state` and `phase_name` columns, written from the item's [`PhaseState`].
 fn phase_columns(phase: &PhaseState) -> (&'static str, Option<&str>) {
     match phase {
@@ -369,6 +387,7 @@ struct ItemRow {
     revision: i64,
     created_at: String,
     updated_at: String,
+    unique_key: Option<String>,
 }
 
 fn read_item_row(r: &Row<'_>) -> rusqlite::Result<ItemRow> {
@@ -384,6 +403,7 @@ fn read_item_row(r: &Row<'_>) -> rusqlite::Result<ItemRow> {
         revision: r.get(8)?,
         created_at: r.get(9)?,
         updated_at: r.get(10)?,
+        unique_key: r.get(11)?,
     })
 }
 
@@ -466,6 +486,8 @@ enum Select<'a> {
     One(&'a str),
     /// The items whose claim's lease ran out before this stored time.
     Expired(&'a str),
+    /// The items with the ids in this JSON array.
+    Among(&'a str),
 }
 
 impl<'a> Select<'a> {
@@ -482,13 +504,14 @@ impl<'a> Select<'a> {
                 "WHERE {column} IN \
                  (SELECT item_id FROM runkon_queue_claims WHERE lease_until < ?1)"
             ),
+            Select::Among(_) => format!("WHERE {column} IN (SELECT value FROM json_each(?1))"),
         }
     }
 
     fn param(self) -> Option<&'a str> {
         match self {
             Select::All | Select::Open => None,
-            Select::One(value) | Select::Expired(value) => Some(value),
+            Select::One(value) | Select::Expired(value) | Select::Among(value) => Some(value),
         }
     }
 
@@ -499,6 +522,7 @@ impl<'a> Select<'a> {
             Select::Open => "read the open items",
             Select::One(_) => "read the item",
             Select::Expired(_) => "read expired claims",
+            Select::Among(_) => "read the given items",
         }
     }
 }
@@ -628,7 +652,7 @@ fn child_at(op: &str, row: &str, key: &str) -> String {
 /// The item an items row and its child rows describe.
 fn item_from(op: &str, row: ItemRow, children: ChildRows) -> Result<StoredItem, QueueError> {
     let at = child_at(op, "items row", &row.id);
-    let id = item_id_from(&row.id, &at)?;
+    let id = item_id_at(op, &row.id)?;
     let key = row.id;
 
     let park = children
@@ -662,6 +686,7 @@ fn item_from(op: &str, row: ItemRow, children: ChildRows) -> Result<StoredItem, 
         claim,
         attempts,
         max_attempts: u32_from_sql(row.max_attempts, &format!("{at}: max_attempts"))?,
+        unique_key: row.unique_key,
         claim_generation: u64_from_sql(row.claim_generation, &format!("{at}: claim_generation"))?,
         revision: u64_from_sql(row.revision, &format!("{at}: revision"))?,
         created_at: parse_time(&row.created_at, &format!("{at}: created_at"))?,
@@ -701,6 +726,68 @@ fn load_item(conn: &Connection, op: &str, id: &ItemId) -> Result<Option<StoredIt
     Ok(load_items(conn, op, Select::One(&id.to_string()))?.pop())
 }
 
+/// The item that isn't done and has the unique key `key`, if any. The unique index allows
+/// one at most.
+fn key_holder(conn: &Connection, op: &str, key: &str) -> Result<Option<ItemId>, QueueError> {
+    Ok(read_open_keys(conn, op, &[key])?.remove(key))
+}
+
+/// The item that isn't done and has each of `keys`, for the keys one has.
+fn read_open_keys(
+    conn: &Connection,
+    op: &str,
+    keys: &[&str],
+) -> Result<HashMap<String, ItemId>, QueueError> {
+    if keys.is_empty() {
+        return Ok(HashMap::new());
+    }
+    query_all(
+        conn,
+        op,
+        "read the unique keys",
+        "SELECT unique_key, id FROM runkon_queue_items \
+         WHERE unique_key IN (SELECT value FROM json_each(?1)) AND phase_state <> 'done'",
+        params![to_json(keys, op, "the unique keys")?],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+    )?
+    .into_iter()
+    .map(|(key, id)| Ok((key, item_id_at(op, &id)?)))
+    .collect()
+}
+
+/// The revision and claim of each stored item among `ids`: what a conditional removal
+/// checks, read without the rest of the item.
+fn read_standings(
+    conn: &Connection,
+    op: &str,
+    ids: &[ItemId],
+) -> Result<HashMap<ItemId, (u64, Option<Claim>)>, QueueError> {
+    let ids = to_json(ids, op, "the item ids")?;
+    let select = Select::Among(&ids);
+    let filter = select.filter("id");
+    let rows = query_all(
+        conn,
+        op,
+        select.step(),
+        &format!("SELECT id, revision FROM runkon_queue_items {filter}"),
+        params_from_iter(select.param()),
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+    )?;
+    let mut claims: HashMap<String, ClaimRow> = claim_rows(conn, op, select)?.into_iter().collect();
+    rows.into_iter()
+        .map(|(key, revision)| {
+            let at = child_at(op, "items row", &key);
+            let id = item_id_at(op, &key)?;
+            let claim = claims
+                .remove(&key)
+                .map(|row| claim_from(id, row, &child_at(op, "claim row", &key)))
+                .transpose()?;
+            let revision = u64_from_sql(revision, &format!("{at}: revision"))?;
+            Ok((id, (revision, claim)))
+        })
+        .collect()
+}
+
 /// Every item's id and position.
 fn read_positions(conn: &Connection, op: &str) -> Result<Vec<(ItemId, i64)>, QueueError> {
     query_all(
@@ -712,10 +799,7 @@ fn read_positions(conn: &Connection, op: &str) -> Result<Vec<(ItemId, i64)>, Que
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
     )?
     .into_iter()
-    .map(|(id, position)| {
-        let at = child_at(op, "items row", &id);
-        Ok((item_id_from(&id, &at)?, position))
-    })
+    .map(|(id, position)| Ok((item_id_at(op, &id)?, position)))
     .collect()
 }
 
@@ -764,6 +848,18 @@ fn delete_children(conn: &Connection, op: &str, key: &str) -> Result<(), QueueEr
     Ok(())
 }
 
+/// Delete the item and its child rows. Returns whether it was stored.
+fn delete_item(conn: &Connection, op: &str, id: &ItemId) -> Result<bool, QueueError> {
+    let key = id.to_string();
+    // Deleted explicitly: a shared connection may have foreign_keys off, so the tables'
+    // ON DELETE CASCADE can't be relied on.
+    delete_children(conn, op, &key)?;
+    let changed = conn
+        .execute("DELETE FROM runkon_queue_items WHERE id = ?1", params![key])
+        .map_err(db_err(op, "delete the item"))?;
+    Ok(changed > 0)
+}
+
 /// Write `item`: upsert its items row, then replace its child rows.
 fn save_item(conn: &Connection, op: &str, item: &StoredItem) -> Result<(), QueueError> {
     let key = item.id.to_string();
@@ -771,15 +867,16 @@ fn save_item(conn: &Connection, op: &str, item: &StoredItem) -> Result<(), Queue
     conn.execute(
         "INSERT INTO runkon_queue_items \
          (id, position, payload, phases, phase_state, phase_name, phase, depends_on, \
-          max_attempts, claim_generation, revision, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
+          max_attempts, claim_generation, revision, created_at, updated_at, unique_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14) \
          ON CONFLICT (id) DO UPDATE SET \
            position = excluded.position, payload = excluded.payload, \
            phases = excluded.phases, phase_state = excluded.phase_state, \
            phase_name = excluded.phase_name, phase = excluded.phase, \
            depends_on = excluded.depends_on, max_attempts = excluded.max_attempts, \
            claim_generation = excluded.claim_generation, revision = excluded.revision, \
-           created_at = excluded.created_at, updated_at = excluded.updated_at",
+           created_at = excluded.created_at, updated_at = excluded.updated_at, \
+           unique_key = excluded.unique_key",
         params![
             key,
             item.position,
@@ -794,6 +891,7 @@ fn save_item(conn: &Connection, op: &str, item: &StoredItem) -> Result<(), Queue
             u64_to_sql(item.revision, op, "revision")?,
             sqlite_time(item.created_at),
             sqlite_time(item.updated_at),
+            item.unique_key,
         ],
     )
     .map_err(db_err(op, "write the item"))?;
@@ -889,18 +987,20 @@ fn save_item(conn: &Connection, op: &str, item: &StoredItem) -> Result<(), Queue
     Ok(())
 }
 
+/// Whether the database has the table `table`.
+fn has_table(conn: &Connection, op: &str, table: &str) -> Result<bool, QueueError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        params![table],
+        |r| r.get(0),
+    )
+    .map_err(db_err(op, "look for a table"))
+}
+
 /// The highest version recorded in `runkon_queue_schema_versions`, or `None` when the
 /// table is missing or empty (the database was never migrated).
 fn stored_schema_version(conn: &Connection, op: &str) -> Result<Option<i64>, QueueError> {
-    let has_table: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
-             WHERE type = 'table' AND name = 'runkon_queue_schema_versions')",
-            [],
-            |r| r.get(0),
-        )
-        .map_err(db_err(op, "look for the schema version table"))?;
-    if !has_table {
+    if !has_table(conn, op, "runkon_queue_schema_versions")? {
         return Ok(None);
     }
     conn.query_row(
@@ -928,10 +1028,11 @@ fn has_column(conn: &Connection, op: &str, table: &str, column: &str) -> Result<
     .map_err(db_err(op, "look for a column"))
 }
 
-/// Add each of [`ADDED_COLUMNS`] that its table, created by an older version, lacks.
+/// Add each of [`ADDED_COLUMNS`] that its table, created by an older version, lacks. A
+/// table that doesn't exist yet is left to [`QUEUE_SCHEMA_DDL`], which has every column.
 fn add_missing_columns(conn: &Connection, op: &str) -> Result<(), QueueError> {
-    for (table, column, definition) in ADDED_COLUMNS {
-        if !has_column(conn, op, table, column)? {
+    for (_, table, column, definition) in ADDED_COLUMNS {
+        if has_table(conn, op, table)? && !has_column(conn, op, table, column)? {
             conn.execute_batch(&format!(
                 "ALTER TABLE {table} ADD COLUMN {column} {definition}"
             ))
@@ -1129,6 +1230,11 @@ impl QueueStore for SqliteQueueStore {
             if let Some(existing) = load_item(conn, &op, &item.id)? {
                 return Ok(existing);
             }
+            if let Some(key) = &item.unique_key {
+                if let Some(holder) = key_holder(conn, &op, key)? {
+                    return load_item(conn, &op, &holder)?.ok_or(QueueError::NotFound(holder));
+                }
+            }
             let position = match item.position {
                 Some(position) => position,
                 None => {
@@ -1155,20 +1261,22 @@ impl QueueStore for SqliteQueueStore {
         let Some(batch) = EnqueueBatch::new(items)? else {
             return Ok(Vec::new());
         };
-        let ids = batch.ids.clone();
-        let op = format!("enqueue_at {} items", ids.len());
+        let op = format!("enqueue_at {} items", batch.size());
         self.write(&op, |conn| {
-            let plan = batch.plan(&read_positions(conn, &op)?, &place, now)?;
+            let stored = read_positions(conn, &op)?;
+            let open_keys = read_open_keys(conn, &op, &batch.keys())?;
+            let plan = batch.plan(&stored, open_keys, &place, now)?;
             move_items(conn, &op, &plan.moved, now)?;
             for item in &plan.new {
                 save_item(conn, &op, item)?;
             }
-            let mut by_id: HashMap<ItemId, StoredItem> = load_items(conn, &op, Select::All)?
+            let by_id: HashMap<ItemId, StoredItem> = load_items(conn, &op, Select::All)?
                 .into_iter()
                 .map(|item| (item.id, item))
                 .collect();
-            ids.iter()
-                .map(|id| by_id.remove(id).ok_or(QueueError::NotFound(*id)))
+            plan.ids
+                .iter()
+                .map(|id| by_id.get(id).cloned().ok_or(QueueError::NotFound(*id)))
                 .collect()
         })
     }
@@ -1214,6 +1322,14 @@ impl QueueStore for SqliteQueueStore {
             if stored.revision != item.revision {
                 return Ok(Fenced::Stale);
             }
+            if let Some(key) = item.open_key() {
+                if let Some(holder) = key_holder(conn, &op, key)?.filter(|h| *h != item.id) {
+                    return Err(QueueError::KeyTaken {
+                        key: key.to_string(),
+                        holder,
+                    });
+                }
+            }
             let mut next = item.clone();
             next.claim = stored.claim;
             next.claim_generation = stored.claim_generation;
@@ -1227,15 +1343,32 @@ impl QueueStore for SqliteQueueStore {
 
     fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
         let op = format!("remove item {id}");
-        let key = id.to_string();
+        self.write(&op, |conn| delete_item(conn, &op, id))
+    }
+
+    fn remove_unchanged(
+        &self,
+        items: &[ItemRevision],
+        now: DateTime<Utc>,
+    ) -> Result<RemoveOutcome, QueueError> {
+        if items.is_empty() {
+            return Ok(RemoveOutcome::Removed);
+        }
+        let op = format!("remove_unchanged {} items", items.len());
         self.write(&op, |conn| {
-            // Deleted explicitly: a shared connection may have foreign_keys off, so the
-            // tables' ON DELETE CASCADE can't be relied on.
-            delete_children(conn, &op, &key)?;
-            let changed = conn
-                .execute("DELETE FROM runkon_queue_items WHERE id = ?1", params![key])
-                .map_err(db_err(&op, "delete the item"))?;
-            Ok(changed > 0)
+            let ids: Vec<ItemId> = items.iter().map(|given| given.id).collect();
+            let stored = read_standings(conn, &op, &ids)?;
+            let blocks = remove_blocks(items, now, |id| {
+                let (revision, claim) = stored.get(id)?;
+                Some((*revision, claim.as_ref()))
+            });
+            if !blocks.is_empty() {
+                return Ok(RemoveOutcome::Blocked(blocks));
+            }
+            for given in items {
+                delete_item(conn, &op, &given.id)?;
+            }
+            Ok(RemoveOutcome::Removed)
         })
     }
 
@@ -1833,18 +1966,20 @@ impl SchemaStore for SqliteQueueStore {
         schema_versions(&conn, "schema_version")
     }
 
-    /// Refuse a newer schema, then create the tables, add the columns an older database's
-    /// tables lack, and record versions 1 (the queue tables), 2 (the runner tables), 3 (the
-    /// runner pause), 4 (the remembered results), 5 (the gate deaths) and 6 (the columns for
-    /// started runs under a pause, a delivered stop and dropped holds), in one transaction.
+    /// Refuse a newer schema, then add the columns an older database's tables lack, create
+    /// the missing tables and indexes, and record versions 1 (the queue tables), 2 (the
+    /// runner tables), 3 (the runner pause), 4 (the remembered results), 5 (the gate
+    /// deaths), 6 (the columns for started runs under a pause, a delivered stop and dropped
+    /// holds) and 7 (the items' unique key), in one transaction.
     /// Upgrades a database of any earlier version and keeps its rows. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
         self.write(op, |conn| {
             refuse_newer_schema(conn, op)?;
+            // Before the DDL, whose index on unique_key needs the column.
+            add_missing_columns(conn, op)?;
             conn.execute_batch(QUEUE_SCHEMA_DDL)
                 .map_err(db_err(op, "create the tables"))?;
-            add_missing_columns(conn, op)?;
             for (version, description) in MIGRATIONS {
                 conn.execute(
                     "INSERT OR IGNORE INTO runkon_queue_schema_versions \
@@ -1913,6 +2048,9 @@ mod tests {
     /// The number of tables a current database has.
     const CURRENT_TABLES: i64 = 11;
 
+    /// The index version 7 added.
+    const UNIQUE_KEY_INDEX: &str = "idx_runkon_queue_items_unique_key";
+
     /// Turn a current database back into one a build of schema `version` left.
     fn roll_back(conn: &Arc<Mutex<Connection>>, store: &SqliteQueueStore, version: i64) {
         let mut expected = CURRENT_TABLES;
@@ -1925,9 +2063,14 @@ mod tests {
                 expected -= 1;
             }
         }
-        if version < 6 {
+        {
             let conn = conn.lock().unwrap();
-            for (table, column, _) in ADDED_COLUMNS {
+            if version < 7 {
+                // Before its column: SQLite refuses to drop an indexed one.
+                conn.execute_batch(&format!("DROP INDEX {UNIQUE_KEY_INDEX}"))
+                    .unwrap();
+            }
+            for (_, table, column, _) in ADDED_COLUMNS.iter().filter(|(v, ..)| *v > version) {
                 // Gone already when the older version lacks the table.
                 if has_column(&conn, "test", table, column).unwrap() {
                     conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column}"))
@@ -1964,17 +2107,27 @@ mod tests {
         .unwrap()
     }
 
-    /// Every table is there, with the columns of a fresh database, and every version is
-    /// recorded, once each.
+    /// Every table and the unique key's index are there, with the columns of a fresh
+    /// database, and every version is recorded, once each.
     fn assert_current(conn: &Arc<Mutex<Connection>>, store: &SqliteQueueStore) {
         assert_eq!(table_count(conn), CURRENT_TABLES);
         let fresh = in_memory();
         migrated(&fresh);
-        for (table, column, _) in ADDED_COLUMNS {
+        for (_, table, column, _) in ADDED_COLUMNS {
             let found = columns(conn, table);
             assert!(found.iter().any(|(name, ..)| name == column), "{found:?}");
             assert_eq!(found, columns(&fresh, table), "{table}");
         }
+        let has_index: bool = conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                [UNIQUE_KEY_INDEX],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_index);
         let all: Vec<i64> = (1..=QUEUE_SCHEMA_VERSION).collect();
         assert_eq!(version_rows(conn), all);
         assert!(store.schema_version().unwrap().is_current());
@@ -1986,6 +2139,18 @@ mod tests {
         migrated(&conn);
         record_newer_version(&conn.lock().unwrap());
         conn
+    }
+
+    #[test]
+    fn an_unreadable_items_row_id_names_the_operation_and_the_row() {
+        let error = item_id_at("list", "not-an-id").unwrap_err().to_string();
+        assert!(
+            error.contains(
+                "SQLite queue store: list: items row of item not-an-id: \
+                 unreadable item id \"not-an-id\""
+            ),
+            "{error}"
+        );
     }
 
     fn new_item() -> NewItem<serde_json::Value> {
@@ -2171,6 +2336,49 @@ mod tests {
             .expect("the lease still holds");
         assert!(beat.stop_requested && beat.drop_holds);
         assert!(store.runner().unwrap().unwrap().stop_delivered);
+    }
+
+    #[test]
+    fn migrate_upgrades_a_version_6_database_and_then_enforces_keys() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let item = item_with_children(&store);
+        let before = store.list().unwrap();
+        roll_back(&conn, &store, 6);
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        assert_eq!(store.list().unwrap(), before);
+
+        // A key set on an item stored before the upgrade.
+        let mut keyed = item;
+        keyed.unique_key = Some("ticket-1".into());
+        let keyed = store.update(&keyed, t0()).unwrap().applied().unwrap();
+        let again = new_item().with_unique_key("ticket-1");
+        assert_eq!(store.enqueue(again, t0()).unwrap(), keyed);
+        assert_eq!(store.list().unwrap().len(), before.len());
+    }
+
+    /// The index holds for a write that goes around the store's own check.
+    #[test]
+    fn the_index_refuses_a_second_open_item_with_a_key() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        store
+            .enqueue(new_item().with_unique_key("ticket-1"), t0())
+            .unwrap();
+        let other = store.enqueue(new_item(), t0()).unwrap();
+        let set_key = || {
+            conn.lock().unwrap().execute(
+                "UPDATE runkon_queue_items SET unique_key = 'ticket-1' WHERE id = ?1",
+                [other.id.to_string()],
+            )
+        };
+        assert!(set_key().is_err());
+        let mut done = other.clone();
+        done.close_as_done(t0()).unwrap();
+        store.update(&done, t0()).unwrap().applied().unwrap();
+        assert_eq!(set_key().unwrap(), 1, "a done item isn't counted");
     }
 
     #[test]
@@ -2397,6 +2605,27 @@ mod tests {
             assert_eq!(count(&conn, table), 0, "{table}");
         }
         assert!(!store.remove(&item.id).unwrap());
+    }
+
+    #[test]
+    fn remove_unchanged_deletes_the_child_rows_with_foreign_keys_off() {
+        let conn = in_memory();
+        conn.lock()
+            .unwrap()
+            .pragma_update(None, "foreign_keys", false)
+            .unwrap();
+        let store = migrated(&conn);
+        let given = [
+            ItemRevision::of(&item_with_children(&store)),
+            ItemRevision::of(&item_with_children(&store)),
+        ];
+        // Both claims ran out, and weren't reaped.
+        let now = t0() + Duration::seconds(61);
+        assert!(store.remove_unchanged(&given, now).unwrap().is_removed());
+        for table in CHILD_TABLES {
+            assert_eq!(count(&conn, table), 0, "{table}");
+        }
+        assert_eq!(store.list().unwrap().len(), 2, "the items held on stay");
     }
 
     #[test]

@@ -54,7 +54,10 @@
 /// placement, idempotent for stored ids, and validated; remembered results replaced by
 /// `remember`, read by subject and phase, whole (an advance with or without
 /// its note) and with times truncated, removed for every phase of a subject by `forget`,
-/// and outliving the removal of their item.
+/// and outliving the removal of their item; `remove_unchanged` removing every item or none,
+/// naming each changed, missing or claimed one, also with a claim racing it; unique keys
+/// through `enqueue` (concurrent ones too), `enqueue_at` and `update`, free again once the
+/// item is done or removed.
 #[macro_export]
 macro_rules! queue_store_conformance {
     (@module $make_store:expr; $($extra:item)*) => {
@@ -65,9 +68,10 @@ macro_rules! queue_store_conformance {
             use ::chrono::DurationRound as _;
             use ::runkon_queue::{
                 after_status, AfterEnd, AfterStatus, AfterTarget, AttemptEnd, Claim, ClaimEnd,
-                ClaimRefusal, Claimant, Claimed, ItemId, NewItem, ParkReason, PhaseMemo,
-                PhaseState, Placement, PoolKey, QueueError, QueueStore, RememberedOutcome,
-                RememberedResult, SchemaStore, StoredItem,
+                ClaimRefusal, Claimant, Claimed, ItemId, ItemRevision, NewItem, ParkReason,
+                PhaseMemo, PhaseState, Placement, PoolKey, QueueError, QueueStore,
+                RememberedOutcome, RememberedResult, RemoveBlock, RemoveBlocked,
+                RemoveOutcome, SchemaStore, StoredItem,
             };
             use $crate::FakeClock;
 
@@ -1284,6 +1288,432 @@ macro_rules! queue_store_conformance {
                 p.remember(&kept).expect("remember");
                 assert!(p.remove(&item.id).expect("remove"));
                 assert_eq!(remembered(p, &subject, "run"), Some(kept));
+            }
+
+            /// Items `id(1)` to `id(n)`, as stored.
+            fn stored_queue(p: &dyn QueueStore, n: u128, now: Time) -> Vec<StoredItem> {
+                queue_of(p, n, 1, now);
+                p.list().expect("list")
+            }
+
+            fn revisions(items: &[StoredItem]) -> Vec<ItemRevision> {
+                items.iter().map(ItemRevision::of).collect()
+            }
+
+            fn remove_unchanged(
+                p: &dyn QueueStore,
+                items: &[ItemRevision],
+                now: Time,
+            ) -> RemoveOutcome {
+                p.remove_unchanged(items, now).expect("remove_unchanged")
+            }
+
+            /// `remove_unchanged` removes every item given when none changed, and only
+            /// those; a second call finds them gone. An empty list changes nothing.
+            #[test]
+            fn remove_unchanged_removes_every_item() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let items = stored_queue(p, 4, now);
+
+                assert!(remove_unchanged(p, &[], now).is_removed());
+                assert_eq!(p.list().expect("list"), items);
+
+                let given = revisions(&[items[2].clone(), items[0].clone()]);
+                assert_eq!(remove_unchanged(p, &given, now), RemoveOutcome::Removed);
+                assert_eq!(
+                    p.list().expect("list"),
+                    vec![items[1].clone(), items[3].clone()],
+                    "the others are untouched"
+                );
+                let gone: Vec<RemoveBlock> = given
+                    .iter()
+                    .map(|g| RemoveBlock { item: g.id, why: RemoveBlocked::Gone })
+                    .collect();
+                assert_eq!(remove_unchanged(p, &given, now), RemoveOutcome::Blocked(gone));
+                // An item given twice is removed once.
+                let twice = revisions(&[items[1].clone(), items[1].clone()]);
+                assert!(remove_unchanged(p, &twice, now).is_removed());
+                assert_eq!(order(p), vec![id(4)]);
+            }
+
+            /// One changed, missing or claimed item keeps `remove_unchanged` from removing
+            /// any, and is named with the reason; several are all named, in the order given.
+            #[test]
+            fn remove_unchanged_removes_nothing_when_an_item_is_in_the_way() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let items = stored_queue(p, 4, now);
+                let given = revisions(&items);
+
+                let changed = update(p, &items[0], now);
+                assert!(p.remove(&id(2)).expect("remove"));
+                let held = granted(p, &id(3), "a", now);
+                let before = p.list().expect("list");
+
+                let changed = RemoveBlock {
+                    item: id(1),
+                    why: RemoveBlocked::Changed { revision: changed.revision },
+                };
+                let gone = RemoveBlock { item: id(2), why: RemoveBlocked::Gone };
+                let claimed = RemoveBlock {
+                    item: id(3),
+                    why: RemoveBlocked::Claimed {
+                        by: Claimant::agent("a"),
+                        lease_until: held.lease_until,
+                    },
+                };
+                // Each alone, next to an item that could go.
+                for (n, block) in [(0, &changed), (1, &gone), (2, &claimed)] {
+                    let outcome = remove_unchanged(p, &[given[3], given[n]], now);
+                    assert_eq!(outcome, RemoveOutcome::Blocked(vec![block.clone()]));
+                    assert_eq!(p.list().expect("list"), before, "nothing is removed");
+                }
+                let all = [given[2], given[3], given[1], given[0]];
+                assert_eq!(
+                    remove_unchanged(p, &all, now),
+                    RemoveOutcome::Blocked(vec![claimed, gone, changed])
+                );
+                assert_eq!(p.list().expect("list"), before, "nothing is removed");
+            }
+
+            /// A claim blocks `remove_unchanged` up to and including `lease_until`; one
+            /// whose lease ran out doesn't, though it wasn't reaped.
+            #[test]
+            fn only_a_live_claim_blocks_remove_unchanged() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let item = enqueue(p, new_item(), now);
+                let held = granted(p, &item.id, "a", now);
+                let given = [ItemRevision::of(&item)];
+
+                // Less than a microsecond later is still the same time.
+                for at in [
+                    held.lease_until,
+                    held.lease_until + ::chrono::Duration::nanoseconds(999),
+                ] {
+                    let outcome = remove_unchanged(p, &given, at);
+                    assert!(
+                        matches!(
+                            outcome.blocks(),
+                            [RemoveBlock { why: RemoveBlocked::Claimed { .. }, .. }]
+                        ),
+                        "{outcome:?}"
+                    );
+                }
+                let after_lease = held.lease_until + micros(1);
+                assert!(remove_unchanged(p, &given, after_lease).is_removed());
+                assert_eq!(p.get(&item.id).expect("get"), None);
+            }
+
+            /// A claim racing `remove_unchanged` either is granted, and every item is still
+            /// there, or finds the item gone with the others.
+            #[test]
+            fn a_claim_racing_remove_unchanged_leaves_no_claim_without_its_item() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                for _ in 0..50 {
+                    let items: Vec<StoredItem> =
+                        (0..3).map(|_| enqueue(p, new_item(), now)).collect();
+                    let given = revisions(&items);
+                    let target = items[1].id;
+                    let barrier = ::std::sync::Barrier::new(2);
+                    let (claimed, outcome) = ::std::thread::scope(|scope| {
+                        let claiming = scope.spawn(|| {
+                            barrier.wait();
+                            p.claim(&target, &Claimant::agent("a"), lease(), now)
+                        });
+                        barrier.wait();
+                        let outcome = remove_unchanged(p, &given, now);
+                        (claiming.join().expect("claim thread"), outcome)
+                    });
+                    match claimed {
+                        Ok(claimed) => {
+                            let held = claimed.into_granted().expect("the item was free");
+                            assert_eq!(
+                                outcome,
+                                RemoveOutcome::Blocked(vec![RemoveBlock {
+                                    item: target,
+                                    why: RemoveBlocked::Claimed {
+                                        by: held.claimant.clone(),
+                                        lease_until: held.lease_until,
+                                    },
+                                }])
+                            );
+                            assert_eq!(get(p, &target).claim, Some(held));
+                            for item in &items {
+                                assert!(p.remove(&item.id).expect("remove"), "still there");
+                            }
+                        }
+                        Err(QueueError::NotFound(missing)) => {
+                            assert_eq!(missing, target);
+                            assert!(outcome.is_removed(), "{outcome:?}");
+                            assert!(p.list().expect("list").is_empty());
+                        }
+                        Err(other) => panic!("claim: {other}"),
+                    }
+                }
+            }
+
+            fn keyed(key: &str) -> NewItem<::serde_json::Value> {
+                new_item().with_unique_key(key)
+            }
+
+            /// A second `enqueue` with a key an open item has stores nothing and returns
+            /// that item; other keys and items with no key are unaffected.
+            #[test]
+            fn enqueue_returns_the_item_that_has_the_key() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let first = enqueue(p, keyed("t-1"), clock.now());
+                assert_eq!(first.unique_key.as_deref(), Some("t-1"));
+                assert_eq!(get(p, &first.id), first);
+
+                let other = NewItem::new(::serde_json::json!("other"), vec!["x".into()])
+                    .with_unique_key("t-1")
+                    .at_position(40);
+                assert_eq!(enqueue(p, other, clock.advance(5)), first);
+                assert_eq!(p.list().expect("list"), vec![first.clone()]);
+
+                // In a phase, claimed or parked, the item still has its key.
+                let mut busy = first.clone();
+                busy.advance(clock.now()).expect("advance");
+                update(p, &busy, clock.now());
+                granted(p, &first.id, "a", clock.now());
+                let mut parked = get(p, &first.id);
+                parked
+                    .park(ParkReason::Held { note: "wait".into() }, clock.now())
+                    .expect("park");
+                let parked = update(p, &parked, clock.now());
+                assert_eq!(enqueue(p, keyed("t-1"), clock.now()), parked);
+
+                let second = enqueue(p, keyed("t-2"), clock.now());
+                let plain = [
+                    enqueue(p, new_item(), clock.now()),
+                    enqueue(p, new_item(), clock.now()),
+                ];
+                assert!(plain.iter().all(|item| item.unique_key.is_none()));
+                assert_eq!(
+                    order(p),
+                    vec![first.id, second.id, plain[0].id, plain[1].id]
+                );
+            }
+
+            /// The id is looked up before the key, and an empty key is refused.
+            #[test]
+            fn a_stored_id_counts_before_the_key_and_an_empty_key_is_refused() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                enqueue(p, keyed("t-1"), now);
+                let plain = enqueue(p, new_item(), now);
+                assert_eq!(enqueue(p, keyed("t-1").with_id(plain.id), now), plain);
+
+                let before = p.list().expect("list");
+                assert!(matches!(
+                    p.enqueue(keyed(""), now),
+                    Err(QueueError::InvalidItem(_))
+                ));
+                assert!(matches!(
+                    p.enqueue_at(vec![new_item(), keyed("")], Placement::Last, now),
+                    Err(QueueError::InvalidItem(_))
+                ));
+                let mut emptied = plain;
+                emptied.unique_key = Some(String::new());
+                assert!(matches!(p.update(&emptied, now), Err(QueueError::InvalidItem(_))));
+                assert_eq!(p.list().expect("list"), before);
+            }
+
+            /// Concurrent enqueues with one key store one item, and all return it.
+            #[test]
+            fn concurrent_enqueues_with_one_key_store_one_item() {
+                const THREADS: usize = 16;
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let barrier = ::std::sync::Barrier::new(THREADS);
+                let returned: Vec<StoredItem> = ::std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..THREADS)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                barrier.wait();
+                                enqueue(p, keyed("t-1"), now)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("enqueue thread"))
+                        .collect()
+                });
+                let stored = p.list().expect("list");
+                assert_eq!(stored.len(), 1);
+                assert!(returned.iter().all(|item| *item == stored[0]));
+            }
+
+            /// A key is free again once its item is done, removed or removed unchanged. The
+            /// done item keeps it as history.
+            #[test]
+            fn a_key_is_free_once_its_item_is_done_or_removed() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+
+                let mut done = enqueue(p, keyed("t-1"), now);
+                done.close_as_done(now).expect("close");
+                let done = update(p, &done, now);
+                assert_eq!(done.unique_key.as_deref(), Some("t-1"));
+                let second = enqueue(p, keyed("t-1"), now);
+                assert_ne!(second.id, done.id);
+
+                assert!(p.remove(&second.id).expect("remove"));
+                let third = enqueue(p, keyed("t-1"), now);
+                assert_ne!(third.id, second.id);
+
+                assert!(remove_unchanged(p, &[ItemRevision::of(&third)], now).is_removed());
+                let mut fourth = enqueue(p, keyed("t-1"), now);
+                assert_ne!(fourth.id, third.id);
+
+                // Several done items may have had the key.
+                fourth.close_as_done(now).expect("close");
+                let fourth = update(p, &fourth, now);
+                assert_eq!(get(p, &done.id), done);
+                assert_eq!(get(p, &fourth.id), fourth);
+
+                // `enqueue_at` looks the keys up itself.
+                let got = p
+                    .enqueue_at(vec![keyed("t-1")], Placement::Last, now)
+                    .expect("enqueue_at");
+                assert!(got[0].id != done.id && got[0].id != fourth.id);
+                assert_eq!(get(p, &got[0].id), got[0]);
+                assert_eq!(get(p, &done.id), done);
+                assert_eq!(get(p, &fourth.id), fourth);
+            }
+
+            /// `enqueue_at` returns the item that has a key, whether it was stored or comes
+            /// earlier in the batch, and places only the new items. The anchor may be the
+            /// item that has the key.
+            #[test]
+            fn enqueue_at_returns_the_item_that_has_a_key() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let holder = enqueue(p, keyed("t-1").with_id(id(1)).at_position(10), now);
+                let tail = enqueue(p, new_item().with_id(id(2)).at_position(20), now);
+
+                let got = p
+                    .enqueue_at(
+                        vec![
+                            keyed("t-2").with_id(id(3)),
+                            keyed("t-1").with_id(id(4)),
+                            keyed("t-2").with_id(id(5)),
+                            new_item().with_id(id(6)),
+                        ],
+                        Placement::After(id(1)),
+                        now,
+                    )
+                    .expect("enqueue_at");
+                assert_eq!(ids_of(&got), vec![id(3), id(1), id(3), id(6)]);
+                assert_eq!(got[1], holder, "the stored item, unchanged");
+                assert_eq!(got[0], got[2]);
+                for item in &got {
+                    assert_eq!(get(p, &item.id), *item);
+                }
+                assert_eq!(order(p), vec![id(1), id(3), id(6), id(2)]);
+                assert_eq!(get(p, &id(2)), tail, "there was room");
+
+                // A batch of duplicates only writes nothing.
+                let before = p.list().expect("list");
+                let got = p
+                    .enqueue_at(vec![keyed("t-2"), keyed("t-1")], Placement::First, now)
+                    .expect("enqueue_at");
+                assert_eq!(ids_of(&got), vec![id(3), id(1)]);
+                assert_eq!(p.list().expect("list"), before);
+
+                // The checks on the batch count every id given, duplicates too.
+                assert!(matches!(
+                    p.enqueue_at(
+                        vec![keyed("t-1").with_id(id(7))],
+                        Placement::Before(id(7)),
+                        now
+                    ),
+                    Err(QueueError::InvalidPlacement(_))
+                ));
+                assert!(matches!(
+                    p.enqueue_at(vec![keyed("t-1")], Placement::Before(id(99)), now),
+                    Err(QueueError::NotFound(missing)) if missing == id(99)
+                ));
+                assert_eq!(p.list().expect("list"), before);
+            }
+
+            /// `update` sets a key on a stored item, which then counts, and clears it,
+            /// which frees it. A key another open item has is refused, changing nothing.
+            #[test]
+            fn update_sets_and_clears_a_key() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let mut first = enqueue(p, new_item(), clock.now());
+                let mut second = enqueue(p, new_item(), clock.now());
+                let stale = second.clone();
+
+                first.unique_key = Some("t-1".into());
+                let mut first = update(p, &first, clock.advance(1));
+                assert_eq!(first.unique_key.as_deref(), Some("t-1"));
+                assert_eq!(enqueue(p, keyed("t-1"), clock.now()), first);
+                // Writing the item again with its own key is no conflict.
+                first = update(p, &first, clock.advance(1));
+
+                second.unique_key = Some("t-1".into());
+                second.position = 90;
+                let before = p.list().expect("list");
+                assert!(matches!(
+                    p.update(&second, clock.advance(1)),
+                    Err(QueueError::KeyTaken { key, holder })
+                        if key == "t-1" && holder == first.id
+                ));
+                assert_eq!(p.list().expect("list"), before, "nothing changed");
+
+                first.unique_key = None;
+                update(p, &first, clock.advance(1));
+                let second = update(p, &second, clock.advance(1));
+                assert_eq!(enqueue(p, keyed("t-1"), clock.now()), second);
+
+                // A stale copy is stale, whatever its key.
+                let mut stale = stale;
+                stale.unique_key = Some("t-1".into());
+                assert!(p.update(&stale, clock.now()).expect("update").is_stale());
+            }
+
+            /// Reopening a done item whose key another open item has taken is refused; a
+            /// write that leaves it done isn't.
+            #[test]
+            fn reopening_a_done_item_needs_its_key_free() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let mut done = enqueue(p, keyed("t-1"), now);
+                done.close_as_done(now).expect("close");
+                let done = update(p, &done, now);
+                let open = enqueue(p, keyed("t-1"), now);
+                let done = update(p, &done, now);
+
+                let mut reopened = done.clone();
+                reopened.phase = PhaseState::Pending;
+                assert!(matches!(
+                    p.update(&reopened, now),
+                    Err(QueueError::KeyTaken { holder, .. }) if holder == open.id
+                ));
+                assert_eq!(get(p, &done.id), done, "nothing changed");
+
+                assert!(p.remove(&open.id).expect("remove"));
+                let reopened = update(p, &reopened, now);
+                assert_eq!(enqueue(p, keyed("t-1"), now), reopened);
             }
 
             /// `migrate` on a current schema changes nothing and can run again.
