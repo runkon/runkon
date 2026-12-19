@@ -1,6 +1,7 @@
-//! The [`RunnerStore`] trait: the runner's own lease, its stop flag and the dead-run resume
-//! counts, kept apart from [`QueueStore`](crate::QueueStore) so a host that uses only the
-//! queue core needn't implement it.
+//! The [`RunnerStore`] trait: the runner's own lease, its stop flag and what it knows of dead
+//! runs (their resume counts and gate deaths), kept apart from
+//! [`QueueStore`](crate::QueueStore) so a host that uses only the queue core needn't
+//! implement it.
 //!
 //! # Backend contract
 //!
@@ -20,6 +21,11 @@
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds. A backend never reads its own clock.
 //! - **Resume counts** are kept per run id until cleared, and survive a runner restart.
+//! - **Gate deaths** ([`GateDeath`]) are kept per run id the same way, apart from the count:
+//!   [`set_gate_death`](RunnerStore::set_gate_death) never changes the count, while
+//!   [`record_resume`](RunnerStore::record_resume) and
+//!   [`clear_resumes`](RunnerStore::clear_resumes) also clear the gate death, in the same
+//!   atomic step.
 //! - **The pause** ([`set_paused`](RunnerStore::set_paused)) is kept apart from the runner
 //!   record's lease: it can be set and cleared with no runner record, survives
 //!   [`acquire_runner`](RunnerStore::acquire_runner) and
@@ -307,8 +313,22 @@ pub struct RunnerBeat {
     pub paused: Option<Pause>,
 }
 
-/// The runner's lease, stop flag, pause and dead-run resume counts. See the module's
-/// [backend contract](crate::runner_store).
+/// What the runner knows of a run tree that died while it waited at a gate for a person,
+/// kept under its root run ([`RunnerStore::set_gate_death`]). Such a death isn't counted
+/// towards [`max_resumes`](crate::RunnerConfig::max_resumes) unless the resume after it
+/// doesn't bring the tree back to a gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateDeath {
+    /// The tree died waiting for a person, and hasn't been resumed since.
+    Waiting,
+    /// The tree was resumed after such a death without counting it, and hasn't been seen
+    /// back at a gate yet.
+    Resumed,
+}
+
+/// The runner's lease, stop flag, pause, dead-run resume counts and gate deaths. See the
+/// module's [backend contract](crate::runner_store).
 pub trait RunnerStore: Send + Sync {
     /// Become the runner, with a lease of `lease` from `now`.
     ///
@@ -383,14 +403,28 @@ pub trait RunnerStore: Send + Sync {
     /// [`Pause::is_active`]). Reads only; works with no runner record.
     fn pause(&self) -> Result<Option<Pause>, QueueError>;
 
-    /// How many times the runner resumed `run_id` after its engine died (0 when never).
+    /// How many resumes of `run_id` after its engine died were counted (0 when none).
     fn run_resumes(&self, run_id: &str) -> Result<u32, QueueError>;
 
-    /// Count one more resume of `run_id` at `now`, and return the new count.
+    /// Count one more resume of `run_id` at `now`, and return the new count. Clears the
+    /// run's [gate death](Self::gate_death) in the same atomic step.
     fn record_resume(&self, run_id: &str, now: DateTime<Utc>) -> Result<u32, QueueError>;
 
-    /// Forget `run_id`'s resume count (its run ended). Returns whether it had one.
+    /// Forget `run_id`'s resume count and [gate death](Self::gate_death) (its run ended), in
+    /// one atomic step. Returns whether it had either.
     fn clear_resumes(&self, run_id: &str) -> Result<bool, QueueError>;
+
+    /// The gate death stored for `run_id`, if any.
+    fn gate_death(&self, run_id: &str) -> Result<Option<GateDeath>, QueueError>;
+
+    /// Store `death` for `run_id` at `now`, replacing the one stored, or clear it with
+    /// `None`. Idempotent, and leaves the resume count alone.
+    fn set_gate_death(
+        &self,
+        run_id: &str,
+        death: Option<GateDeath>,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError>;
 }
 
 /// The runner record [`acquire_runner`](RunnerStore::acquire_runner) writes over

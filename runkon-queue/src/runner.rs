@@ -10,7 +10,10 @@
 //!    engine died (it has an owner and its lease ran out) is marked `needs_resume` and its
 //!    root resumed through [`QueueHost::resume_run`], at most
 //!    [`max_resumes`](RunnerConfig::max_resumes) times; after that it is failed and its
-//!    item parked with [`ParkReason::RunDied`](crate::ParkReason::RunDied).
+//!    item parked with [`ParkReason::RunDied`](crate::ParkReason::RunDied). A death while
+//!    the run tree waited at a gate for a person isn't counted, as long as the resume
+//!    brings the tree back to a gate. Such a tree is resumed once the leases of all its
+//!    runs have run out, or at most one lease after the first did.
 //! 2. **Grant:** put items parked on a remembered answer whose
 //!    [`fingerprint`](QueueHost::fingerprint) changed back in their phase, then put ready
 //!    items in the line ([`PoolStore::join`]) of the pool the host chooses for them
@@ -109,7 +112,23 @@ pub struct RunnerConfig {
     /// its own places with its run lease. Default 2 minutes.
     pub place_lease: Duration,
     /// How many times the runner resumes a run whose engine died before it fails the run
-    /// and parks its item. Default 3.
+    /// and parks its item with [`ParkReason::RunDied`](crate::ParkReason::RunDied).
+    /// Default 3. Counted per run tree, in the [`RunnerStore`], so the count holds when
+    /// another runner takes over.
+    ///
+    /// A resume doesn't count when the tree was waiting at a gate for a person when its
+    /// engine died: every run of the tree that hadn't ended was `waiting`, at least one of
+    /// them for a person, be it the root or a nested run. Such a run is resumed even when
+    /// the count is at `max_resumes` already, and even when `max_resumes` is 0.
+    ///
+    /// That holds only if the resume brings the tree back to a gate for a person. When its
+    /// engine dies again before that, or never starts, the resume is counted after all, so a
+    /// run that can't be resumed still parks after `max_resumes`. Deaths while a step was
+    /// running, or while the tree waited only for a pool or an automatic gate, always count.
+    ///
+    /// The runner sees a tree back at its gate when it polls, or when the tree dies there. A
+    /// run that returns to its gate and is answered between two polls, then dies in a later
+    /// step, has its resume from the gate counted too.
     pub max_resumes: u32,
     /// How long a run the runner started or resumed may take to show its engine (a run
     /// still `pending` and unleased after it is started again). Default 2 minutes.
@@ -146,7 +165,8 @@ impl Default for RunnerConfig {
 pub struct RunnerStores {
     /// The queue's items.
     pub queue: Arc<dyn QueueStore>,
-    /// The runner's lease, stop flag and resume counts (usually the queue store itself).
+    /// The runner's lease, stop flag, resume counts and gate deaths (usually the queue store
+    /// itself).
     pub runner: Arc<dyn RunnerStore>,
     /// The pools, the same store the host's engines use.
     pub pools: Arc<dyn PoolStore>,
@@ -222,6 +242,9 @@ struct Memory {
     reopening: HashMap<String, DateTime<Utc>>,
     /// The root of each run that waits for a pool place, kept between polls.
     waiter_roots: HashMap<String, String>,
+    /// Dead run trees that wait for a person and are left alone while another of their runs
+    /// still has a live lease, by root, until when at the latest.
+    lease_waits: HashMap<String, DateTime<Utc>>,
     /// The pools [`QueueHost::pool`] answered for phases that run agents, beyond the ones
     /// known at the start.
     agent_pools: HashSet<PoolKey>,
@@ -317,6 +340,7 @@ where
                 start_holds: HashMap::new(),
                 suspended_seen: HashSet::new(),
                 waiter_roots: HashMap::new(),
+                lease_waits: HashMap::new(),
                 agent_pools: HashSet::new(),
                 started_at: HashMap::new(),
                 reopening: HashMap::new(),
@@ -797,9 +821,9 @@ where
             let Some(run) = self.get_run(&id)? else {
                 break;
             };
-            match run.parent_workflow_run_id {
-                Some(parent) if !parent.is_empty() && parent != id => id = parent,
-                _ => break,
+            match parent_of(&run) {
+                Some(parent) => id = parent.to_string(),
+                None => break,
             }
         }
         Ok(id)
@@ -904,6 +928,13 @@ where
             .map(|(run_id, pool, step)| (run_id, pool.to_string(), step))
             .collect())
     }
+}
+
+/// The run `run` is nested in, if any.
+fn parent_of(run: &WorkflowRun) -> Option<&str> {
+    run.parent_workflow_run_id
+        .as_deref()
+        .filter(|parent| !parent.is_empty() && *parent != run.id)
 }
 
 /// The item whose current phase run is `root`, if any.

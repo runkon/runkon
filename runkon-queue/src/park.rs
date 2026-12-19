@@ -75,7 +75,9 @@ pub enum ParkReason {
         phase: PhaseName,
         /// The run (the root of its run tree).
         run_id: String,
-        /// How many times the runner resumed it before giving up.
+        /// How many of its resumes counted towards `max_resumes` before the runner gave up:
+        /// all but those after which a run that waited for a person was back at a gate
+        /// ([`RunnerConfig::max_resumes`](crate::RunnerConfig::max_resumes)).
         resumes: u32,
         /// Why the host's last attempt to resume it failed, if it did.
         #[serde(default, skip_serializing_if = "Option::is_none")]

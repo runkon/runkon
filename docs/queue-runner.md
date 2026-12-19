@@ -30,7 +30,8 @@ let stop = runner.stop_handle();
 runner.run()?; // polls until stopped, then gives the runner lease up
 ```
 
-`RunnerStore` holds the runner's lease and stop flag and the resume counts of dead runs.
+`RunnerStore` holds the runner's lease and stop flag, and the resume counts and gate deaths of dead
+runs.
 `InMemoryQueueStore` and `SqliteQueueStore` implement it. It came with queue schema
 version 2: call `SchemaStore::migrate` at startup, as for version 1. Migrating a version-1
 database adds the two runner tables and keeps its items.
@@ -494,6 +495,17 @@ Each run tree is resumed at most `max_resumes` times (3 by default). The count i
 the runner store, so it holds across runner restarts, and is cleared when the item's phase
 completes. Past the cap, the runner fails the runs and parks the item with
 `ParkReason::RunDied`, whose `last_error` says why the host's last resume failed, if it did.
+
+A resume doesn't count when the tree was waiting at a gate for a person as its engine died:
+every run of the tree that hadn't ended was waiting, at least one of them for a person, in the
+root or a nested run. So a run can wait for days across restarts of the machine. The resume
+has to bring the tree back to a gate: if the engine dies again before that, or never starts,
+the resume is counted after all, and a run that can't be resumed still parks. Deaths while a
+step was running, or while the tree waited only for a pool or an automatic gate, always count.
+
+The runs of one tree renew their own leases, which run out at different times. The runner
+resumes a tree that waits for a person once all of them have run out, or at most one lease
+after it found the first one dead. Other trees are resumed at the first dead run.
 
 A host that ran its own watchdog for dead runs, or resumed `NeedsResume` runs itself at
 startup, drops that code: two of them would resume a run twice.

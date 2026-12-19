@@ -23,7 +23,8 @@
 /// generation; concurrent acquires granting exactly one; heartbeats fenced by token and
 /// generation, storing holds and reporting the stop flag; `request_stop` with and without
 /// a live runner; a second release being stale; resume counts kept per run until
-/// cleared; and the pause: set and cleared with no runner, kept across acquire, release,
+/// cleared; gate deaths kept per run across a runner restart, cleared by `record_resume`
+/// and `clear_resumes`, and apart from the count otherwise; and the pause: set and cleared with no runner, kept across acquire, release,
 /// takeover and `request_stop`, carried by the record and (while active) the heartbeat,
 /// checked, and truncated to whole microseconds.
 #[macro_export]
@@ -34,8 +35,8 @@ macro_rules! runner_store_conformance {
             use super::*;
 
             use ::runkon_queue::{
-                Fenced, Pause, PauseAllow, PoolHold, RunnerClaim, RunnerInfo, RunnerLease,
-                RunnerStore,
+                Fenced, GateDeath, Pause, PauseAllow, PoolHold, RunnerClaim, RunnerInfo,
+                RunnerLease, RunnerStore,
             };
             use $crate::FakeClock;
 
@@ -260,6 +261,94 @@ macro_rules! runner_store_conformance {
                 assert!(!s.clear_resumes("r1").expect("clear"));
                 assert_eq!(s.run_resumes("r1").expect("run_resumes"), 0);
                 assert_eq!(s.run_resumes("r2").expect("run_resumes"), 1);
+            }
+
+            /// A gate death is set, replaced and cleared, per run, and leaves the count alone.
+            #[test]
+            fn a_gate_death_is_kept_per_run_apart_from_the_count() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                assert_eq!(s.gate_death("r1").expect("gate_death"), None);
+                s.set_gate_death("r1", None, clock.now())
+                    .expect("clearing nothing is fine");
+                assert_eq!(s.record_resume("r1", clock.now()).expect("record"), 1);
+
+                for death in [GateDeath::Waiting, GateDeath::Waiting, GateDeath::Resumed] {
+                    s.set_gate_death("r1", Some(death), clock.advance(1))
+                        .expect("set");
+                    assert_eq!(s.gate_death("r1").expect("gate_death"), Some(death));
+                }
+                assert_eq!(s.gate_death("r2").expect("gate_death"), None);
+                assert_eq!(s.run_resumes("r2").expect("run_resumes"), 0);
+
+                s.set_gate_death("r2", Some(GateDeath::Waiting), clock.now())
+                    .expect("set");
+                s.set_gate_death("r1", None, clock.now()).expect("clear");
+                assert_eq!(s.gate_death("r1").expect("gate_death"), None);
+                assert_eq!(
+                    s.gate_death("r2").expect("gate_death"),
+                    Some(GateDeath::Waiting)
+                );
+                assert_eq!(s.run_resumes("r1").expect("run_resumes"), 1);
+            }
+
+            /// A gate death outlives the runner that stored it.
+            #[test]
+            fn a_gate_death_survives_a_runner_restart() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let now = clock.now();
+                let first = granted(s.acquire_runner(&info("a"), lease(), now).expect("acquire"));
+                s.set_gate_death("r1", Some(GateDeath::Waiting), now)
+                    .expect("set");
+                assert_eq!(
+                    s.release_runner(&first, now).expect("release"),
+                    Fenced::Applied(())
+                );
+                granted(s.acquire_runner(&info("b"), lease(), now).expect("acquire"));
+                assert_eq!(
+                    s.gate_death("r1").expect("gate_death"),
+                    Some(GateDeath::Waiting)
+                );
+            }
+
+            /// Counting a resume clears the run's gate death and no other run's.
+            #[test]
+            fn record_resume_clears_the_gate_death_and_counts_one() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                for run in ["r1", "r2"] {
+                    s.set_gate_death(run, Some(GateDeath::Resumed), clock.now())
+                        .expect("set");
+                }
+                assert_eq!(s.record_resume("r1", clock.now()).expect("record"), 1);
+                assert_eq!(s.gate_death("r1").expect("gate_death"), None);
+                assert_eq!(
+                    s.gate_death("r2").expect("gate_death"),
+                    Some(GateDeath::Resumed)
+                );
+            }
+
+            /// Clearing a run's resumes removes its gate death too, with or without a count.
+            #[test]
+            fn clear_resumes_removes_the_gate_death() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                s.set_gate_death("r1", Some(GateDeath::Waiting), clock.now())
+                    .expect("set");
+                assert!(s.clear_resumes("r1").expect("clear"), "a gate death only");
+                assert!(!s.clear_resumes("r1").expect("clear"));
+
+                assert_eq!(s.record_resume("r1", clock.now()).expect("record"), 1);
+                s.set_gate_death("r1", Some(GateDeath::Waiting), clock.now())
+                    .expect("set");
+                assert!(s.clear_resumes("r1").expect("clear"));
+                assert_eq!(s.gate_death("r1").expect("gate_death"), None);
+                assert_eq!(s.run_resumes("r1").expect("run_resumes"), 0);
             }
 
             fn a_pause(clock: &FakeClock) -> Pause {

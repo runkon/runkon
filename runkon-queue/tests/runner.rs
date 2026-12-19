@@ -10,16 +10,17 @@ use std::sync::{Arc, Mutex};
 use chrono::Duration;
 use runkon_flow::dsl::GateKind;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-use runkon_flow::status::WorkflowRunStatus;
+use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
+use runkon_flow::traits::gate_approval_store::GateAnswer;
 use runkon_flow::traits::persistence::prelude::*;
-use runkon_flow::traits::persistence::NewRun;
+use runkon_flow::traits::persistence::{GateStepInfo, NewRun, NewStep, StepUpdate};
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun};
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSpec, PoolStatus, PoolStore,
 };
 use runkon_queue::{
     Admission, AfterEnd, AfterTarget, BlockerStatus, Claim, ClaimEnd, ClaimEnded, Claimant,
-    Claimed, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, Pause,
+    Claimed, GateDeath, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, NewItem, ParkReason, Pause,
     PauseAllow, PhaseDef, PhaseLaunch, PhaseName, PhaseState, PhaseStep, Phases, Placement,
     PollReport, QueueError, QueueEvent, QueueHost, QueueItem, QueueStore, RememberedOutcome,
     RememberedResult, ResumeReason, RetryOption, RunResume, RunStart, RunVerdict, Runner,
@@ -4335,4 +4336,405 @@ fn a_pattern_in_extra_agent_pools_covers_its_keys() {
     w.host.admission.lock().unwrap().clear();
     w.clock.advance(31);
     assert_eq!(w.poll(&runner).resumed, vec![run]);
+}
+
+// ---------------------------------------------------------------------------
+// Deaths of a run that waits for a person
+// ---------------------------------------------------------------------------
+
+impl World {
+    /// The run waits at a gate of `kind`, and its engine keeps polling there, with its lease.
+    fn stay_at_gate(&self, run: &str, engine: &Engine, kind: GateKind) {
+        let gate = GateWait {
+            run_id: run.to_string(),
+            gate_name: "approve".into(),
+            kind,
+            prompt: None,
+            options: vec![],
+            approvals_needed: None,
+            since: self.clock.now().to_rfc3339(),
+        };
+        assert!(self
+            .runs
+            .set_run_waiting(
+                run,
+                &engine.token,
+                engine.generation,
+                &WaitingOn::for_gate(gate)
+            )
+            .expect("set_run_waiting"));
+    }
+
+    fn stay_at_persons_gate(&self, run: &str, engine: &Engine) {
+        self.stay_at_gate(run, engine, GateKind::HumanApproval);
+    }
+
+    /// A waiting step row for the run's gate, for a person to answer; returns its id.
+    fn gate_row(&self, run: &str, engine: &Engine) -> String {
+        let now = self.clock.now();
+        let step = self
+            .runs
+            .insert_step(
+                NewStep {
+                    generation: engine.generation,
+                    workflow_run_id: run.to_string(),
+                    step_name: "approve".into(),
+                    role: "gate".into(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: None,
+                    gate: Some(GateStepInfo {
+                        gate_type: GateKind::HumanApproval,
+                        prompt: None,
+                        timeout_secs: None,
+                        options: vec![],
+                    }),
+                },
+                now,
+            )
+            .expect("insert_step");
+        let waiting = StepUpdate {
+            generation: engine.generation,
+            status: WorkflowStepStatus::Waiting,
+            child_run_id: None,
+            result_text: None,
+            context_out: None,
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        };
+        self.runs
+            .update_step(&step, waiting, now)
+            .expect("update_step");
+        step
+    }
+
+    /// A person approves the gate, and the engine goes on with the run.
+    fn answer_gate(&self, step: &str, run: &str, engine: &Engine) {
+        assert_eq!(
+            self.runs
+                .approve_gate(step, "a person", None, None, self.clock.now())
+                .expect("approve_gate"),
+            GateAnswer::Recorded
+        );
+        assert!(self
+            .runs
+            .clear_run_waiting(run, &engine.token, engine.generation)
+            .expect("clear_run_waiting"));
+    }
+
+    /// A run nested in `parent`.
+    fn child_of(&self, parent: &str) -> String {
+        self.runs
+            .create_run(
+                NewRun {
+                    workflow_name: "child".into(),
+                    parent_run_id: parent.to_string(),
+                    dry_run: false,
+                    trigger: "test".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: Some(parent.to_string()),
+                },
+                self.clock.now(),
+            )
+            .expect("create child")
+            .id
+    }
+
+    /// The engine renews its lease on the run.
+    fn renew_lease(&self, run: &str, engine: &Engine) {
+        assert_eq!(
+            self.runs
+                .acquire_lease(run, &engine.token, RUN_TTL, self.clock.now())
+                .expect("acquire_lease"),
+            Some(engine.generation)
+        );
+    }
+
+    /// The run's counted resumes.
+    fn counted(&self, run: &str) -> u32 {
+        self.queue.run_resumes(run).expect("run_resumes")
+    }
+
+    fn gate_death(&self, run: &str) -> Option<GateDeath> {
+        self.queue.gate_death(run).expect("gate_death")
+    }
+
+    /// The item is parked because its run died; returns the resumes and the last error.
+    fn died(&self, id: ItemId) -> (u32, Option<String>) {
+        match self.item(id).park.expect("parked").reason {
+            ParkReason::RunDied {
+                resumes,
+                last_error,
+                ..
+            } => (resumes, last_error),
+            other => panic!("parked for {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_run_that_waits_for_a_person_is_resumed_after_every_death() {
+    let w = world(1);
+    let a = w.enqueue(&["run", "finish"]);
+    let runner = w.runner();
+    let (run, mut engine) = w.start_phase(&runner, a);
+    let step = w.gate_row(&run, &engine);
+    w.stay_at_persons_gate(&run, &engine);
+
+    for death in 1..=5 {
+        run_dies(&w);
+        let report = w.poll(&runner);
+        assert_eq!(report.resumed_dead, vec![run.clone()], "death {death}");
+        assert!(report.failed_dead.is_empty());
+        assert_eq!(w.counted(&run), 0);
+        assert_eq!(w.resumes().len(), death);
+        engine = w.engine_takes(&run);
+        w.stay_at_persons_gate(&run, &engine);
+    }
+    w.poll(&runner);
+    assert!(!w.item(a).is_parked());
+    assert_eq!(w.gate_death(&run), None, "seen back at its gate");
+
+    w.answer_gate(&step, &run, &engine);
+    w.complete(&run);
+    w.poll(&runner);
+    assert_eq!(w.item(a).current_phase(), Some(&"finish".into()));
+}
+
+#[test]
+fn a_gate_in_a_nested_run_counts_as_the_tree_waiting() {
+    let w = world(1);
+    let a = w.enqueue(&["run", "finish"]);
+    let runner = w.runner();
+    let (root, _) = w.start_phase(&runner, a);
+    let child = w.child_of(&root);
+    let mut engine = w.engine_takes(&child);
+    let step = w.gate_row(&child, &engine);
+    w.stay_at_persons_gate(&child, &engine);
+
+    for death in 1..=5 {
+        run_dies(&w);
+        let report = w.poll(&runner);
+        assert_eq!(report.resumed_dead, vec![root.clone()], "death {death}");
+        assert_eq!(w.status(&child), WorkflowRunStatus::NeedsResume);
+        assert_eq!(w.counted(&root), 0);
+        w.engine_takes(&root);
+        engine = w.engine_takes(&child);
+        w.stay_at_persons_gate(&child, &engine);
+        assert_eq!(w.status(&root), WorkflowRunStatus::Waiting);
+    }
+    assert_eq!(w.resumes().len(), 5, "only the root is resumed");
+    assert!(!w.item(a).is_parked());
+
+    w.answer_gate(&step, &child, &engine);
+    w.complete(&child);
+    w.complete(&root);
+    w.poll(&runner);
+    assert_eq!(w.item(a).current_phase(), Some(&"finish".into()));
+}
+
+#[test]
+fn leases_that_run_out_at_different_polls_are_one_death() {
+    for child_first in [true, false] {
+        let w = world(1);
+        let a = w.enqueue(&["run"]);
+        let runner = w.runner();
+        let (root, mut root_engine) = w.start_phase(&runner, a);
+        let child = w.child_of(&root);
+        let mut child_engine = w.engine_takes(&child);
+
+        for death in 1..=5 {
+            w.stay_at_persons_gate(&child, &child_engine);
+            w.clock.advance(5);
+            match child_first {
+                true => w.renew_lease(&root, &root_engine),
+                false => w.renew_lease(&child, &child_engine),
+            }
+
+            w.clock.advance(RUN_TTL - 4);
+            assert!(w.poll(&runner).resumed_dead.is_empty());
+            for run in [&root, &child] {
+                assert_eq!(w.status(run), WorkflowRunStatus::Waiting, "left alone");
+            }
+            w.clock.advance(5);
+            assert_eq!(w.poll(&runner).resumed_dead, vec![root.clone()]);
+            assert_eq!(w.resumes().len(), death, "child first: {child_first}");
+            assert_eq!(w.counted(&root), 0);
+
+            root_engine = w.engine_takes(&root);
+            child_engine = w.engine_takes(&child);
+        }
+    }
+}
+
+#[test]
+fn a_run_that_keeps_its_lease_holds_a_dead_tree_for_one_lease_at_most() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (root, engine) = w.start_phase(&runner, a);
+    let child = w.child_of(&root);
+    let child_engine = w.engine_takes(&child);
+    w.stay_at_persons_gate(&child, &child_engine);
+
+    w.clock.advance(20);
+    w.renew_lease(&root, &engine);
+    w.clock.advance(RUN_TTL - 19);
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    w.renew_lease(&root, &engine);
+    // Past the lease the root had when the child was found dead, not past its new one.
+    w.clock.advance(20);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![root]);
+    assert_eq!(w.status(&child), WorkflowRunStatus::NeedsResume);
+}
+
+#[test]
+fn a_run_at_a_gate_that_cannot_be_resumed_parks_at_the_limit() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    w.stay_at_persons_gate(&run, &engine);
+    run_dies(&w);
+    w.fail_host("resume_run");
+
+    // The first resume is counted once the second death shows it never started.
+    for counted in [0, 2, 3] {
+        let report = w.poll(&runner);
+        assert!(report.resumed_dead.is_empty() && report.failed_dead.is_empty());
+        assert_eq!(w.counted(&run), counted);
+        w.clock.advance(11);
+    }
+    assert_eq!(w.poll(&runner).failed_dead, vec![run.clone()]);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Failed);
+    let (resumes, last_error) = w.died(a);
+    assert_eq!(resumes, 3);
+    assert!(last_error.expect("error").contains("resume_run refused"));
+}
+
+#[test]
+fn a_resumed_run_that_dies_before_its_gate_parks_at_the_limit() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    w.stay_at_persons_gate(&run, &engine);
+
+    for counted in [0, 2, 3] {
+        run_dies(&w);
+        assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
+        assert_eq!(w.counted(&run), counted);
+        w.engine_takes(&run);
+    }
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).failed_dead, vec![run]);
+    assert_eq!(w.resumes().len(), 3);
+    assert_eq!(w.died(a), (3, None));
+}
+
+#[test]
+fn deaths_in_a_step_after_an_answered_gate_count() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let step = w.gate_row(&run, &engine);
+    w.stay_at_persons_gate(&run, &engine);
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
+    assert_eq!(w.gate_death(&run), Some(GateDeath::Resumed));
+    let engine = w.engine_takes(&run);
+    w.stay_at_persons_gate(&run, &engine);
+    w.poll(&runner);
+    w.answer_gate(&step, &run, &engine);
+
+    for resume in 1..=3 {
+        run_dies(&w);
+        assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
+        assert_eq!(w.counted(&run), resume, "the gate's resume isn't counted");
+        w.engine_takes(&run);
+    }
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).failed_dead, vec![run]);
+    assert_eq!(w.died(a), (3, None));
+}
+
+#[test]
+fn a_death_at_a_gate_is_resumed_with_the_count_at_the_limit() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner_with(RunnerConfig {
+        max_resumes: 1,
+        ..config()
+    });
+    let (run, _) = w.start_phase(&runner, a);
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
+    assert_eq!(w.counted(&run), 1);
+
+    for _ in 0..2 {
+        let engine = w.engine_takes(&run);
+        w.stay_at_persons_gate(&run, &engine);
+        run_dies(&w);
+        assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
+        assert_eq!(w.counted(&run), 1);
+    }
+    assert!(!w.item(a).is_parked());
+}
+
+#[test]
+fn a_death_counts_while_another_nested_run_works() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (root, _) = w.start_phase(&runner, a);
+    let gated = w.child_of(&root);
+    let engine = w.engine_takes(&gated);
+    w.stay_at_persons_gate(&gated, &engine);
+    let working = w.child_of(&root);
+    w.engine_takes(&working);
+    assert_eq!(w.status(&root), WorkflowRunStatus::Waiting);
+
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![root.clone()]);
+    assert_eq!(w.counted(&root), 1);
+    assert_eq!(w.gate_death(&root), None);
+}
+
+#[test]
+fn a_death_at_an_automatic_gate_counts() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    w.stay_at_gate(&run, &engine, GateKind::PrChecks);
+    run_dies(&w);
+    assert_eq!(w.poll(&runner).resumed_dead, vec![run.clone()]);
+    assert_eq!(w.counted(&run), 1);
+    assert_eq!(w.gate_death(&run), None);
+}
+
+#[test]
+fn a_new_runner_knows_a_dead_run_waited_for_a_person() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let first = w.runner();
+    let (run, engine) = w.start_phase(&first, a);
+    w.stay_at_persons_gate(&run, &engine);
+    run_dies(&w);
+    w.refuse_admission("agent", 100);
+    assert!(w.poll(&first).resumed_dead.is_empty());
+    assert_eq!(w.status(&run), WorkflowRunStatus::NeedsResume);
+    assert_eq!(w.gate_death(&run), Some(GateDeath::Waiting));
+    first.shutdown(w.clock.now()).expect("shutdown");
+
+    w.host.admission.lock().unwrap().clear();
+    let second = w.runner();
+    assert_eq!(w.poll(&second).resumed_dead, vec![run.clone()]);
+    assert_eq!(w.counted(&run), 0);
+    assert_eq!(w.gate_death(&run), Some(GateDeath::Resumed));
 }

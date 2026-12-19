@@ -169,7 +169,7 @@ A backend stores these documents as the crate gives them. It needn't understand 
 
 ## Runner tables
 
-These three tables belong to `runkon_queue::RunnerStore`, which the runner (`runkon_queue::Runner`) uses and a host that only uses the queue core needn't implement. The first two came with schema version 2, and `runkon_queue_runner_pause` with version 3. A backend implements `RunnerStore` on them and checks it with `runkon_test_support::runner_store_conformance!`. Each `RunnerStore` method is one atomic step, like a `QueueStore` method.
+These four tables belong to `runkon_queue::RunnerStore`, which the runner (`runkon_queue::Runner`) uses and a host that only uses the queue core needn't implement. The first two came with schema version 2, `runkon_queue_runner_pause` with version 3, and `runkon_queue_gate_deaths` with version 5. A backend implements `RunnerStore` on them and checks it with `runkon_test_support::runner_store_conformance!`. Each `RunnerStore` method is one atomic step, like a `QueueStore` method.
 
 ### `runkon_queue_runner`
 
@@ -191,13 +191,23 @@ The one runner allowed per database: its lease, its stop flag and its pool holds
 
 ### `runkon_queue_run_resumes`
 
-How many times the runner has resumed a run it found dead (its process gone, its lease run out). The count survives a runner restart, so the cap (`RunnerConfig::max_resumes`) holds across restarts, including for runs started outside the queue. A row is keyed by the root run of a run tree. The runner deletes it when a queue item's phase run completes; a run outside the queue keeps its row, which a host may clear with `clear_resumes`.
+How many resumes of a run the runner found dead (its process gone, its lease run out) count towards the cap. A resume after a death at a gate for a person is left out while it is in `runkon_queue_gate_deaths`, and for good once the run is back at a gate. The count survives a runner restart, so the cap (`RunnerConfig::max_resumes`) holds across restarts, including for runs started outside the queue. A row is keyed by the root run of a run tree. The runner deletes it when a queue item's phase run completes; a run outside the queue keeps its row, which a host may clear with `clear_resumes`.
 
 | Column | Type | Meaning |
 |---|---|---|
 | `run_id` | text | The run's id in the runkon-flow run store. Primary key. Not a reference: the run tables are another crate's. |
-| `resumes` | integer | Resumes so far. Never negative. |
-| `last_resumed_at` | timestamp | The latest. |
+| `resumes` | integer | Resumes counted so far. Never negative. |
+| `last_resumed_at` | timestamp | When the latest was counted. |
+
+### `runkon_queue_gate_deaths`
+
+The run trees that died while they waited at a gate for a person, so the resume after it isn't counted unless it fails to bring the tree back to a gate. It is kept in the store because marking a dead run `needs_resume` clears its wait, and another runner may take over before the resume. A row is keyed by the root run of a run tree. `set_gate_death` writes or deletes it without touching the count; `record_resume` and `clear_resumes` delete it in the same atomic step that changes the count.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `run_id` | text | The root run's id in the runkon-flow run store. Primary key. Not a reference, as in `runkon_queue_run_resumes`. |
+| `state` | enum | `waiting`: it died at the gate and hasn't been resumed since. `resumed`: it was resumed without counting it, and hasn't been seen back at a gate yet. |
+| `recorded_at` | timestamp | When the state was stored. |
 
 ### `runkon_queue_runner_pause`
 
@@ -221,6 +231,6 @@ One row per schema migration applied to the store.
 | `description` | text | |
 | `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
 
-The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, and version 4 adds `runkon_queue_results`; `migrate` on an older database adds each without touching the other rows. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, and version 5 adds `runkon_queue_gate_deaths`; `migrate` on an older database adds each without touching the other rows. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
 These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.
