@@ -2041,6 +2041,8 @@ struct StaleQueue {
     lists: AtomicUsize,
     /// Whether `renew_claim` fails.
     renew_fails: AtomicBool,
+    /// Whether `renew_claim` fails with an error that is not the store's.
+    renew_rejects: AtomicBool,
 }
 
 impl QueueStore for StaleQueue {
@@ -2105,6 +2107,9 @@ impl QueueStore for StaleQueue {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Fenced<Claim>, QueueError> {
+        if self.renew_rejects.load(Ordering::SeqCst) {
+            return Err(QueueError::InvalidLease("renew rejected".into()));
+        }
         match self.renew_fails.load(Ordering::SeqCst) {
             true => Err(QueueError::backend("renew refused")),
             false => self.inner.renew_claim(claim, lease, now),
@@ -2160,6 +2165,7 @@ fn a_park_that_does_not_apply_is_tried_again_before_the_run_is_failed() {
         unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
         renew_fails: AtomicBool::new(false),
+        renew_rejects: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -2200,6 +2206,7 @@ fn polls_and_queue_busy_read_only_the_open_items() {
         unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
         renew_fails: AtomicBool::new(false),
+        renew_rejects: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -3864,6 +3871,7 @@ fn a_skip_that_is_not_stored_keeps_the_claim_and_place() {
         unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
         renew_fails: AtomicBool::new(false),
+        renew_rejects: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -4821,6 +4829,7 @@ fn a_result_that_cannot_be_read_holds_only_its_item() {
         unreadable: AtomicBool::new(true),
         lists: AtomicUsize::new(0),
         renew_fails: AtomicBool::new(false),
+        renew_rejects: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -6393,6 +6402,7 @@ fn what_a_store_failed_to_renew_is_not_reaped() {
             unreadable: AtomicBool::new(false),
             lists: AtomicUsize::new(0),
             renew_fails: AtomicBool::new(false),
+            renew_rejects: AtomicBool::new(false),
         });
         let pools = Arc::new(CountingPools {
             inner: Arc::clone(&w.pools),
@@ -6434,4 +6444,87 @@ fn what_a_store_failed_to_renew_is_not_reaped() {
         assert_eq!(w.poll(&runner), PollReport::default());
         w.assert_kept(a, &held);
     }
+}
+
+#[test]
+fn a_renewal_error_that_is_not_the_stores_holds_back_no_reaping() {
+    // The claim renewal is rejected, or the place renewal meets an unknown phase.
+    for claim_fails in [true, false] {
+        let w = world(1);
+        let queue = Arc::new(StaleQueue {
+            inner: Arc::clone(&w.queue),
+            stale: AtomicBool::new(false),
+            unreadable: AtomicBool::new(false),
+            lists: AtomicUsize::new(0),
+            renew_fails: AtomicBool::new(false),
+            renew_rejects: AtomicBool::new(false),
+        });
+        let runner = Runner::start(
+            RunnerStores {
+                queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+                ..w.stores()
+            },
+            Arc::clone(&w.host),
+            RunnerInfo::new("test host"),
+            config(),
+            w.clock.now(),
+        )
+        .expect("start");
+        let (run, engine) = if claim_fails {
+            let a = w.enqueue(&["finish"]);
+            w.start_phase(&runner, a)
+        } else {
+            let a = w.enqueue(&["ghost"]);
+            let run = w.manual_run();
+            let engine = w.engine_takes(&run);
+            let mut item = w.item(a);
+            let now = w.clock.now();
+            item.advance(now).expect("enter the phase");
+            item.phase_started(run.clone(), now).expect("running");
+            w.update(&item);
+            (run, engine)
+        };
+        let other = w.enqueue(&["run"]);
+        let claimant = Claimant::agent("other");
+        let claimed = w
+            .queue
+            .claim(&other, &claimant, Duration::seconds(60), w.clock.now());
+        assert!(claimed.expect("claim").into_granted().is_some());
+        w.occupy("check", "outside-run");
+
+        w.clock.advance(GAP);
+        w.renew_lease(&run, &engine);
+        queue.renew_rejects.store(claim_fails, Ordering::SeqCst);
+        let report = w.poll(&runner);
+        // The item whose claim was rejected loses it too.
+        let claims = if claim_fails { 2 } else { 1 };
+        assert_eq!((report.reaped_claims, report.reaped_places), (claims, 1));
+        assert_eq!(w.item(other).attempts[0].end, AttemptEnd::Expired);
+        assert!(w.places("check").is_empty());
+    }
+}
+
+#[test]
+fn another_claimants_claim_and_place_are_renewed_while_its_phase_goes_on() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (run, engine) = w.start_phase(&runner, a);
+    let (claim, _) = w.held_by(a);
+    let now = w.clock.now();
+    let ended = w.queue.end_claim(&claim, ClaimEnd::Succeeded, now);
+    assert!(ended.expect("end_claim").is_applied());
+    let other = Claimant::agent("other");
+    let claimed = w.queue.claim(&a, &other, Duration::seconds(100), now);
+    assert!(claimed.expect("claim").into_granted().is_some());
+    let held = w.held_by(a);
+
+    // Both leases still run.
+    w.clock.advance(60);
+    w.renew_lease(&run, &engine);
+    assert_eq!(w.poll(&runner), PollReport::default());
+    w.assert_kept(a, &held);
+    let (claim, place) = w.held_by(a);
+    assert!(claim.lease_until > held.0.lease_until);
+    assert!(place.lease_until > held.1.lease_until);
 }
