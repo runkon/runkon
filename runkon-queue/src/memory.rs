@@ -261,6 +261,15 @@ fn in_list_order<'a>(items: impl Iterator<Item = &'a StoredItem>) -> Vec<StoredI
     list
 }
 
+/// The first of `items` in list order that hasn't started, given the `preparatory` phases.
+fn find_first_unstarted(
+    items: &BTreeMap<ItemId, StoredItem>,
+    preparatory: &[PhaseName],
+    now: DateTime<Utc>,
+) -> Option<ItemId> {
+    first_unstarted(&in_list_order(items.values()), preparatory, now)
+}
+
 /// Every item's id and position.
 fn positions(items: &BTreeMap<ItemId, StoredItem>) -> Vec<(ItemId, i64)> {
     items.values().map(|i| (i.id, i.position)).collect()
@@ -338,10 +347,7 @@ impl QueueStore for InMemoryQueueStore {
             open_keys(&stored),
             &place,
             now,
-            |preparatory| {
-                let list = in_list_order(stored.values());
-                Ok(first_unstarted(&list, preparatory, now))
-            },
+            |preparatory| Ok(find_first_unstarted(&stored, preparatory, now)),
         )?;
         move_items(&mut stored, &plan.moved, now);
         stored.extend(plan.new.into_iter().map(|item| (item.id, item)));
@@ -359,8 +365,7 @@ impl QueueStore for InMemoryQueueStore {
     ) -> Result<Vec<StoredItem>, QueueError> {
         let mut stored = self.lock()?;
         let moves = reposition_moves(&positions(&stored), items, &place, |preparatory| {
-            let list = in_list_order(stored.values());
-            Ok(first_unstarted(&list, preparatory, now))
+            Ok(find_first_unstarted(&stored, preparatory, now))
         })?;
         move_items(&mut stored, &moves, now);
         Ok(in_list_order(stored.values()))

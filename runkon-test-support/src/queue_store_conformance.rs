@@ -1458,28 +1458,7 @@ macro_rules! queue_store_conformance {
                 let store = ($make_store)();
                 let p: &dyn QueueStore = &store;
                 let now = FakeClock::new().now();
-                for _ in 0..50 {
-                    let [a, b, c] = [(); 3].map(|()| enqueue(p, new_item(), now).id);
-                    let barrier = ::std::sync::Barrier::new(2);
-                    let (held, moved) = ::std::thread::scope(|scope| {
-                        let claiming = scope.spawn(|| {
-                            barrier.wait();
-                            granted(p, &a, "a", now)
-                        });
-                        barrier.wait();
-                        let moved = p.reposition(&[c], before_unstarted(&[]), now);
-                        (claiming.join().expect("claim thread"), moved)
-                    });
-                    let moved = moved.expect("reposition");
-                    let claim_seen = moved.iter().any(|i| i.id == a && i.claim.is_some());
-                    let expected = if claim_seen { [a, c, b] } else { [c, a, b] };
-                    assert_eq!(ids_of(&moved), expected);
-                    assert_eq!(order(p), expected);
-                    assert_eq!(get(p, &a).claim, Some(held));
-                    for id in [a, b, c] {
-                        assert!(p.remove(&id).expect("remove"));
-                    }
-                }
+                $crate::queue_claim_races_before_unstarted!(p, p, 50, now);
             }
 
             /// An advance of `subject` in `phase` for `fingerprint`, with no note and no run.
@@ -2072,4 +2051,53 @@ macro_rules! queue_store_conformance {
             }
         );
     };
+}
+
+/// Race a claim of the first of three items through `$runner` against a `BeforeUnstarted`
+/// move of the last through `$mover`, `$rounds` times. Each round must give one order or
+/// the other, the one that fits the claim the move saw, and keep the claim. Both stores
+/// are `&dyn QueueStore`s on the same empty queue, which is left empty.
+#[macro_export]
+macro_rules! queue_claim_races_before_unstarted {
+    ($mover:expr, $runner:expr, $rounds:expr, $now:expr) => {{
+        use ::runkon_queue::{Claimant, ItemId, NewItem, Placement, QueueStore};
+
+        let mover: &dyn QueueStore = $mover;
+        let runner: &dyn QueueStore = $runner;
+        let now = $now;
+        for _ in 0..$rounds {
+            let [a, b, c] = [1, 2, 3].map(|n| {
+                let item = NewItem::new(::serde_json::json!({ "n": n }), vec!["run".into()]);
+                mover.enqueue(item, now).expect("enqueue").id
+            });
+            let barrier = ::std::sync::Barrier::new(2);
+            let (claimed, moved) = ::std::thread::scope(|scope| {
+                let claiming = scope.spawn(|| {
+                    barrier.wait();
+                    let lease = ::chrono::Duration::seconds(60);
+                    runner.claim(&a, &Claimant::agent("runner"), lease, now)
+                });
+                barrier.wait();
+                let place = Placement::BeforeUnstarted {
+                    preparatory: vec![],
+                };
+                let moved = mover.reposition(&[c], place, now);
+                (claiming.join().expect("claim thread"), moved)
+            });
+            let held = claimed.expect("claim").into_granted().expect("granted");
+            let moved = moved.expect("reposition");
+            let claim_seen = moved.iter().any(|i| i.id == a && i.claim.is_some());
+            let expected = if claim_seen { [a, c, b] } else { [c, a, b] };
+            let order: Vec<ItemId> = moved.iter().map(|i| i.id).collect();
+            assert_eq!(order, expected);
+            let stored = runner.list().expect("list");
+            let order: Vec<ItemId> = stored.iter().map(|i| i.id).collect();
+            assert_eq!(order, expected);
+            let kept = runner.get(&a).expect("get").expect("stored").claim;
+            assert_eq!(kept, Some(held));
+            for id in [a, b, c] {
+                assert!(mover.remove(&id).expect("remove"));
+            }
+        }
+    }};
 }
