@@ -12,8 +12,8 @@ use crate::phase::PhaseName;
 use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::remember::RememberedResult;
 use crate::runner_store::{
-    acquire_runner_on, Pause, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease,
-    RunnerRecord, RunnerStore,
+    acquire_runner_on, GateDeath, Pause, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
+    RunnerLease, RunnerRecord, RunnerStore,
 };
 use crate::schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::store::QueueStore;
@@ -33,12 +33,13 @@ pub struct InMemoryQueueStore {
 type Results = BTreeMap<(String, PhaseName), RememberedResult>;
 
 /// The runner record (with its lease token), the pause (kept apart from the record, so it
-/// exists with no runner) and the resume counts.
+/// exists with no runner), the resume counts and the gate deaths.
 #[derive(Debug, Default)]
 struct RunnerTables {
     record: Option<(RunnerRecord, String)>,
     pause: Option<Pause>,
     resumes: HashMap<String, u32>,
+    gate_deaths: HashMap<String, GateDeath>,
 }
 
 impl InMemoryQueueStore {
@@ -173,13 +174,35 @@ impl RunnerStore for InMemoryQueueStore {
 
     fn record_resume(&self, run_id: &str, _now: DateTime<Utc>) -> Result<u32, QueueError> {
         let mut tables = self.lock_runner()?;
+        tables.gate_deaths.remove(run_id);
         let count = tables.resumes.entry(run_id.to_string()).or_insert(0);
         *count = count.saturating_add(1);
         Ok(*count)
     }
 
     fn clear_resumes(&self, run_id: &str) -> Result<bool, QueueError> {
-        Ok(self.lock_runner()?.resumes.remove(run_id).is_some())
+        let mut tables = self.lock_runner()?;
+        let counted = tables.resumes.remove(run_id).is_some();
+        let died_at_gate = tables.gate_deaths.remove(run_id).is_some();
+        Ok(counted || died_at_gate)
+    }
+
+    fn gate_death(&self, run_id: &str) -> Result<Option<GateDeath>, QueueError> {
+        Ok(self.lock_runner()?.gate_deaths.get(run_id).copied())
+    }
+
+    fn set_gate_death(
+        &self,
+        run_id: &str,
+        death: Option<GateDeath>,
+        _now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let mut tables = self.lock_runner()?;
+        match death {
+            Some(death) => tables.gate_deaths.insert(run_id.to_string(), death),
+            None => tables.gate_deaths.remove(run_id),
+        };
+        Ok(())
     }
 }
 

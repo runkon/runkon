@@ -36,7 +36,7 @@ use crate::phase::PhaseName;
 use crate::placement::{reposition_moves, EnqueueBatch, Placement};
 use crate::remember::RememberedResult;
 use crate::runner_store::{
-    acquire_runner_on, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
+    acquire_runner_on, GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
     RunnerLease, RunnerRecord, RunnerStore,
 };
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
@@ -165,16 +165,23 @@ CREATE TABLE IF NOT EXISTS runkon_queue_results (
     recorded_at  TEXT NOT NULL,
     PRIMARY KEY (subject, phase)
 );
+
+CREATE TABLE IF NOT EXISTS runkon_queue_gate_deaths (
+    run_id      TEXT NOT NULL PRIMARY KEY,
+    state       TEXT NOT NULL CHECK (state IN ('waiting', 'resumed')),
+    recorded_at TEXT NOT NULL
+);
 ";
 
 /// The migrations [`SchemaStore::migrate`] records, by version. Every table in
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
 /// adds only the tables of the later versions.
-const MIGRATIONS: [(i64, &str); 4] = [
+const MIGRATIONS: [(i64, &str); 5] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
     (4, "remembered results"),
+    (5, "gate deaths"),
 ];
 
 const RUNNER_COLUMNS: &str = "runner_id, label, token, generation, started_at, heartbeat_at, \
@@ -898,9 +905,9 @@ fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), QueueError> {
 /// [`SchemaStore::migrate`] at startup to create the tables (`runkon_queue_items`,
 /// `runkon_queue_parks`, `runkon_queue_after`, `runkon_queue_claims`,
 /// `runkon_queue_attempts`, `runkon_queue_results`, `runkon_queue_schema_versions`, and the
-/// runner's `runkon_queue_runner`, `runkon_queue_run_resumes` and
-/// `runkon_queue_runner_pause`). It is also the [`RunnerStore`] the
-/// [`Runner`](crate::Runner) keeps its lease, pause and resume counts in.
+/// runner's `runkon_queue_runner`, `runkon_queue_run_resumes`, `runkon_queue_runner_pause`
+/// and `runkon_queue_gate_deaths`). It is also the [`RunnerStore`] the
+/// [`Runner`](crate::Runner) keeps its lease, pause, resume counts and gate deaths in.
 ///
 /// A host that keeps the queue, pool and workflow stores in one SQLite file can open each
 /// on one shared `Arc<Mutex<Connection>>`; no method joins a transaction of another store.
@@ -1405,6 +1412,35 @@ fn allow_from(text: &str, at: &str) -> Result<PauseAllow, QueueError> {
     }
 }
 
+/// A [`GateDeath`] as stored.
+fn gate_death_text(death: GateDeath) -> &'static str {
+    match death {
+        GateDeath::Waiting => "waiting",
+        GateDeath::Resumed => "resumed",
+    }
+}
+
+fn gate_death_from(text: &str, at: &str) -> Result<GateDeath, QueueError> {
+    match text {
+        "waiting" => Ok(GateDeath::Waiting),
+        "resumed" => Ok(GateDeath::Resumed),
+        other => Err(QueueError::backend(format!(
+            "{at}: unknown gate death state {other:?}"
+        ))),
+    }
+}
+
+/// Delete `run_id`'s gate death. Returns whether it had one.
+fn delete_gate_death(conn: &Connection, op: &str, run_id: &str) -> Result<bool, QueueError> {
+    let n = conn
+        .execute(
+            "DELETE FROM runkon_queue_gate_deaths WHERE run_id = ?1",
+            params![run_id],
+        )
+        .map_err(db_err(op, "delete the gate death"))?;
+    Ok(n > 0)
+}
+
 /// The pause stored, if any.
 fn pause_row(conn: &Connection, op: &str) -> Result<Option<Pause>, QueueError> {
     let rows = query_all(
@@ -1636,6 +1672,7 @@ impl RunnerStore for SqliteQueueStore {
                 params![run_id, sqlite_time(truncate(now))],
             )
             .map_err(db_err(&op, "count the resume"))?;
+            delete_gate_death(conn, &op, run_id)?;
             let n: i64 = conn
                 .query_row(
                     "SELECT resumes FROM runkon_queue_run_resumes WHERE run_id = ?1",
@@ -1656,7 +1693,49 @@ impl RunnerStore for SqliteQueueStore {
                     params![run_id],
                 )
                 .map_err(db_err(&op, "delete the count"))?;
-            Ok(n > 0)
+            let died_at_gate = delete_gate_death(conn, &op, run_id)?;
+            Ok(n > 0 || died_at_gate)
+        })
+    }
+
+    fn gate_death(&self, run_id: &str) -> Result<Option<GateDeath>, QueueError> {
+        let op = format!("gate_death of run {run_id}");
+        self.read(&op, |conn| {
+            let rows = query_all(
+                conn,
+                &op,
+                "read the gate death",
+                "SELECT state FROM runkon_queue_gate_deaths WHERE run_id = ?1",
+                params![run_id],
+                |r| r.get::<_, String>(0),
+            )?;
+            rows.first()
+                .map(|state| gate_death_from(state, &op))
+                .transpose()
+        })
+    }
+
+    fn set_gate_death(
+        &self,
+        run_id: &str,
+        death: Option<GateDeath>,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let op = format!("set_gate_death of run {run_id}");
+        self.write(&op, |conn| {
+            let Some(death) = death else {
+                delete_gate_death(conn, &op, run_id)?;
+                return Ok(());
+            };
+            conn.execute(
+                "INSERT INTO runkon_queue_gate_deaths (run_id, state, recorded_at) \
+                 VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (run_id) DO UPDATE SET state = excluded.state, \
+                 recorded_at = excluded.recorded_at",
+                params![run_id, gate_death_text(death), sqlite_time(truncate(now))],
+            )
+            .map_err(db_err(&op, "store the gate death"))?;
+            Ok(())
         })
     }
 }
@@ -1668,8 +1747,8 @@ impl SchemaStore for SqliteQueueStore {
     }
 
     /// Refuse a newer schema, then create the tables and record versions 1 (the queue
-    /// tables), 2 (the runner tables), 3 (the runner pause) and 4 (the remembered results),
-    /// in one transaction. Upgrades a database of any earlier version. Idempotent.
+    /// tables), 2 (the runner tables), 3 (the runner pause), 4 (the remembered results) and 5
+    /// (the gate deaths), in one transaction. Upgrades a database of any earlier version. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
         self.write(op, |conn| {
@@ -1734,14 +1813,15 @@ mod tests {
     }
 
     /// The tables each migration after the first added.
-    const ADDED_TABLES: [(i64, &[&str]); 3] = [
+    const ADDED_TABLES: [(i64, &[&str]); 4] = [
         (2, &["runkon_queue_runner", "runkon_queue_run_resumes"]),
         (3, &["runkon_queue_runner_pause"]),
         (4, &["runkon_queue_results"]),
+        (5, &["runkon_queue_gate_deaths"]),
     ];
 
     /// The number of tables a current database has.
-    const CURRENT_TABLES: i64 = 10;
+    const CURRENT_TABLES: i64 = 11;
 
     /// Turn a current database back into one a build of schema `version` left.
     fn roll_back(conn: &Arc<Mutex<Connection>>, store: &SqliteQueueStore, version: i64) {
@@ -1913,6 +1993,25 @@ mod tests {
             store.remembered("ticket-1", &"check".into()).unwrap(),
             Some(result)
         );
+    }
+
+    #[test]
+    fn migrate_upgrades_a_version_4_database_and_keeps_its_resume_counts() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        store.record_resume("r", t0()).unwrap();
+        store.record_resume("r", t0()).unwrap();
+        roll_back(&conn, &store, 4);
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        assert_eq!(store.run_resumes("r").unwrap(), 2);
+        assert_eq!(store.gate_death("r").unwrap(), None);
+        store
+            .set_gate_death("r", Some(GateDeath::Waiting), t0())
+            .unwrap();
+        assert_eq!(store.gate_death("r").unwrap(), Some(GateDeath::Waiting));
+        assert_eq!(store.run_resumes("r").unwrap(), 2);
     }
 
     #[test]
