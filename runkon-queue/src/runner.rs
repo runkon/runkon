@@ -14,7 +14,8 @@
 //!    capacity and line ([`PoolStore::reinstate`]): the work is already going. An item
 //!    another claimant holds is left alone.
 //! 1. **Reap:** expired pool places, expired claims, and dead runs. Places and claims are
-//!    left for a later poll when the items or the pools can't be read. A run whose
+//!    left for a later poll when the items or the pools can't be read, or a store failed to
+//!    renew one. A run whose
 //!    engine died (it has an owner and its lease ran out) is marked `needs_resume` and its
 //!    root resumed through [`QueueHost::resume_run`], at most
 //!    [`max_resumes`](RunnerConfig::max_resumes) times; after that it is failed and its
@@ -97,7 +98,7 @@ use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::claim::{Claim, ClaimEnd, Claimant};
+use crate::claim::{Claim, ClaimEnd, ClaimOutcome, Claimant};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{Admission, QueueHost};
@@ -482,8 +483,8 @@ where
             }
         }
 
-        let renewed = self.renew_live(now);
-        self.reap(now, renewed, &mut report);
+        let reapable = self.renew_live(now);
+        self.reap(now, reapable, &mut report);
         self.grant(now, &mut report);
         self.advance(now, &mut report);
         Ok(report)
@@ -931,6 +932,65 @@ where
             {
                 tracing::debug!("runner: a place in pool {} was already gone", place.pool);
             }
+        }
+        Ok(())
+    }
+
+    /// Claim `item` for the runner, delivering the events of an expired claim the claim
+    /// ended and, when the claim is a new one, `ClaimStarted`.
+    fn take_claim(&self, item: ItemId, now: DateTime<Utc>) -> Result<ClaimOutcome, QueueError> {
+        let lease = self.config.claim_lease;
+        let claimed = self
+            .stores
+            .queue
+            .claim(&item, &self.claimant(), lease, now)?;
+        if let Some(expired) = &claimed.expired {
+            self.notify(expired.events());
+        }
+        if let ClaimOutcome::Granted(claim) = &claimed.outcome {
+            if claim.since == crate::item::truncate(now) {
+                self.notify(vec![QueueEvent::ClaimStarted {
+                    item,
+                    claimant: claim.claimant.clone(),
+                }]);
+            }
+        }
+        Ok(claimed.outcome)
+    }
+
+    /// Renew `claim`. `None`, logged, when it was gone.
+    fn renew_item_claim(
+        &self,
+        claim: &Claim,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Claim>, QueueError> {
+        let lease = self.config.claim_lease;
+        let renewed = self.stores.queue.renew_claim(claim, lease, now)?.applied();
+        if renewed.is_none() {
+            tracing::warn!("runner: item {}'s claim was gone when renewed", claim.item);
+        }
+        Ok(renewed)
+    }
+
+    /// Renew `item`'s `place`. A place that was gone is logged.
+    fn renew_item_place(
+        &self,
+        item: &ItemId,
+        place: &Place,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let lease = self.config.place_lease;
+        if self
+            .stores
+            .pools
+            .renew(place, lease, now)
+            .map_err(pool_err)?
+            .is_stale()
+        {
+            tracing::warn!(
+                "runner: item {item}'s place in pool {} was gone when renewed",
+                place.pool
+            );
         }
         Ok(())
     }

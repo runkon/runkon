@@ -641,6 +641,8 @@ Still reaped are:
 
 When the queue's items or the pools can't be read, that poll reaps no places or claims, since a
 live item may hold them.
+When a store fails to renew a live item's claim, that poll reaps no claims, and when it fails
+to renew or take again a place, it reaps no places.
 
 A host may put an item in a running phase itself, with the id of its run, for example when it
 moves its data onto runkon-queue. The runner claims the item at its next poll and, in a phase

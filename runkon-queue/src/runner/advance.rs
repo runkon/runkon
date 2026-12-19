@@ -10,8 +10,8 @@ use runkon_pool::{Holder, Place, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::start::{AfterFailure, FailedStart};
-use super::{flow_err, item_of_root, live_phase, pool_err, with_causes, PollReport, Runner};
-use crate::claim::{lease_until, Claim, ClaimEnd};
+use super::{flow_err, item_of_root, live_phase, with_causes, PollReport, Runner};
+use crate::claim::{Claim, ClaimEnd};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{QueueHost, RunStart, RunVerdict};
@@ -176,35 +176,13 @@ where
             }
         }
 
-        // The phase goes on: keep its claim and the item's place alive. `renew_live` did so
-        // for most at this poll, which the lease shows; not for another claimant's claim.
-        let claimed_until = lease_until(now, self.config.claim_lease)?;
-        if let Some(claim) = &item.claim {
-            if claim.lease_until != claimed_until
-                && self
-                    .stores
-                    .queue
-                    .renew_claim(claim, self.config.claim_lease, now)?
-                    .is_stale()
-            {
-                tracing::warn!("runner: item {}'s claim was gone when renewed", item.id);
-            }
-        }
-        let placed_until = lease_until(now, self.config.place_lease)?;
-        if let Some(place) = &place {
-            if place.lease_until != placed_until
-                && self
-                    .stores
-                    .pools
-                    .renew(place, self.config.place_lease, now)
-                    .map_err(pool_err)?
-                    .is_stale()
-            {
-                tracing::warn!(
-                    "runner: item {}'s place in pool {} was gone",
-                    item.id,
-                    place.pool
-                );
+        // The phase goes on. `renew_live` kept what the runner holds for it alive at this
+        // poll; another claimant's claim and place are renewed here.
+        let claimant = self.claimant();
+        if let Some(claim) = item.claim.as_ref().filter(|c| c.claimant != claimant) {
+            self.renew_item_claim(claim, now)?;
+            if let Some(place) = &place {
+                self.renew_item_place(&item.id, place, now)?;
             }
         }
         Ok(())

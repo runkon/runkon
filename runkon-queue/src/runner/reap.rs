@@ -8,6 +8,7 @@ use runkon_flow::types::{WaitingOn, WorkflowRun};
 use runkon_pool::{Holder, PoolKey};
 use serde::de::DeserializeOwned;
 
+use super::renew::Reapable;
 use super::{
     flow_err, is_waiting, item_of_root, lease_ran_out, own_resource_wait, parent_of, pool_err,
     PollReport, Runner,
@@ -72,17 +73,17 @@ where
     P: DeserializeOwned,
     H: QueueHost<P>,
 {
-    /// Reap expired places, expired claims and dead runs. Each failure is logged. `renewed`
-    /// says whether [`renew_live`](Self::renew_live) went through the live items; when it
-    /// couldn't, places and claims stay for a later poll, since a live item may hold them.
-    pub(super) fn reap(&self, now: DateTime<Utc>, renewed: bool, report: &mut PollReport) {
-        if renewed {
+    /// Reap expired places, expired claims and dead runs. Each failure is logged. Places or
+    /// claims that `reapable`, from [`renew_live`](Self::renew_live), holds back stay for a
+    /// later poll.
+    pub(super) fn reap(&self, now: DateTime<Utc>, reapable: Reapable, report: &mut PollReport) {
+        if reapable.places {
             self.reap_places(now, report);
         }
         if let Err(e) = self.rejoin_orphans(now) {
             tracing::warn!("runner: could not look for runs out of line: {e}");
         }
-        if renewed {
+        if reapable.claims {
             self.reap_claims(now, report);
         }
         if let Err(e) = self.reap_dead_runs(now, report) {

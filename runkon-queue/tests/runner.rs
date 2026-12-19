@@ -2039,6 +2039,8 @@ struct StaleQueue {
     stale: AtomicBool,
     unreadable: AtomicBool,
     lists: AtomicUsize,
+    /// Whether `renew_claim` fails.
+    renew_fails: AtomicBool,
 }
 
 impl QueueStore for StaleQueue {
@@ -2103,7 +2105,10 @@ impl QueueStore for StaleQueue {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Fenced<Claim>, QueueError> {
-        self.inner.renew_claim(claim, lease, now)
+        match self.renew_fails.load(Ordering::SeqCst) {
+            true => Err(QueueError::backend("renew refused")),
+            false => self.inner.renew_claim(claim, lease, now),
+        }
     }
     fn attach_run(
         &self,
@@ -2154,6 +2159,7 @@ fn a_park_that_does_not_apply_is_tried_again_before_the_run_is_failed() {
         stale: AtomicBool::new(false),
         unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
+        renew_fails: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -2193,6 +2199,7 @@ fn polls_and_queue_busy_read_only_the_open_items() {
         stale: AtomicBool::new(false),
         unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
+        renew_fails: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -2237,6 +2244,8 @@ struct CountingPools {
     line_writes: AtomicUsize,
     /// Whether `status` fails.
     unreadable: AtomicBool,
+    /// Whether `reinstate` fails.
+    reinstate_fails: AtomicBool,
 }
 
 impl PoolStore for CountingPools {
@@ -2257,6 +2266,12 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Place, PoolError> {
+        if self.reinstate_fails.load(Ordering::SeqCst) {
+            return Err(PoolError::Backend {
+                message: "reinstate refused".into(),
+                source: None,
+            });
+        }
         self.inner.reinstate(pool, holder, lease, now)
     }
     fn renew(
@@ -2338,6 +2353,7 @@ fn polls_that_change_nothing_do_not_write_the_line() {
         inner: Arc::clone(&w.pools),
         line_writes: AtomicUsize::new(0),
         unreadable: AtomicBool::new(false),
+        reinstate_fails: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -3489,6 +3505,7 @@ fn polls_do_not_write_the_line_for_an_item_the_host_holds() {
         inner: Arc::clone(&w.pools),
         line_writes: AtomicUsize::new(0),
         unreadable: AtomicBool::new(false),
+        reinstate_fails: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -3846,6 +3863,7 @@ fn a_skip_that_is_not_stored_keeps_the_claim_and_place() {
         stale: AtomicBool::new(false),
         unreadable: AtomicBool::new(false),
         lists: AtomicUsize::new(0),
+        renew_fails: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -4802,6 +4820,7 @@ fn a_result_that_cannot_be_read_holds_only_its_item() {
         stale: AtomicBool::new(false),
         unreadable: AtomicBool::new(true),
         lists: AtomicUsize::new(0),
+        renew_fails: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -6334,6 +6353,7 @@ fn nothing_is_reaped_while_the_pools_cannot_be_read() {
         inner: Arc::clone(&w.pools),
         line_writes: AtomicUsize::new(0),
         unreadable: AtomicBool::new(false),
+        reinstate_fails: AtomicBool::new(false),
     });
     let runner = Runner::start(
         RunnerStores {
@@ -6359,4 +6379,59 @@ fn nothing_is_reaped_while_the_pools_cannot_be_read() {
     assert_eq!(w.poll(&runner), PollReport::default());
     w.assert_kept(a, &held);
     assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+}
+
+#[test]
+fn what_a_store_failed_to_renew_is_not_reaped() {
+    for claim_fails in [true, false] {
+        let w = world(1);
+        let a = w.enqueue_tries(&["finish"], 1);
+        let b = w.enqueue(&["finish"]);
+        let queue = Arc::new(StaleQueue {
+            inner: Arc::clone(&w.queue),
+            stale: AtomicBool::new(false),
+            unreadable: AtomicBool::new(false),
+            lists: AtomicUsize::new(0),
+            renew_fails: AtomicBool::new(false),
+        });
+        let pools = Arc::new(CountingPools {
+            inner: Arc::clone(&w.pools),
+            line_writes: AtomicUsize::new(0),
+            unreadable: AtomicBool::new(false),
+            reinstate_fails: AtomicBool::new(false),
+        });
+        let runner = Runner::start(
+            RunnerStores {
+                queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+                pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
+                ..w.stores()
+            },
+            Arc::clone(&w.host),
+            RunnerInfo::new("test host"),
+            config(),
+            w.clock.now(),
+        )
+        .expect("start");
+        let (run, engine) = w.start_phase(&runner, a);
+        let held = w.held_by(a);
+
+        w.clock.advance(GAP);
+        w.renew_lease(&run, &engine);
+        queue.renew_fails.store(claim_fails, Ordering::SeqCst);
+        pools.reinstate_fails.store(!claim_fails, Ordering::SeqCst);
+        assert_eq!(w.poll(&runner), PollReport::default());
+        assert!(w.item(a).attempts.is_empty());
+        let (claim, place) = w.held_by(a);
+        assert_eq!(claim.token, held.0.token);
+        assert_eq!(place.token, held.1.token);
+        // Only the half that failed is left expired.
+        assert_eq!(claim.lease_until < w.clock.now(), claim_fails);
+        assert_eq!(place.lease_until < w.clock.now(), !claim_fails);
+        assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+
+        queue.renew_fails.store(false, Ordering::SeqCst);
+        pools.reinstate_fails.store(false, Ordering::SeqCst);
+        assert_eq!(w.poll(&runner), PollReport::default());
+        w.assert_kept(a, &held);
+    }
 }
