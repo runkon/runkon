@@ -540,11 +540,7 @@ mod tests {
     #[test]
     fn an_unknown_anchor_is_not_found() {
         let v = ids(2);
-        let err = place_block(
-            &[(v[0], 0)],
-            &new(&[v[1]]),
-            &Spot::Before(ItemId::new()),
-        );
+        let err = place_block(&[(v[0], 0)], &new(&[v[1]]), &Spot::Before(ItemId::new()));
         assert!(matches!(err, Err(QueueError::NotFound(_))));
     }
 
@@ -664,7 +660,9 @@ mod tests {
         ));
         // Its error is passed on.
         assert!(matches!(
-            reposition_moves(&stored, &[v[2]], &place, |_| Err(QueueError::backend("down"))),
+            reposition_moves(&stored, &[v[2]], &place, |_| Err(QueueError::backend(
+                "down"
+            ))),
             Err(QueueError::Backend { .. })
         ));
     }

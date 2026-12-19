@@ -636,9 +636,8 @@ mod tests {
     #[test]
     fn started_follows_the_phase_state() {
         let check: &[PhaseName] = &["check".into()];
-        let started = |it: &QueueItem<()>, preparatory: &[PhaseName]| {
-            it.has_started(preparatory, t0())
-        };
+        let started =
+            |it: &QueueItem<()>, preparatory: &[PhaseName]| it.has_started(preparatory, t0());
         assert!(!started(&item(), &[]) && !started(&item(), check));
 
         // In the preparatory phase, at any step.
