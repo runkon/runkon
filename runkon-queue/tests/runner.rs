@@ -1637,6 +1637,26 @@ fn a_run_still_pending_after_the_start_grace_is_started_again() {
 }
 
 #[test]
+fn a_run_still_pending_is_started_again_in_its_items_pool() {
+    let key = PoolKey::new("agent:a");
+    let w = world(1);
+    let a = w.enqueue_in("run", "agent:a");
+    let runner = w.runner();
+    w.poll(&runner);
+    let run = w.run_of(a);
+    assert_eq!(w.start_count(), 1);
+
+    // The place is already held, so a changed answer doesn't move the run.
+    w.choose_pool(a, "run", "agent:b");
+    w.clock.advance(11);
+    w.poll(&runner);
+    assert_eq!(w.start_count(), 2);
+    let again = w.start_of(&run);
+    assert_eq!(again.start_place.expect("a start place").pool, key);
+    assert_eq!(again.agent_pool, Some(key));
+}
+
+#[test]
 fn a_pending_run_an_engine_holds_is_not_started_again() {
     let w = world(1);
     let a = w.enqueue(&["run"]);
@@ -4274,6 +4294,24 @@ fn an_error_from_pool_uses_up_no_resume_of_a_dead_run() {
 
     w.heal_host();
     assert_eq!(w.poll(&runner).resumed_dead, vec![run]);
+}
+
+#[test]
+fn an_error_from_pool_does_not_keep_a_dead_run_from_being_given_up() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner_with(RunnerConfig {
+        max_resumes: 0,
+        ..config()
+    });
+    let (run, _) = w.start_phase(&runner, a);
+    run_dies(&w);
+    w.fail_transiently("pool", a);
+    assert_eq!(w.poll(&runner).failed_dead, vec![run.clone()]);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Failed);
+    let item = w.item(a);
+    let reason = &item.park.as_ref().expect("parked").reason;
+    assert!(matches!(reason, ParkReason::RunDied { .. }), "{reason:?}");
 }
 
 #[test]

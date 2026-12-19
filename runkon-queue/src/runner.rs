@@ -538,12 +538,7 @@ where
     /// Whether agents run in `pool`: known at the start, by key or by a pattern, or learned
     /// since from the host's answers.
     fn is_agent_pool(&self, pool: &PoolKey) -> bool {
-        self.agent_pools
-            .iter()
-            .any(|known| match known.as_str().strip_suffix('*') {
-                Some(prefix) => pool.as_str().starts_with(prefix),
-                None => known == pool,
-            })
+        self.agent_pools.iter().any(|known| known.covers(pool))
             || self.memory().agent_pools.contains(pool)
     }
 
