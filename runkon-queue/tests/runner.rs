@@ -6528,3 +6528,325 @@ fn another_claimants_claim_and_place_are_renewed_while_its_phase_goes_on() {
     assert!(claim.lease_until > held.0.lease_until);
     assert!(place.lease_until > held.1.lease_until);
 }
+
+// ---------------------------------------------------------------------------
+// Dead runs under an ended root, and cancelling runs with no engine
+// ---------------------------------------------------------------------------
+
+impl World {
+    /// Give the run an agent place that outlasts its own lease, so only ending the run
+    /// frees it, not the reaping of expired places.
+    fn long_place(&self, run: &str) {
+        self.pools
+            .acquire(
+                &PoolKey::new("agent"),
+                &Holder::run(run, "build"),
+                0,
+                Duration::seconds(1000),
+                self.clock.now(),
+            )
+            .expect("acquire")
+            .expect("the pool has room");
+    }
+
+    /// A run nested in `parent` that an engine runs, with a [`long_place`](Self::long_place).
+    fn working_child(&self, parent: &str) -> String {
+        let child = self.child_of(parent);
+        self.engine_takes(&child);
+        self.long_place(&child);
+        child
+    }
+
+    /// Ask for the run to be cancelled, as `FlowEngine::cancel_run` does.
+    fn ask_cancel(&self, run: &str, error: Option<&str>) {
+        let _ = self
+            .runs
+            .update_run_status(run, WorkflowRunStatus::Cancelling, None, error, self.clock.now())
+            .expect("update_run_status");
+    }
+
+    fn error_of(&self, run: &str) -> Option<String> {
+        self.runs
+            .get_run(run)
+            .expect("get_run")
+            .expect("the run exists")
+            .error
+    }
+}
+
+#[test]
+fn dead_runs_under_an_ended_root_are_ended_and_nothing_is_resumed() {
+    for (ended, expected) in [
+        (WorkflowRunStatus::Completed, WorkflowRunStatus::Cancelled),
+        (WorkflowRunStatus::Failed, WorkflowRunStatus::Failed),
+        (WorkflowRunStatus::Cancelled, WorkflowRunStatus::Cancelled),
+        (WorkflowRunStatus::Stopped, WorkflowRunStatus::Failed),
+    ] {
+        let w = world(3);
+        let a = w.enqueue(&["run"]);
+        let runner = w.runner();
+        let (root, _) = w.start_phase(&runner, a);
+        let child = w.working_child(&root);
+        let grandchild = w.working_child(&child);
+        w.end_run(&root, ended.clone(), None);
+        w.poll(&runner);
+        let item = w.item(a);
+        assert!(item.is_done() || item.is_parked(), "{ended}: moved on");
+
+        run_dies(&w);
+        assert_eq!(w.poll(&runner), PollReport::default(), "{ended}");
+        assert!(w.resumes().is_empty(), "{ended}");
+        assert_eq!(w.counted(&root), 0, "{ended}");
+        for run in [&child, &grandchild] {
+            assert_eq!(w.status(run), expected, "{ended}");
+            assert_eq!(
+                w.error_of(run),
+                Some(format!("its parent run {root} had ended ({ended})"))
+            );
+        }
+        assert!(w.places("agent").is_empty(), "{ended}: places are free");
+        assert_eq!(w.status(&root), ended);
+        assert_eq!(w.item(a), item, "{ended}: the item is unchanged");
+    }
+}
+
+#[test]
+fn a_dead_run_under_an_ended_root_is_not_given_up_at_the_resume_limit() {
+    let w = world(2);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (root, _) = w.start_phase(&runner, a);
+    let child = w.working_child(&root);
+    for _ in 0..3 {
+        w.queue
+            .record_resume(&root, w.clock.now())
+            .expect("record_resume");
+    }
+    w.fail(&root);
+    run_dies(&w);
+
+    let report = w.poll(&runner);
+    assert!(report.failed_dead.is_empty() && report.resumed_dead.is_empty());
+    assert_eq!(w.status(&child), WorkflowRunStatus::Failed);
+    assert_eq!(w.error_of(&root).as_deref(), Some("boom"), "kept");
+    assert!(matches!(
+        w.item(a).park.expect("parked").reason,
+        ParkReason::AttemptsExhausted { .. }
+    ));
+}
+
+#[test]
+fn a_suspended_run_ends_with_the_dead_one_beside_it_under_an_ended_root() {
+    let w = world(1);
+    w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    let (root, _) = w.start_phase(&runner, a);
+    let dead = w.child_of(&root);
+    w.engine_takes(&dead);
+    let suspended = w.child_of(&root);
+    let engine = w.engine_takes(&suspended);
+    w.suspend(&suspended, &engine, "agent", "build");
+    w.fail(&root);
+    run_dies(&w);
+
+    w.poll(&runner);
+    assert_eq!(w.status(&dead), WorkflowRunStatus::Failed);
+    assert_eq!(w.status(&suspended), WorkflowRunStatus::Failed);
+    assert!(w.waiters("agent").is_empty(), "out of line");
+    assert!(w.resumes().is_empty());
+}
+
+#[test]
+fn a_dead_child_of_a_live_root_is_resumed_through_the_root() {
+    let w = world(2);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (root, engine) = w.start_phase(&runner, a);
+    let child = w.working_child(&root);
+    w.clock.advance(20);
+    w.renew_lease(&root, &engine);
+    w.clock.advance(RUN_TTL - 19);
+
+    assert_eq!(w.poll(&runner).resumed_dead, vec![root.clone()]);
+    assert_eq!(w.resumes().len(), 1);
+    assert_eq!(w.counted(&root), 1);
+    assert_eq!(w.status(&child), WorkflowRunStatus::NeedsResume);
+    assert_eq!(w.status(&root), WorkflowRunStatus::Running);
+}
+
+#[test]
+fn a_dead_child_is_left_alone_while_a_retry_reopens_its_root() {
+    let w = world(2);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (root, _) = w.start_phase(&runner, a);
+    let child = w.working_child(&root);
+    w.fail(&root);
+    w.poll(&runner);
+    w.clock.advance(RUN_TTL - 5);
+    let mut retried = w.item(a);
+    let option = RetryOption::ResumeFrom {
+        run_id: root.clone(),
+        step: None,
+    };
+    retried.retry(option, w.clock.now()).expect("retry");
+    w.update(&retried);
+    assert_eq!(w.poll(&runner).started, vec![root.clone()]);
+
+    w.clock.advance(6);
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    assert_eq!(w.status(&child), WorkflowRunStatus::Running, "left alone");
+
+    // No engine reopened the root within the start grace.
+    w.clock.advance(5);
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    assert_eq!(w.status(&child), WorkflowRunStatus::Failed);
+}
+
+#[test]
+fn a_dead_child_is_left_alone_while_its_ended_root_has_a_lease() {
+    let w = world(2);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (root, engine) = w.start_phase(&runner, a);
+    let child = w.working_child(&root);
+    w.clock.advance(20);
+    w.renew_lease(&root, &engine);
+    w.complete(&root);
+
+    w.clock.advance(RUN_TTL - 19);
+    w.poll(&runner);
+    assert_eq!(w.status(&child), WorkflowRunStatus::Running, "left alone");
+    w.clock.advance(20);
+    w.poll(&runner);
+    assert_eq!(w.status(&child), WorkflowRunStatus::Cancelled);
+    assert!(w.resumes().is_empty());
+}
+
+#[test]
+fn a_cancelling_run_whose_engine_died_ends_and_its_item_has_a_failed_attempt() {
+    for phase in ["run", "finish"] {
+        let w = world(2);
+        let a = w.enqueue(&[phase]);
+        let runner = w.runner();
+        let (root, _) = w.start_phase(&runner, a);
+        let child = w.working_child(&root);
+        let pending = w.child_of(&child);
+        for place in w.places("agent") {
+            let renewed = w
+                .pools
+                .renew(&place, Duration::seconds(1000), w.clock.now());
+            assert!(renewed.expect("renew").is_applied());
+        }
+        w.ask_cancel(&root, None);
+        w.poll(&runner);
+        assert_eq!(w.status(&root), WorkflowRunStatus::Cancelling, "{phase}");
+        assert_eq!(w.status(&child), WorkflowRunStatus::Running, "{phase}");
+        assert!(!w.item(a).is_parked(), "{phase}");
+
+        run_dies(&w);
+        let report = w.poll(&runner);
+        assert!(report.resumed_dead.is_empty() && report.failed_dead.is_empty());
+        assert!(w.resumes().is_empty(), "{phase}");
+        assert_eq!(w.status(&root), WorkflowRunStatus::Cancelled, "{phase}");
+        for run in [&child, &pending] {
+            assert_eq!(w.status(run), WorkflowRunStatus::Cancelled, "{phase}");
+            assert_eq!(
+                w.error_of(run),
+                Some(format!("its parent run {root} was cancelled"))
+            );
+        }
+        assert!(w.places("agent").is_empty(), "{phase}");
+        assert!(w.places("merge:main").is_empty(), "{phase}");
+        let item = w.item(a);
+        assert!(item.is_parked() && item.claim.is_none(), "{phase}");
+        assert_eq!(item.attempts.len(), 1, "{phase}");
+        assert_eq!(
+            item.attempts[0].end,
+            AttemptEnd::Failed {
+                why: "the run was cancelled, and no engine was left to finish it".into()
+            }
+        );
+    }
+}
+
+#[test]
+fn a_cancelling_run_outside_the_queue_whose_engine_died_ends_too() {
+    let w = world(1);
+    let runner = w.runner();
+    let run = w.manual_run();
+    w.engine_takes(&run);
+    w.long_place(&run);
+    w.ask_cancel(&run, None);
+    w.poll(&runner);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Cancelling);
+
+    run_dies(&w);
+    w.poll(&runner);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Cancelled);
+    assert!(w.places("agent").is_empty());
+    assert!(w.resumes().is_empty());
+}
+
+#[test]
+fn a_run_cancelled_while_suspended_ends_at_the_next_poll_and_leaves_the_line() {
+    let w = world(1);
+    w.occupy("agent", "outside-run");
+    let runner = w.runner();
+    let run = w.manual_run();
+    let engine = w.engine_takes(&run);
+    w.suspend(&run, &engine, "agent", "build");
+    w.ask_cancel(&run, Some("a person cancelled it"));
+
+    w.poll(&runner);
+    assert_eq!(w.status(&run), WorkflowRunStatus::Cancelled);
+    assert_eq!(w.error_of(&run).as_deref(), Some("a person cancelled it"));
+    assert!(w.waiters("agent").is_empty(), "out of line");
+    assert!(w.resumes().is_empty());
+}
+
+#[test]
+fn a_cancelling_run_with_a_live_engine_is_left_alone() {
+    for with_dead_child in [false, true] {
+        let w = world(1);
+        let a = w.enqueue(&["finish"]);
+        let runner = w.runner();
+        let (root, engine) = w.start_phase(&runner, a);
+        let child = with_dead_child.then(|| w.working_child(&root));
+        w.ask_cancel(&root, None);
+        w.clock.advance(20);
+        w.renew_lease(&root, &engine);
+        w.clock.advance(RUN_TTL - 19);
+
+        assert_eq!(w.poll(&runner), PollReport::default());
+        assert!(w.resumes().is_empty());
+        assert_eq!(w.status(&root), WorkflowRunStatus::Cancelling);
+        assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+        if let Some(child) = child {
+            assert_eq!(w.status(&child), WorkflowRunStatus::Running);
+            assert!(is_run(&w.holders("agent")[0], &child));
+        }
+    }
+}
+
+#[test]
+fn a_dead_cancelling_child_ends_and_its_live_root_goes_on() {
+    let w = world(3);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    let (root, engine) = w.start_phase(&runner, a);
+    let child = w.working_child(&root);
+    let grandchild = w.working_child(&child);
+    w.ask_cancel(&child, None);
+    w.clock.advance(20);
+    w.renew_lease(&root, &engine);
+    w.clock.advance(RUN_TTL - 19);
+
+    assert!(w.poll(&runner).resumed_dead.is_empty());
+    assert_eq!(w.status(&child), WorkflowRunStatus::Cancelled);
+    assert_eq!(w.status(&grandchild), WorkflowRunStatus::Cancelled);
+    assert_eq!(w.status(&root), WorkflowRunStatus::Running);
+    assert_eq!(w.counted(&root), 0);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+}

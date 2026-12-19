@@ -4,6 +4,7 @@
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::RunStatusWrite;
+use runkon_flow::types::WorkflowRun;
 use runkon_pool::Place;
 use serde::de::DeserializeOwned;
 
@@ -16,8 +17,8 @@ use crate::park::ParkReason;
 use crate::phase::PhaseDef;
 use crate::state::{PhaseState, StartOutcome};
 
-/// The lease the runner takes on a run while it cancels it, in seconds.
-const CANCEL_LEASE_SECS: i64 = 30;
+/// The lease the runner takes on a run while it ends it, in seconds.
+const END_LEASE_SECS: i64 = 30;
 
 /// A start of a phase's run that failed.
 #[derive(Clone, Copy)]
@@ -255,61 +256,51 @@ where
     }
 
     /// Cancel `run_id` if it is still `pending` and no engine holds it, and return whether it
-    /// was. The runner takes the run's lease to do so: a failed start may have left an engine
-    /// about to take the run, and only one of the two can.
+    /// was: a failed start may have left an engine about to take the run.
     fn cancel_unstarted(
         &self,
         run_id: &str,
         why: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, QueueError> {
+        let pending = |run: &WorkflowRun| run.status == WorkflowRunStatus::Pending;
+        self.end_unheld(run_id, WorkflowRunStatus::Cancelled, why, pending, now)
+    }
+
+    /// End `run_id` with `status` and the error `why` if no engine holds it and `may_end`
+    /// still says so, and return whether it was. The runner takes the run's lease to do so:
+    /// of the runner and an engine about to take the run, or still renewing it, only one can.
+    pub(super) fn end_unheld(
+        &self,
+        run_id: &str,
+        status: WorkflowRunStatus,
+        why: &str,
+        may_end: impl Fn(&WorkflowRun) -> bool,
+        now: DateTime<Utc>,
+    ) -> Result<bool, QueueError> {
         let runs = &self.stores.runs;
         let token = ulid::Ulid::new().to_string();
         let Some(generation) = runs
-            .acquire_lease(run_id, &token, CANCEL_LEASE_SECS, now)
+            .acquire_lease(run_id, &token, END_LEASE_SECS, now)
             .map_err(flow_err)?
         else {
             return Ok(false);
         };
-        let cancelled = self.cancel_leased(run_id, &token, generation, why, now);
+        // Read under the lease: an engine may have run it and let go before.
+        let ended = self.get_run(run_id).and_then(|run| {
+            if !run.is_some_and(|run| may_end(&run)) {
+                return Ok(false);
+            }
+            let written = runs
+                .update_run_status_fenced(run_id, &token, generation, status, None, Some(why), now)
+                .map_err(flow_err)?;
+            Ok(written == RunStatusWrite::Applied)
+        });
         // On an error too: a lease left to run out would make the run look like a dead one.
         if let Err(e) = runs.release_lease(run_id, &token, generation) {
             tracing::warn!("runner: could not release the lease of run {run_id}: {e}");
         }
-        cancelled
-    }
-
-    /// Cancel `run_id`, whose lease the runner holds as `token` and `generation`, if it is
-    /// still `pending`.
-    fn cancel_leased(
-        &self,
-        run_id: &str,
-        token: &str,
-        generation: i64,
-        why: &str,
-        now: DateTime<Utc>,
-    ) -> Result<bool, QueueError> {
-        // Read under the lease: an engine may have run it and let go before.
-        let pending = self
-            .get_run(run_id)?
-            .is_some_and(|run| run.status == WorkflowRunStatus::Pending);
-        if !pending {
-            return Ok(false);
-        }
-        let written = self
-            .stores
-            .runs
-            .update_run_status_fenced(
-                run_id,
-                token,
-                generation,
-                WorkflowRunStatus::Cancelled,
-                None,
-                Some(why),
-                now,
-            )
-            .map_err(flow_err)?;
-        Ok(written == RunStatusWrite::Applied)
+        ended
     }
 }
 
