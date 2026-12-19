@@ -197,7 +197,7 @@ decides what happens to the item:
 | Verdict | What the runner does |
 |---|---|
 | `Default` | Moves the item on when the run completed. When it failed or was cancelled, records a failed attempt and runs the phase again, up to the item's `max_attempts`. When it stopped, parks the item as `ParkReason::NeedsPerson` with the kind `stopped`. |
-| `Advance { note }` | Moves the item to its next phase, or finishes it, whatever the run's status. The optional `note` is stored with a [remembered](#what-is-stored) result, and ignored otherwise. |
+| `Advance { note, remember }` | Moves the item to its next phase, or finishes it, whatever the run's status. The optional `note` is stored with a [remembered](#what-is-stored) result, and ignored otherwise. `remember: false` keeps a remembered phase from storing the ending. Build it with `RunVerdict::advance()`, `advance_with_note(note)` or `advance_unremembered()`. |
 | `Park { kind, reason }` | Parks the item as `ParkReason::NeedsPerson { kind, message: reason }`. Items waiting for it with `after` end as `OtherNeedsPerson`. |
 | `Fail { error }` | Parks the item as `ParkReason::Failed { error }`, with no retry. Items waiting for it with `after` end as `OtherFailed`. |
 | `Wait` | Keeps the item in its phase with its claim and place, starts no other run, and asks again at the next poll. |
@@ -407,7 +407,8 @@ run keeps the one its start saw. When the run ends:
 | The run and the verdict | Stored |
 |---|---|
 | completed, `Default` | advance, with no note |
-| completed, `Advance { note }` | advance, with the `note` if there is one |
+| completed, `Advance { note, remember: true }` | advance, with the `note` if there is one |
+| completed, `Advance { remember: false, .. }` | nothing |
 | completed, `Park { kind, reason }` | park, with the `kind` and `reason` |
 | `Fail`, `Wait` | nothing |
 | failed, cancelled, stopped or missing, whatever the verdict | nothing |
@@ -418,6 +419,13 @@ during the run no longer matches the stored fingerprint, so it is checked again.
 An advance's `note` is text for people, such as a summary of what the check looked at or
 what it assumed. The queue never acts on it. Read it with `QueueStore::remembered(subject,
 phase)` to show it.
+
+Answer `RunVerdict::advance_unremembered()` when a run completed but gave no answer worth
+keeping, such as a check that ended without a verdict. The item goes on, and the same input
+runs the check next time instead of counting as passed. A result stored earlier stays as it
+was and is still reused for its own fingerprint. That includes a stored park whose phase a
+person ran again: the same subject queued again with the same input parks on it.
+`QueueStore::forget(subject)` removes all of a subject's results.
 
 ### Reuse
 
