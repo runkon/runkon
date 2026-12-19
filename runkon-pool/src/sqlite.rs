@@ -214,6 +214,74 @@ fn place_count(conn: &Connection, op: &str, pool: &PoolKey) -> Result<u32, PoolE
     Ok(u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+/// One more than the highest generation among `pool`'s places.
+fn next_generation(conn: &Connection, op: &str, pool: &PoolKey) -> Result<u64, PoolError> {
+    let max: i64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(generation), 0) FROM runkon_pool_places WHERE pool = ?1",
+            params![pool.as_str()],
+            |r| r.get(0),
+        )
+        .map_err(db_err(op, "read the highest generation"))?;
+    let max = u64::try_from(max)
+        .map_err(|_| PoolError::backend(format!("{op}: negative generation {max}")))?;
+    Ok(max + 1)
+}
+
+/// Remove `holder`'s waiter row in `pool`, if it has one.
+fn remove_waiter(
+    tx: &Transaction<'_>,
+    op: &str,
+    pool: &PoolKey,
+    holder: &Holder,
+) -> Result<(), PoolError> {
+    tx.execute(
+        "DELETE FROM runkon_pool_waiters \
+         WHERE pool = ?1 AND holder_kind = ?2 AND holder_id = ?3",
+        params![pool.as_str(), holder.kind(), holder.id()],
+    )
+    .map_err(db_err(op, "remove the waiter"))?;
+    Ok(())
+}
+
+/// Give `holder`, which has no place in `pool`, a new one, granted at `now` (truncated), and
+/// remove its waiter row. The caller has decided that it may have one, in the same
+/// transaction.
+fn grant_place(
+    tx: &Transaction<'_>,
+    op: &str,
+    pool: &PoolKey,
+    holder: &Holder,
+    lease_until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Place, PoolError> {
+    remove_waiter(tx, op, pool, holder)?;
+    let place = Place {
+        pool: pool.clone(),
+        holder: holder.clone(),
+        token: ulid::Ulid::new().to_string(),
+        generation: next_generation(tx, op, pool)?,
+        lease_until,
+    };
+    tx.execute(
+        "INSERT INTO runkon_pool_places \
+         (pool, holder_kind, holder_id, holder_part, token, generation, lease_until, granted_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            pool.as_str(),
+            holder.kind(),
+            holder.id(),
+            holder.part(),
+            place.token,
+            generation_to_sql(place.generation, op)?,
+            sqlite_time(lease_until),
+            sqlite_time(now),
+        ],
+    )
+    .map_err(db_err(op, "insert the place"))?;
+    Ok(place)
+}
+
 /// `pool`'s waiters, in grant order.
 fn waiters_in(conn: &Connection, op: &str, pool: &PoolKey) -> Result<Vec<Waiter>, PoolError> {
     let rows = query_all(
@@ -532,45 +600,7 @@ impl PoolStore for SqlitePoolStore {
         let free = capacity.saturating_sub(place_count(&tx, &op, pool)?);
 
         if spec::may_take(&candidate, &waiters, free) {
-            tx.execute(
-                "DELETE FROM runkon_pool_waiters \
-                 WHERE pool = ?1 AND holder_kind = ?2 AND holder_id = ?3",
-                params![pool.as_str(), holder.kind(), holder.id()],
-            )
-            .map_err(db_err(&op, "remove the waiter"))?;
-            let max: i64 = tx
-                .query_row(
-                    "SELECT COALESCE(MAX(generation), 0) FROM runkon_pool_places WHERE pool = ?1",
-                    params![pool.as_str()],
-                    |r| r.get(0),
-                )
-                .map_err(db_err(&op, "read the highest generation"))?;
-            let generation = u64::try_from(max)
-                .map_err(|_| PoolError::backend(format!("{op}: negative generation {max}")))?
-                + 1;
-            let place = Place {
-                pool: pool.clone(),
-                holder: holder.clone(),
-                token: ulid::Ulid::new().to_string(),
-                generation,
-                lease_until,
-            };
-            tx.execute(
-                "INSERT INTO runkon_pool_places \
-                 (pool, holder_kind, holder_id, holder_part, token, generation, lease_until, granted_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    pool.as_str(),
-                    holder.kind(),
-                    holder.id(),
-                    holder.part(),
-                    place.token,
-                    generation_to_sql(generation, &op)?,
-                    sqlite_time(lease_until),
-                    sqlite_time(now),
-                ],
-            )
-            .map_err(db_err(&op, "insert the place"))?;
+            let place = grant_place(&tx, &op, pool, holder, lease_until, now)?;
             tx.commit().map_err(db_err(&op, "commit"))?;
             return Ok(Some(place));
         }
@@ -592,6 +622,45 @@ impl PoolStore for SqlitePoolStore {
         .map_err(db_err(&op, "join the waiters"))?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(None)
+    }
+
+    fn reinstate(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Place, PoolError> {
+        let lease_until = spec::lease_until(now, lease)?;
+        let now = spec::truncate(now);
+        let op = format!("reinstate in pool {pool}");
+        let conn = self.lock()?;
+        let tx = immediate(&conn, &op)?;
+        // Only whether the pool is known: its size doesn't matter here.
+        self.capacity_of(&tx, &op, pool)?;
+        let place = match place_of(&tx, &op, pool, holder)? {
+            Some(held) => {
+                tx.execute(
+                    "UPDATE runkon_pool_places SET lease_until = ?1 \
+                     WHERE pool = ?2 AND holder_kind = ?3 AND holder_id = ?4",
+                    params![
+                        sqlite_time(lease_until),
+                        pool.as_str(),
+                        holder.kind(),
+                        holder.id(),
+                    ],
+                )
+                .map_err(db_err(&op, "update the lease"))?;
+                remove_waiter(&tx, &op, pool, holder)?;
+                Place {
+                    lease_until,
+                    ..held
+                }
+            }
+            None => grant_place(&tx, &op, pool, holder, lease_until, now)?,
+        };
+        tx.commit().map_err(db_err(&op, "commit"))?;
+        Ok(place)
     }
 
     fn renew(
@@ -715,16 +784,7 @@ impl PoolStore for SqlitePoolStore {
                 reason: format!("{} {:?} already holds a place in it", to.kind(), to.id()),
             });
         }
-        let max: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(generation), 0) FROM runkon_pool_places WHERE pool = ?1",
-                params![place.pool.as_str()],
-                |r| r.get(0),
-            )
-            .map_err(db_err(&op, "read the highest generation"))?;
-        let generation = u64::try_from(max)
-            .map_err(|_| PoolError::backend(format!("{op}: negative generation {max}")))?
-            + 1;
+        let generation = next_generation(&tx, &op, &place.pool)?;
         let moved = Place {
             pool: place.pool.clone(),
             holder: to.clone(),
@@ -732,12 +792,7 @@ impl PoolStore for SqlitePoolStore {
             generation,
             lease_until,
         };
-        tx.execute(
-            "DELETE FROM runkon_pool_waiters \
-             WHERE pool = ?1 AND holder_kind = ?2 AND holder_id = ?3",
-            params![place.pool.as_str(), to.kind(), to.id()],
-        )
-        .map_err(db_err(&op, "remove the new holder's waiter row"))?;
+        remove_waiter(&tx, &op, &place.pool, to)?;
         // Re-key the row in place, so the pool's count of places never changes and the
         // (pool, holder_kind, holder_id) key stays unique: `to` holds no place here.
         let changed = tx

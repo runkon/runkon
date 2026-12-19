@@ -72,8 +72,25 @@ where
     P: DeserializeOwned,
     H: QueueHost<P>,
 {
-    /// Reap expired places, expired claims and dead runs. Each failure is logged.
-    pub(super) fn reap(&self, now: DateTime<Utc>, report: &mut PollReport) {
+    /// Reap expired places, expired claims and dead runs. Each failure is logged. `renewed`
+    /// says whether [`renew_live`](Self::renew_live) went through the live items; when it
+    /// couldn't, places and claims stay for a later poll, since a live item may hold them.
+    pub(super) fn reap(&self, now: DateTime<Utc>, renewed: bool, report: &mut PollReport) {
+        if renewed {
+            self.reap_places(now, report);
+        }
+        if let Err(e) = self.rejoin_orphans(now) {
+            tracing::warn!("runner: could not look for runs out of line: {e}");
+        }
+        if renewed {
+            self.reap_claims(now, report);
+        }
+        if let Err(e) = self.reap_dead_runs(now, report) {
+            tracing::warn!("runner: could not look for dead runs: {e}");
+        }
+    }
+
+    fn reap_places(&self, now: DateTime<Utc>, report: &mut PollReport) {
         match self.stores.pools.reap_expired(now) {
             Ok(places) => {
                 for place in places {
@@ -88,11 +105,9 @@ where
             }
             Err(e) => tracing::warn!("runner: could not reap expired places: {e}"),
         }
+    }
 
-        if let Err(e) = self.rejoin_orphans(now) {
-            tracing::warn!("runner: could not look for runs out of line: {e}");
-        }
-
+    fn reap_claims(&self, now: DateTime<Utc>, report: &mut PollReport) {
         match self.stores.queue.reap_expired_claims(now) {
             Ok(ended) => {
                 for claim in ended {
@@ -101,10 +116,6 @@ where
                 }
             }
             Err(e) => tracing::warn!("runner: could not reap expired claims: {e}"),
-        }
-
-        if let Err(e) = self.reap_dead_runs(now, report) {
-            tracing::warn!("runner: could not look for dead runs: {e}");
         }
     }
 

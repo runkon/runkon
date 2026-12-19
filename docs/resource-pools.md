@@ -78,8 +78,8 @@ the store enforces the same number.
 - **Live changes.** `set_capacity(key_or_pattern, capacity)` writes the override, which
   wins over the default; `reset_capacity(key_or_pattern)` clears it, so the stored
   default applies again everywhere. An open never touches an override, so it survives
-  restarts. Every call (`acquire`, `join`, `set_priority`, `grantable`, `status`) reads
-  the capacity in force inside its own atomic step.
+  restarts. Every call (`acquire`, `reinstate`, `join`, `set_priority`, `grantable`,
+  `status`) reads the capacity in force inside its own atomic step.
 
 ```rust
 // Allow a second agent place for an hour, then drop back to the default.
@@ -95,6 +95,10 @@ store.set_capacity(&PoolKey::new("merge:*"), 0)?;
   `grantable` (or the queue runner's next pass) names them, and `acquire` grants them.
 - **Lowering** capacity takes no place back. Current holders keep their places and can
   renew them; new holders wait until the count is below the new capacity.
+- **`reinstate(pool, holder, lease, now)`** can put a pool over its capacity too. It is for a
+  holder whose work is already going but whose place may have run out: it renews the place,
+  or grants a new one whatever the capacity and the line. Don't start work with it; that is
+  what `acquire` is for.
 - **0** is allowed: every new `acquire` waits.
 - An override on a pattern (`merge:*`) sizes each concrete key it matches; an exact key's
   capacity still wins over it. `set_capacity` on a key with no default makes it known,

@@ -10,8 +10,8 @@ use runkon_pool::{Holder, Place, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::start::{AfterFailure, FailedStart};
-use super::{flow_err, item_of_root, pool_err, with_causes, PollReport, Runner};
-use crate::claim::{Claim, ClaimEnd};
+use super::{flow_err, item_of_root, live_phase, pool_err, with_causes, PollReport, Runner};
+use crate::claim::{lease_until, Claim, ClaimEnd};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{QueueHost, RunStart, RunVerdict};
@@ -61,16 +61,7 @@ where
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<(), QueueError> {
-        if item.is_done() || item.is_parked() {
-            return Ok(());
-        }
-        let PhaseState::InPhase {
-            name,
-            step: step @ (PhaseStep::Running | PhaseStep::Gated { .. }),
-            run_id: Some(run_id),
-            ..
-        } = &item.phase
-        else {
+        let Some((name, step, run_id)) = live_phase(&item) else {
             return Ok(());
         };
         // Owned: `item` is replaced below, when its failed starts are cleared.
@@ -80,7 +71,7 @@ where
             PhaseStep::Gated { gate } => gate.as_deref(),
             _ => None,
         };
-        let run_id = run_id.clone();
+        let run_id = run_id.to_string();
         let def = self.phase_def(name)?;
         let run = self.get_run(&run_id)?;
         // A phase that runs agents handed its place to its run; any other keeps it. A run
@@ -185,24 +176,29 @@ where
             }
         }
 
-        // The phase goes on: keep its claim and the item's place alive.
+        // The phase goes on: keep its claim and the item's place alive. `renew_live` did so
+        // for most at this poll, which the lease shows; not for another claimant's claim.
+        let claimed_until = lease_until(now, self.config.claim_lease)?;
         if let Some(claim) = &item.claim {
-            if self
-                .stores
-                .queue
-                .renew_claim(claim, self.config.claim_lease, now)?
-                .is_stale()
+            if claim.lease_until != claimed_until
+                && self
+                    .stores
+                    .queue
+                    .renew_claim(claim, self.config.claim_lease, now)?
+                    .is_stale()
             {
                 tracing::warn!("runner: item {}'s claim was gone when renewed", item.id);
             }
         }
+        let placed_until = lease_until(now, self.config.place_lease)?;
         if let Some(place) = &place {
-            if self
-                .stores
-                .pools
-                .renew(place, self.config.place_lease, now)
-                .map_err(pool_err)?
-                .is_stale()
+            if place.lease_until != placed_until
+                && self
+                    .stores
+                    .pools
+                    .renew(place, self.config.place_lease, now)
+                    .map_err(pool_err)?
+                    .is_stale()
             {
                 tracing::warn!(
                     "runner: item {}'s place in pool {} was gone",
