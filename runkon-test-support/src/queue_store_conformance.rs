@@ -43,7 +43,8 @@
 /// an expired claim that hasn't been ended; the attempt cap parking the item with the
 /// attempts, their runs and why each ended; `update` fenced by revision, keeping the
 /// store's claim fields, and stale after an attempt; `update` storing the phase's
-/// `PhaseMemo`; `after` holds over store reads; removing twice; times from the caller,
+/// `PhaseMemo`; `after` holds over store reads; the other item's reason kept by an ended
+/// hold, nested too; removing twice; times from the caller,
 /// truncated to microseconds; JSON payloads; item
 /// and lease validation; idempotent migration and, with `newer_schema`, refusing a newer
 /// schema; `reposition` before and after an anchor (in the middle and at either end), to
@@ -699,6 +700,47 @@ macro_rules! queue_store_conformance {
 
                 assert!(p.remove(&other.id).expect("remove"));
                 assert_eq!(status(clock.now()), AfterStatus::Ended(AfterEnd::OtherLeft));
+            }
+
+            /// An ended hold's park keeps the other item's reason, also when that item was
+            /// itself parked by an ended hold.
+            #[test]
+            fn an_ended_hold_keeps_the_other_reason() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let mut other = enqueue(p, new_item(), clock.now());
+                let mut reason = ParkReason::Failed {
+                    phase: Some("run".into()),
+                    run_id: Some("run-1".into()),
+                    error: "boom".into(),
+                };
+                for end in [AfterEnd::OtherFailed, AfterEnd::OtherNeedsPerson] {
+                    let mut waiting = enqueue(p, new_item(), clock.now());
+                    let lookup = |id: &ItemId| {
+                        p.get(id).map(|item| item.as_ref().map(AfterTarget::of))
+                    };
+                    waiting
+                        .set_after(other.id, lookup, clock.now())
+                        .expect("set_after");
+                    let mut waiting = update(p, &waiting, clock.advance(1));
+                    waiting
+                        .end_after(end, Some(reason.clone()), clock.now())
+                        .expect("end_after");
+                    update(p, &waiting, clock.advance(1));
+
+                    let stored = get(p, &waiting.id);
+                    assert_eq!(stored.after, None);
+                    assert_eq!(stored.park, waiting.park);
+                    let expected = ParkReason::AfterEnded {
+                        item: other.id,
+                        end,
+                        reason: Some(Box::new(reason)),
+                    };
+                    reason = stored.park.as_ref().expect("parked").reason.clone();
+                    assert_eq!(reason, expected);
+                    other = stored;
+                }
             }
 
             /// `remove` returns whether the item was stored; a second call returns false.

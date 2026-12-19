@@ -51,7 +51,8 @@ pub enum AfterStatus {
     Holding,
     /// The other item is done; [`release_after`](QueueItem::release_after) applies.
     Released,
-    /// The hold ended; [`end_after`](QueueItem::end_after) parks the item.
+    /// The hold ended; [`end_after`](QueueItem::end_after) parks the item, given this and
+    /// the other item's park reason.
     Ended(AfterEnd),
 }
 
@@ -228,11 +229,15 @@ impl<P> QueueItem<P> {
     /// The hold ended with `end`: drop it and park the item with
     /// [`ParkReason::AfterEnded`].
     ///
+    /// `reason` is why the other item is parked, kept in the park; pass `None` when it left
+    /// the queue.
+    ///
     /// Returns [`QueueEvent::ItemParked`]. Errors: [`QueueError::InvalidTransition`] when
     /// the item has no hold or is parked or done.
     pub fn end_after(
         &mut self,
         end: AfterEnd,
+        reason: Option<ParkReason>,
         now: DateTime<Utc>,
     ) -> Result<Vec<QueueEvent>, QueueError> {
         self.ensure_movable("end a hold")?;
@@ -247,6 +252,7 @@ impl<P> QueueItem<P> {
             ParkReason::AfterEnded {
                 item: after.item,
                 end,
+                reason: reason.map(Box::new),
             },
             now,
         )
@@ -511,15 +517,40 @@ mod tests {
     fn an_ended_hold_parks_the_item() {
         let (mut a, b, items) = two();
         a.set_after(b.id, lookup(&items), t0()).unwrap();
-        let events = a.end_after(AfterEnd::OtherLeft, t0()).unwrap();
+        let events = a.end_after(AfterEnd::OtherLeft, None, t0()).unwrap();
         assert_eq!(events[0].name(), "queue.item_parked");
         assert_eq!(a.after, None);
         assert_eq!(
             a.park.unwrap().reason,
             ParkReason::AfterEnded {
                 item: b.id,
-                end: AfterEnd::OtherLeft
+                end: AfterEnd::OtherLeft,
+                reason: None,
             }
         );
+    }
+
+    #[test]
+    fn an_ended_hold_keeps_the_other_items_reason() {
+        let (mut a, b, items) = two();
+        a.set_after(b.id, lookup(&items), t0()).unwrap();
+        let other = ParkReason::Failed {
+            phase: None,
+            run_id: Some("r".into()),
+            error: "boom".into(),
+        };
+        let events = a
+            .end_after(AfterEnd::OtherFailed, Some(other.clone()), t0())
+            .unwrap();
+        let expected = ParkReason::AfterEnded {
+            item: b.id,
+            end: AfterEnd::OtherFailed,
+            reason: Some(Box::new(other)),
+        };
+        assert!(
+            matches!(&events[..], [QueueEvent::ItemParked { reason, .. }] if *reason == expected),
+            "{events:?}"
+        );
+        assert_eq!(a.park.unwrap().reason, expected);
     }
 }

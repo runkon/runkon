@@ -202,6 +202,12 @@ decides what happens to the item:
 | `Fail { error }` | Parks the item as `ParkReason::Failed { error }`, with no retry. Items waiting for it with `after` end as `OtherFailed`. |
 | `Wait` | Keeps the item in its phase with its claim and place, starts no other run, and asks again at the next poll. |
 
+An item whose `after` hold ends this way is parked as `ParkReason::AfterEnded`, and its
+`reason` is a copy of the other item's `ParkReason` at that moment, also in the
+`queue.item_parked` event. So a host can say why the other item ended, even when that item
+has since been retried or removed. It is `None` when the other item left the queue. In JSON
+the field is `other_reason`.
+
 The default method returns `Default`. `kind` is the host's own label (`already_fixed`,
 `no_approved_review`, `hold_merge`), so the host can offer the right action without parsing
 the reason.

@@ -510,7 +510,8 @@ where
     /// Whether nothing holds `item` back: every blocker done, and no `after` hold. `by_id`
     /// has the open items, so a blocker missing from it is done or has left the queue. An
     /// `after` hold whose other item is done is released (applying its retry option), and
-    /// one that ended parks the item; either way the item is looked at again next poll.
+    /// one that ended parks the item, keeping a copy of the other item's park reason; either
+    /// way the item is looked at again next poll.
     fn ready(
         &self,
         item: &StoredItem,
@@ -545,7 +546,8 @@ where
                 self.update_item(item, now, |it| it.release_after(now))?;
             }
             AfterStatus::Ended(end) => {
-                self.update_item(item, now, |it| it.end_after(end, now))?;
+                let reason = other.and_then(|o| o.park.as_ref()).map(|p| &p.reason);
+                self.update_item(item, now, |it| it.end_after(end, reason.cloned(), now))?;
             }
         }
         Ok(false)
