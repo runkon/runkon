@@ -40,6 +40,7 @@
 //! - A step whose own pool is the gate place's uses that place.
 
 use std::collections::HashSet;
+use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -47,6 +48,8 @@ use runkon_pool::{Fenced, Holder, Place, PoolError, PoolStore};
 
 use crate::engine::ExecutionState;
 use crate::engine_error::{EngineError, Result};
+use crate::status::WorkflowRunStatus;
+use crate::traits::persistence::walk_ancestors;
 use crate::types::{GatePlace, PoolKey, RunSuspension, WaitingOn, NO_AGENT_POOL};
 
 /// The agent pool's key when the host doesn't name one.
@@ -249,9 +252,11 @@ pub struct RunPools {
     /// Set while the run executes its `always` block (or the run is a child started from
     /// one): a full pool is waited for in-process instead of suspending the run.
     never_suspend: bool,
-    /// A place granted to a descendant this resumed run waited on, as `(run_id, pool)`.
-    /// Given back if this run must suspend before it reaches the step that resumes the
-    /// descendant, so the run tree never waits while holding a place.
+    /// A place granted to a descendant this resumed run waited on, as `(run_id, pool)`, from
+    /// the wait stored on this run. Given back if this run suspends or ends before it reaches
+    /// the step that resumes the descendant. `None` when that wait is missing (the host set
+    /// the run to running first) or is the run's own; a run that suspends for a place then
+    /// finds the descendant's in the stores ([`release_waiting_descendants`]).
     descendant_grant: Option<(String, PoolKey)>,
     /// The run tree's share of its root's gate place.
     gate: GateHold,
@@ -412,8 +417,8 @@ pub(crate) enum StepPool<'a> {
 /// The step does something, so the run tree's gate place is taken first, if it has one.
 ///
 /// Returns `Err(EngineError::Suspended)` when the pool the step needs is full and the run
-/// may suspend; the run then holds no place of its own (and gives back a place granted to
-/// a descendant it has not resumed yet). A no-op without a pool store.
+/// may suspend; the run then holds no place of its own (and gives back the places granted to
+/// descendants it has not resumed yet, see [`suspension`]). A no-op without a pool store.
 pub(crate) fn enter_step(
     state: &mut ExecutionState,
     step_name: &str,
@@ -595,10 +600,11 @@ fn acquire(
 }
 
 /// The suspension of a run whose step `step_name` waits for a place in `pool`. A run never
-/// waits while holding a place: the one granted to a descendant this run hasn't resumed yet
-/// is given back first.
+/// waits while holding a place: those granted to descendants this run hasn't resumed yet are
+/// given back first, the one the run was resumed for and any other the stores show.
 fn suspension(state: &mut ExecutionState, pool: &PoolKey, step_name: &str) -> EngineError {
     release_descendant_grant(state);
+    release_waiting_descendants(state);
     tracing::info!(
         "run {}: pool {pool} is full at step '{step_name}'; suspending the run",
         state.workflow_run_id
@@ -759,17 +765,113 @@ pub(crate) fn release_descendant_grant(state: &mut ExecutionState) {
         }
     };
     if let Some(place) = place {
-        tracing::info!(
-            "run {}: giving back the place in pool {pool} granted to run {run_id}",
+        give_back(state, config, &place);
+    }
+}
+
+/// Release `place`, granted to a descendant of this run. A store error is logged: the place
+/// then expires with its lease.
+fn give_back(state: &ExecutionState, config: &PoolConfig, place: &Place) {
+    let (pool, run_id) = (&place.pool, place.holder.id());
+    tracing::info!(
+        "run {}: giving back the place in pool {pool} granted to run {run_id}",
+        state.workflow_run_id
+    );
+    if let Err(e) = config.store.release(place) {
+        tracing::warn!(
+            "run {}: could not give back run {run_id}'s place in pool {pool}: {e}",
             state.workflow_run_id
         );
-        if let Err(e) = config.store.release(&place) {
+    }
+}
+
+/// Give back every place granted to a descendant that still waits for it, found in the pool
+/// store and the run store, so it doesn't depend on the wait this run was resumed with.
+///
+/// Only for a run that suspends for a place of its own. Not for [`release_all`]: that also
+/// runs when a run suspends because its child did, and a place granted to the child in that
+/// moment is the one the tree needs.
+///
+/// Errors are logged: a place left behind expires with its lease.
+fn release_waiting_descendants(state: &ExecutionState) {
+    let Some(config) = state.pools.config.as_ref() else {
+        return;
+    };
+    let statuses = match config.store.status() {
+        Ok(statuses) => statuses,
+        Err(e) => {
             tracing::warn!(
-                "run {}: could not give back run {run_id}'s place in pool {pool}: {e}",
+                "run {}: could not read the pools to give back its descendants' places: {e}",
                 state.workflow_run_id
             );
+            return;
         }
+    };
+    let granted: Vec<Place> = statuses
+        .into_iter()
+        .flat_map(|p| p.places)
+        .filter(|place| {
+            is_waiting_descendant(state, place).unwrap_or_else(|e| {
+                tracing::warn!(
+                    "run {}: could not tell whether the place of run {} in pool {} is a \
+                     descendant's to give back: {e}",
+                    state.workflow_run_id,
+                    place.holder.id(),
+                    place.pool
+                );
+                false
+            })
+        })
+        .collect();
+    if granted.is_empty() {
+        return;
     }
+    // Of an engine that lost the run, the places belong to the tree's new engine.
+    if let Err(e) = state.verify_lease() {
+        tracing::warn!(
+            "run {}: not giving back its descendants' places: {e}",
+            state.workflow_run_id
+        );
+        return;
+    }
+    for place in &granted {
+        give_back(state, config, place);
+    }
+}
+
+/// Whether `place` was granted to a descendant of this run that waits for it and that no
+/// engine has resumed.
+fn is_waiting_descendant(state: &ExecutionState, place: &Place) -> Result<bool> {
+    let Holder::Run { run_id: holder, .. } = &place.holder else {
+        return Ok(false);
+    };
+    if *holder == state.workflow_run_id {
+        return Ok(false);
+    }
+    let Some(run) = state.persistence.get_run(holder)? else {
+        return Ok(false);
+    };
+    let waits_for_place = run.status == WorkflowRunStatus::Waiting
+        && run.owner_token.is_none()
+        && matches!(
+            &run.waiting_on,
+            Some(WaitingOn::Resource { run_id, pool, .. })
+                if run_id == holder && *pool == place.pool
+        );
+    if !waits_for_place {
+        return Ok(false);
+    }
+    let found = walk_ancestors(&run.id, run.parent_workflow_run_id, |id| {
+        if id == state.workflow_run_id {
+            return Ok::<_, EngineError>(ControlFlow::Break(()));
+        }
+        let parent = state
+            .persistence
+            .get_run(id)?
+            .and_then(|run| run.parent_workflow_run_id);
+        Ok(ControlFlow::Continue(parent))
+    })?;
+    Ok(found.is_some())
 }
 
 /// Release every place the run holds: its own and an unclaimed descendant grant. Called

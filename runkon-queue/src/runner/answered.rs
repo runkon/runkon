@@ -10,7 +10,7 @@
 
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::types::{GatePlace, WaitingOn, WorkflowRun, NO_AGENT_POOL};
+use runkon_flow::types::{GatePlace, WaitingOn, WorkflowRun};
 use runkon_pool::{PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
@@ -217,8 +217,9 @@ where
                 pool: gate.pool.clone(),
             },
             item.position,
-            // Only a phase that runs no agents gives its place back at gates.
-            Some(PoolKey::new(NO_AGENT_POOL)),
+            // Only a phase that runs no agents gives its place back at gates, so there is no
+            // agent pool to name.
+            Self::passed_agent_pool(self.phase_def_of(item)?.as_ref(), None),
             Some(gate.clone()),
         );
         let waiter = (&gate.pool, &gate.holder, gate.priority);
