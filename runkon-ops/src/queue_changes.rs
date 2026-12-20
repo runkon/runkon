@@ -50,7 +50,7 @@ where
             let item = self.host.new_item(request)?;
             new.push(
                 item.encode()
-                    .map_err(|e| OpError::failed(format!("add: encoding the new item: {e}")))?,
+                    .map_err(OpError::during("add: encoding the new item"))?,
             );
         }
         let made: Vec<ItemId> = new.iter().map(|item| item.id).collect();
@@ -168,10 +168,8 @@ where
                     match self.stores.queue.end_claim(claim, ClaimEnd::Succeeded, now) {
                         Ok(_) | Err(QueueError::NotFound(_)) => {}
                         Err(error) => {
-                            return Err(OpError::failed(format!(
-                                "remove: ending the claim on item {}: {error}",
-                                claim.item
-                            )))
+                            let what = format!("remove: ending the claim on item {}", claim.item);
+                            return Err(OpError::during(what)(error));
                         }
                     }
                 }
@@ -182,7 +180,7 @@ where
                 .stores
                 .queue
                 .remove_unchanged(&revisions, now)
-                .map_err(|e| OpError::failed(format!("remove: removing the items: {e}")))?
+                .map_err(OpError::during("remove: removing the items"))?
             {
                 RemoveOutcome::Removed => Ok(Try::Done(stored)),
                 RemoveOutcome::Blocked(_) => Ok(Try::Again),
@@ -315,7 +313,9 @@ where
                     item,
                 ));
             }
-            stored.release_after(now).map_err(OpError::failed)?;
+            stored
+                .release_after(now)
+                .map_err(OpError::during(format!("release_after: item {item}")))?;
             Ok((ItemAction::ReleaseAfter, ()))
         })?;
         self.changed(&stored, now)
@@ -347,7 +347,7 @@ where
             }
             stored
                 .mark_being_fixed(request.note.clone(), by.clone(), request.until, now)
-                .map_err(OpError::failed)?;
+                .map_err(OpError::during(format!("mark_being_fixed: item {item}")))?;
             Ok((ItemAction::MarkBeingFixed, ()))
         })?;
         self.changed(&stored, now)
@@ -393,7 +393,7 @@ where
                 QueueError::InvalidPause(why) => {
                     Refusal::new(RefusalCode::InvalidPause, format!("invalid pause: {why}")).into()
                 }
-                other => OpError::failed(other),
+                other => OpError::during("pause: storing the pause")(other),
             })?;
         // As the store keeps it.
         pause.since = truncate(pause.since);
@@ -410,7 +410,7 @@ where
             .stores
             .runner
             .set_paused(None, now)
-            .map_err(OpError::failed)?;
+            .map_err(OpError::during("resume: clearing the pause"))?;
         Ok(Resumed {
             cleared: before.filter(|pause| pause.is_active(now)),
             runner_live: self.runner_live(now)?,
@@ -424,7 +424,7 @@ where
             .stores
             .runner
             .request_stop(now)
-            .map_err(OpError::failed)?;
+            .map_err(OpError::during("stop_runner: asking the runner to stop"))?;
         Ok(StopAsked { runner_live })
     }
 
@@ -437,8 +437,12 @@ where
     /// stopping. Start another once it has.
     pub fn cancel_stop(&self, now: DateTime<Utc>) -> Result<StopCancelled, OpError> {
         let runner = &self.stores.runner;
-        let withdrawn = runner.cancel_stop(now).map_err(OpError::failed)?;
-        let record = runner.runner().map_err(OpError::failed)?;
+        let withdrawn = runner
+            .cancel_stop(now)
+            .map_err(OpError::during("cancel_stop: withdrawing the stop"))?;
+        let record = runner
+            .runner()
+            .map_err(OpError::during("cancel_stop: reading the runner record"))?;
         let live = record.as_ref().filter(|record| record.is_live(now));
         if !withdrawn && live.is_some_and(|record| record.stop_requested && record.stop_delivered) {
             return Err(Refusal::new(
@@ -461,13 +465,17 @@ where
             .stores
             .runner
             .drop_holds(now)
-            .map_err(OpError::failed)?;
+            .map_err(OpError::during("drop_holds: asking the runner"))?;
         Ok(HoldsDropped { runner_live })
     }
 
     /// Whether a runner is live at `now`.
     fn runner_live(&self, now: DateTime<Utc>) -> Result<bool, OpError> {
-        let record = self.stores.runner.runner().map_err(OpError::failed)?;
+        let record = self
+            .stores
+            .runner
+            .runner()
+            .map_err(OpError::during("reading the runner record"))?;
         Ok(record.is_some_and(|record| record.is_live(now)))
     }
 
@@ -492,7 +500,7 @@ where
                 .stores
                 .queue
                 .get(id)
-                .map_err(|e| OpError::failed(format!("reading item {text}: {e}")))?
+                .map_err(OpError::during(format!("reading item {text}")))?
             {
                 Some(item) => stored.push(item),
                 None => missing.push(*text),
@@ -529,7 +537,7 @@ where
                 Ok(Fenced::Applied(stored)) => Ok(Try::Done((stored, value))),
                 Ok(Fenced::Stale) => Ok(Try::Again),
                 Err(QueueError::NotFound(_)) => Err(not_found(&[item]).into()),
-                Err(error) => Err(OpError::failed(error)),
+                Err(error) => Err(OpError::during(format!("updating item {item}"))(error)),
             }
         })
     }
@@ -562,9 +570,14 @@ where
             park.reason.run_id().map(str::to_string)
         });
         let run = match &run_id {
-            Some(id) => self.stores.runs.get_run(id).map_err(|e| {
-                OpError::failed(format!("reading run {id} of item {}: {e}", item.id))
-            })?,
+            Some(id) => self
+                .stores
+                .runs
+                .get_run(id)
+                .map_err(OpError::during(format!(
+                    "reading run {id} of item {}",
+                    item.id
+                )))?,
             None => None,
         };
         // Whether or not its engine is alive: the runner resumes one that died.
@@ -681,7 +694,7 @@ fn in_flight_refusal(items: &[(&str, Option<String>)]) -> Refusal {
 fn retry_refusal(error: QueueError, park: &Park, chosen: &RetryOption, item: &str) -> OpError {
     match error {
         QueueError::InvalidTransition { .. } => not_offered(Some(park), chosen, item),
-        other => OpError::failed(other),
+        other => OpError::during(format!("retry: item {item}"))(other),
     }
 }
 
@@ -700,7 +713,7 @@ fn placement_refusal(error: QueueError, place: &Placement) -> OpError {
             format!("invalid placement: {why}"),
         )
         .into(),
-        other => OpError::failed(other),
+        other => OpError::during("placing the items")(other),
     }
 }
 
@@ -713,7 +726,9 @@ fn after_refusal(error: QueueError, item: &str, other: &str) -> OpError {
                 .about(IdKind::Item, other)
                 .into()
         }
-        other_error => OpError::failed(other_error),
+        other_error => {
+            OpError::during(format!("set_after: item {item} after {other}"))(other_error)
+        }
     }
 }
 
@@ -1005,56 +1020,45 @@ pub struct HoldsDropped {
     pub runner_live: bool,
 }
 
-impl<D: Serialize> Added<D> {
-    fn into_json(self) -> Result<Added<serde_json::Value>, OpError> {
-        let items = self
-            .items
-            .into_iter()
-            .map(|added| {
-                Ok(AddedItem {
-                    item: as_json(added.item)?,
-                    already_queued: added.already_queued,
+/// `into_json` for a result: `$items` turns the host's detail into JSON, and every field of
+/// `$keep` stays as it is.
+macro_rules! into_json {
+    ($result:ident, $field:ident: $items:expr, [$($keep:ident),+]) => {
+        impl<D: Serialize> $result<D> {
+            fn into_json(self) -> Result<$result<serde_json::Value>, OpError> {
+                Ok($result {
+                    $field: $items(self.$field)?,
+                    $($keep: self.$keep,)+
                 })
+            }
+        }
+    };
+}
+
+fn each_as_json<D: Serialize>(
+    items: Vec<ItemView<D>>,
+) -> Result<Vec<ItemView<serde_json::Value>>, OpError> {
+    items.into_iter().map(as_json).collect()
+}
+
+fn added_as_json<D: Serialize>(
+    items: Vec<AddedItem<D>>,
+) -> Result<Vec<AddedItem<serde_json::Value>>, OpError> {
+    items
+        .into_iter()
+        .map(|added| {
+            Ok(AddedItem {
+                item: as_json(added.item)?,
+                already_queued: added.already_queued,
             })
-            .collect::<Result<_, OpError>>()?;
-        Ok(Added {
-            items,
-            runner_live: self.runner_live,
         })
-    }
+        .collect()
 }
 
-impl<D: Serialize> Removed<D> {
-    fn into_json(self) -> Result<Removed<serde_json::Value>, OpError> {
-        Ok(Removed {
-            items: self
-                .items
-                .into_iter()
-                .map(as_json)
-                .collect::<Result<_, _>>()?,
-            runner_live: self.runner_live,
-        })
-    }
-}
-
-impl<D: Serialize> ItemChanged<D> {
-    fn into_json(self) -> Result<ItemChanged<serde_json::Value>, OpError> {
-        Ok(ItemChanged {
-            item: as_json(self.item)?,
-            runner_live: self.runner_live,
-        })
-    }
-}
-
-impl<D: Serialize> BeingFixedCleared<D> {
-    fn into_json(self) -> Result<BeingFixedCleared<serde_json::Value>, OpError> {
-        Ok(BeingFixedCleared {
-            item: as_json(self.item)?,
-            cleared: self.cleared,
-            runner_live: self.runner_live,
-        })
-    }
-}
+into_json!(Added, items: added_as_json, [runner_live]);
+into_json!(Removed, items: each_as_json, [runner_live]);
+into_json!(ItemChanged, item: as_json, [runner_live]);
+into_json!(BeingFixedCleared, item: as_json, [cleared, runner_live]);
 
 // ---------------------------------------------------------------------------------------
 // Without the host's types

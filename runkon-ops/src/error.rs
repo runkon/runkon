@@ -23,10 +23,42 @@ pub enum OpError {
     Failed(#[source] Box<dyn Error + Send + Sync>),
 }
 
+/// A failure's cause with what was being done when it happened.
+#[derive(Debug)]
+struct Context {
+    what: String,
+    source: Box<dyn Error + Send + Sync>,
+}
+
+impl fmt::Display for Context {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.what, self.source)
+    }
+}
+
+impl Error for Context {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
 impl OpError {
     /// A failure with `source` as its cause.
     pub fn failed(source: impl Into<Box<dyn Error + Send + Sync>>) -> Self {
         Self::Failed(source.into())
+    }
+
+    /// A closure for `map_err`: a failure of `what`, with the error as its cause.
+    pub(crate) fn during<E>(what: impl fmt::Display) -> impl FnOnce(E) -> Self
+    where
+        E: Into<Box<dyn Error + Send + Sync>>,
+    {
+        move |source| {
+            Self::failed(Context {
+                what: what.to_string(),
+                source: source.into(),
+            })
+        }
     }
 
     /// The refusal, or `None` for a failure.
@@ -370,5 +402,16 @@ mod tests {
             ids,
             [(IdKind::Run, "r"), (IdKind::Item, "a"), (IdKind::Item, "b")]
         );
+    }
+
+    #[test]
+    fn during_says_what_failed_and_keeps_the_cause() {
+        let error = OpError::during("reading item 7")("the disk is full");
+        assert_eq!(
+            error.to_string(),
+            "the operation failed: reading item 7: the disk is full"
+        );
+        let cause = error.source().and_then(Error::source).expect("cause");
+        assert_eq!(cause.to_string(), "the disk is full");
     }
 }
