@@ -13,15 +13,13 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
 };
 use crate::traits::persistence::{
-    check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
-    run_not_found, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus,
-    FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunFilter, RunParent, RunStatusWrite,
-    RunStore, StepStore, StepUpdate,
+    check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
+    refuse_waiting_status, run_not_found, AncestorState, AncestorWait, AncestorWaitStore,
+    FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunFilter,
+    RunParent, RunStatusWrite, RunStore, StepStore, StepUpdate,
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
-use crate::types::{
-    FanOutItemRow, GateWait, RunSummary, WaitingOn, WorkflowRun, WorkflowRunStep,
-};
+use crate::types::{FanOutItemRow, GateWait, RunSummary, WaitingOn, WorkflowRun, WorkflowRunStep};
 
 struct InMemoryStore {
     runs: HashMap<String, WorkflowRun>,

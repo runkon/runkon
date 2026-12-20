@@ -1021,7 +1021,10 @@ mod tests {
             );
         }
         assert_eq!(check_list_args(None, 1).expect("accepted"), None);
-        assert_eq!(check_list_args(None, LIST_RUNS_LIMIT).expect("accepted"), None);
+        assert_eq!(
+            check_list_args(None, LIST_RUNS_LIMIT).expect("accepted"),
+            None
+        );
     }
 
     #[test]

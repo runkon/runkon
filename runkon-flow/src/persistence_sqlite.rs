@@ -23,10 +23,11 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
 };
 use crate::traits::persistence::{
-    check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
-    run_not_found, waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
-    FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunFilter,
-    RunParent, RunStatusWrite, RunStore, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT,
+    check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
+    refuse_waiting_status, run_not_found, waiting_on_json, AncestorState, AncestorWait,
+    AncestorWaitStore, FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore,
+    NewRun, NewStep, RunFilter, RunParent, RunStatusWrite, RunStore, StepStore, StepUpdate,
+    ACTIVE_RUNS_LIMIT,
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
@@ -4294,9 +4295,7 @@ mod tests {
         after: Option<&str>,
     ) -> Vec<String> {
         let (sql, params) = super::list_runs_query(filter, after, 50);
-        let mut stmt = conn
-            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
-            .unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         stmt.query_map(rusqlite::params_from_iter(params), |r| {
             r.get::<_, String>(3)
         })
@@ -4348,7 +4347,10 @@ mod tests {
         // search on the id with a cursor.
         for filter in [RunFilter::new(), RunFilter::new().include_dismissed(true)] {
             let plan = list_runs_plan(&conn, &filter, None);
-            assert!(!plan.iter().any(|l| is_full_scan(l)), "{filter:?}: {plan:?}");
+            assert!(
+                !plan.iter().any(|l| is_full_scan(l)),
+                "{filter:?}: {plan:?}"
+            );
             let plan = list_runs_plan(&conn, &filter, Some(&cursor));
             assert!(
                 plan.iter()
@@ -4370,17 +4372,22 @@ mod tests {
                 "(status=?",
             ),
             (
-                RunFilter::new().statuses([WorkflowRunStatus::Completed, WorkflowRunStatus::Failed]),
+                RunFilter::new()
+                    .statuses([WorkflowRunStatus::Completed, WorkflowRunStatus::Failed]),
                 "(status=?",
             ),
         ];
         for (filter, search) in selective {
             for after in [None, Some(cursor.as_str())] {
                 let plan = list_runs_plan(&conn, &filter, after);
-                assert!(!plan.iter().any(|l| is_full_scan(l)), "{filter:?}: {plan:?}");
                 assert!(
-                    plan.iter().any(|l| l.starts_with("SEARCH workflow_runs USING INDEX")
-                        && l.contains(search)),
+                    !plan.iter().any(|l| is_full_scan(l)),
+                    "{filter:?}: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|l| l.starts_with("SEARCH workflow_runs USING INDEX")
+                            && l.contains(search)),
                     "{filter:?}, cursor {after:?}: expected a search on {search}: {plan:?}"
                 );
             }
