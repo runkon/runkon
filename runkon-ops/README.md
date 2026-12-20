@@ -1,0 +1,88 @@
+# runkon-ops
+
+What people do with runkon from a CLI, a terminal UI or a web app, as functions with a typed request, result and refusal. So far it covers the pools: list them, and set and reset their sizes.
+
+[![crates.io](https://img.shields.io/crates/v/runkon-ops.svg)](https://crates.io/crates/runkon-ops)
+[![docs.rs](https://docs.rs/runkon-ops/badge.svg)](https://docs.rs/runkon-ops)
+[![CI](https://github.com/runkon/runkon/actions/workflows/ci.yml/badge.svg)](https://github.com/runkon/runkon/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
+
+## What it is
+
+`PoolOps` works over any [`runkon-pool`](../runkon-pool/) store, from any process: no runner has to be live.
+
+| Operation | What it returns | Refusals |
+|---|---|---|
+| `list(now)` | every pool in use, and every configured key and pattern, each once | none |
+| `get(pool, now)` | one pool or pattern, also an idle one | `unknown_pool`, `invalid_pool_id` |
+| `set_capacity(pool, request, now)` | the pool or pattern, then the pools in use that it sizes, after the change | `unknown_pool`, `invalid_pool_id`, `invalid_until`, `capacity_too_large` |
+| `reset_capacity(pool, now)` | the same, and whether there was an override | `unknown_pool`, `invalid_pool_id` |
+
+- **`pool` is a pool's id**, the text of a `runkon_pool::PoolId`. Every view has the `id` to pass back.
+- **Views.** A `PoolView` has the capacity, the default, the override and when it ends, the key or pattern the size comes from (`sized_by`), whether it is a pattern, and the holders and waiters, each with a label and since when.
+- **Labels** come from the host through `with_labels`. Without one, a holder is shown by its kind and id, such as `run 01J…`. The hook runs for every row, so it must not use the network.
+- **Refusals.** `OpError::Refused` means nothing changed and the caller can act on it. Its `Refusal` has a stable `code`, a message for a person and the ids involved. `OpError::Failed` is a store or host error.
+- **Typos.** A pool that is neither configured nor in use is refused as `unknown_pool`, so a typo doesn't create one. A name that a pattern covers is accepted: giving `merge:mian` a size of its own works while `merge:*` is configured, and that size stays until it is reset.
+- **Lowering a size takes no place back.** The result shows more holders than places until they leave. 0 holds the pool. `with_max_capacity` sets an upper limit; there is none by default.
+- **Several steps.** The check that a pool is known and the write are separate steps in the store. At worst, a size is set for a pool that was just forgotten.
+
+The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. The plan for the queue, the runs and an HTTP layer is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
+
+## Install
+
+```toml
+[dependencies]
+runkon-ops = "0.20.0-alpha"
+```
+
+Optional features:
+
+- `utoipa` — OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request and refusals
+
+## Usage
+
+```rust
+use std::sync::Arc;
+
+use chrono::{Duration, Utc};
+use runkon_ops::{OpError, PoolOps, SetCapacity};
+use runkon_pool::PoolStore;
+
+fn two_merges_for_an_hour(store: Arc<dyn PoolStore>) -> Result<(), OpError> {
+    let pools = PoolOps::new(store).with_max_capacity(8);
+    let now = Utc::now();
+    let request = SetCapacity { capacity: 2, until: Some(now + Duration::hours(1)) };
+    match pools.set_capacity("merge:*", &request, now) {
+        Ok(set) => {
+            for pool in set.pools {
+                println!("{}: {} of {} taken", pool.key, pool.holders.len(), pool.capacity);
+            }
+            Ok(())
+        }
+        Err(OpError::Refused(refusal)) => {
+            println!("{} ({})", refusal.message, refusal.code);
+            Ok(())
+        }
+        Err(failed) => Err(failed),
+    }
+}
+```
+
+[`examples/pools.rs`](examples/pools.rs) is a small command that lists the pools in a SQLite database and sets their sizes:
+
+```bash
+cargo run -p runkon-ops --example pools -- pools.db list
+cargo run -p runkon-ops --example pools -- pools.db set 'merge:*' 2 60
+cargo run -p runkon-ops --example pools -- pools.db reset 'merge:*'
+```
+
+With no arguments it shows the same on a temporary database.
+
+## License
+
+Dual-licensed under either:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+
+at your option.

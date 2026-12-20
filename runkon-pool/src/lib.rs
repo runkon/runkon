@@ -15,8 +15,10 @@
 //! time limit passes or [`PoolStore::reset_capacity`] clears it. Every call reads the stored
 //! capacity, so every process on one database agrees. A key is a concrete key (`agent`) or a
 //! pattern (`merge:*`) that gives each concrete key it matches its own capacity;
-//! [`PoolStatus::sized_by`] names the one that sizes a pool. [`PoolKey::id`] turns a key
-//! into a [`PoolId`], which fits in a URL path.
+//! [`PoolStatus::sized_by`] names the one that sizes a pool. [`PoolStore::status`] reports the
+//! pools, and [`PoolStore::sizes`] every stored key and pattern, also one no pool uses.
+//! [`PoolKey::id`] turns a key into a [`PoolId`], which fits in a URL path. The `runkon-ops`
+//! crate has the operations a person runs on pools, with labels, checks and refusals.
 //!
 //! # Storage boundary
 //!
@@ -81,4 +83,4 @@ pub use schema::{SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{SqlitePoolStore, POOL_SCHEMA_DDL};
 pub use store::PoolStore;
-pub use types::{Fenced, Holder, Place, PoolKey, PoolSpec, PoolStatus, Waiter};
+pub use types::{Fenced, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};

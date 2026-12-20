@@ -9,6 +9,15 @@
 #
 # Requires: cargo logged in (CARGO_REGISTRY_TOKEN env or ~/.cargo/credentials.toml)
 # for a real publish; a dry run needs no credentials.
+#
+# A new crate's first publish is by hand: the Release workflow uses trusted publishing,
+# which can't create a crate. Before that workflow first runs with a new crate:
+#   1. Log in with a personal token (`cargo login`) and publish the crate from the release
+#      commit, after the versions of the runkon crates it depends on. For runkon-ops:
+#        cargo publish -p runkon-pool && cargo publish -p runkon-ops
+#   2. Add the trusted publisher (this repo and release.yml) in the crate's settings on
+#      crates.io.
+# The workflow then publishes the rest: this script skips versions already there.
 set -euo pipefail
 
 cd "$(git rev-parse --show-toplevel)"
@@ -18,7 +27,7 @@ if [[ "${1:-}" == "--dry-run" ]]; then
   dry_run=(--dry-run)
 fi
 
-crates=(runkon-pool runkon-runtimes runkon-flow runkon-queue runkon-flow-executors runkon-anthropic runkon-google runkon-notify)
+crates=(runkon-pool runkon-ops runkon-runtimes runkon-flow runkon-queue runkon-flow-executors runkon-anthropic runkon-google runkon-notify)
 
 version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
 [[ -n "$version" ]] || { echo "could not parse workspace version from Cargo.toml"; exit 1; }

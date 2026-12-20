@@ -9,7 +9,7 @@ use crate::error::PoolError;
 use crate::schema::{SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
 use crate::spec::{self, Capacities};
 use crate::store::PoolStore;
-use crate::types::{Fenced, Holder, Place, PoolKey, PoolSpec, PoolStatus, Waiter};
+use crate::types::{Fenced, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
 
 /// A holder's identity within a pool: its kind and id.
 type HolderKey = (&'static str, String);
@@ -46,9 +46,16 @@ impl PoolState {
         highest.unwrap_or(0) + 1
     }
 
-    /// Give `holder`, which has no place here, a new one in this pool, `pool`, and remove
-    /// its waiter row. The caller has decided that it may have one.
-    fn grant(&mut self, pool: &PoolKey, holder: &Holder, lease_until: DateTime<Utc>) -> Place {
+    /// Give `holder`, which has no place here, a new one in this pool, `pool`, granted at
+    /// `now` (truncated), and remove its waiter row. The caller has decided that it may have
+    /// one.
+    fn grant(
+        &mut self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease_until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Place {
         let key = holder_key(holder);
         self.waiters.remove(&key);
         let place = Place {
@@ -57,6 +64,7 @@ impl PoolState {
             token: ulid::Ulid::new().to_string(),
             generation: self.next_generation(),
             lease_until,
+            granted_at: now,
         };
         self.places.insert(key, place.clone());
         place
@@ -156,7 +164,7 @@ impl PoolStore for InMemoryPoolStore {
         });
         let waiters: Vec<Waiter> = state.waiters.values().cloned().collect();
         if spec::may_take(&candidate, &waiters, state.free(capacity)) {
-            return Ok(Some(state.grant(pool, holder, lease_until)));
+            return Ok(Some(state.grant(pool, holder, lease_until, now)));
         }
 
         state.waiters.entry(key).or_insert(candidate);
@@ -171,6 +179,7 @@ impl PoolStore for InMemoryPoolStore {
         now: DateTime<Utc>,
     ) -> Result<Place, PoolError> {
         let lease_until = spec::lease_until(now, lease)?;
+        let now = spec::truncate(now);
         let mut guard = self.lock()?;
         let State { capacities, pools } = &mut *guard;
         // Only whether the pool is known: its size doesn't matter here.
@@ -183,7 +192,7 @@ impl PoolStore for InMemoryPoolStore {
             state.waiters.remove(&key);
             return Ok(place);
         }
-        Ok(state.grant(pool, holder, lease_until))
+        Ok(state.grant(pool, holder, lease_until, now))
     }
 
     fn renew(
@@ -280,6 +289,7 @@ impl PoolStore for InMemoryPoolStore {
             token: ulid::Ulid::new().to_string(),
             generation,
             lease_until,
+            granted_at: spec::truncate(now),
         };
         state.places.insert(to_key, moved.clone());
         Ok(Fenced::Applied(moved))
@@ -371,6 +381,10 @@ impl PoolStore for InMemoryPoolStore {
                 )
             }))
         })
+    }
+
+    fn sizes(&self, now: DateTime<Utc>) -> Result<Vec<PoolSize>, PoolError> {
+        Ok(self.lock()?.capacities.sizes(now))
     }
 
     fn set_capacity(

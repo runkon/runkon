@@ -1,0 +1,37 @@
+[package]
+name = "runkon-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "What people do with runkon's pools from a CLI, a terminal UI or a web app: typed operations with views, checks and refusals"
+readme = "README.md"
+keywords = ["pool", "operations", "workflow", "cli", "runkon"]
+categories = ["concurrency"]
+
+[features]
+# OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request and refusals.
+utoipa = ["dep:utoipa", "runkon-pool/utoipa"]
+
+[dependencies]
+runkon-pool = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+chrono = { version = "0.4", features = ["serde"] }
+utoipa = { version = "5", optional = true }
+
+[dev-dependencies]
+# Path only, so `cargo publish` strips it (runkon-test-support is not published).
+runkon-test-support = { path = "../runkon-test-support" }
+# The SQLite store, for the tests that run on every store and for the example.
+runkon-pool = { workspace = true, features = ["sqlite"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1"
+tempfile = "3"
+
+[[test]]
+name = "pool_ops"
+
+[[test]]
+name = "openapi"
+required-features = ["utoipa"]

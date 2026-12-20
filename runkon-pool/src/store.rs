@@ -9,8 +9,8 @@
 //!   ranks the holder and inserts its place (or its waiter row) without another call
 //!   coming between, across threads and, for a database backend, across processes. So
 //!   concurrent `acquire`s on a full pool take exactly `capacity` places. A method that
-//!   only reads (`grantable`, `status`) sees one committed state of everything it reads,
-//!   and needn't keep writers out.
+//!   only reads (`grantable`, `status`, `sizes`) sees one committed state of everything it
+//!   reads, and needn't keep writers out.
 //! - **Capacity.** Capacity is stored per key or pattern as a *default* and an optional
 //!   *override*. Each open records the [`PoolSpec`](crate::PoolSpec)s it is given as
 //!   defaults (an upsert: the last open wins) and never touches an override;
@@ -49,6 +49,9 @@
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds; an `until` is truncated the same way. A backend never reads its own clock
 //!   (no database time functions).
+//! - **Grant time.** A place's `granted_at` is the `now` of the `acquire`, `transfer` or
+//!   granting `reinstate` that gave it to its holder. `renew`, `reinstate` of a place still
+//!   held and a repeated `acquire` keep it.
 //! - **Holder identity** is the holder's kind and id; the step or phase is stored with the
 //!   place but is not part of the identity, so a holder has at most one place and at most
 //!   one waiter row per pool.
@@ -61,7 +64,7 @@
 use chrono::{DateTime, Duration, Utc};
 
 use crate::error::PoolError;
-use crate::types::{Fenced, Holder, Place, PoolKey, PoolStatus};
+use crate::types::{Fenced, Holder, Place, PoolKey, PoolSize, PoolStatus};
 
 /// A store of pools, their places and their waiters. See the module's
 /// [backend contract](crate::store) for what every method guarantees.
@@ -71,14 +74,14 @@ pub trait PoolStore: Send + Sync {
     /// Atomic: it either returns a place or leaves the holder waiting, never both.
     ///
     /// - If the holder (same kind and id) already holds a place in `pool`, returns that
-    ///   place unchanged (same token, generation, `lease_until` and step or phase), even
-    ///   when its lease has run out but it hasn't been reaped. `lease` and `now` are not
-    ///   applied.
+    ///   place unchanged (same token, generation, `lease_until`, `granted_at` and step or
+    ///   phase), even when its lease has run out but it hasn't been reaped. `lease` and `now`
+    ///   are not applied.
     /// - Otherwise, when the pool has a free place (capacity minus its places, unreaped
     ///   expired ones included) and fewer than that many waiters rank ahead of the holder
     ///   (it ranks by its waiter row if it has one, else by `priority` and `now`), it
     ///   removes the holder's waiter row and grants a place with a fresh ULID token, the
-    ///   next generation and `lease_until = now + lease`.
+    ///   next generation, `lease_until = now + lease` and `granted_at = now`.
     /// - Otherwise it joins the waiters with `priority` and `waiting_since = now`, unless it
     ///   is already waiting, in which case its row is kept as it is, and returns `None`.
     ///
@@ -104,11 +107,11 @@ pub trait PoolStore: Send + Sync {
     ///
     /// - If the holder (same kind and id) has a place in `pool`, also one whose lease ran
     ///   out but that hasn't been reaped, it sets `lease_until = now + lease` and returns
-    ///   the place with the same token, generation and stored step or phase.
+    ///   the place with the same token, generation, `granted_at` and stored step or phase.
     /// - Otherwise it grants a place with a fresh ULID token, the next generation and
-    ///   `lease_until = now + lease`, whatever the capacity (0 included) and whoever
-    ///   waits. The pool may then hold more places than its capacity, as after a lowered
-    ///   capacity: nobody is granted by `acquire` until the count is below it.
+    ///   `lease_until = now + lease`, granted at `now`, whatever the capacity (0 included)
+    ///   and whoever waits. The pool may then hold more places than its capacity, as after a
+    ///   lowered capacity: nobody is granted by `acquire` until the count is below it.
     ///
     /// Either way the holder's own waiter row is removed, and other waiters are untouched.
     ///
@@ -126,9 +129,9 @@ pub trait PoolStore: Send + Sync {
     ///
     /// Fenced and atomic: it applies only when the pool holds a place for the same holder
     /// with the same token and generation, and returns [`Fenced::Applied`] with the
-    /// updated place. A place released, reaped or granted again returns
-    /// [`Fenced::Stale`] and changes nothing. A place whose lease ran out but that hasn't
-    /// been reaped can still be renewed.
+    /// updated place, whose `granted_at` stays. A place released, reaped or granted again
+    /// returns [`Fenced::Stale`] and changes nothing. A place whose lease ran out but that
+    /// hasn't been reaped can still be renewed.
     ///
     /// Errors: [`PoolError::InvalidLease`], changing nothing.
     fn renew(
@@ -172,8 +175,9 @@ pub trait PoolStore: Send + Sync {
     /// a place for `place`'s holder with the same token and generation, and otherwise
     /// returns [`Fenced::Stale`] and changes nothing. When it applies, the place belongs
     /// to `to` (with `to`'s step or phase), with a fresh ULID token, the next generation
-    /// and `lease_until = now + lease`; the old holder's copy is then stale. Any waiter
-    /// row `to` has in the pool is removed. The pool's count of places doesn't change.
+    /// and `lease_until = now + lease`, and its `granted_at` is `now`; the old holder's copy
+    /// is then stale. Any waiter row `to` has in the pool is removed. The pool's count of
+    /// places doesn't change.
     ///
     /// Errors: [`PoolError::InvalidTransfer`] when `to` already holds another place in
     /// the pool (or is the place's own holder), and [`PoolError::InvalidLease`]. Neither
@@ -231,6 +235,17 @@ pub trait PoolStore: Send + Sync {
     /// holds rows but that nothing stored matches is listed with capacity 0 and `None` for
     /// the rest.
     fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError>;
+
+    /// Every stored key and pattern with its own size, ordered by key, also when no pool it
+    /// sizes is in use: its capacity in force, its default, and its override with the time
+    /// limit. Reads only, in one atomic step.
+    ///
+    /// An override past its time limit is reported as none. An entry with nothing in force at
+    /// `now` (such an override and no default) is left out: [`status`](Self::status) and
+    /// [`acquire`](Self::acquire) treat it as unknown. A pool in use that nothing stored
+    /// matches isn't here, only in `status`. [`PoolSize::sizing`] finds the entry that sizes
+    /// a pool.
+    fn sizes(&self, now: DateTime<Utc>) -> Result<Vec<PoolSize>, PoolError>;
 
     /// Set the override capacity of `key`, a concrete key or a pattern ending in `*`, so
     /// every store on the same data enforces `capacity` from its next call, until `until` if

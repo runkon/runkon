@@ -642,6 +642,7 @@ mod tests {
                     token: "t".into(),
                     generation: 1,
                     lease_until: t0(),
+                    granted_at: t0(),
                 })
                 .collect(),
             waiters: waiters
