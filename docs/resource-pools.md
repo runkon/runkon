@@ -265,6 +265,82 @@ that dies holding a place leaves it to expire with its lease; call `reap_expired
 it. A place reaped while its run is still alive is logged, and the next step that needs
 the pool takes a place again.
 
+## Giving the place back during long tool calls
+
+An agent step holds its place for the whole step, also while its agent only waits for a
+tool call, such as a test suite that runs for minutes. A place in the agent pool usually
+stands for model use, and a waiting agent uses none. With this setting on, the step gives
+its place back while its agent waits for long tool calls, and takes it back the moment the
+agent works again. It is off by default.
+
+```rust
+use runkon_flow::LongToolCalls;
+let engine = FlowEngineBuilder::new()
+    .pool_store(store)
+    .long_tool_calls(LongToolCalls::GiveBackAfter(Duration::from_secs(60)))
+    .build()?;
+```
+
+`WorkflowExecConfig::long_tool_calls` overrides the engine's setting for one run and its
+children: `Some(LongToolCalls::Hold)` keeps the places, `Some(GiveBackAfter(d))` gives
+them back, `None` (the default) uses the engine's. No pool name or tool name is built in.
+
+**When.** The place is given back while every open tool call of the step's agent has gone on
+longer than the threshold and none runs a subagent: a subagent counts as working, so a call
+that runs one never gives the place back. It comes back as soon as that stops being true:
+a call ends, or a new one starts. The run takes it with `PoolStore::reinstate`, whatever the
+pool's size and whoever waits, so the agent is never stopped or delayed: making it wait could
+outlast its tool's timeout and the model's prompt cache.
+
+**Which places.** Only a place the run holds itself for one agent: that of an agent `call`
+step, in the pool the step needs. A `parallel` block's place (one place for several agents),
+a parent's or `foreach`'s place a child uses, and the gate place are never given back. Nor
+is anything for scripts, gates and `call workflow` steps.
+
+**The host's part.** The engine only hears about tool calls the agent executor reports. For
+such a step it puts a `ToolCallReporter` in `ActionParams.extensions`; an executor reports
+each call's start (with whether it runs a subagent) and end to it. For an agent run through
+runkon-runtimes, wrap the runtime's event sink with `runkon_flow_executors::with_tool_call_reporter`:
+
+```rust
+let ctx = ClaudeAgentContext {
+    event_sink: with_tool_call_reporter(host_sink, &params.extensions),
+    // ...
+};
+```
+
+The Claude runtime reports its agent's tool calls (`RuntimeEvent::ToolCallStarted` and
+`ToolCallEnded`, with `Task` and `Agent` calls as subagents). A runtime that can't tell
+reports none, and its steps keep their place as before.
+
+**Going over the size.** While a place is away, the pool may grant it to another run. When
+the first run takes its place back, the pool holds more places than its size, for a while.
+That is bounded by the runs in flight: each extra holder is a run whose agent was granted a
+place inside the size. While a pool is at or over its size the store grants nobody new
+(`acquire`, `reacquire`, `grantable`), and at their next step boundary the runs over the size
+give way through `reacquire` (rule 1 above), so the pool drains back to its size by itself.
+A run gives its place back, and takes it back, whatever the pool's count: giving it back
+lowers the count and grants nobody who shouldn't have it.
+
+**`status`.** While a run's place is away, `status` doesn't list the run as a holder: the
+place is really released.
+
+**Races.**
+
+- When the step ends, however it ends (completed, failed, cancelled, timed out), no later
+  report changes anything. A place given back by then stays given back: the run holds none,
+  `release_all` has nothing to release, and the next step that needs the pool asks for one
+  at its boundary, as any run does (and may wait or suspend). A retry of the step asks for
+  it before it starts.
+- After a cancel or a timeout, or when the run lost its lease, a call that ends doesn't take
+  the place back.
+- An engine that dies while the place is away leaves nothing behind: the store has no place
+  for the run. A resumed run takes places at its boundaries as usual. One that dies after
+  taking it back leaves a place with the run's lease, which expires and is reaped as any
+  other.
+- A store error while giving the place back or taking it back is logged, and tried again a
+  moment later (every quarter of the threshold, at most every second).
+
 ## Child runs inherit places
 
 A `call workflow` or `foreach` child that needs a pool its run tree already holds (the

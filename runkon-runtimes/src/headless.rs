@@ -144,6 +144,15 @@ pub enum DrainOutcome {
 /// the vendor's event schema.
 pub trait LineEventParser {
     fn classify(&mut self, value: &serde_json::Value) -> ParseSignal;
+
+    /// Events besides the one `classify` returns, such as the tool calls a line starts or
+    /// ends ([`RuntimeEvent::ToolCallStarted`], [`RuntimeEvent::ToolCallEnded`]).
+    /// `drain_stream_json` calls it for every parsed line, before `classify`, and sends each
+    /// event to the sink in order. The default reports none, which is right for a runtime
+    /// that can't tell.
+    fn extra_events(&mut self, _value: &serde_json::Value) -> Vec<RuntimeEvent> {
+        Vec::new()
+    }
 }
 
 /// Signal returned by [`LineEventParser::classify`].
@@ -248,6 +257,10 @@ pub fn drain_stream_json<S: RuntimeEventSink + ?Sized>(
         };
 
         sink.on_raw_value(run_id, &value);
+
+        for event in parser.extra_events(&value) {
+            sink.on_event(run_id, event);
+        }
 
         match parser.classify(&value) {
             ParseSignal::Ignore => {}
@@ -848,5 +861,70 @@ mod tests {
             super::DrainOutcome::TurnCapReached(3),
             "expected TurnCapReached(3), got: {outcome:?}"
         );
+    }
+    /// Reports a tool call for every `tool` line, besides `TestParser`'s signals.
+    struct ToolParser;
+
+    impl super::LineEventParser for ToolParser {
+        fn classify(&mut self, value: &serde_json::Value) -> super::ParseSignal {
+            super::LineEventParser::classify(&mut TestParser, value)
+        }
+
+        fn extra_events(&mut self, value: &serde_json::Value) -> Vec<crate::tracker::RuntimeEvent> {
+            match value.get("type").and_then(|v| v.as_str()) {
+                Some("tool") => vec![
+                    crate::tracker::RuntimeEvent::ToolCallStarted {
+                        id: "a".to_string(),
+                        runs_agent: false,
+                    },
+                    crate::tracker::RuntimeEvent::ToolCallEnded {
+                        id: "a".to_string(),
+                    },
+                ],
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    #[test]
+    fn drain_stream_json_sends_extra_events_before_the_classified_one() {
+        let input = "{\"type\":\"tool\"}\n{\"type\":\"result\"}\n";
+        let log_file = std::env::temp_dir().join(format!(
+            "test-drain-extra-{:?}.log",
+            std::thread::current().id()
+        ));
+        let sink = RecordingSink::default();
+        let outcome = super::drain_stream_json(
+            std::io::Cursor::new(input.as_bytes().to_vec()),
+            "extra-run",
+            &log_file,
+            &sink,
+            None,
+            None,
+            ToolParser,
+        );
+        let _ = std::fs::remove_file(&log_file);
+        assert_eq!(outcome, super::DrainOutcome::Completed);
+        let events = sink.events.lock().unwrap();
+        assert_eq!(events.len(), 3, "got: {events:?}");
+        assert!(matches!(
+            &events[0],
+            crate::tracker::RuntimeEvent::ToolCallStarted { id, runs_agent: false } if id == "a"
+        ));
+        assert!(matches!(
+            &events[1],
+            crate::tracker::RuntimeEvent::ToolCallEnded { id } if id == "a"
+        ));
+        assert!(matches!(
+            &events[2],
+            crate::tracker::RuntimeEvent::Completed { .. }
+        ));
+    }
+
+    #[test]
+    fn line_event_parser_reports_no_extra_events_by_default() {
+        let mut parser = TestParser;
+        let value = serde_json::json!({"type": "assistant"});
+        assert!(super::LineEventParser::extra_events(&mut parser, &value).is_empty());
     }
 }
