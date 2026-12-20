@@ -18,6 +18,7 @@
 //! reads the database's clock. The tables are described in neutral terms in
 //! `docs/storage/pool-tables.md`.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
@@ -204,20 +205,54 @@ fn place_of(
     row.map(place_from).transpose()
 }
 
-/// `pool`'s places, ordered by holder.
-fn places_in(conn: &Connection, op: &str, pool: &PoolKey) -> Result<Vec<Place>, PoolError> {
-    let rows = query_all(
+/// Pools with places or waiters, each with its places and its waiters.
+type ByPool = BTreeMap<PoolKey, (Vec<Place>, Vec<Waiter>)>;
+
+/// Every pool with places or waiters: its places ordered by holder, and its waiters in
+/// grant order. Two queries, however many pools there are.
+fn places_and_waiters(conn: &Connection, op: &str) -> Result<ByPool, PoolError> {
+    let places = query_all(
         conn,
         op,
         "read places",
         &format!(
-            "SELECT {PLACE_COLUMNS} FROM runkon_pool_places WHERE pool = ?1 \
-             ORDER BY holder_kind, holder_id"
+            "SELECT {PLACE_COLUMNS} FROM runkon_pool_places \
+             ORDER BY pool, holder_kind, holder_id"
         ),
-        params![pool.as_str()],
+        [],
         read_place_row,
     )?;
-    rows.into_iter().map(place_from).collect()
+    let waiters = query_all(
+        conn,
+        op,
+        "read waiters",
+        // `pool` comes last, after the columns `read_waiter_row` reads by position.
+        &format!(
+            "SELECT {WAITER_COLUMNS}, pool FROM runkon_pool_waiters \
+             ORDER BY pool, priority, waiting_since, holder_id, holder_kind"
+        ),
+        [],
+        |r| Ok((r.get::<_, String>(5)?, read_waiter_row(r)?)),
+    )?;
+
+    let mut by_pool = ByPool::new();
+    for row in places {
+        let place = place_from(row)?;
+        let (places, _) = by_pool.entry(place.pool.clone()).or_default();
+        places.push(place);
+    }
+    for (pool, row) in waiters {
+        let pool = PoolKey::new(pool);
+        let waiter = waiter_from(&pool, row)?;
+        let (_, waiters) = by_pool.entry(pool).or_default();
+        waiters.push(waiter);
+    }
+    // As in `waiters_in`: sort with the shared comparator so the two backends can't drift
+    // apart.
+    for (_, waiters) in by_pool.values_mut() {
+        waiters.sort_by(spec::grant_order);
+    }
+    Ok(by_pool)
 }
 
 fn place_count(conn: &Connection, op: &str, pool: &PoolKey) -> Result<u32, PoolError> {
@@ -997,22 +1032,10 @@ impl PoolStore for SqlitePoolStore {
         let op = "status";
         let conn = self.lock()?;
         let tx = deferred(&conn, op)?;
-        let stored = query_all(
-            &tx,
-            op,
-            "list pools",
-            "SELECT pool FROM runkon_pool_places UNION SELECT pool FROM runkon_pool_waiters",
-            [],
-            |r| r.get::<_, String>(0),
-        )?;
-        let out = self.capacities(&tx, op)?.statuses(
-            now,
-            stored.into_iter().map(PoolKey::new),
-            |key| {
-                let op = format!("status of pool {key}");
-                Ok((places_in(&tx, &op, key)?, waiters_in(&tx, &op, key)?))
-            },
-        )?;
+        let mut by_pool = places_and_waiters(&tx, op)?;
+        let stored: Vec<PoolKey> = by_pool.keys().cloned().collect();
+        let load = |key: &PoolKey| Ok(by_pool.remove(key).unwrap_or_default());
+        let out = self.capacities(&tx, op)?.statuses(now, stored, load)?;
         tx.commit().map_err(db_err(op, "commit"))?;
         Ok(out)
     }
@@ -1812,5 +1835,135 @@ mod tests {
             msg.contains("waiter row of run \"b\" in pool agent"),
             "{msg}"
         );
+    }
+
+    thread_local! {
+        /// Statements traced on this thread, so tests running in parallel don't count.
+        static STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count_statement(_sql: &str) {
+        STATEMENTS.set(STATEMENTS.get() + 1);
+    }
+
+    /// How many statements one `status` runs with `pools` pools, each with a place and a
+    /// waiter.
+    fn status_statements(pools: usize) -> usize {
+        let conn = shared();
+        let specs = vec![PoolSpec::new("merge:*", 1)];
+        let store = SqlitePoolStore::open_checked(Arc::clone(&conn), specs).unwrap();
+        store.migrate().unwrap();
+        let lease = Duration::seconds(60);
+        for n in 0..pools {
+            let pool = PoolKey::new(format!("merge:{n}"));
+            let acquire = |id: &str| {
+                store
+                    .acquire(&pool, &Holder::run(id, "s"), 0, lease, t0())
+                    .unwrap()
+            };
+            assert!(acquire("a").is_some());
+            assert!(acquire("b").is_none());
+        }
+
+        STATEMENTS.set(0);
+        conn.lock().unwrap().trace(Some(count_statement));
+        let status = store.status(t0()).unwrap();
+        conn.lock().unwrap().trace(None);
+
+        assert_eq!(status.len(), pools);
+        for s in &status {
+            assert_eq!((s.places.len(), s.waiters.len()), (1, 1), "{}", s.pool);
+        }
+        STATEMENTS.get()
+    }
+
+    #[test]
+    fn status_runs_the_same_number_of_statements_for_any_number_of_pools() {
+        let one = status_statements(1);
+        assert!(one > 0, "the statements are traced");
+        assert_eq!(status_statements(20), one);
+    }
+
+    #[test]
+    fn status_groups_places_and_waiters_by_pool_in_order() {
+        let specs = vec![PoolSpec::new("agent", 1), PoolSpec::new("merge:*", 3)];
+        let store = SqlitePoolStore::open_checked(shared(), specs).unwrap();
+        store.migrate().unwrap();
+        let gone = PoolKey::new("gone");
+        store.set_capacity(&gone, 1, None, t0()).unwrap();
+
+        let run = |id: &str| Holder::run(id, "s");
+        let item = |id: &str| Holder::queue_item(id, "p");
+        let acquire = |pool: &str, holder: Holder, priority: i64, secs: i64| {
+            store
+                .acquire(
+                    &PoolKey::new(pool),
+                    &holder,
+                    priority,
+                    Duration::seconds(60),
+                    t0() + Duration::seconds(secs),
+                )
+                .unwrap()
+                .is_some()
+        };
+        for (pool, holder) in [
+            ("merge:b", run("r3")),
+            ("merge:a", run("r2")),
+            ("gone", run("g1")),
+            ("merge:b", item("q1")),
+            ("merge:a", run("r1")),
+            ("merge:a", item("z")),
+            ("merge:b", run("r0")),
+        ] {
+            assert!(acquire(pool, holder, 0, 0));
+        }
+        for (pool, holder, priority, secs) in [
+            ("merge:a", run("w1"), 1, 1),
+            ("merge:b", run("w2"), 1, 1),
+            ("merge:b", item("w3"), 0, 3),
+            ("gone", run("g2"), 0, 2),
+            ("merge:a", run("w2"), 0, 4),
+            ("merge:b", run("w1"), 0, 3),
+            ("merge:a", item("w3"), 0, 2),
+        ] {
+            assert!(!acquire(pool, holder, priority, secs));
+        }
+        // From here on no stored key or pattern matches `gone`.
+        assert!(store.reset_capacity(&gone, t0()).unwrap());
+
+        let status = store.status(t0()).unwrap();
+        let listed: Vec<(&str, Vec<Holder>, Vec<Holder>)> = status
+            .iter()
+            .map(|s| {
+                assert!(s.places.iter().all(|p| p.pool == s.pool));
+                (
+                    s.pool.as_str(),
+                    s.places.iter().map(|p| p.holder.clone()).collect(),
+                    s.waiters.iter().map(|w| w.holder.clone()).collect(),
+                )
+            })
+            .collect();
+        let expected = vec![
+            ("agent", vec![], vec![]),
+            ("gone", vec![run("g1")], vec![run("g2")]),
+            (
+                "merge:a",
+                vec![item("z"), run("r1"), run("r2")],
+                vec![item("w3"), run("w2"), run("w1")],
+            ),
+            (
+                "merge:b",
+                vec![item("q1"), run("r0"), run("r3")],
+                vec![run("w1"), item("w3"), run("w2")],
+            ),
+        ];
+        assert_eq!(listed, expected);
+
+        let sized: Vec<(u32, Option<&str>)> = status
+            .iter()
+            .map(|s| (s.capacity, s.sized_by.as_ref().map(PoolKey::as_str)))
+            .collect();
+        let merge = (3, Some("merge:*"));
+        assert_eq!(sized, [(1, Some("agent")), (0, None), merge, merge]);
     }
 }
