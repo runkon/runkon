@@ -43,10 +43,6 @@ pub enum Admission {
     /// Not now.
     Held {
         /// When to ask again, if the host knows.
-        #[cfg_attr(
-            feature = "utoipa",
-            schema(value_type = Option<String>, format = DateTime)
-        )]
         until: Option<DateTime<Utc>>,
         /// Why, in the host's words (a usage limit, a budget).
         reason: String,

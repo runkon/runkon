@@ -80,10 +80,8 @@ pub struct Claim {
     /// One more than the item's previous claim generation.
     pub generation: u64,
     /// The lease holds up to and including this time.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub lease_until: DateTime<Utc>,
     /// When the claim was granted.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub since: DateTime<Utc>,
     /// The run the claimant started under the claim, once attached.
     pub run_id: Option<String>,
@@ -107,7 +105,6 @@ pub enum ClaimRefusal {
         /// Who.
         by: Claimant,
         /// Until when its lease holds.
-        #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
         lease_until: DateTime<Utc>,
     },
     /// The item has used its attempts; a person must retry it.
@@ -120,10 +117,6 @@ pub enum ClaimRefusal {
     /// [`QueueHost::admit`](crate::QueueHost::admit)).
     NotAdmitted {
         /// When to ask again, if the host knows.
-        #[cfg_attr(
-            feature = "utoipa",
-            schema(value_type = Option<String>, format = DateTime)
-        )]
         until: Option<DateTime<Utc>>,
         /// Why, in the host's words.
         reason: String,
@@ -213,10 +206,8 @@ pub struct Attempt {
     /// The run attached to the claim, if any.
     pub run_id: Option<String>,
     /// When the claim was granted.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub started: DateTime<Utc>,
     /// When it ended.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub ended: DateTime<Utc>,
     /// Why it ended.
     pub end: AttemptEnd,

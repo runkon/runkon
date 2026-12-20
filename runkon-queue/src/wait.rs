@@ -55,7 +55,6 @@ pub enum Wait {
         /// Why, in the host's words.
         reason: String,
         /// When the pause was set.
-        #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
         since: DateTime<Utc>,
     },
     /// The host doesn't let the item start its next phase yet
@@ -140,10 +139,6 @@ pub struct PoolLine {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UsageHold {
     /// When it lifts, if known.
-    #[cfg_attr(
-        feature = "utoipa",
-        schema(value_type = Option<String>, format = DateTime)
-    )]
     pub until: Option<DateTime<Utc>>,
     /// Why, in the host's words.
     pub reason: String,

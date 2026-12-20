@@ -28,7 +28,6 @@ pub struct After {
     /// or `None` to carry on where the item is.
     pub then: Option<RetryOption>,
     /// When the hold was set.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub since: DateTime<Utc>,
 }
 

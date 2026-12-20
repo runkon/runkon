@@ -85,7 +85,6 @@ pub enum RemoveBlocked {
         /// Who holds it.
         by: Claimant,
         /// Until when the lease holds.
-        #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
         lease_until: DateTime<Utc>,
     },
 }

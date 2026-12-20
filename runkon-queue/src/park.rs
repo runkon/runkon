@@ -21,7 +21,6 @@ pub struct Park {
     /// What a person may do, the recommended option first. Never empty.
     pub options: Vec<RetryOption>,
     /// When the item was parked.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub since: DateTime<Utc>,
     /// A mark that someone is fixing the cause, while it counts.
     pub being_fixed: Option<BeingFixed>,
@@ -243,10 +242,8 @@ pub struct BeingFixed {
     /// Who is doing it, when known.
     pub by: Option<String>,
     /// When the mark was set.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub since: DateTime<Utc>,
     /// When it runs out.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub until: DateTime<Utc>,
 }
 

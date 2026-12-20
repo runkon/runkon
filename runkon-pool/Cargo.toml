@@ -20,12 +20,17 @@ thiserror = "2"
 ulid = "1"
 chrono = { version = "0.4", features = ["serde"] }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
-utoipa = { version = "5", optional = true }
+utoipa = { version = "5", features = ["chrono"], optional = true }
 
 [dev-dependencies]
 # Path only, so `cargo publish` strips it (runkon-test-support is not published).
 runkon-test-support = { path = "../runkon-test-support" }
 tempfile = "3"
+serde_json = "1"
 
 [[test]]
 name = "pool_store_conformance"
+
+[[test]]
+name = "openapi"
+required-features = ["utoipa"]

@@ -26,7 +26,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # The same version as runkon-flow's and runkon-pool's, so the three stores share one
 # `Connection` type.
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
-utoipa = { version = "5", optional = true }
+utoipa = { version = "5", features = ["chrono"], optional = true }
 
 [dev-dependencies]
 # Path only, so `cargo publish` strips it (runkon-test-support is not published).

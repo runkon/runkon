@@ -10,11 +10,11 @@ clippy_args = ["--all-features"]
 # gates the SQLite pool store and its half of the conformance suite (#283); runkon-queue's
 # gates the SQLite queue store, its conformance run and the shared-connection test (#286);
 # runkon-ops's utoipa gates the OpenAPI schemas and their test (#368), and runkon-queue's
-# gates its own (#371).
+# gates its own (#371), as runkon-pool's does.
 [features]
 runkon-flow = ["test-utils", "sqlite"]
 runkon-ops = ["utoipa"]
-runkon-pool = ["sqlite"]
+runkon-pool = ["sqlite", "utoipa"]
 runkon-queue = ["sqlite", "utoipa"]
 runkon-anthropic = ["test-utils"]
 runkon-flow-executors = ["test-utils"]

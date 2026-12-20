@@ -146,6 +146,9 @@ fn the_schemas_match_the_json() {
     let record = &schemas["RunnerRecord"]["properties"];
     assert_eq!(record["heartbeat_at"]["format"], "date-time");
     assert_eq!(record["stopped_at"]["format"], "date-time");
+    // `DateTime` fields carry no attribute: utoipa's `chrono` feature gives their schemas.
+    assert_eq!(record["heartbeat_at"]["type"], "string");
+    assert_eq!(record["stopped_at"]["type"], json!(["string", "null"]));
     assert_eq!(
         record["start_holds"]["items"]["$ref"],
         "#/components/schemas/StartHold"

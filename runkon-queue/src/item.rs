@@ -133,10 +133,8 @@ pub struct QueueItem<P> {
     /// Store-owned.
     pub revision: u64,
     /// The caller's `now` when the item was enqueued.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub created_at: DateTime<Utc>,
     /// The caller's `now` at the item's last write.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub updated_at: DateTime<Utc>,
 }
 

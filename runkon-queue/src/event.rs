@@ -228,13 +228,8 @@ pub enum QueueEvent {
         /// Why, in the host's words.
         reason: String,
         /// When the pause was set.
-        #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
         since: DateTime<Utc>,
         /// When it lifts by itself, if it does.
-        #[cfg_attr(
-            feature = "utoipa",
-            schema(value_type = Option<String>, format = DateTime)
-        )]
         until: Option<DateTime<Utc>>,
         /// What may still go on.
         allow: PauseAllow,

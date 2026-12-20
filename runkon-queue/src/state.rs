@@ -101,7 +101,6 @@ pub enum PhaseState {
         /// Whether a person closed it rather than it finishing its phases.
         closed_by_person: bool,
         /// When.
-        #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
         at: DateTime<Utc>,
     },
 }

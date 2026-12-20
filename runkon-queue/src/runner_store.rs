@@ -84,10 +84,6 @@ pub struct PoolHold {
     /// The pool.
     pub pool: PoolKey,
     /// When the host said to ask again; `None` holds the pool for the current poll only.
-    #[cfg_attr(
-        feature = "utoipa",
-        schema(value_type = Option<String>, format = DateTime)
-    )]
     pub until: Option<DateTime<Utc>>,
     /// Why, in the host's words.
     pub reason: String,
@@ -168,14 +164,9 @@ pub struct Pause {
     /// Why, in the host's words.
     pub reason: String,
     /// When it was set.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub since: DateTime<Utc>,
     /// When it lifts by itself; `None` holds until cleared.
     #[serde(default)]
-    #[cfg_attr(
-        feature = "utoipa",
-        schema(value_type = Option<String>, format = DateTime)
-    )]
     pub until: Option<DateTime<Utc>>,
     /// What may still go on.
     #[serde(default)]
@@ -275,7 +266,6 @@ pub struct RunnerLease {
     /// The previous record's generation plus one, or 1.
     pub generation: u64,
     /// The lease holds up to and including this time.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub lease_until: DateTime<Utc>,
 }
 
@@ -290,19 +280,12 @@ pub struct RunnerRecord {
     /// The lease's generation.
     pub generation: u64,
     /// When it took the lease.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub started_at: DateTime<Utc>,
     /// Its last heartbeat (the grant counts as one).
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub heartbeat_at: DateTime<Utc>,
     /// Its lease holds up to and including this time.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub lease_until: DateTime<Utc>,
     /// When it released the lease, if it did.
-    #[cfg_attr(
-        feature = "utoipa",
-        schema(value_type = Option<String>, format = DateTime)
-    )]
     pub stopped_at: Option<DateTime<Utc>>,
     /// Whether a stop was asked for and not yet seen through.
     pub stop_requested: bool,

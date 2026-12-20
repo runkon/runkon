@@ -57,7 +57,6 @@ pub struct RememberedResult {
     /// The run that ended so; `None` for an answer brought from elsewhere.
     pub run_id: Option<String>,
     /// When it was recorded. A store truncates it to whole microseconds.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub recorded_at: DateTime<Utc>,
 }
 
@@ -104,7 +103,6 @@ pub struct StartTries {
     /// counted as timed out. The grace after it then counts nothing.
     pub settled: bool,
     /// When the run was last started. Truncated to whole microseconds.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub at: DateTime<Utc>,
 }
 
