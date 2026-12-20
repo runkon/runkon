@@ -873,15 +873,14 @@ impl FlowEngine {
             })
         };
 
-        let (token, persistence, registry, exec_info, refresh_stop, refresh_thread) =
-            match entry {
-                Some(e) => e,
-                None => {
-                    return Err(EngineError::Workflow(format!(
-                        "cancel_run: run '{run_id}' is not active in this engine instance"
-                    )))
-                }
-            };
+        let (token, persistence, registry, exec_info, refresh_stop, refresh_thread) = match entry {
+            Some(e) => e,
+            None => {
+                return Err(EngineError::Workflow(format!(
+                    "cancel_run: run '{run_id}' is not active in this engine instance"
+                )))
+            }
+        };
 
         // Mark DB as Cancelling so cross-process engines also observe the signal. A run
         // that has already ended keeps its status.
@@ -4327,8 +4326,10 @@ mod tests {
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
         let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut executors: HashMap<String, Box<dyn crate::traits::action_executor::ActionExecutor>> =
-            HashMap::new();
+        let mut executors: HashMap<
+            String,
+            Box<dyn crate::traits::action_executor::ActionExecutor>,
+        > = HashMap::new();
         for name in ["alpha", "beta"] {
             executors.insert(
                 name.to_string(),

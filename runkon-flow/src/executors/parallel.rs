@@ -572,10 +572,8 @@ pub fn execute_parallel(
                         _ => CancellationReason::EngineShutdown,
                     };
                     scope_token.cancel(reason);
-                    let lease_lost = matches!(
-                        e,
-                        EngineError::Cancelled(CancellationReason::LeaseLost)
-                    );
+                    let lease_lost =
+                        matches!(e, EngineError::Cancelled(CancellationReason::LeaseLost));
                     if !cancel_sent && (lease_lost || state.cancellation.is_cancelled()) {
                         cancel_branches(&state.action_registry, &in_flight);
                     }
