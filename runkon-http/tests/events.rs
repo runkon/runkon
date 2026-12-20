@@ -351,6 +351,9 @@ async fn a_pause_that_runs_out_is_reported_on_the_queue_topic() {
     assert_eq!(first, Some(json!({ "topics": ["pools", "queue"] })));
 
     let next = timeout(Duration::from_secs(30), events.next()).await;
-    assert_eq!(next.expect("a message"), Some(json!({ "topics": ["queue"] })));
+    assert_eq!(
+        next.expect("a message"),
+        Some(json!({ "topics": ["queue"] }))
+    );
     assert!(Utc::now() >= until);
 }

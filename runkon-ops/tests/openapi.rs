@@ -92,7 +92,10 @@ fn the_schemas_match_the_json() {
             "invalid_item_id"
         ])
     );
-    assert_eq!(schemas["Topic"]["enum"], serde_json::json!(["pools", "queue"]));
+    assert_eq!(
+        schemas["Topic"]["enum"],
+        serde_json::json!(["pools", "queue"])
+    );
     let since = &schemas["HolderView"]["properties"]["since"];
     assert_eq!(since["format"], "date-time");
     let required = &schemas["SetCapacity"]["required"];

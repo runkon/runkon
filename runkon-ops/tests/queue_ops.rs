@@ -330,7 +330,10 @@ fn a_parked_item_waits_for_a_person(open: Open) {
         it.park(reason.clone(), now()).expect("park");
     });
     match wait_of(&setup.tickets(), &item) {
-        Some(Wait::Person(PersonRequest::Parked { reason: got, options })) => {
+        Some(Wait::Person(PersonRequest::Parked {
+            reason: got,
+            options,
+        })) => {
             assert_eq!(got, reason);
             assert!(!options.is_empty());
         }

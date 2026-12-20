@@ -145,8 +145,11 @@ pub fn queue_ops(
         pools: Arc::clone(&pools),
         runs: Arc::new(InMemoryWorkflowPersistence::new()),
     };
-    let ops = Ops::from(PoolOps::new(pools).with_max_capacity(8))
-        .with_queue(QueueOps::new(stores, phases(), Tickets));
+    let ops = Ops::from(PoolOps::new(pools).with_max_capacity(8)).with_queue(QueueOps::new(
+        stores,
+        phases(),
+        Tickets,
+    ));
     (ops, queue)
 }
 

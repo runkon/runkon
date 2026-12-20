@@ -319,7 +319,13 @@ fn the_descriptions_list_their_routes() {
     });
     assert_eq!(
         reads,
-        ["events.watch", "pools.get", "pools.list", "queue.get", "queue.list"]
+        [
+            "events.watch",
+            "pools.get",
+            "pools.list",
+            "queue.get",
+            "queue.list"
+        ]
     );
     assert_eq!(
         all,
@@ -379,7 +385,9 @@ fn the_descriptions_have_the_crates_version_and_every_schema() {
         for (_, method, path) in operations(&api) {
             let operation = &api["paths"][&path][method.to_lowercase()];
             let parameters = operation["parameters"].as_array().map_or(0, |parameters| {
-                let in_path = parameters.iter().filter(|parameter| parameter["in"] == "path");
+                let in_path = parameters
+                    .iter()
+                    .filter(|parameter| parameter["in"] == "path");
                 in_path.count()
             });
             assert_eq!(parameters, path.matches('{').count(), "{path}");

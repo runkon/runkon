@@ -168,10 +168,7 @@ static ROUTES: &[Route] = &[
 
 /// The routes of a router: all of them, or only the reads; and those of the queue only when
 /// there is one.
-pub(crate) fn mounted(
-    with_changes: bool,
-    has_queue: bool,
-) -> impl Iterator<Item = &'static Route> {
+pub(crate) fn mounted(with_changes: bool, has_queue: bool) -> impl Iterator<Item = &'static Route> {
     ROUTES
         .iter()
         .filter(move |route| with_changes || route.operation.is_read())
@@ -228,7 +225,8 @@ struct QueueQuery {
 fn list_queue(call: Call) -> Handling {
     Box::pin(async move {
         let QueueQuery { items } = call.query()?;
-        call.run(move |ops, now| ops.queue()?.list(items, now)).await
+        call.run(move |ops, now| ops.queue()?.list(items, now))
+            .await
     })
 }
 
@@ -328,7 +326,12 @@ mod tests {
                     assert!(["pool}", "item}"].contains(&name), "{}", route.path);
                 }
             }
-            assert_eq!(route.path.starts_with("/queue"), route.needs_queue, "{}", route.path);
+            assert_eq!(
+                route.path.starts_with("/queue"),
+                route.needs_queue,
+                "{}",
+                route.path
+            );
         }
     }
 

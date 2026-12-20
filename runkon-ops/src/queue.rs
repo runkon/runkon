@@ -134,7 +134,10 @@ where
             .map(|(stored, item)| self.view(stored, item, &reading, &decoded, now))
             .collect();
         Ok(QueueView {
-            runner: reading.record.as_ref().map(|record| runner_view(record, now)),
+            runner: reading
+                .record
+                .as_ref()
+                .map(|record| runner_view(record, now)),
             busy,
             pause: reading.pause.clone(),
             items,
@@ -147,11 +150,7 @@ where
     /// reads only the item.
     ///
     /// Refusals: `invalid_item_id`, `item_not_found`. Errors: as [`list`](Self::list).
-    pub fn get(
-        &self,
-        item: &str,
-        now: DateTime<Utc>,
-    ) -> Result<ItemView<H::ItemDetail>, OpError> {
+    pub fn get(&self, item: &str, now: DateTime<Utc>) -> Result<ItemView<H::ItemDetail>, OpError> {
         let id = ItemId::from_str(item).map_err(|_| {
             Refusal::new(
                 RefusalCode::InvalidItemId,
@@ -256,9 +255,7 @@ where
                 facts.usage_hold = record
                     .holds
                     .iter()
-                    .find(|hold| {
-                        hold.pool == *pool && hold.until.is_none_or(|until| until > now)
-                    })
+                    .find(|hold| hold.pool == *pool && hold.until.is_none_or(|until| until > now))
                     .map(PoolHold::usage_hold);
             }
         }
@@ -375,7 +372,11 @@ fn runner_view(record: &RunnerRecord, now: DateTime<Utc>) -> RunnerView {
         stop_requested: record.stop_requested,
         stop_delivered: record.stop_delivered,
         drop_holds_requested: record.drop_holds_requested,
-        holds: if live { record.holds.clone() } else { Vec::new() },
+        holds: if live {
+            record.holds.clone()
+        } else {
+            Vec::new()
+        },
         start_holds: record.start_holds_at(now).to_vec(),
     }
 }
@@ -528,11 +529,7 @@ pub trait QueueReads: Send + Sync + fmt::Debug {
 
     /// As [`QueueOps::get`]. Errors: also [`OpError::Failed`] when the detail doesn't
     /// serialize.
-    fn get(
-        &self,
-        item: &str,
-        now: DateTime<Utc>,
-    ) -> Result<ItemView<serde_json::Value>, OpError>;
+    fn get(&self, item: &str, now: DateTime<Utc>) -> Result<ItemView<serde_json::Value>, OpError>;
 }
 
 impl<P, H> QueueReads for QueueOps<P, H>
@@ -558,11 +555,7 @@ where
         })
     }
 
-    fn get(
-        &self,
-        item: &str,
-        now: DateTime<Utc>,
-    ) -> Result<ItemView<serde_json::Value>, OpError> {
+    fn get(&self, item: &str, now: DateTime<Utc>) -> Result<ItemView<serde_json::Value>, OpError> {
         as_json(QueueOps::get(self, item, now)?)
     }
 }
@@ -576,11 +569,7 @@ impl<T: QueueReads + ?Sized> QueueReads for Arc<T> {
         (**self).list(filter, now)
     }
 
-    fn get(
-        &self,
-        item: &str,
-        now: DateTime<Utc>,
-    ) -> Result<ItemView<serde_json::Value>, OpError> {
+    fn get(&self, item: &str, now: DateTime<Utc>) -> Result<ItemView<serde_json::Value>, OpError> {
         (**self).get(item, now)
     }
 }
@@ -707,7 +696,10 @@ mod schema {
                 ("pause", nullable(reference::<Pause>()), false),
                 ("items", array(reference::<ItemView<D>>()), true),
             ];
-            object(fields, "The queue as a person sees it: the runner, and the items.")
+            object(
+                fields,
+                "The queue as a person sees it: the runner, and the items.",
+            )
         }
     }
 

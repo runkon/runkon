@@ -87,7 +87,10 @@ async fn a_bad_or_unknown_item_is_refused() {
     let reply = send(&router, get(&format!("/queue/{NO_ITEM}"))).await;
     assert_eq!(reply.status, 404);
     assert_eq!(reply.code(), "item_not_found");
-    assert_eq!(reply.body["ids"], json!([{ "kind": "item", "id": NO_ITEM }]));
+    assert_eq!(
+        reply.body["ids"],
+        json!([{ "kind": "item", "id": NO_ITEM }])
+    );
 
     for path in ["/queue/not-an-id", "/queue/%FF"] {
         let reply = send(&router, get(path)).await;
@@ -126,7 +129,11 @@ async fn the_pause_is_shown_while_it_holds() {
 #[tokio::test]
 async fn the_authorizer_is_asked_about_the_queue_with_the_item() {
     let authorizer = Fixed::yes();
-    let router = with_changes(working_queue_ops(), HttpConfig::default(), authorizer.clone());
+    let router = with_changes(
+        working_queue_ops(),
+        HttpConfig::default(),
+        authorizer.clone(),
+    );
     assert_eq!(send(&router, get("/queue")).await.status, 200);
     let path = format!("/queue/{OPEN_ITEM}");
     assert_eq!(send(&router, get(&path)).await.status, 200);
