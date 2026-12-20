@@ -1,0 +1,99 @@
+# runkon-http
+
+The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/crates/axum) router that a host mounts in its own web server. So far it covers the pools: list them, and set and reset their sizes.
+
+[![crates.io](https://img.shields.io/crates/v/runkon-http.svg)](https://crates.io/crates/runkon-http)
+[![docs.rs](https://docs.rs/runkon-http/badge.svg)](https://docs.rs/runkon-http)
+[![CI](https://github.com/runkon/runkon/actions/workflows/ci.yml/badge.svg)](https://github.com/runkon/runkon/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
+
+## What it is
+
+| Route | What it does | Refusals |
+|---|---|---|
+| `GET /pools` | every pool in use, and every configured key and pattern | none |
+| `GET /pools/{pool}` | one pool or pattern | `unknown_pool`, `invalid_pool_id` |
+| `PUT /pools/{pool}/capacity` | set a size: `{"capacity": 2, "until": "2027-01-01T12:00:00Z"}`, where `until` is optional | `unknown_pool`, `invalid_pool_id`, `invalid_until`, `capacity_too_large` |
+| `DELETE /pools/{pool}/capacity` | clear it, so the default applies again | `unknown_pool`, `invalid_pool_id` |
+
+- **`{pool}` is the pool's id**, which every pool in an answer has as `id`. `merge:shop/main` is at `/pools/merge:shop~2Fmain`, and the pattern `merge:*` at `/pools/merge:*`. Pools named exactly `.` or `..` can't be reached, because URL clients drop such a path segment, also when it is written `%2E`.
+- **Two routers.** `read_only(ops, config)` has the two reads and asks nobody. `with_changes(ops, config, authorizer)` has all four, and doesn't compile without an authorizer.
+- **It opens no port.** The process, TLS, login and CORS are the host's.
+
+## Who may do what
+
+**The authorizer** is yours to write. It gets the request without its body and the `Action` (the operation, the pool's id from the path, and whether it is a read), and returns the `Actor` who is calling or a denial. It is asked about reads too. There is none in the crate that allows everyone. It runs on the async runtime, so a slow login check belongs in your own middleware.
+
+Two checks run before it, because any page open in a browser on the same machine can reach a local server:
+
+- **`Host`:** every request must name an allowed host. By default those are `localhost`, `127.0.0.1` and `[::1]`, on any port. `HttpConfig::with_hosts` replaces the list.
+- **`Origin`:** a change is refused when its `Origin` isn't in the list, or when the browser marks it `Sec-Fetch-Site: cross-site`. The list is empty by default, so **add the origin of your own pages** with `HttpConfig::with_origins(["http://localhost:3000"])`. A request with neither header, as from `curl`, goes on to the authorizer.
+
+They cover this router only, not your other routes.
+
+## Errors
+
+Every error has a body with a stable `code`, a `message` for a person and the `ids` involved:
+
+```json
+{"code": "unknown_pool", "message": "unknown pool \"merg:*\": it is neither configured nor in use", "ids": [{"kind": "pool", "id": "merg:*"}]}
+```
+
+A refusal of the operation is a 404, 409 or 422. A failure is a 500 with the code `failed` that doesn't say why: the cause goes to the log, through `tracing`. Each change is logged too, with who made it. The [crate docs](https://docs.rs/runkon-http) list all codes.
+
+## Install
+
+```toml
+[dependencies]
+runkon-http = "0.20.0-alpha"
+```
+
+It works with axum 0.8, whose `Router` and request types are part of its API. The router must run on a tokio runtime: operations block on the store, so they run on tokio's blocking threads, at most 8 at once unless `HttpConfig::with_max_blocking` says otherwise.
+
+Optional features:
+
+- `utoipa` — the OpenAPI description, as `runkon_http::openapi::read_only()` and `with_changes()`. Nest it under the prefix you mount the router at, and add your security scheme.
+
+## Usage
+
+```rust
+use axum::http::request::Parts;
+use axum::Router;
+use runkon_http::{Action, Actor, Authorizer, Denied, HttpConfig};
+use runkon_ops::PoolOps;
+
+struct Login { /* … */ }
+
+impl Authorizer for Login {
+    fn authorize(&self, request: &Parts, action: &Action) -> Result<Actor, Denied> {
+        let Some(user) = self.user_of(&request.headers) else {
+            return Err(Denied::unauthenticated("log in first"));
+        };
+        if action.is_read() || user.is_admin {
+            Ok(Actor::new(user.name))
+        } else {
+            Err(Denied::forbidden("only an admin may change pools"))
+        }
+    }
+}
+
+fn app(pools: PoolOps, login: Login) -> Router {
+    let api = runkon_http::with_changes(pools, HttpConfig::default(), login);
+    Router::new().nest("/api", api)
+}
+```
+
+[`examples/token_host.rs`](examples/token_host.rs) is a whole server with a token:
+
+```bash
+RUNKON_TOKEN=secret cargo run -p runkon-http --example token_host
+```
+
+## License
+
+Dual-licensed under either:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or http://www.apache.org/licenses/LICENSE-2.0)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or http://opensource.org/licenses/MIT)
+
+at your option.

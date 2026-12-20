@@ -10,7 +10,8 @@
 //! - **A refusal isn't a failure.** [`OpError::Refused`] has a [`Refusal`] with a stable
 //!   [`code`](Refusal::code), a message for a person and the ids involved; nothing changed.
 //!   [`OpError::Failed`] is a store or host error.
-//! - **No async runtime and no HTTP.** Operations block on the store.
+//! - **No async runtime and no HTTP.** Operations block on the store. The `runkon-http` crate
+//!   has the routes.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -60,5 +61,5 @@
 pub mod error;
 pub mod pools;
 
-pub use error::{IdKind, OpError, Refusal, RefusalCode, RefusedId};
+pub use error::{IdKind, OpError, Refusal, RefusalCode, RefusalKind, RefusedId};
 pub use pools::{CapacityReset, CapacitySet, HolderView, PoolOps, PoolRef, PoolView, SetCapacity};

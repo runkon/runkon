@@ -137,7 +137,8 @@ store.reset_capacity(&PoolKey::new("merge:*"), Utc::now())?;
   it, so it says how long the current holder has had the place.
 - To let people see and change pools from a CLI, a terminal UI or a web app, use
   [`runkon-ops`](../runkon-ops/README.md): its `PoolOps` adds labels, the check for a mistyped
-  key, a capacity limit and refusals with stable codes.
+  key, a capacity limit and refusals with stable codes. For a web or phone app,
+  [`runkon-http`](../runkon-http/README.md) has the same as routes to mount in your server.
 - **SQLite needs `migrate`.** Capacity lives in the `runkon_pool_specs` table, added by
   pool schema version 2; version 3 added the time limit to it. `migrate` brings a database to
   the current version, keeping its places, waiters and capacities, and records the store's

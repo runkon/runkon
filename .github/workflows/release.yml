@@ -42,7 +42,7 @@ jobs:
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
 
       - name: Pre-flight build & test
-        run: cargo test --locked --workspace --features runkon-flow/test-utils,runkon-flow/sqlite,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa
+        run: cargo test --locked --workspace --features runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa
 
       - name: Configure git identity
         run: |
@@ -59,7 +59,7 @@ jobs:
         id: crates-io-auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
-      # Trusted publishing can't create a crate, so a new crate (runkon-ops is the latest)
+      # Trusted publishing can't create a crate, so a new crate (runkon-http is the latest)
       # must be published once by hand before this runs: see scripts/release/publish.sh.
       - name: Publish to crates.io
         env:
