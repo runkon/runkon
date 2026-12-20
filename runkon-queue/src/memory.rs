@@ -513,6 +513,24 @@ impl QueueStore for InMemoryQueueStore {
         Ok(self.lock_results()?.get(&key).cloned())
     }
 
+    fn remembered_many(
+        &self,
+        subjects: &[&str],
+        phase: &PhaseName,
+    ) -> Result<BTreeMap<String, Result<RememberedResult, QueueError>>, QueueError> {
+        if subjects.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let results = self.lock_results()?;
+        Ok(subjects
+            .iter()
+            .filter_map(|subject| {
+                let result = results.get(&(subject.to_string(), phase.clone()))?;
+                Some((subject.to_string(), Ok(result.clone())))
+            })
+            .collect())
+    }
+
     fn remember(&self, result: &RememberedResult) -> Result<(), QueueError> {
         let stored = RememberedResult {
             recorded_at: truncate(result.recorded_at),

@@ -2255,6 +2255,37 @@ impl QueueStore for StaleQueue {
     }
 }
 
+/// `StaleQueue` doesn't override `remembered_many`, so this is the trait's default.
+#[test]
+fn the_default_remembered_many_puts_each_error_in_its_subjects_entry() {
+    let w = world(1);
+    let queue = StaleQueue {
+        inner: Arc::clone(&w.queue),
+        stale: AtomicBool::new(false),
+        unreadable: AtomicBool::new(false),
+        lists: AtomicUsize::new(0),
+        renew_fails: AtomicBool::new(false),
+        renew_rejects: AtomicBool::new(false),
+    };
+    w.remember("check", "v1", park_outcome());
+    let check = PhaseName::from("check");
+    let asked = [TICKET, "missing", TICKET];
+
+    let mut results = queue.remembered_many(&asked, &check).expect("read");
+    assert_eq!(results.len(), 1, "{results:?}");
+    let result = results.remove(TICKET).expect("an entry").expect("readable");
+    assert_eq!(Some(result), w.stored_result());
+
+    queue.unreadable.store(true, Ordering::SeqCst);
+    let results = queue.remembered_many(&asked, &check).expect("read");
+    assert_eq!(results.len(), 2, "one per distinct subject: {results:?}");
+    for subject in [TICKET, "missing"] {
+        let entry = &results[subject];
+        assert!(matches!(entry, Err(QueueError::Backend { .. })), "{entry:?}");
+    }
+    assert!(queue.remembered_many(&[], &check).expect("read").is_empty());
+}
+
 #[test]
 fn a_park_that_does_not_apply_is_tried_again_before_the_run_is_failed() {
     let w = world(1);

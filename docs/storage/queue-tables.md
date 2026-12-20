@@ -159,7 +159,7 @@ How a remembered phase last ended for a subject, reused while the input's finger
 | `run_id` | text, nullable | The run that ended so. Missing for an answer the host brought from elsewhere. Not a reference: the run tables are another crate's. |
 | `recorded_at` | timestamp | When the result was recorded, from the caller. |
 
-Primary key: `(subject, phase)`. `forget` deletes by `subject` alone.
+Primary key: `(subject, phase)`. `forget` deletes by `subject` alone. `remembered_many` reads the rows of many subjects for one phase in one query, whatever the number of subjects. A row it can't read is an error for that subject only and must not fail the others.
 
 The table refers to no item, on purpose: a result outlives the item it came from, so `remove` and `remove_unchanged` never touch it.
 

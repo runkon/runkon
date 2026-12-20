@@ -56,7 +56,10 @@
 //!   one [`RememberedResult`] per subject and phase, replaced whole by a later `remember`.
 //!   They are independent of the items: no item method reads or changes them, so a result
 //!   outlives [`remove`](QueueStore::remove) and a restart. Their `recorded_at` is the
-//!   caller's.
+//!   caller's. [`remembered_many`](QueueStore::remembered_many) gives each distinct subject
+//!   what `remembered` gives it: no entry when nothing is stored, and an error in its own
+//!   entry when its result can't be read, which never hides the others. An empty list reads
+//!   nothing, and a list of any length works.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds. A backend never reads its own clock (no database time functions).
 //! - **Ids** are ULIDs the crate makes ([`ItemId::new`](crate::ItemId::new)); a backend never
@@ -67,6 +70,8 @@
 //!   backend's own errors are boxed into [`QueueError::Backend`].
 //! - **No transactions across stores.** A queue store's methods never join a transaction of
 //!   another store (a workflow store, a pool store); a host orders the calls itself.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Duration, Utc};
 
@@ -308,6 +313,35 @@ pub trait QueueStore: Send + Sync {
         subject: &str,
         phase: &PhaseName,
     ) -> Result<Option<RememberedResult>, QueueError>;
+
+    /// The endings remembered for `subjects` in `phase`, by subject: what
+    /// [`remembered`](Self::remembered) returns for each, in one call. For a host that lists
+    /// its queue with each item's stored answer. Reads only.
+    ///
+    /// A subject with nothing stored has no entry, and one given twice has one entry. An
+    /// empty list returns an empty map and reads nothing. The list may have any length.
+    ///
+    /// A stored result that can't be read is an `Err` in its own subject's entry, so the
+    /// others are still usable. The outer `Err` means that the read failed as a whole.
+    ///
+    /// The default calls `remembered` once per distinct subject, so it isn't one atomic
+    /// step. It can't tell an unreadable result from a store that is down, so it puts every
+    /// error in its subject's entry and never returns the outer `Err`. A store should
+    /// override it with one read.
+    fn remembered_many(
+        &self,
+        subjects: &[&str],
+        phase: &PhaseName,
+    ) -> Result<BTreeMap<String, Result<RememberedResult, QueueError>>, QueueError> {
+        let distinct: BTreeSet<&str> = subjects.iter().copied().collect();
+        Ok(distinct
+            .into_iter()
+            .filter_map(|subject| {
+                let result = self.remembered(subject, phase).transpose()?;
+                Some((subject.to_string(), result))
+            })
+            .collect())
+    }
 
     /// Store `result`, replacing any earlier one for its subject and phase in one atomic
     /// step, with `recorded_at` truncated to whole microseconds.
