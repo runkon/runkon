@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::cancellation::CancellationToken;
 use crate::constants::FLOW_OUTPUT_INSTRUCTION;
@@ -23,6 +23,10 @@ use crate::traits::script_env_provider::ScriptEnvProvider;
 use crate::types::{
     ContextEntry, StepKey, StepResult, WorkflowExecConfig, WorkflowResult, WorkflowRunStep,
 };
+
+/// The longest a wait on the engine's thread sleeps before it looks at the run's
+/// cancellation token and the host's shutdown flag again.
+const WAIT_SLICE: Duration = Duration::from_millis(50);
 
 /// One recorded occurrence of a step in an iteration.
 #[derive(Clone, Default)]
@@ -681,6 +685,51 @@ impl ExecutionState {
         Err(EngineError::Cancelled(CancellationReason::LeaseLost))
     }
 
+    /// Why a wait on the engine's thread must end now, as an error: the run's token is
+    /// cancelled, or the host set the shutdown flag
+    /// ([`WorkflowExecConfig::shutdown`]). The flag alone cancels the token with
+    /// `EngineShutdown`, so the rest of the engine agrees.
+    ///
+    /// The flag is read before the token. The engine sets the flag itself when it cancels a
+    /// run, always after it cancelled the token, so when the flag is seen here the real
+    /// reason is already on the token. Read the other way round, a cancel between the two
+    /// reads would be reported as a shutdown, and on a child's token that would hide the
+    /// parent's reason, because a token's own reason comes first.
+    pub(crate) fn error_if_cancelled_or_shut_down(&self) -> Result<()> {
+        use crate::cancellation_reason::CancellationReason;
+
+        let shut_down = self
+            .exec_config
+            .shutdown
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst));
+        self.cancellation.error_if_cancelled()?;
+        if shut_down {
+            tracing::info!(
+                "run {}: engine shutdown requested, ending its wait",
+                self.workflow_run_id
+            );
+            self.cancellation.cancel(CancellationReason::EngineShutdown);
+            return Err(EngineError::Cancelled(CancellationReason::EngineShutdown));
+        }
+        Ok(())
+    }
+
+    /// Sleep for `duration` in slices of at most [`WAIT_SLICE`], and return the error of
+    /// [`error_if_cancelled_or_shut_down`](Self::error_if_cancelled_or_shut_down) as soon as
+    /// a check between slices gives one. The first check comes before the first slice.
+    pub(crate) fn sleep_unless_cancelled(&self, duration: Duration) -> Result<()> {
+        let started = Instant::now();
+        loop {
+            self.error_if_cancelled_or_shut_down()?;
+            let left = duration.saturating_sub(started.elapsed());
+            if left.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(left.min(WAIT_SLICE));
+        }
+    }
+
     /// Throttled heartbeat tick + external cancel check.
     ///
     /// Bumps `last_heartbeat` in persistence at most once every 5 seconds and
@@ -1062,9 +1111,14 @@ pub fn run_workflow_engine(
     // Finalize run status via persistence
     let wf_run_id = state.workflow_run_id.clone();
     let body_cancelled = matches!(&body_result, Err(EngineError::Cancelled(_)));
+    // An engine shutdown that ended a wait in the `always` block: that block's errors are
+    // non-fatal and the store knows nothing of the shutdown, so only the token tells.
+    let shut_down = state.cancellation.reason()
+        == Some(crate::cancellation_reason::CancellationReason::EngineShutdown);
     // A run marked cancelling while it ran (by a host, or by cancel_run racing the last
     // step) can only finish Cancelled, even when every step succeeded.
     let db_cancelled = !body_cancelled
+        && !shut_down
         && match state.persistence.is_run_cancelled(&wf_run_id) {
             Ok(cancelled) => cancelled,
             Err(e) => {
@@ -1088,7 +1142,7 @@ pub fn run_workflow_engine(
         },
     );
 
-    if body_cancelled || db_cancelled {
+    if body_cancelled || shut_down || db_cancelled {
         state.all_succeeded = false;
         stop_cause = None;
         // The token's reason wins; otherwise the body's own cancel reason (a step
@@ -2756,6 +2810,102 @@ mod tests {
             } else {
                 assert!(res.is_err(), "should detect stuck at iteration {i}");
             }
+        }
+    }
+
+    /// A state whose host gave it a shutdown flag, and the flag.
+    fn make_state_with_shutdown_flag() -> (ExecutionState, Arc<std::sync::atomic::AtomicBool>) {
+        let mut state = make_state_with_counting_persistence(
+            Arc::new(CountingPersistence::new()),
+            "run-1".into(),
+        );
+        let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        state.exec_config.shutdown = Some(Arc::clone(&flag));
+        (state, flag)
+    }
+
+    #[test]
+    fn the_shutdown_flag_alone_cancels_with_engine_shutdown() {
+        use crate::cancellation_reason::CancellationReason as R;
+        let (state, flag) = make_state_with_shutdown_flag();
+        assert!(state.error_if_cancelled_or_shut_down().is_ok());
+        assert!(!state.cancellation.is_cancelled());
+
+        flag.store(true, Ordering::SeqCst);
+        let result = state.error_if_cancelled_or_shut_down();
+        assert!(
+            matches!(result, Err(EngineError::Cancelled(R::EngineShutdown))),
+            "{result:?}"
+        );
+        assert_eq!(state.cancellation.reason(), Some(R::EngineShutdown));
+    }
+
+    #[test]
+    fn a_cancelled_token_keeps_its_reason_over_the_shutdown_flag() {
+        use crate::cancellation_reason::CancellationReason as R;
+        let (state, flag) = make_state_with_shutdown_flag();
+        state.cancellation.cancel(R::UserRequested(None));
+        flag.store(true, Ordering::SeqCst);
+        let result = state.error_if_cancelled_or_shut_down();
+        assert!(
+            matches!(result, Err(EngineError::Cancelled(R::UserRequested(None)))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_childs_shutdown_flag_does_not_hide_its_parents_reason() {
+        use crate::cancellation_reason::CancellationReason as R;
+        let (mut state, flag) = make_state_with_shutdown_flag();
+        let parent = CancellationToken::new();
+        state.cancellation = parent.child();
+        parent.cancel(R::LeaseLost);
+        flag.store(true, Ordering::SeqCst);
+        let result = state.error_if_cancelled_or_shut_down();
+        assert!(
+            matches!(result, Err(EngineError::Cancelled(R::LeaseLost))),
+            "{result:?}"
+        );
+        assert_eq!(state.cancellation.reason(), Some(R::LeaseLost));
+    }
+
+    #[test]
+    fn sleep_unless_cancelled_sleeps_its_full_time() {
+        let (state, _flag) = make_state_with_shutdown_flag();
+        let started = Instant::now();
+        state
+            .sleep_unless_cancelled(Duration::from_millis(120))
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(120));
+    }
+
+    #[test]
+    fn sleep_unless_cancelled_returns_early_on_the_flag_and_on_the_token() {
+        use crate::cancellation_reason::CancellationReason as R;
+        for by_flag in [true, false] {
+            let (state, flag) = make_state_with_shutdown_flag();
+            let token = state.cancellation.clone();
+            let stopper = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                if by_flag {
+                    flag.store(true, Ordering::SeqCst);
+                } else {
+                    token.cancel(R::Timeout);
+                }
+            });
+            let started = Instant::now();
+            let result = state.sleep_unless_cancelled(Duration::from_secs(30));
+            stopper.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10));
+            let expected = if by_flag {
+                R::EngineShutdown
+            } else {
+                R::Timeout
+            };
+            assert!(
+                matches!(&result, Err(EngineError::Cancelled(r)) if *r == expected),
+                "{result:?}"
+            );
         }
     }
 

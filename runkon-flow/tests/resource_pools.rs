@@ -8,7 +8,7 @@ mod common;
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use runkon_flow::traits::script_env_provider::NoOpScriptEnvProvider;
 use runkon_flow::types::{GatePlace, WaitingOn, WorkflowResult, WorkflowRun, NO_AGENT_POOL};
 use runkon_flow::{
     CancellationReason, ChildRunInput, FlowEngine, FlowEngineBuilder, ItemProviderRegistry,
+    RunCancellationCause,
 };
 use runkon_pool::{
     Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore,
@@ -2807,4 +2808,316 @@ fn a_gate_place_is_kept_in_a_pool_set_to_0_while_a_sibling_works(make_pools: Mak
     for seen in &two {
         assert_eq!(holders_of(seen, "merge"), vec!["item-1".to_string()]);
     }
+}
+
+// ---------------------------------------------------------------------------
+// The host's shutdown flag ends a wait in the process (#391)
+// ---------------------------------------------------------------------------
+
+/// Give `h`'s runs a shutdown flag, and a poll interval far longer than the tests allow, so
+/// only a check between polls can end a wait in time.
+fn with_shutdown_flag(h: &mut Harness) -> Arc<AtomicBool> {
+    let flag = Arc::new(AtomicBool::new(false));
+    h.exec.shutdown = Some(Arc::clone(&flag));
+    h.exec.poll_interval = Duration::from_secs(30);
+    flag
+}
+
+/// The result of the run on `engine`, which must end within `limit`. Never a bare `join`: a
+/// wait that doesn't end must fail the test, not hang it.
+fn ends_within(limit: Duration, engine: std::thread::JoinHandle<WorkflowResult>) -> WorkflowResult {
+    let deadline = std::time::Instant::now() + limit;
+    while !engine.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the run still waits after {limit:?}"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    engine.join().expect("the engine's thread")
+}
+
+fn cancel_reason(result: &WorkflowResult) -> Option<CancellationReason> {
+    result
+        .extensions
+        .get::<RunCancellationCause>()
+        .map(|cause| cause.reason.clone())
+}
+
+fn in_line(store: &Pools, pool: &str) {
+    eventually("the run is in the pool's line", || {
+        (waiters(store, pool).len() == 1).then_some(())
+    });
+}
+
+/// `result` and the stored status of `run_id` say an engine shutdown cancelled it.
+fn assert_shut_down(h: &Harness, run_id: &str, result: &WorkflowResult) {
+    assert!(result.suspended.is_none());
+    assert!(!result.all_succeeded);
+    assert_eq!(
+        cancel_reason(result),
+        Some(CancellationReason::EngineShutdown)
+    );
+    assert_eq!(h.run(run_id).status, WorkflowRunStatus::Cancelled);
+}
+
+/// A run whose `always` step `a` needs pool `x`.
+fn always_on_x() -> WorkflowDef {
+    make_def_with_always(
+        "wf",
+        vec![script("s", "true", None)],
+        vec![call("a", Some("x"))],
+    )
+}
+
+impl Harness {
+    /// Start the child `name` on a thread of its own as a run that never suspends, cancelled
+    /// through `cancellation`.
+    fn start_never_suspending(
+        &self,
+        name: &str,
+        cancellation: CancellationToken,
+    ) -> std::thread::JoinHandle<WorkflowResult> {
+        let parent = self.new_run("parent", None);
+        let (h, name) = (self.clone(), name.to_string());
+        std::thread::spawn(move || {
+            let ctx = h
+                .state(&parent.id, "parent")
+                .child_workflow_context()
+                .with_never_suspend(true);
+            let input = ChildWorkflowInput {
+                inputs: HashMap::new(),
+                iteration: 0,
+                as_identity: None,
+                depth: 1,
+                parent_step_id: None,
+                cancellation,
+            };
+            h.execute_child(&name, &ctx, input).expect("run_child")
+        })
+    }
+
+    /// The only child run started so far.
+    fn only_child(&self) -> String {
+        let children: Vec<String> = self.child_inputs.lock().unwrap().keys().cloned().collect();
+        assert_eq!(children.len(), 1);
+        children[0].clone()
+    }
+}
+
+#[test]
+fn the_shutdown_flag_ends_a_wait_in_always() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    occupy(&store, "x", "other-run");
+    let mut h = Harness::new(memory(), &store, &[]);
+    let flag = with_shutdown_flag(&mut h);
+    let (run_id, engine) = h.start_on_thread(&always_on_x());
+    in_line(&store, "x");
+
+    flag.store(true, Ordering::SeqCst);
+    let result = ends_within(Duration::from_secs(1), engine);
+    assert_shut_down(&h, &run_id, &result);
+    assert!(waiters(&store, "x").is_empty());
+    assert!(h.probe.seen("a").is_empty());
+}
+
+#[test]
+fn the_shutdown_flag_ends_the_wait_of_a_run_that_never_suspends() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    occupy(&store, "x", "other-run");
+    let child = make_def("child", vec![call("a", Some("x"))]);
+    let mut h = Harness::new(memory(), &store, &[child]);
+    let flag = with_shutdown_flag(&mut h);
+    let engine = h.start_never_suspending("child", CancellationToken::new());
+    in_line(&store, "x");
+
+    flag.store(true, Ordering::SeqCst);
+    let result = ends_within(Duration::from_secs(1), engine);
+    assert_shut_down(&h, &h.only_child(), &result);
+    assert!(waiters(&store, "x").is_empty());
+    assert!(h.probe.seen("a").is_empty());
+}
+
+#[test]
+fn the_shutdown_flag_ends_a_waiting_child_and_its_parent_without_a_retry() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    occupy(&store, "x", "other-run");
+    let child = make_def("child", vec![call("a", Some("x"))]);
+    let WorkflowNode::CallWorkflow(node) = call_wf("child", None) else {
+        unreachable!("call_wf() builds a call workflow node");
+    };
+    let def = make_def_with_always(
+        "wf",
+        vec![script("s", "true", None)],
+        vec![WorkflowNode::CallWorkflow(CallWorkflowNode {
+            retries: 2,
+            ..node
+        })],
+    );
+    let mut h = Harness::new(memory(), &store, &[child]);
+    let flag = with_shutdown_flag(&mut h);
+    let (run_id, engine) = h.start_on_thread(&def);
+    in_line(&store, "x");
+
+    flag.store(true, Ordering::SeqCst);
+    let result = ends_within(Duration::from_secs(1), engine);
+    assert_shut_down(&h, &run_id, &result);
+    assert_eq!(h.child_starts.load(Ordering::SeqCst), 1, "no retry");
+    assert_eq!(
+        h.run(&h.only_child()).status,
+        WorkflowRunStatus::Cancelled,
+        "the child"
+    );
+    assert!(waiters(&store, "x").is_empty());
+    assert!(h.probe.seen("a").is_empty());
+}
+
+#[test]
+fn the_shutdown_flag_ends_a_waiting_foreach_child_and_its_parent() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    occupy(&store, "x", "other-run");
+    let child = make_def("child", vec![call("a", Some("x"))]);
+    let def = make_def_with_always(
+        "wf",
+        vec![script("s", "true", None)],
+        vec![foreach("child", 1, None)],
+    );
+    let mut h = Harness::new(memory(), &store, &[child]).with_items(vec![("i1", "one")]);
+    let flag = with_shutdown_flag(&mut h);
+    let (run_id, engine) = h.start_on_thread(&def);
+    in_line(&store, "x");
+
+    flag.store(true, Ordering::SeqCst);
+    let result = ends_within(Duration::from_secs(1), engine);
+    assert_shut_down(&h, &run_id, &result);
+    assert_eq!(h.run(&h.only_child()).status, WorkflowRunStatus::Cancelled);
+    assert!(waiters(&store, "x").is_empty());
+    assert!(h.probe.seen("a").is_empty());
+}
+
+#[test]
+fn the_shutdown_flag_ends_the_wait_for_the_gate_place() {
+    let store = pool_store(&[("agent", 1), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let flag = with_shutdown_flag(&mut h);
+    // The gate must see its answer soon, so this test polls often.
+    h.exec.poll_interval = Duration::from_millis(20);
+    let def = make_def_with_always("wf", vec![review()], vec![call("cleanup", None)]);
+    let (run_id, engine) = h.start_on_thread(&def);
+    eventually("the place is free at the gate", || {
+        let at_gate = h.review_row(&run_id).is_some();
+        (at_gate && holding(&store, "merge").is_empty()).then_some(())
+    });
+    occupy(&store, "merge", "other-item");
+    h.approve_review(&run_id);
+    in_line(&store, "merge");
+
+    flag.store(true, Ordering::SeqCst);
+    let result = ends_within(Duration::from_secs(1), engine);
+    assert_shut_down(&h, &run_id, &result);
+    assert!(waiters(&store, "merge").is_empty());
+    assert!(h.probe.seen("cleanup").is_empty());
+}
+
+#[test]
+fn a_run_whose_shutdown_flag_is_set_before_it_starts_does_not_wait() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    occupy(&store, "x", "other-run");
+    let mut h = Harness::new(memory(), &store, &[]);
+    with_shutdown_flag(&mut h).store(true, Ordering::SeqCst);
+    let (run_id, engine) = h.start_on_thread(&always_on_x());
+    // More than a second: the run's script step, which doesn't see the flag, runs first.
+    let result = ends_within(Duration::from_secs(5), engine);
+    assert_shut_down(&h, &run_id, &result);
+    assert!(waiters(&store, "x").is_empty());
+    assert!(h.probe.seen("a").is_empty());
+}
+
+#[test]
+fn cancel_run_during_a_wait_keeps_its_reason_over_the_shutdown_flag_it_sets() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    occupy(&store, "x", "other-run");
+    let mut h = Harness::new(memory(), &store, &[]);
+    let flag = with_shutdown_flag(&mut h);
+    let (run_id, engine) = h.start_on_thread(&always_on_x());
+    in_line(&store, "x");
+
+    let reason = CancellationReason::UserRequested(Some("stop".to_string()));
+    h.engine
+        .cancel_run(&run_id, reason.clone())
+        .expect("the run is active");
+    let result = ends_within(Duration::from_secs(1), engine);
+    assert!(flag.load(Ordering::SeqCst), "cancel_run sets the flag too");
+    assert_eq!(cancel_reason(&result), Some(reason));
+    assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Cancelled);
+    assert!(waiters(&store, "x").is_empty());
+}
+
+#[test]
+fn a_cancelled_token_alone_ends_a_wait() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    occupy(&store, "x", "other-run");
+    let child = make_def("child", vec![call("a", Some("x"))]);
+    let mut h = Harness::new(memory(), &store, &[child]);
+    let flag = with_shutdown_flag(&mut h);
+    let token = CancellationToken::new();
+    let engine = h.start_never_suspending("child", token.clone());
+    in_line(&store, "x");
+
+    token.cancel(CancellationReason::Timeout);
+    let result = ends_within(Duration::from_secs(1), engine);
+    assert!(!flag.load(Ordering::SeqCst));
+    assert_eq!(cancel_reason(&result), Some(CancellationReason::Timeout));
+    assert_eq!(h.run(&h.only_child()).status, WorkflowRunStatus::Cancelled);
+    assert!(waiters(&store, "x").is_empty());
+    assert!(h.probe.seen("a").is_empty());
+}
+
+#[test]
+fn a_cancel_written_to_the_store_alone_ends_a_wait() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    occupy(&store, "x", "other-run");
+    let mut h = Harness::new(memory(), &store, &[]);
+    let flag = with_shutdown_flag(&mut h);
+    // The store is read between polls.
+    h.exec.poll_interval = Duration::from_millis(20);
+    let run = h.new_run("wf", None);
+    let heartbeat = Arc::new(AtomicI64::new(0));
+    let engine = {
+        let (h, id, heartbeat) = (h.clone(), run.id.clone(), Arc::clone(&heartbeat));
+        std::thread::spawn(move || {
+            let mut state = h.state(&id, "wf");
+            state.last_heartbeat_at = heartbeat;
+            h.engine.run(&always_on_x(), &mut state).expect("run")
+        })
+    };
+    in_line(&store, "x");
+
+    let write = h
+        .persistence
+        .update_run_status(
+            &run.id,
+            WorkflowRunStatus::Cancelling,
+            None,
+            None,
+            chrono::Utc::now(),
+        )
+        .expect("mark cancelling");
+    assert_eq!(
+        write,
+        runkon_flow::traits::persistence::RunStatusWrite::Applied
+    );
+    // The engine reads the store at most every 5 seconds; make the next read due now.
+    heartbeat.store(0, Ordering::SeqCst);
+    let result = ends_within(Duration::from_secs(1), engine);
+    assert!(!flag.load(Ordering::SeqCst));
+    assert_eq!(
+        cancel_reason(&result),
+        Some(CancellationReason::UserRequested(None))
+    );
+    assert_eq!(h.run(&run.id).status, WorkflowRunStatus::Cancelled);
+    assert!(waiters(&store, "x").is_empty());
+    assert!(h.probe.seen("a").is_empty());
 }

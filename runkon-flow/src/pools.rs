@@ -639,9 +639,11 @@ fn suspension(state: &mut ExecutionState, pool: &PoolKey, step_name: &str) -> En
 }
 
 /// Wait in-process for a place (an `always` step never suspends): call `try_acquire` again
-/// every `poll_interval` until it says the place was granted, checking for cancellation in
-/// between. The lease-refresh thread keeps the run's lease alive meanwhile. A cancelled wait
-/// gives up `holder`'s waiter row.
+/// every `poll_interval` until it says the place was granted, checking for cancellation and
+/// for the host's shutdown flag in between, also before the first sleep. The lease-refresh
+/// thread keeps the run's lease alive meanwhile. A wait that ends this way gives up
+/// `holder`'s waiter row and returns the cancel error; the flag cancels the run with
+/// `EngineShutdown`.
 fn wait_in_process(
     state: &ExecutionState,
     config: &PoolConfig,
@@ -658,25 +660,18 @@ fn wait_in_process(
         .exec_config
         .poll_interval
         .max(Duration::from_millis(10));
-    let slice = poll.min(Duration::from_millis(50));
     loop {
-        let started = std::time::Instant::now();
-        while started.elapsed() < poll {
-            if state.cancellation.is_cancelled() {
-                break;
-            }
-            std::thread::sleep(slice);
-        }
-        let cancelled =
-            state.cancellation.is_cancelled() || state.check_cancellation_throttled().is_err();
-        if cancelled {
+        let waited = state
+            .sleep_unless_cancelled(poll)
+            .and_then(|()| state.check_cancellation_throttled());
+        if let Err(cancelled) = waited {
             if let Err(e) = config.store.cancel_wait(pool, holder) {
                 tracing::warn!(
                     "run {}: could not leave the waiters of pool {pool}: {e}",
                     state.workflow_run_id
                 );
             }
-            return state.cancellation.error_if_cancelled();
+            return Err(cancelled);
         }
         if try_acquire(state)? {
             return Ok(());

@@ -505,6 +505,14 @@ pub struct WorkflowExecConfig {
     pub step_timeout: Duration,
     pub fail_fast: bool,
     pub dry_run: bool,
+    /// The host's shutdown flag, shared by the run and its child runs. Set it to make the
+    /// engine let go of the run's thread: executors get it as `RunContext::shutdown`, and a
+    /// run that waits in its process, at a gate or for a pool place, sees it within 50 ms.
+    /// Such a run ends cancelled with `CancellationReason::EngineShutdown`, which is final:
+    /// it can't be resumed. To resume a run at its gate after a restart, don't set the flag
+    /// for that run. A script step that runs doesn't see the flag.
+    ///
+    /// The engine sets the flag too, when it cancels a run or loses its lease.
     pub shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Event sinks that receive observability events after each state transition.
     /// Defaults to empty (no sinks). Use `..WorkflowExecConfig::default()` spread

@@ -112,8 +112,10 @@ fn signal_lease_abort(
     registry: Arc<ActionRegistry>,
     exec_info: Arc<Mutex<Option<(String, String)>>>,
 ) {
-    shutdown.store(true, Ordering::SeqCst);
+    // The token first: a wait that sees the flag reads the reason from the token, and takes
+    // a flag with no reason for an engine shutdown.
     cancellation.cancel(CancellationReason::LeaseLost);
+    shutdown.store(true, Ordering::SeqCst);
     let snap = exec_info.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some((exec_label, step_id)) = snap {
         std::thread::spawn(move || {
@@ -903,11 +905,13 @@ impl FlowEngine {
             }
         }
 
+        // Signal the cancellation token so the engine halts at the next step boundary. It
+        // comes before the flag: a wait that sees the flag reads the reason from the token,
+        // and takes a flag with no reason for an engine shutdown.
+        token.cancel(reason);
+
         // Set the executor shutdown flag so the in-flight step stops promptly.
         shutdown.store(true, Ordering::SeqCst);
-
-        // Signal the cancellation token so the engine halts at the next step boundary.
-        token.cancel(reason);
 
         // Fire-and-forget: call executor.cancel() on the currently running step, if any.
         let exec_snap = exec_info.lock().unwrap_or_else(|e| e.into_inner()).clone();
@@ -1332,8 +1336,9 @@ impl Drop for FlowEngine {
             // Stop the refresh thread first so it exits before we cancel the token.
             stop_refresh_thread(&entry.refresh_stop, entry.refresh_thread.as_ref());
             // Dropping refresh_handle detaches the thread; no join in Drop to avoid deadlock.
-            entry.shutdown.store(true, Ordering::SeqCst);
+            // The token before the flag, as in `cancel_run`.
             entry.token.cancel(CancellationReason::EngineShutdown);
+            entry.shutdown.store(true, Ordering::SeqCst);
         }
     }
 }

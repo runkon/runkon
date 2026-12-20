@@ -130,9 +130,9 @@ fn handle_child_stop(
     }
 }
 
-/// When the parent was cancelled, or the child was user-cancelled (which cancels the
-/// parent too), record the step as cancelled and return the cancel error. `None` means
-/// the outcome is an ordinary success or failure.
+/// When the parent was cancelled, or the child was cancelled by the user or by an engine
+/// shutdown (which cancels the parent too), record the step as cancelled and return the
+/// cancel error. `None` means the outcome is an ordinary success or failure.
 fn handle_child_cancel(
     state: &ExecutionState,
     step: super::StepRef<'_>,
@@ -146,7 +146,7 @@ fn handle_child_cancel(
     // reaches the engine through it, and the child it stopped may come back as a failure.
     let reason = (if let Some(reason) = super::run_cancel_reason(state) {
         Some(EngineError::Cancelled(reason))
-    } else if let Some(reason) = super::child_user_cancel(outcome, child_token) {
+    } else if let Some(reason) = super::child_cancel_to_propagate(outcome, child_token) {
         state.cancellation.cancel(reason.clone());
         Some(EngineError::Cancelled(reason))
     } else {

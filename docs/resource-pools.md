@@ -330,7 +330,9 @@ A step in an `always` block (or a child run started from one) that needs a full 
 waits in-process instead: it asks again every `poll_interval`, with the run's lease kept
 alive by the refresh thread. It also waits when the pool has more holders than its size, so
 with the size at 0 it waits until the size is raised or the run is cancelled. Cancelling the
-run ends the wait and removes its waiter row.
+run ends the wait and removes its waiter row. So does setting the host's shutdown flag
+(`WorkflowExecConfig::shutdown`), within 50 ms: the run then ends cancelled with
+`CancellationReason::EngineShutdown`, and a cancelled run can't be resumed.
 An `always` step in a child run may wait while its ancestors hold places.
 
 ## What the host owns
