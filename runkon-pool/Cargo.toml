@@ -25,6 +25,8 @@ utoipa = { version = "5", optional = true }
 [dev-dependencies]
 # Path only, so `cargo publish` strips it (runkon-test-support is not published).
 runkon-test-support = { path = "../runkon-test-support" }
+# `trace` counts the statements a read runs; only the tests need it.
+rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 tempfile = "3"
 
 [[test]]
