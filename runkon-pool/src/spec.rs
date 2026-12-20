@@ -672,7 +672,7 @@ mod tests {
             c.set_override(&PoolKey::new(key), 5, Some(until), t0())
                 .unwrap();
         }
-        let size = |key: &str, default_capacity, live: bool| PoolSize {
+        let size = |key: &str, default_capacity: Option<u32>, live: bool| PoolSize {
             key: PoolKey::new(key),
             capacity: if live { 5 } else { default_capacity.unwrap() },
             default_capacity,
