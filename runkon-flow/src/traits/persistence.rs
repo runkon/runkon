@@ -59,7 +59,7 @@ use crate::cancellation_reason::CancellationReason;
 use crate::dsl::GateKind;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
-use crate::types::{WaitingOn, WorkflowRun, WorkflowRunStep};
+use crate::types::{RunSummary, WaitingOn, WorkflowRun, WorkflowRunStep};
 
 pub use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
@@ -526,6 +526,120 @@ pub enum FanOutItemUpdate {
 /// whole and one this long may have been cut off.
 pub const ACTIVE_RUNS_LIMIT: usize = 500;
 
+/// The largest `limit` [`RunStore::list_runs`] accepts. A larger one is refused, not
+/// clamped.
+pub const LIST_RUNS_LIMIT: usize = 500;
+
+/// Which runs [`RunStore::list_runs`] returns. Every condition set must hold.
+///
+/// The default, [`RunFilter::new`], is every run that isn't dismissed: any status, any
+/// workflow, roots and children alike. Build a filter with the methods; the fields are
+/// public to read, and the struct is `#[non_exhaustive]` so a later filter is not a
+/// breaking change.
+///
+/// ```
+/// use runkon_flow::status::WorkflowRunStatus;
+/// use runkon_flow::traits::persistence::{RunFilter, RunParent};
+///
+/// let filter = RunFilter::new()
+///     .statuses([WorkflowRunStatus::Completed, WorkflowRunStatus::Failed])
+///     .workflow_name("deploy")
+///     .roots_only();
+/// assert_eq!(filter.parent, RunParent::RootsOnly);
+/// assert!(!filter.include_dismissed);
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RunFilter {
+    /// The statuses a run may have. Empty means any status.
+    pub statuses: Vec<WorkflowRunStatus>,
+    /// The workflow a run must be of, matched exactly. `None` means any workflow.
+    pub workflow_name: Option<String>,
+    /// Where a run must sit in the tree of runs.
+    pub parent: RunParent,
+    /// Whether dismissed runs count. `false` (the default) leaves them out.
+    pub include_dismissed: bool,
+}
+
+impl RunFilter {
+    /// Every run that isn't dismissed.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Only runs whose status is one of `statuses`. An empty list means any status.
+    pub fn statuses(mut self, statuses: impl IntoIterator<Item = WorkflowRunStatus>) -> Self {
+        self.statuses = statuses.into_iter().collect();
+        self
+    }
+
+    /// Only runs of the workflow named `name`, matched exactly.
+    pub fn workflow_name(mut self, name: impl Into<String>) -> Self {
+        self.workflow_name = Some(name.into());
+        self
+    }
+
+    /// Only root runs: runs with no `parent_workflow_run_id`. Replaces
+    /// [`children_of`](Self::children_of).
+    pub fn roots_only(mut self) -> Self {
+        self.parent = RunParent::RootsOnly;
+        self
+    }
+
+    /// Only the direct children of the run `run_id`: runs whose `parent_workflow_run_id`
+    /// is `run_id`. Grandchildren are left out. Replaces [`roots_only`](Self::roots_only).
+    pub fn children_of(mut self, run_id: impl Into<String>) -> Self {
+        self.parent = RunParent::ChildrenOf(run_id.into());
+        self
+    }
+
+    /// Whether dismissed runs count. They are left out unless this is `true`.
+    pub fn include_dismissed(mut self, include: bool) -> Self {
+        self.include_dismissed = include;
+        self
+    }
+}
+
+/// Where a run listed by [`RunStore::list_runs`] must sit in the tree of runs, by its
+/// `parent_workflow_run_id`. (`WorkflowRun::parent_run_id` is the host's own id and plays
+/// no part.)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RunParent {
+    /// Any run, root or child.
+    #[default]
+    Any,
+    /// Only runs with no parent run.
+    RootsOnly,
+    /// Only the direct children of the run with this id.
+    ChildrenOf(String),
+}
+
+/// Check [`RunStore::list_runs`]'s `after` and `limit` for the built-in backends, and
+/// return the cursor in canonical form (uppercase Crockford base32), so it compares
+/// correctly with stored ids.
+pub(crate) fn check_list_args(
+    after: Option<&str>,
+    limit: usize,
+) -> Result<Option<String>, EngineError> {
+    if !(1..=LIST_RUNS_LIMIT).contains(&limit) {
+        return Err(EngineError::Persistence(format!(
+            "list_runs: limit {limit} is out of range; it must be between 1 and \
+             {LIST_RUNS_LIMIT}"
+        )));
+    }
+    after
+        .map(|cursor| {
+            ulid::Ulid::from_string(cursor)
+                .map(|id| id.to_string())
+                .map_err(|e| {
+                    EngineError::Persistence(format!(
+                        "list_runs: the cursor {cursor:?} is not a run id: {e}"
+                    ))
+                })
+        })
+        .transpose()
+}
+
 /// Run rows: creating and reading runs, their status, and what a waiting run waits on.
 ///
 /// One of the five stores whose union is [`WorkflowPersistence`]. All methods acquire a
@@ -550,6 +664,31 @@ pub trait RunStore: Send + Sync {
         &self,
         statuses: &[WorkflowRunStatus],
     ) -> Result<Vec<WorkflowRun>, EngineError>;
+    /// Every run the filter matches, ended ones included, newest first by id, at most
+    /// `limit` of them. The definition snapshot is left out: each [`RunSummary`] says
+    /// whether the run has one, and [`get_run`](Self::get_run) reads it.
+    ///
+    /// **Order and the cursor.** Runs come in descending order of id. Ids are ULIDs made
+    /// from the real clock when the run is created, so this order can differ from
+    /// `started_at`, which comes from the caller's `now`. Runs made in the same
+    /// millisecond keep a fixed order, set by the random part of their ids. With `after`,
+    /// only runs whose id is less than `after` are returned: pass the last id of a full
+    /// page to read the next one. A page shorter than `limit` is the last. A run created
+    /// after the first page has a newer id, so it neither shows twice nor pushes an older
+    /// run off a later page.
+    ///
+    /// **Refusals.** `limit` must be between 1 and [`LIST_RUNS_LIMIT`]; 0 or more than
+    /// the limit is an `EngineError::Persistence`, not clamped. An `after` that isn't a
+    /// ULID is refused the same way. A lowercase ULID is accepted.
+    ///
+    /// A backend needs an index for each filter, ordered by id, to answer a page without
+    /// reading the whole table: `docs/storage/workflow-tables.md` lists SQLite's.
+    fn list_runs(
+        &self,
+        filter: &RunFilter,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunSummary>, EngineError>;
     /// Update a run's status without a lease fence, for hosts and
     /// `FlowEngine::cancel_run`. The engine itself uses
     /// [`update_run_status_fenced`](Self::update_run_status_fenced).
@@ -840,6 +979,64 @@ mod tests {
         .expect("walk");
         assert_eq!(stopped, None);
         seen
+    }
+
+    #[test]
+    fn a_run_filter_defaults_to_every_run_not_dismissed() {
+        let filter = RunFilter::new();
+        assert!(filter.statuses.is_empty());
+        assert_eq!(filter.workflow_name, None);
+        assert_eq!(filter.parent, RunParent::Any);
+        assert!(!filter.include_dismissed);
+    }
+
+    #[test]
+    fn a_run_filter_is_built_with_its_methods() {
+        let filter = RunFilter::new()
+            .statuses([WorkflowRunStatus::Failed, WorkflowRunStatus::Stopped])
+            .workflow_name("deploy")
+            .children_of("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+            .include_dismissed(true);
+        assert_eq!(
+            filter.statuses,
+            [WorkflowRunStatus::Failed, WorkflowRunStatus::Stopped]
+        );
+        assert_eq!(filter.workflow_name.as_deref(), Some("deploy"));
+        assert_eq!(
+            filter.parent,
+            RunParent::ChildrenOf("01ARZ3NDEKTSV4RRFFQ69G5FAV".into())
+        );
+        assert!(filter.include_dismissed);
+        // The last of roots_only and children_of wins.
+        assert_eq!(filter.roots_only().parent, RunParent::RootsOnly);
+    }
+
+    #[test]
+    fn list_args_refuse_a_limit_out_of_range() {
+        for limit in [0, LIST_RUNS_LIMIT + 1] {
+            let err = check_list_args(None, limit).expect_err("refused");
+            assert!(
+                err.to_string().contains(&LIST_RUNS_LIMIT.to_string()),
+                "{err}"
+            );
+        }
+        assert_eq!(check_list_args(None, 1).expect("accepted"), None);
+        assert_eq!(check_list_args(None, LIST_RUNS_LIMIT).expect("accepted"), None);
+    }
+
+    #[test]
+    fn list_args_refuse_a_cursor_that_is_not_a_ulid() {
+        assert!(check_list_args(Some("not-a-run-id"), 10).is_err());
+        assert!(check_list_args(Some(""), 10).is_err());
+    }
+
+    #[test]
+    fn list_args_put_the_cursor_in_canonical_form() {
+        let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+        assert_eq!(
+            check_list_args(Some(&id.to_lowercase()), 10).expect("accepted"),
+            Some(id.to_string())
+        );
     }
 
     #[test]

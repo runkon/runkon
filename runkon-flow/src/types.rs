@@ -391,6 +391,106 @@ pub struct WorkflowRun {
     pub generation: i64,
 }
 
+/// A run as [`RunStore::list_runs`](crate::traits::persistence::RunStore::list_runs)
+/// returns it: every field of [`WorkflowRun`] except the definition snapshot, which can be
+/// large and which a list leaves out. There is no snapshot field to read as "none":
+/// [`has_definition_snapshot`](Self::has_definition_snapshot) says whether the run has
+/// one, and [`get_run`](crate::traits::persistence::RunStore::get_run) reads it.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, Serialize)]
+pub struct RunSummary {
+    pub id: String,
+    pub workflow_name: String,
+    pub parent_run_id: String,
+    pub status: WorkflowRunStatus,
+    pub dry_run: bool,
+    pub trigger: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub result_summary: Option<String>,
+    /// Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it
+    /// stopped.
+    pub error: Option<String>,
+    /// Whether the run has a definition snapshot. A list leaves the snapshot itself out.
+    pub has_definition_snapshot: bool,
+    pub inputs: HashMap<String, String>,
+    pub parent_workflow_run_id: Option<String>,
+    pub iteration: i64,
+    /// What the run waits for while `Waiting`: its own gate, or a descendant's wait.
+    pub waiting_on: Option<WaitingOn>,
+    pub workflow_title: Option<String>,
+    pub total_duration_ms: Option<i64>,
+    pub dismissed: bool,
+    #[serde(skip)]
+    pub extensions: Extensions,
+    #[serde(skip)]
+    pub owner_token: Option<String>,
+    #[serde(skip)]
+    pub lease_until: Option<String>,
+    #[serde(skip)]
+    pub generation: i64,
+}
+
+impl From<WorkflowRun> for RunSummary {
+    fn from(run: WorkflowRun) -> Self {
+        Self {
+            has_definition_snapshot: run.definition_snapshot.is_some(),
+            id: run.id,
+            workflow_name: run.workflow_name,
+            parent_run_id: run.parent_run_id,
+            status: run.status,
+            dry_run: run.dry_run,
+            trigger: run.trigger,
+            started_at: run.started_at,
+            ended_at: run.ended_at,
+            result_summary: run.result_summary,
+            error: run.error,
+            inputs: run.inputs,
+            parent_workflow_run_id: run.parent_workflow_run_id,
+            iteration: run.iteration,
+            waiting_on: run.waiting_on,
+            workflow_title: run.workflow_title,
+            total_duration_ms: run.total_duration_ms,
+            dismissed: run.dismissed,
+            extensions: run.extensions,
+            owner_token: run.owner_token,
+            lease_until: run.lease_until,
+            generation: run.generation,
+        }
+    }
+}
+
+impl RunSummary {
+    /// The full run, with the definition snapshot a backend read separately.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn into_run(self, definition_snapshot: Option<String>) -> WorkflowRun {
+        WorkflowRun {
+            id: self.id,
+            workflow_name: self.workflow_name,
+            parent_run_id: self.parent_run_id,
+            status: self.status,
+            dry_run: self.dry_run,
+            trigger: self.trigger,
+            started_at: self.started_at,
+            ended_at: self.ended_at,
+            result_summary: self.result_summary,
+            error: self.error,
+            definition_snapshot,
+            inputs: self.inputs,
+            parent_workflow_run_id: self.parent_workflow_run_id,
+            iteration: self.iteration,
+            waiting_on: self.waiting_on,
+            workflow_title: self.workflow_title,
+            total_duration_ms: self.total_duration_ms,
+            dismissed: self.dismissed,
+            extensions: self.extensions,
+            owner_token: self.owner_token,
+            lease_until: self.lease_until,
+            generation: self.generation,
+        }
+    }
+}
+
 /// Extract the human-readable title from a workflow definition snapshot JSON string.
 pub fn extract_workflow_title(snapshot: Option<&str>) -> Option<String> {
     let s = snapshot?;

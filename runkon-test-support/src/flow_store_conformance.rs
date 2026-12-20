@@ -12,7 +12,8 @@
 /// mod sqlite {
 ///     runkon_test_support::flow_store_conformance!(
 ///         sqlite_store(),
-///         newer_schema: sqlite_newer_schema
+///         newer_schema: sqlite_newer_schema,
+///         dismiss: |s: &SqliteWorkflowPersistence, id: &str| s.set_run_dismissed(id, true)
 ///     );
 /// }
 /// ```
@@ -25,6 +26,11 @@
 ///   an error), and `raw` a store on the same database opened without the check, whose
 ///   `migrate` must refuse. Only a backend with a persisted schema supplies it; the
 ///   in-memory store has none to be newer.
+/// - `dismiss` (optional) is a function or closure taking `(&store, run_id: &str)` that
+///   marks the run dismissed, as a host does. The traits have no method for it, so a
+///   backend supplies one to have `list_runs`'s handling of dismissed runs checked.
+///
+/// The optional arguments come in this order, each at most once.
 ///
 /// The macro expands to a `conformance` module of `#[test]` functions, so invoke it once
 /// per module. It names runkon-flow's types by absolute path (`::runkon_flow`,
@@ -38,19 +44,29 @@
 /// failed or stopped run (and its refusal of completed and cancelled runs), the
 /// waiting/cleared contract with propagation to a parent, times taken from the caller,
 /// crate-made ULID ids, idempotent fan-out inserts, a `NULL` `gate_timeout` for a gate
-/// with no time limit, idempotent migration and, with
-/// `newer_schema`, refusing a newer schema.
+/// with no time limit, idempotent migration, and `list_runs`: each filter (statuses,
+/// workflow name, roots only, the children of one run, a combination), ended runs
+/// included, paging with the cursor while runs are added between pages, a fixed order
+/// for runs made in the same millisecond, the refused limits and cursors, and the
+/// definition snapshot left out with its flag set. With `newer_schema`, it checks that a
+/// newer schema is refused; with `dismiss`, that dismissed runs are left out by default
+/// and listed on request.
 #[macro_export]
 macro_rules! flow_store_conformance {
-    (@module $make_store:expr; $($extra:item)*) => {
+    (
+        $make_store:expr
+        $(, newer_schema: $open_newer:expr)?
+        $(, dismiss: $dismiss:expr)?
+        $(,)?
+    ) => {
         mod conformance {
             #[allow(unused_imports)]
             use super::*;
 
             use ::runkon_flow::traits::persistence::prelude::*;
             use ::runkon_flow::traits::persistence::{
-                FanOutItemStatus, FanOutItemUpdate, GateStepInfo, NewRun, NewStep,
-                RunStatusWrite, StepUpdate,
+                FanOutItemStatus, FanOutItemUpdate, GateStepInfo, NewRun, NewStep, RunFilter,
+                RunStatusWrite, StepUpdate, LIST_RUNS_LIMIT,
             };
             use ::runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
             use ::runkon_flow::engine_error::EngineError;
@@ -804,25 +820,365 @@ macro_rules! flow_store_conformance {
                 assert_eq!(run(p, &id).status, WorkflowRunStatus::Running);
             }
 
-            $($extra)*
-        }
-    };
-    ($make_store:expr $(,)?) => {
-        $crate::flow_store_conformance!(@module $make_store;);
-    };
-    ($make_store:expr, newer_schema: $open_newer:expr $(,)?) => {
-        $crate::flow_store_conformance!(@module $make_store;
-            /// A database migrated by a newer build is refused when opened the checked
-            /// way, and `migrate` won't touch it.
-            #[test]
-            fn newer_schema_is_refused() {
-                let (opened, raw) = ($open_newer)();
-                assert!(opened.is_err(), "opening a newer schema must be refused");
-                let v = raw.schema_version().expect("schema_version");
-                assert!(v.is_newer(), "the database must hold a newer version: {v:?}");
-                assert!(raw.migrate().is_err(), "migrate must refuse a newer schema");
-                assert_eq!(raw.schema_version().expect("schema_version"), v, "unchanged");
+            /// A pending run of `workflow` under `parent`, with or without a definition
+            /// snapshot; returns its id.
+            fn listed_run(
+                p: &dyn WorkflowPersistence,
+                workflow: &str,
+                parent: Option<&str>,
+                snapshot: Option<&str>,
+                now: Time,
+            ) -> String {
+                p.create_run(
+                    NewRun {
+                        workflow_name: workflow.to_string(),
+                        parent_run_id: String::new(),
+                        dry_run: false,
+                        trigger: "conformance".to_string(),
+                        definition_snapshot: snapshot.map(String::from),
+                        parent_workflow_run_id: parent.map(String::from),
+                    },
+                    now,
+                )
+                .expect("create_run")
+                .id
             }
-        );
+
+            /// A run that ran and ended with `status`; returns its id.
+            fn ended_run(p: &dyn WorkflowPersistence, status: WorkflowRunStatus, now: Time) -> String {
+                let (id, _) = running_run(p, None, "tok", now);
+                assert_eq!(
+                    p.update_run_status(&id, status, None, None, now)
+                        .expect("update_run_status"),
+                    RunStatusWrite::Applied
+                );
+                id
+            }
+
+            /// The ids of one page of `list_runs`.
+            fn page(
+                p: &dyn WorkflowPersistence,
+                filter: &RunFilter,
+                after: Option<&str>,
+                limit: usize,
+            ) -> Vec<String> {
+                p.list_runs(filter, after, limit)
+                    .expect("list_runs")
+                    .into_iter()
+                    .map(|r| r.id)
+                    .collect()
+            }
+
+            /// Every id `filter` lists, one page at a time of `limit`.
+            fn every_page(p: &dyn WorkflowPersistence, filter: &RunFilter, limit: usize) -> Vec<String> {
+                let mut all: Vec<String> = Vec::new();
+                loop {
+                    let ids = page(p, filter, all.last().map(String::as_str), limit);
+                    let last = ids.len() < limit;
+                    all.extend(ids);
+                    if last {
+                        return all;
+                    }
+                }
+            }
+
+            /// `ids`, newest first: the order `list_runs` returns.
+            fn newest_first(ids: &[&String]) -> Vec<String> {
+                let mut ids: Vec<String> = ids.iter().map(|id| (*id).clone()).collect();
+                ids.sort_by(|a, b| b.cmp(a));
+                ids
+            }
+
+            /// Ended runs are listed with the rest, and a status filter keeps only runs
+            /// with one of its statuses.
+            #[test]
+            fn list_runs_filters_by_status() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let pending = new_run(p, None, clock.now());
+                let (running, _) = running_run(p, None, "tok", clock.now());
+                let completed = ended_run(p, WorkflowRunStatus::Completed, clock.now());
+                let failed = ended_run(p, WorkflowRunStatus::Failed, clock.now());
+
+                assert_eq!(
+                    page(p, &RunFilter::new(), None, 10),
+                    newest_first(&[&pending, &running, &completed, &failed]),
+                    "the default lists every run, ended ones included"
+                );
+                assert_eq!(
+                    page(p, &RunFilter::new().statuses([WorkflowRunStatus::Completed]), None, 10),
+                    [completed.clone()]
+                );
+                assert_eq!(
+                    page(
+                        p,
+                        &RunFilter::new()
+                            .statuses([WorkflowRunStatus::Completed, WorkflowRunStatus::Failed]),
+                        None,
+                        10
+                    ),
+                    newest_first(&[&completed, &failed])
+                );
+                let listed = p
+                    .list_runs(&RunFilter::new().statuses([WorkflowRunStatus::Running]), None, 10)
+                    .expect("list_runs");
+                assert_eq!(listed.len(), 1);
+                assert_eq!(listed[0].id, running);
+                assert_eq!(listed[0].status, WorkflowRunStatus::Running);
+                assert!(page(
+                    p,
+                    &RunFilter::new().statuses([WorkflowRunStatus::Cancelled]),
+                    None,
+                    10
+                )
+                .is_empty());
+            }
+
+            /// A workflow name filter matches the name exactly.
+            #[test]
+            fn list_runs_filters_by_workflow_name() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let deploy_a = listed_run(p, "deploy", None, None, clock.now());
+                let _build = listed_run(p, "build", None, None, clock.now());
+                let _longer = listed_run(p, "deploy-all", None, None, clock.now());
+                let deploy_b = listed_run(p, "deploy", None, None, clock.now());
+                assert_eq!(
+                    page(p, &RunFilter::new().workflow_name("deploy"), None, 10),
+                    newest_first(&[&deploy_a, &deploy_b])
+                );
+                assert!(page(p, &RunFilter::new().workflow_name("missing"), None, 10).is_empty());
+            }
+
+            /// Roots only lists runs with no parent run; the children of a run are its
+            /// direct children, without grandchildren or another run's children.
+            #[test]
+            fn list_runs_filters_by_parent() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let root_a = listed_run(p, "wf", None, None, clock.now());
+                let root_b = listed_run(p, "wf", None, None, clock.now());
+                let child_a1 = listed_run(p, "wf", Some(&root_a), None, clock.now());
+                let child_b = listed_run(p, "wf", Some(&root_b), None, clock.now());
+                let child_a2 = listed_run(p, "wf", Some(&root_a), None, clock.now());
+                let grandchild = listed_run(p, "wf", Some(&child_a1), None, clock.now());
+
+                assert_eq!(
+                    page(p, &RunFilter::new().roots_only(), None, 10),
+                    newest_first(&[&root_a, &root_b])
+                );
+                assert_eq!(
+                    page(p, &RunFilter::new().children_of(root_a.clone()), None, 10),
+                    newest_first(&[&child_a1, &child_a2])
+                );
+                assert_eq!(
+                    page(p, &RunFilter::new().children_of(child_a1.clone()), None, 10),
+                    [grandchild.clone()]
+                );
+                assert_eq!(
+                    page(p, &RunFilter::new(), None, 10),
+                    newest_first(&[&root_a, &root_b, &child_a1, &child_b, &child_a2, &grandchild])
+                );
+            }
+
+            /// Filters combine: a run is listed only when every condition holds.
+            #[test]
+            fn list_runs_combines_filters() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (root, _) = running_run(p, None, "tok", clock.now());
+                let (child, _) = running_run(p, Some(&root), "tok", clock.now());
+                let other = listed_run(p, "other", None, None, clock.now());
+                let _pending_root = new_run(p, None, clock.now());
+
+                let filter = RunFilter::new()
+                    .workflow_name("wf")
+                    .statuses([WorkflowRunStatus::Running])
+                    .roots_only();
+                assert_eq!(page(p, &filter, None, 10), [root.clone()]);
+                let filter = RunFilter::new()
+                    .workflow_name("wf")
+                    .statuses([WorkflowRunStatus::Running])
+                    .children_of(root.clone());
+                assert_eq!(page(p, &filter, None, 10), [child.clone()]);
+                let filter = RunFilter::new()
+                    .workflow_name("other")
+                    .statuses([WorkflowRunStatus::Running]);
+                assert!(page(p, &filter, None, 10).is_empty(), "{other} is pending");
+            }
+
+            /// Pages read with the cursor list every run once, newest first, the last page
+            /// short. Runs added between two pages show no earlier run twice and skip none.
+            #[test]
+            fn list_runs_pages_with_the_cursor() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let mut earlier: Vec<String> = Vec::new();
+                for _ in 0..7 {
+                    earlier.push(new_run(p, None, clock.advance(1)));
+                }
+                let all = newest_first(&earlier.iter().collect::<Vec<_>>());
+                let filter = RunFilter::new();
+                assert_eq!(page(p, &filter, None, 3), all[..3]);
+                assert_eq!(page(p, &filter, Some(&all[2]), 3), all[3..6]);
+                assert_eq!(page(p, &filter, Some(&all[5]), 3), all[6..]);
+                assert!(page(p, &filter, Some(&all[6]), 3).is_empty());
+                assert_eq!(every_page(p, &filter, 3), all);
+
+                // Read page 1, add runs, then read the rest with the cursor.
+                let mut seen = page(p, &filter, None, 3);
+                assert_eq!(seen, all[..3]);
+                let mut added: Vec<String> = Vec::new();
+                for _ in 0..3 {
+                    added.push(new_run(p, None, clock.advance(1)));
+                }
+                loop {
+                    let next = page(p, &filter, seen.last().map(String::as_str), 3);
+                    let last = next.len() < 3;
+                    seen.extend(next);
+                    if last {
+                        break;
+                    }
+                }
+                for id in &earlier {
+                    assert_eq!(
+                        seen.iter().filter(|s| *s == id).count(),
+                        1,
+                        "run {id} must show exactly once across the pages: {seen:?}"
+                    );
+                }
+                let mut unique = seen.clone();
+                unique.sort();
+                unique.dedup();
+                assert_eq!(unique.len(), seen.len(), "no run shows twice: {seen:?}");
+                assert!(
+                    seen.iter().all(|id| earlier.contains(id) || added.contains(id)),
+                    "only stored runs are listed"
+                );
+            }
+
+            /// Runs made in a tight loop, most in the same millisecond, keep one fixed
+            /// order: their ids, descending, the same on every call and page by page.
+            #[test]
+            fn list_runs_keeps_a_fixed_order_within_a_millisecond() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let ids: Vec<String> = (0..50).map(|_| new_run(p, None, clock.now())).collect();
+                let expected = newest_first(&ids.iter().collect::<Vec<_>>());
+                let filter = RunFilter::new();
+                assert_eq!(page(p, &filter, None, LIST_RUNS_LIMIT), expected);
+                assert_eq!(page(p, &filter, None, LIST_RUNS_LIMIT), expected, "the same again");
+                assert_eq!(every_page(p, &filter, 1), expected, "one run per page");
+                assert_eq!(every_page(p, &filter, 7), expected, "seven runs per page");
+            }
+
+            /// A limit of 0 or above `LIST_RUNS_LIMIT` is refused, not clamped, and so is a
+            /// cursor that isn't a run id. A lowercase cursor reads like its uppercase form.
+            #[test]
+            fn list_runs_refuses_a_bad_limit_or_cursor() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let first = new_run(p, None, clock.now());
+                let second = new_run(p, None, clock.now());
+                let filter = RunFilter::new();
+                assert!(p.list_runs(&filter, None, 0).is_err(), "a limit of 0 is refused");
+                assert!(
+                    p.list_runs(&filter, None, LIST_RUNS_LIMIT + 1).is_err(),
+                    "a limit above LIST_RUNS_LIMIT is refused"
+                );
+                assert_eq!(page(p, &filter, None, LIST_RUNS_LIMIT).len(), 2);
+                assert_eq!(page(p, &filter, None, 1).len(), 1);
+                assert!(
+                    p.list_runs(&filter, Some("not-a-run-id"), 10).is_err(),
+                    "a cursor that isn't a ULID is refused"
+                );
+                let newest = newest_first(&[&first, &second]);
+                assert_eq!(
+                    page(p, &filter, Some(&newest[0].to_lowercase()), 10),
+                    page(p, &filter, Some(&newest[0]), 10)
+                );
+                assert_eq!(page(p, &filter, Some(&newest[0]), 10), [newest[1].clone()]);
+            }
+
+            /// A list leaves the definition snapshot out and says whether the run has one;
+            /// `get_run` still reads it.
+            #[test]
+            fn list_runs_flags_the_definition_snapshot() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let snapshot = r#"{"name":"wf","title":"A workflow"}"#;
+                let with = listed_run(p, "wf", None, Some(snapshot), clock.now());
+                let without = listed_run(p, "wf", None, None, clock.now());
+                let listed = p.list_runs(&RunFilter::new(), None, 10).expect("list_runs");
+                let flag = |id: &str| {
+                    listed
+                        .iter()
+                        .find(|r| r.id == id)
+                        .expect("listed run")
+                        .has_definition_snapshot
+                };
+                assert!(flag(&with), "a run with a snapshot says so");
+                assert!(!flag(&without), "a run without one says so");
+                assert_eq!(run(p, &with).definition_snapshot.as_deref(), Some(snapshot));
+                assert_eq!(run(p, &without).definition_snapshot, None);
+            }
+
+            $(
+                /// A database migrated by a newer build is refused when opened the checked
+                /// way, and `migrate` won't touch it.
+                #[test]
+                fn newer_schema_is_refused() {
+                    let (opened, raw) = ($open_newer)();
+                    assert!(opened.is_err(), "opening a newer schema must be refused");
+                    let v = raw.schema_version().expect("schema_version");
+                    assert!(v.is_newer(), "the database must hold a newer version: {v:?}");
+                    assert!(raw.migrate().is_err(), "migrate must refuse a newer schema");
+                    assert_eq!(raw.schema_version().expect("schema_version"), v, "unchanged");
+                }
+            )?
+
+            $(
+                /// Dismissed runs are left out by default and listed on request, flagged.
+                #[test]
+                fn list_runs_leaves_dismissed_runs_out_by_default() {
+                    let store = $make_store;
+                    let clock = FakeClock::new();
+                    let (dismissed, kept) = {
+                        let p: &dyn WorkflowPersistence = &store;
+                        (new_run(p, None, clock.now()), new_run(p, None, clock.now()))
+                    };
+                    ($dismiss)(&store, dismissed.as_str());
+                    let p: &dyn WorkflowPersistence = &store;
+                    assert!(run(p, &dismissed).dismissed, "the dismiss helper sets the flag");
+                    assert_eq!(page(p, &RunFilter::new(), None, 10), [kept.clone()]);
+                    let listed = p
+                        .list_runs(&RunFilter::new().include_dismissed(true), None, 10)
+                        .expect("list_runs");
+                    assert_eq!(
+                        listed.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+                        newest_first(&[&dismissed, &kept])
+                    );
+                    assert!(listed.iter().any(|r| r.id == dismissed && r.dismissed));
+                    assert_eq!(
+                        page(
+                            p,
+                            &RunFilter::new().include_dismissed(true).roots_only(),
+                            None,
+                            10
+                        ),
+                        newest_first(&[&dismissed, &kept]),
+                        "include_dismissed combines with other filters"
+                    );
+                }
+            )?
+        }
     };
 }

@@ -59,6 +59,19 @@ Indexes:
 
 - `status`: listing active runs (`list_active_runs`) and finding runs to recover.
 - `parent_workflow_run_id`: walking to a run's children for the ancestor-wait recompute, and finding a child run.
+- `(workflow_name, id)`: `list_runs` with a workflow name, in id order.
+- `(parent_workflow_run_id, id)`: `list_runs` for roots only (an empty parent) or for the children of one run, in id order.
+- `(status, id)`: `list_runs` with statuses, in id order for a single status.
+
+The primary key on `id` serves `list_runs` with no other filter: it reads the newest ids first and stops at the limit, and with a cursor it starts at the cursor.
+
+### Listing runs
+
+`RunStore::list_runs(filter, after, limit)` lists every run the filter matches, ended ones included, in descending order of `id`. Ids are ULIDs the crate makes from the real clock, so runs made in the same millisecond keep a fixed order, set by the random part of their ids; this order can differ from `started_at`, which comes from the caller's `now`. The cursor is a run id: the next page is the runs with `id < after`, so the last id of a full page reads the next one, and a run created later never shows twice or pushes an older run off a page. A limit of 0 or above `LIST_RUNS_LIMIT` (500), or a cursor that isn't a ULID, is refused.
+
+The filter holds statuses (any, when empty), an exact workflow name, roots only or the children of one run (by `parent_workflow_run_id`), and whether dismissed runs count: runs with `dismissed` set are left out unless the filter asks for them. A list leaves `definition_snapshot` out of each row and returns whether the run has one instead; `get_run` reads it.
+
+A backend for another database needs an index for each filter, ordered by `id`, as the ones above are, so a page of a filtered list doesn't read the whole table.
 
 ## `workflow_run_steps`
 
@@ -137,4 +150,4 @@ One row per schema migration applied to the store.
 | `description` | text | no | | |
 | `applied_at` | timestamp | no | | Written by the crate when the migration is recorded. Informational: no contract compares it. |
 
-The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's schema version is the highest `version`. Version 4 adds the `workflow_runs` indexes `list_runs` reads by. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.

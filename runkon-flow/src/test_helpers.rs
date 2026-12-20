@@ -349,6 +349,15 @@ impl RunStore for CountingPersistence {
         self.inner.list_active_runs(s)
     }
 
+    fn list_runs(
+        &self,
+        filter: &crate::traits::persistence::RunFilter,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<crate::types::RunSummary>, crate::engine_error::EngineError> {
+        self.inner.list_runs(filter, after, limit)
+    }
+
     fn update_run_status(
         &self,
         id: &str,

@@ -13,13 +13,15 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
 };
 use crate::traits::persistence::{
-    fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
+    check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
     run_not_found, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus,
-    FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore,
-    StepStore, StepUpdate,
+    FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunFilter, RunParent, RunStatusWrite,
+    RunStore, StepStore, StepUpdate,
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
-use crate::types::{FanOutItemRow, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
+use crate::types::{
+    FanOutItemRow, GateWait, RunSummary, WaitingOn, WorkflowRun, WorkflowRunStep,
+};
 
 struct InMemoryStore {
     runs: HashMap<String, WorkflowRun>,
@@ -148,6 +150,16 @@ impl InMemoryWorkflowPersistence {
         let mut store = self.store.lock().unwrap();
         if let Some(run) = store.runs.get_mut(run_id) {
             run.lease_until = Some("1970-01-01T00:00:00Z".to_string());
+        }
+    }
+
+    /// Test helper: set the `dismissed` flag of `run_id`, as a host does. Nothing in
+    /// runkon writes it.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_run_dismissed(&self, run_id: &str, dismissed: bool) {
+        let mut store = self.store.lock().unwrap();
+        if let Some(run) = store.runs.get_mut(run_id) {
+            run.dismissed = dismissed;
         }
     }
 
@@ -462,6 +474,43 @@ impl RunStore for InMemoryWorkflowPersistence {
             .collect();
         runs.sort_by(|a, b| b.started_at.cmp(&a.started_at));
         Ok(runs)
+    }
+
+    fn list_runs(
+        &self,
+        filter: &RunFilter,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunSummary>, EngineError> {
+        let after = check_list_args(after, limit)?;
+        let store = self.lock()?;
+        let mut runs: Vec<&WorkflowRun> = store
+            .runs
+            .values()
+            .filter(|r| after.as_deref().is_none_or(|after| r.id.as_str() < after))
+            .filter(|r| filter.include_dismissed || !r.dismissed)
+            .filter(|r| filter.statuses.is_empty() || filter.statuses.contains(&r.status))
+            .filter(|r| {
+                filter
+                    .workflow_name
+                    .as_deref()
+                    .is_none_or(|name| r.workflow_name == name)
+            })
+            .filter(|r| match &filter.parent {
+                RunParent::Any => true,
+                RunParent::RootsOnly => r.parent_workflow_run_id.is_none(),
+                RunParent::ChildrenOf(parent) => {
+                    r.parent_workflow_run_id.as_deref() == Some(parent.as_str())
+                }
+            })
+            .collect();
+        runs.sort_by(|a, b| b.id.cmp(&a.id));
+        Ok(runs
+            .into_iter()
+            .take(limit)
+            .cloned()
+            .map(RunSummary::from)
+            .collect())
     }
 
     fn update_run_status(
