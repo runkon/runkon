@@ -222,35 +222,14 @@ fn places_and_waiters(conn: &Connection, op: &str) -> Result<ByPool, PoolError> 
         [],
         read_place_row,
     )?;
-    let waiters = query_all(
-        conn,
-        op,
-        "read waiters",
-        // `pool` comes last, after the columns `read_waiter_row` reads by position.
-        &format!(
-            "SELECT {WAITER_COLUMNS}, pool FROM runkon_pool_waiters \
-             ORDER BY pool, priority, waiting_since, holder_id, holder_kind"
-        ),
-        [],
-        |r| Ok((r.get::<_, String>(5)?, read_waiter_row(r)?)),
-    )?;
-
     let mut by_pool = ByPool::new();
     for row in places {
         let place = place_from(row)?;
         let (places, _) = by_pool.entry(place.pool.clone()).or_default();
         places.push(place);
     }
-    for (pool, row) in waiters {
-        let pool = PoolKey::new(pool);
-        let waiter = waiter_from(&pool, row)?;
-        let (_, waiters) = by_pool.entry(pool).or_default();
-        waiters.push(waiter);
-    }
-    // As in `waiters_in`: sort with the shared comparator so the two backends can't drift
-    // apart.
-    for (_, waiters) in by_pool.values_mut() {
-        waiters.sort_by(spec::grant_order);
+    for (pool, waiters) in waiters_by_pool(conn, op, "", [])? {
+        by_pool.entry(pool).or_default().1 = waiters;
     }
     Ok(by_pool)
 }
@@ -335,27 +314,44 @@ fn grant_place(
     Ok(place)
 }
 
-/// `pool`'s waiters, in grant order.
-fn waiters_in(conn: &Connection, op: &str, pool: &PoolKey) -> Result<Vec<Waiter>, PoolError> {
+/// The waiters that `filter` (a `WHERE` clause, or nothing for all of them) selects, by
+/// pool, each pool's in grant order. One query.
+fn waiters_by_pool(
+    conn: &Connection,
+    op: &str,
+    filter: &str,
+    params: impl Params,
+) -> Result<BTreeMap<PoolKey, Vec<Waiter>>, PoolError> {
     let rows = query_all(
         conn,
         op,
         "read waiters",
+        // `pool` comes last, after the columns `read_waiter_row` reads by position.
         &format!(
-            "SELECT {WAITER_COLUMNS} FROM runkon_pool_waiters WHERE pool = ?1 \
-             ORDER BY priority, waiting_since, holder_id, holder_kind"
+            "SELECT {WAITER_COLUMNS}, pool FROM runkon_pool_waiters {filter} \
+             ORDER BY pool, priority, waiting_since, holder_id, holder_kind"
         ),
-        params![pool.as_str()],
-        read_waiter_row,
+        params,
+        |r| Ok((r.get::<_, String>(5)?, read_waiter_row(r)?)),
     )?;
-    let mut waiters = rows
-        .into_iter()
-        .map(|row| waiter_from(pool, row))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut by_pool = BTreeMap::<PoolKey, Vec<Waiter>>::new();
+    for (pool, row) in rows {
+        let pool = PoolKey::new(pool);
+        let waiter = waiter_from(&pool, row)?;
+        by_pool.entry(pool).or_default().push(waiter);
+    }
     // The SQL order and the shared comparator agree; sort with the comparator anyway so
     // the two backends can't drift apart.
-    waiters.sort_by(spec::grant_order);
-    Ok(waiters)
+    for waiters in by_pool.values_mut() {
+        waiters.sort_by(spec::grant_order);
+    }
+    Ok(by_pool)
+}
+
+/// `pool`'s waiters, in grant order.
+fn waiters_in(conn: &Connection, op: &str, pool: &PoolKey) -> Result<Vec<Waiter>, PoolError> {
+    let mut by_pool = waiters_by_pool(conn, op, "WHERE pool = ?1", params![pool.as_str()])?;
+    Ok(by_pool.remove(pool).unwrap_or_default())
 }
 
 /// The highest version recorded in `runkon_pool_schema_versions`, or `None` when the
