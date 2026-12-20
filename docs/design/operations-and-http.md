@@ -202,7 +202,11 @@ let app = Router::new().nest("/api", api).merge(my_routes);
 
 `{pool}` is the pool's id, not its key (*Pool ids*).
 
-**Refusals** map to one status per kind: 404 for something that isn't there, 409 when the state doesn't allow it, 422 for a request that can't be right. The body has the same `code` and `message` as the operation. A `Failed` is a 500 with a generic message, and the detail goes to the log.
+**Refusals** map to one status per kind: 404 for something that isn't there, 409 when the state doesn't allow it, 422 for a request that can't be right. The body has the same `code` and `message` as the operation, and the ids. A `Failed` is a 500 with a generic message, and the detail goes to the log. `RefusalCode::kind()` in `runkon-ops` gives the kind, so a new code can't go without a status. The router's own errors have a body of the same shape: 400 `malformed_body`, 401 `unauthenticated`, 403 `forbidden`, `foreign_host` and `foreign_origin`, 413 `body_too_large`, 415 `unsupported_media_type` and 422 `invalid_body`.
+
+**`ops` is `impl Into<Ops>`.** A `PoolOps` is enough to make an `Ops`, so the queue and the runs can join later without a change for a host that has only pools.
+
+**All routes come from one table** through one dispatcher. The checks, the authorizer, the OpenAPI description and the tests follow from the table, so none of them can miss a route.
 
 **The stores block,** so each handler runs its operation on tokio's blocking pool. The host sets how many run at once (default 8), so a slow store can't use every blocking thread its server has.
 
@@ -215,7 +219,8 @@ pub trait Authorizer: Send + Sync {
 }
 ```
 
-- `Action` names the operation and the item, run or pool from the path, and says whether it is a read.
+- `Action` names the operation and the item, run or pool from the path, and says whether it is a read. The id is the caller's text, not yet checked. A pool has one id and the operation refuses any other spelling, so a host can compare the text.
+- It is called on the async runtime and must be quick. A slow login check belongs in the host's own middleware, which leaves its result in the request's extensions.
 - **The `Actor` is what gets recorded,** as the gate's `approved_by` for example. A request body can't name who is acting.
 - `runkon-http` has no "allow everyone" authorizer. A host that wants one writes it, in its own code, where a reviewer sees it.
 
@@ -223,6 +228,8 @@ pub trait Authorizer: Send + Sync {
 
 - A request other than `GET`, `HEAD` or `OPTIONS` is refused when its `Origin` isn't in the host's list (empty by default), or when `Sec-Fetch-Site` is `cross-site`. A request with neither header isn't from a browser and passes to the authorizer.
 - Every request, reads and events included, is refused when its `Host` isn't in the host's list, which defaults to the loopback names. This stops a page that points its own domain name at the local machine, and it matters most for `read_only`.
+
+A listed host without a port allows any port, and one with a port only that one. `cross-site` is refused also for a listed origin, so the list is for pages of the same site on another port or subdomain. The list is empty by default, so a page that the host serves itself must be in it to make changes.
 
 ### Live updates
 

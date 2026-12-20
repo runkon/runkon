@@ -39,6 +39,7 @@ Crates published to crates.io:
 - [runkon-flow-executors ${version}](https://crates.io/crates/runkon-flow-executors/${version})
 - [runkon-anthropic ${version}](https://crates.io/crates/runkon-anthropic/${version})
 - [runkon-google ${version}](https://crates.io/crates/runkon-google/${version})
+- [runkon-http ${version}](https://crates.io/crates/runkon-http/${version})
 - [runkon-notify ${version}](https://crates.io/crates/runkon-notify/${version})
 - [runkon-ops ${version}](https://crates.io/crates/runkon-ops/${version})
 - [runkon-pool ${version}](https://crates.io/crates/runkon-pool/${version})
@@ -50,6 +51,7 @@ Per-crate tags pointing at this release commit:
 - \`runkon-runtimes-v${version}\`
 - \`runkon-anthropic-v${version}\`
 - \`runkon-google-v${version}\`
+- \`runkon-http-v${version}\`
 - \`runkon-notify-v${version}\`
 - \`runkon-ops-v${version}\`
 - \`runkon-pool-v${version}\`
