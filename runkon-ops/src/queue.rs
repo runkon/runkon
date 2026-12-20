@@ -9,10 +9,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use runkon_pool::PoolStatus;
 use runkon_queue::{
-    after_status, holds_or_waits, pool_line, queue_busy_in, wait_for, After, Attempt, Blocker, BlockerStatus,
-    Claim, Claimant, ItemId, ItemRef, Park, Pause, PhaseName, PhaseState, Phases, PoolHold,
-    PoolKey, QueueItem, RunnerRecord, RunnerState, RunnerStores, StartHold, StoredItem, Wait,
-    WaitFacts,
+    after_status, holds_or_waits, pool_line, queue_busy_in, wait_for, After, Attempt, Blocker,
+    BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause, PhaseName, PhaseState, Phases,
+    PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState, RunnerStores, StartHold, StoredItem,
+    Wait, WaitFacts,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -565,7 +565,10 @@ fn as_json<D: Serialize>(view: ItemView<D>) -> Result<ItemView<serde_json::Value
 impl<D> ItemView<D> {
     /// This view with `f` applied to its detail, the one place the other fields are carried
     /// over.
-    fn map_detail<E>(self, f: impl FnOnce(D) -> Result<E, OpError>) -> Result<ItemView<E>, OpError> {
+    fn map_detail<E>(
+        self,
+        f: impl FnOnce(D) -> Result<E, OpError>,
+    ) -> Result<ItemView<E>, OpError> {
         let ItemView {
             id,
             position,
@@ -609,10 +612,7 @@ impl<D> ItemView<D> {
 
 impl<D> QueueView<D> {
     /// This view with `f` applied to each item's detail.
-    fn map_details<E>(
-        self,
-        f: impl Fn(D) -> Result<E, OpError>,
-    ) -> Result<QueueView<E>, OpError> {
+    fn map_details<E>(self, f: impl Fn(D) -> Result<E, OpError>) -> Result<QueueView<E>, OpError> {
         let QueueView {
             runner,
             busy,

@@ -282,8 +282,14 @@ pub fn place_in_line(status: &PoolStatus, item: &ItemId) -> Option<PoolLine> {
 /// Whether `item` holds a place in the pool `status` describes, or waits for one: for its
 /// phase `phase` when that is given, for any phase when it is `None`.
 pub fn holds_or_waits(status: &PoolStatus, item: &ItemId, phase: Option<&PhaseName>) -> bool {
-    status.places.iter().any(|p| is_item(&p.holder, item, phase))
-        || status.waiters.iter().any(|w| is_item(&w.holder, item, phase))
+    status
+        .places
+        .iter()
+        .any(|p| is_item(&p.holder, item, phase))
+        || status
+            .waiters
+            .iter()
+            .any(|w| is_item(&w.holder, item, phase))
 }
 
 fn is_item(holder: &Holder, item: &ItemId, phase: Option<&PhaseName>) -> bool {

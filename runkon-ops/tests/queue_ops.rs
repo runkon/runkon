@@ -7,7 +7,8 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_ops::{
-    IdKind, ItemFilter, ItemText, ItemView, OpError, OpsHost, QueueOps, QueueReads, Refusal, RefusalCode,
+    IdKind, ItemFilter, ItemText, ItemView, OpError, OpsHost, QueueOps, QueueReads, Refusal,
+    RefusalCode,
 };
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus,
@@ -762,8 +763,8 @@ fn the_item_schema_names_every_field_of_the_view() {
         .keys()
         .cloned()
         .collect();
-    let schema = serde_json::to_value(<ItemView<TicketDetail> as PartialSchema>::schema())
-        .expect("schema");
+    let schema =
+        serde_json::to_value(<ItemView<TicketDetail> as PartialSchema>::schema()).expect("schema");
     let mut described: Vec<String> = schema["properties"]
         .as_object()
         .expect("properties")

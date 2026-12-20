@@ -159,8 +159,8 @@ pub use sqlite::{SqliteQueueStore, QUEUE_SCHEMA_DDL};
 pub use state::{PhaseState, PhaseStep, ResumeFrom};
 pub use store::QueueStore;
 pub use wait::{
-    holds_or_waits, place_in_line, pool_line, wait_for, Blocker, BlockerStatus, PersonRequest, PoolLine,
-    RunnerState, UsageHold, Wait, WaitFacts,
+    holds_or_waits, place_in_line, pool_line, wait_for, Blocker, BlockerStatus, PersonRequest,
+    PoolLine, RunnerState, UsageHold, Wait, WaitFacts,
 };
 
 /// Fixtures for the unit tests: plain values, no host or store.
