@@ -517,13 +517,16 @@ pub struct WorkflowExecConfig {
     /// Override in tests to exercise refresh behaviour without long waits.
     pub lease_refresh_interval: Duration,
     /// The priority this run asks for pool places with (`PoolStore::acquire`): lower values
-    /// are granted first. Defaults to 0. Children inherit it with the rest of the config.
+    /// are granted first. A run that gives its place back at a step boundary, because the pool
+    /// has more holders than its size, waits with it too. Defaults to 0. Children inherit it
+    /// with the rest of the config.
     pub pool_priority: i64,
     /// A pool place the run takes over when it starts, before its first step: the engine
     /// hands it to the run with `PoolStore::transfer` (fenced by the place's token and
     /// generation), so a queue item's place passes to the run that starts its phase. When
     /// the place is stale or the transfer fails, the run goes on and takes places as
-    /// usual. Only the run it is given to adopts it; children never do. Defaults to
+    /// usual. The run's first step in that pool keeps the place if the pool isn't over its size
+    /// by then. Only the run it is given to adopts it; children never do. Defaults to
     /// `None`, and does nothing without a pool store.
     pub start_place: Option<runkon_pool::Place>,
     /// The pool agent `call` steps and `parallel` blocks with no `resource` take a place
@@ -537,7 +540,8 @@ pub struct WorkflowExecConfig {
     pub agent_pool: Option<PoolKey>,
     /// A place someone else holds for this run and its children, which the engine gives back
     /// while the run tree waits at a gate for a person and takes again before the next step
-    /// that does anything. Set it on the root run; children share the root's. Defaults to
+    /// that does anything. It also gives the place back, and waits for one, before a step when
+    /// the pool has more holders than its size and no other run of the tree works. Set it on the root run; children share the root's. Defaults to
     /// `None`, and does nothing without a pool store.
     pub gate_place: Option<GatePlace>,
 }

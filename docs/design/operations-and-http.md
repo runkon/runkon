@@ -104,7 +104,7 @@ Conventions for all of them:
 
 - **`sized_by` is new in `runkon-pool`.** A concrete pool such as `merge:a` may get its size from the pattern `merge:*`, and `PoolStatus` doesn't say which key that is. Without it a caller can't tell which key to reset, or that a change also resizes other pools.
 - `PoolStore::set_capacity` accepts a key nothing knows, and makes it known. The operation refuses that as `unknown_pool`, so a typo doesn't create a pool.
-- A capacity of 0 is allowed: it holds the pool. Places already taken are kept, and the result shows more holders than places until they leave.
+- A capacity of 0 is allowed: it holds the pool. No place is taken back at once: the result shows more holders than places until they leave, and a run gives its place up at its next step.
 - **An override may have an `until`.** The stores stop counting it once that passes, whichever process asks, as a pause does, so nothing has to reset it.
 - `capacity_too_large` is a limit the host sets when it builds `PoolOps`, with no default limit.
 - **`PoolStore::sizes` is new in `runkon-pool`.** It returns every stored key and pattern with its default, its override and the `until`, also when no pool uses it. `PoolStatus` lists a pattern only through the pools in use, so without it `merge:*` could be neither shown nor set while nothing merges.

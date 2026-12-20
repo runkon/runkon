@@ -82,7 +82,7 @@ the store enforces the same number.
 - **Live changes.** `set_capacity(key_or_pattern, capacity, until, now)` writes the
   override, which wins over the default; `reset_capacity(key_or_pattern, now)` clears it, so
   the stored default applies again everywhere. An open never touches an override, so it survives
-  restarts. Every call (`acquire`, `reinstate`, `join`, `set_priority`, `grantable`,
+  restarts. Every call (`acquire`, `reacquire`, `reinstate`, `join`, `set_priority`, `grantable`,
   `status`, `sizes`) reads the capacity in force inside its own atomic step.
 
 ```rust
@@ -100,9 +100,9 @@ store.reset_capacity(&PoolKey::new("merge:*"), Utc::now())?;
 
 - **A time limit** (`until`) ends the override by itself. It counts while `now` is before
   `until`, and no longer at exactly `until`. From then on every call, in every process, works
-  as if the override were cleared: no runner and no reset is needed, and no place is taken
-  back. `now` is the time the caller passes, so hosts on one store should have clocks that
-  agree.
+  as if the override were cleared: no runner and no reset is needed. The configured size then
+  counts at each run's next [step boundary](#the-step-boundary). `now` is the time the caller
+  passes, so hosts on one store should have clocks that agree.
   - Each `set_capacity` replaces the whole override, so `until: None` removes an earlier
     limit.
   - An `until` that isn't after `now` is refused (`PoolError::InvalidUntil`) and changes
@@ -112,13 +112,17 @@ store.reset_capacity(&PoolKey::new("merge:*"), Utc::now())?;
 
 - **Raising** capacity makes waiters grantable at once, in grant order: the host's next
   `grantable` (or the queue runner's next pass) names them, and `acquire` grants them.
-- **Lowering** capacity takes no place back. Current holders keep their places and can
-  renew them; new holders wait until the count is below the new capacity.
+- **Lowering** capacity takes no place back at once. Current holders keep their places and can
+  renew them; new holders wait until the count is below the new capacity. A run over the new
+  size gives its place back at its next step, and only as many runs do as are over it (see
+  [the step boundary](#the-step-boundary)).
 - **`reinstate(pool, holder, lease, now)`** can put a pool over its capacity too. It is for a
   holder whose work is already going but whose place may have run out: it renews the place,
   or grants a new one whatever the capacity and the line. Don't start work with it; that is
   what `acquire` is for.
-- **0** is allowed: every new `acquire` waits.
+- **0** is allowed: every new `acquire` waits, and a run in the pool finishes the step it is in
+  and doesn't start another one there. So 0 lets the work that goes on finish its step and
+  starts nothing new, until the size is raised.
 - An override on a pattern (`merge:*`) sizes each concrete key it matches. **An exact key
   wins over any pattern, whatever each has:** when `merge:main` has only a default and
   `merge:*` has an override, the default of `merge:main` sizes it. Among patterns the longest
@@ -176,7 +180,8 @@ runkon-queue's runner sets both (see `docs/queue-runner.md`).
 - **`start_place: Option<Place>`.** Once the run's lease is taken and before its first
   step, the engine hands the place to the run with the pool store's fenced `transfer`
   (as `Holder::Run { run_id, step: "<start>" }`) and makes it the run's own place. The
-  first step that needs that pool keeps it, so the run never waits behind the place its
+  first step that needs that pool keeps it (unless the pool has more holders than its size by
+  then), and the place takes that step's name, so the run never waits behind the place its
   own queue item held. A stale place (released or reaped meanwhile) or a store error is
   logged and the run goes on, taking places as usual. Only the run it is given to adopts
   it: children never do. Without a pool store it is ignored.
@@ -199,9 +204,14 @@ run works, such as the queue item whose phase it is: the `pool`, the `holder` an
 `priority` to ask with. The run and its children work only while that holder has the place:
 
 - Before a step that does anything (`call`, `script`, `parallel`, `foreach`, a new
-  `call workflow` child, a quality gate, an automatic gate), the engine calls `acquire` for the
-  holder, which returns the place it has or grants one. When the pool is full the run suspends,
+  `call workflow` child, a quality gate, an automatic gate), the engine calls `reacquire` for the
+  holder, which keeps the place it has or grants one. When the pool is full the run suspends,
   with the **holder** in the pool's line, not the run. In `always` it waits in-process.
+- The pool's size counts here too, as at [the step boundary](#the-step-boundary): when the pool
+  has more holders than its size, the holder's place goes back and the run suspends. That
+  happens only while no other run of the tree works, because such a run works under the place.
+  So a parallel `foreach` whose child runs always overlap may keep the place past a smaller size
+  until the fan-out ends.
 - While no run of the tree works and one waits at a gate for a person, the gate's poll loop
   releases the place. A child that works, beside another that waits at its gate, keeps it.
 - A `call workflow` step that resumes its child asks for nothing itself, so a tree whose engine
@@ -224,10 +234,25 @@ works within one process only.
 Before a step runs (after its resume skip check, so a completed step takes nothing), the
 engine compares the pool the step needs with the one place the run holds:
 
-1. **The same pool:** keep the place. Consecutive steps on one pool share it.
+1. **The same pool:** keep the place, while the pool has no more holders than its size now.
+   Consecutive steps on one pool share it, and it takes the name of the step that uses it, so
+   `status` shows the step that runs. When the pool has more holders than its size, give the
+   place back and go on as in 3: the run waits in line and suspends.
 2. **No pool:** release the place, if any.
 3. **Another pool:** release the place, then `acquire` the next. Granted: go on in the
    same process. Not granted: suspend.
+
+Rule 1 is one call, `PoolStore::reacquire`, which counts the holders and keeps the place or
+gives it back in one atomic step. With three holders and the size lowered to 2, exactly one run
+gives way, the first to reach a boundary, also when all three get there together. It waits with
+its `pool_priority`, from that moment on, in the pool's normal order.
+
+- **A running step is never stopped.** A smaller size counts only at the next boundary.
+- A holder whose lease ran out counts until it is reaped, so a run may give way to a dead one and
+  go on after the reap.
+- A pool can also be over its size because of `reinstate`. A run in it then gives way just the
+  same.
+- If the store fails, the step fails as it does when asking for a place fails.
 
 A `parallel` or `foreach` step's place is taken before the block and kept until the next
 step's check, so it is held for the whole block. The calls in a `parallel` block take no
@@ -246,6 +271,10 @@ A `call workflow` or `foreach` child that needs a pool its run tree already hold
 parent's step resource, or an ancestor's) uses that place instead of taking its own, so
 a parent holding a capacity-1 pool never blocks its own child. It takes places only in
 pools no ancestor holds.
+
+The parent's place stays held until the child ends, because the parent reaches no step boundary
+before that. So the child's steps in that pool go on also when its size is set to 0 meanwhile.
+The parent gives the place back at its own next step.
 
 The pools travel in `ChildWorkflowContext::held_pools`. `FlowEngine::run_child` copies
 them into a new child. To resume a child, a `ChildWorkflowRunner::resume_child`
@@ -281,8 +310,9 @@ after the resume. When several children suspend, the first one is reported.
    holder (`Holder::Run { run_id, .. }`), call `acquire` for it, so the place is held for
    the run. A run that waits for its `gate_place` is in line as that place's holder.
 2. Resume the **root** of the run tree with `FlowEngine::resume`. It takes a new lease,
-   skips completed steps and goes on from the waiting step; the step's first `acquire`
-   returns the granted place. A `call workflow` or `foreach` step whose child suspended
+   skips completed steps and goes on from the waiting step, which keeps the granted place.
+   If the pool has more holders than its size by then, the run gives the place back and
+   suspends again. A `call workflow` or `foreach` step whose child suspended
    reuses its waiting step row and resumes the child.
 3. Pass the run's inputs on resume as for any resume: the store doesn't keep them, and a
    templated `resource` needs them.
@@ -298,7 +328,9 @@ bounces is not handled yet.
 
 A step in an `always` block (or a child run started from one) that needs a full pool
 waits in-process instead: it asks again every `poll_interval`, with the run's lease kept
-alive by the refresh thread. Cancelling the run ends the wait and removes its waiter row.
+alive by the refresh thread. It also waits when the pool has more holders than its size, so
+with the size at 0 it waits until the size is raised or the run is cancelled. Cancelling the
+run ends the wait and removes its waiter row.
 An `always` step in a child run may wait while its ancestors hold places.
 
 ## What the host owns

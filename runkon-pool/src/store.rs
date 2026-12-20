@@ -8,7 +8,10 @@
 //! - **Atomicity.** Each method is one atomic step. `acquire` counts the pool's places,
 //!   ranks the holder and inserts its place (or its waiter row) without another call
 //!   coming between, across threads and, for a database backend, across processes. So
-//!   concurrent `acquire`s on a full pool take exactly `capacity` places. A method that
+//!   concurrent `acquire`s on a full pool take exactly `capacity` places. `reacquire` counts
+//!   the places and keeps the holder's, or removes it and adds its waiter row, in one step
+//!   too, so of the holders of a pool over its capacity only as many give way as are over
+//!   it, also when they all ask together. A method that
 //!   only reads (`grantable`, `status`, `sizes`) sees one committed state of everything it
 //!   reads, and needn't keep writers out.
 //! - **Capacity.** Capacity is stored per key or pattern as a *default* and an optional
@@ -23,8 +26,9 @@
 //!   [`PoolStatus::sized_by`] names the winner. A key nothing stored matches is
 //!   [`PoolError::UnknownPool`]. Every method reads capacity inside its own atomic step, so
 //!   every store on the same data (every process on one database) enforces the same number.
-//!   Lowering capacity takes no place back, and a capacity of 0 makes every new `acquire`
-//!   wait. Only [`reinstate`](PoolStore::reinstate) grants a place over capacity; nobody
+//!   Lowering capacity takes no place back by itself: a holder over it gives way at its next
+//!   [`reacquire`](PoolStore::reacquire). A capacity of 0 makes every new `acquire` wait.
+//!   Only [`reinstate`](PoolStore::reinstate) grants a place over capacity; nobody
 //!   else is then granted until the count is below it.
 //! - **Time limits.** An override with an `until` counts while the caller's `now` (truncated)
 //!   is before it, and no longer at exactly `until`. From then on every method, reads
@@ -39,22 +43,25 @@
 //! - **Grant order.** Waiters are granted in order of `priority` (lower first), then
 //!   `waiting_since` (earlier first), then holder id, then holder kind. `acquire` never
 //!   lets a holder overtake waiters ranked ahead of it, and `grantable` uses the same
-//!   ranking. [`reinstate`](PoolStore::reinstate) waits for nobody and leaves the other
+//!   ranking. A holder that gives way in `reacquire` joins the line with the call's
+//!   `priority` and `now`; one that keeps its place waits for nobody.
+//!   [`reinstate`](PoolStore::reinstate) waits for nobody and leaves the other
 //!   waiters as they are. A waiter's `priority` may change later through
 //!   [`set_priority`](PoolStore::set_priority); its `waiting_since` never does.
 //! - **Idempotency.** `acquire` by a holder that holds a place returns that place
-//!   unchanged; `reinstate` by such a holder only extends its lease; `acquire` or `join`
-//!   by a holder already waiting keeps its original waiter row; a second `release` or `transfer` of the same place is `Stale`; a second
+//!   unchanged; a repeated `reacquire` with the same arguments returns the same, whether the
+//!   holder kept its place or waits, while nothing else changes; `reinstate` by a holder with
+//!   a place only extends its lease; `acquire`, `reacquire` or `join` by a holder already waiting keeps its original waiter row; a second `release` or `transfer` of the same place is `Stale`; a second
 //!   `cancel_wait` returns `false`.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds; an `until` is truncated the same way. A backend never reads its own clock
 //!   (no database time functions).
 //! - **Grant time.** A place's `granted_at` is the `now` of the `acquire`, `transfer` or
-//!   granting `reinstate` that gave it to its holder. `renew`, `reinstate` of a place still
-//!   held and a repeated `acquire` keep it.
+//!   granting `reinstate` or `reacquire` that gave it to its holder. `renew`, `reinstate` of a
+//!   place still held, a `reacquire` that keeps the place and a repeated `acquire` keep it.
 //! - **Holder identity** is the holder's kind and id; the step or phase is stored with the
 //!   place but is not part of the identity, so a holder has at most one place and at most
-//!   one waiter row per pool.
+//!   one waiter row per pool. `reacquire` changes the step or phase of a place it keeps.
 //! - **Expiry.** A place whose lease ran out still counts against capacity, and can still
 //!   be renewed or reinstated, until [`reap_expired`](PoolStore::reap_expired) removes it.
 //!   A lease still holds at exactly `lease_until`, unlike an override's `until`.
@@ -89,6 +96,35 @@ pub trait PoolStore: Send + Sync {
     /// [`PoolError::InvalidLease`] when `lease` is not positive or `now + lease` runs
     /// past the year 9999. Neither changes anything.
     fn acquire(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Place>, PoolError>;
+
+    /// Ask for `holder`'s place in `pool` again before its next piece of work: keep it while
+    /// the pool isn't over its capacity, and otherwise give it back and wait for a place.
+    ///
+    /// Atomic, with the capacity in force at `now`:
+    ///
+    /// - If the holder (same kind and id) has a place in `pool`, and the pool has no more
+    ///   places taken than its capacity (unreaped expired ones included), it keeps the place,
+    ///   whoever waits. `holder`'s step or phase is stored with it; token, generation,
+    ///   `lease_until` and `granted_at` stay. `priority` and `lease` are not applied.
+    /// - If it has a place and the pool has more than its capacity, the place is removed, the
+    ///   holder joins the waiters with `priority` and `waiting_since = now`, and the call
+    ///   returns `None`. Its old copy of the place is then stale. The next holder that asks
+    ///   counts one place fewer, so only as many give way as are over the capacity.
+    /// - If it has no place, also because it was reaped, it does exactly what
+    ///   [`acquire`](Self::acquire) does.
+    ///
+    /// Call it only between pieces of work: it may take the place away.
+    ///
+    /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`, and
+    /// [`PoolError::InvalidLease`], as `acquire`. Neither changes anything.
+    fn reacquire(
         &self,
         pool: &PoolKey,
         holder: &Holder,
@@ -252,13 +288,14 @@ pub trait PoolStore: Send + Sync {
     /// one is given.
     ///
     /// The override counts while `now` is before `until`. From `until` on, every call works
-    /// as if it were cleared: nothing has to reset it, and no place is taken back. A call
+    /// as if it were cleared: nothing has to reset it, and no place is taken back by it. A call
     /// replaces the whole override, so `until: None` removes an earlier time limit.
     ///
     /// Atomic. It never touches places or waiters. Raising capacity makes waiters
     /// grantable at once, in grant order (the host's next [`grantable`](Self::grantable)
-    /// names them); lowering it takes no place back, so current holders keep their places
-    /// and `acquire` waits until the count is below the new capacity. 0 is allowed: every
+    /// names them). Lowering it takes no place back by itself: current holders keep their
+    /// places until they release them or ask again with [`reacquire`](Self::reacquire), and
+    /// `acquire` waits until the count is below the new capacity. 0 is allowed: every
     /// new `acquire` waits. A key with no default becomes known, and is
     /// [`PoolError::UnknownPool`] again once its override ends, unless a pattern matches it.
     /// An open never changes an override.

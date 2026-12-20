@@ -123,8 +123,9 @@ impl PoolOps {
     /// Give a pool or pattern `request.capacity` places, until `request.until` if given. It
     /// replaces an earlier override, its end time included.
     ///
-    /// Lowering a capacity takes no place back: the result shows more holders than places
-    /// until they leave. 0 holds the pool, so nobody gets a new place.
+    /// Lowering a capacity takes no place back at once: the result shows more holders than
+    /// places until they leave, and a run over the capacity gives its place up at its next
+    /// step. 0 holds the pool, so nobody gets a new place.
     ///
     /// A pattern's size applies to each pool it sizes, but not to one whose own key or longer
     /// pattern has a size. For a pool that a pattern sizes, this gives the pool a size of its

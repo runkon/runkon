@@ -83,6 +83,7 @@ fn parallel(calls: &[&str]) -> WorkflowNode {
 }
 
 /// - `work`: one step;
+/// - `steps`: the step `work`, then `after`;
 /// - `agents`: the step `before`, then `left` and `right` in parallel;
 /// - `flat`: a person's gate between the steps `before` and `after`;
 /// - `nested`: `flat` as a child run;
@@ -91,6 +92,7 @@ fn workflow(name: &str) -> WorkflowDef {
     let around = |gate| vec![call_node("before"), gate, call_node("after")];
     let body = match name {
         "work" => vec![call_node("work")],
+        "steps" => vec![call_node("work"), call_node("after")],
         "agents" => vec![call_node("before"), parallel(&["left", "right"])],
         "flat" => around(gate(GateKind::HumanReview)),
         "checks" => around(gate(GateKind::PrChecks)),
@@ -762,6 +764,39 @@ fn an_answered_run_waits_for_the_place_then_goes_before_items_still_to_start() {
         let steps = [(a, "before"), (b, "work"), (a, "after"), (c, "work")];
         w.assert_ran(&steps);
     }
+}
+
+#[test]
+fn a_run_in_a_pool_set_to_0_waits_at_its_next_step_and_goes_on_after_the_raise() {
+    let w = world();
+    let set_size = |size| {
+        let pools = &w.shared.pools;
+        pools
+            .set_capacity(&PoolKey::new(MERGE), size, None, Utc::now())
+            .expect("set_capacity");
+    };
+    let a = w.enqueue("steps", 0);
+    w.shared.busy.lock().unwrap().insert(a);
+    let runner = w.runner();
+    w.until(&runner, "a works", || w.has_run(a, "work"));
+    set_size(0);
+    let b = w.enqueue("work", 1);
+    w.poll_on(&runner);
+    assert_eq!(w.shared.merging(), [a.to_string()], "a's step goes on");
+
+    w.finish(a);
+    w.until(&runner, "a waits for the place", || w.is_suspended(a));
+    w.poll_on(&runner);
+    assert!(!w.has_run(a, "after"));
+    assert!(w.shared.merging().is_empty());
+    let pools = w.shared.pools.status(Utc::now()).expect("status");
+    let merge = pools.into_iter().find(|p| p.pool.as_str() == MERGE);
+    let line = merge.expect("the merge pool").waiters;
+    assert_eq!(line[0].holder.id(), a.to_string(), "a is first in line");
+
+    set_size(1);
+    w.until(&runner, "both finish", || w.is_done(a) && w.is_done(b));
+    w.assert_ran(&[(a, "work"), (a, "after"), (b, "work")]);
 }
 
 #[test]

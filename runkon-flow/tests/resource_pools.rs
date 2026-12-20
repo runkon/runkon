@@ -1,14 +1,15 @@
 //! Pool places at step boundaries, and suspending a run whose next pool is full (#284).
 //!
-//! Every check runs with runkon-pool's `InMemoryPoolStore`. The checks that suspend and
-//! resume a run also run against both workflow backends (in-memory and SQLite).
+//! Every check runs with runkon-pool's `InMemoryPoolStore`, and those of a pool's size at the
+//! step boundary (#386) with its `SqlitePoolStore` too. The checks that suspend and resume a
+//! run also run against both workflow backends (in-memory and SQLite).
 
 mod common;
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 use runkon_flow::cancellation::CancellationToken;
@@ -37,7 +38,9 @@ use runkon_flow::types::{GatePlace, WaitingOn, WorkflowResult, WorkflowRun, NO_A
 use runkon_flow::{
     CancellationReason, ChildRunInput, FlowEngine, FlowEngineBuilder, ItemProviderRegistry,
 };
-use runkon_pool::{Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore};
+use runkon_pool::{
+    Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore,
+};
 
 use common::{gate_node, make_def, make_def_with_always, ForwardSink, VecSink};
 
@@ -100,15 +103,64 @@ against_both_backends!(
 // Pools
 // ---------------------------------------------------------------------------
 
-fn pool_store(specs: &[(&str, u32)]) -> Arc<InMemoryPoolStore> {
-    Arc::new(
-        InMemoryPoolStore::new(specs.iter().map(|(k, c)| PoolSpec::new(*k, *c)).collect())
-            .expect("valid specs"),
-    )
+type Pools = Arc<dyn PoolStore>;
+
+/// Makes a pool store with these pools and sizes.
+type MakePools = fn(&[(&str, u32)]) -> Pools;
+
+fn pool_specs(specs: &[(&str, u32)]) -> Vec<PoolSpec> {
+    specs.iter().map(|(k, c)| PoolSpec::new(*k, *c)).collect()
+}
+
+fn pool_store(specs: &[(&str, u32)]) -> Pools {
+    Arc::new(InMemoryPoolStore::new(pool_specs(specs)).expect("valid specs"))
+}
+
+fn sqlite_pool_store(specs: &[(&str, u32)]) -> Pools {
+    let store = SqlitePoolStore::open(Path::new(":memory:"), pool_specs(specs)).expect("open");
+    store.migrate().expect("migrate");
+    Arc::new(store)
+}
+
+/// Run the check `$name(make_pools)` once per pool store.
+macro_rules! against_both_pool_stores {
+    ($($name:ident),* $(,)?) => {
+        $(
+            mod $name {
+                #[test]
+                fn memory() {
+                    super::$name(super::pool_store);
+                }
+                #[test]
+                fn sqlite() {
+                    super::$name(super::sqlite_pool_store);
+                }
+            }
+        )*
+    };
+}
+
+against_both_pool_stores!(
+    a_pool_set_to_0_during_a_step_holds_the_runs_next_step,
+    of_three_runs_in_a_pool_lowered_to_2_exactly_one_gives_way,
+    a_kept_place_is_not_given_to_a_waiting_run,
+    a_raise_that_ended_no_longer_counts_at_the_next_step,
+    the_place_names_the_step_that_runs,
+    a_child_goes_on_under_its_parents_place_in_a_pool_set_to_0,
+    an_always_step_waits_in_process_in_a_pool_set_to_0,
+    a_gate_place_in_a_pool_set_to_0_goes_back_at_the_next_step,
+    a_gate_place_is_kept_in_a_pool_set_to_0_while_a_sibling_works,
+);
+
+/// Set `pool`'s size, as a person does, with no time limit.
+fn set_size(store: &Pools, pool: &str, size: u32) {
+    store
+        .set_capacity(&PoolKey::new(pool), size, None, chrono::Utc::now())
+        .expect("set_capacity");
 }
 
 /// Take a place in `pool` for a holder outside the workflow, as another run would.
-fn occupy(store: &InMemoryPoolStore, pool: &str, holder: &str) -> Place {
+fn occupy(store: &Pools, pool: &str, holder: &str) -> Place {
     store
         .acquire(
             &PoolKey::new(pool),
@@ -122,7 +174,7 @@ fn occupy(store: &InMemoryPoolStore, pool: &str, holder: &str) -> Place {
 }
 
 /// Grant `pool`'s free places to the holders next in line, as a host's scheduler does.
-fn grant(store: &InMemoryPoolStore, pool: &str) -> Vec<Holder> {
+fn grant(store: &Pools, pool: &str) -> Vec<Holder> {
     let key = PoolKey::new(pool);
     let holders = store
         .grantable(&key, chrono::Utc::now())
@@ -137,7 +189,7 @@ fn grant(store: &InMemoryPoolStore, pool: &str) -> Vec<Holder> {
 }
 
 /// Every place in every pool, as `(pool, holder id)`.
-fn places(store: &InMemoryPoolStore) -> Vec<(String, String)> {
+fn places(store: &Pools) -> Vec<(String, String)> {
     store
         .status(chrono::Utc::now())
         .expect("status")
@@ -147,7 +199,7 @@ fn places(store: &InMemoryPoolStore) -> Vec<(String, String)> {
         .collect()
 }
 
-fn waiters(store: &InMemoryPoolStore, pool: &str) -> Vec<runkon_pool::Waiter> {
+fn waiters(store: &Pools, pool: &str) -> Vec<runkon_pool::Waiter> {
     store
         .status(chrono::Utc::now())
         .expect("status")
@@ -168,23 +220,34 @@ struct Seen {
     places: Vec<Place>,
 }
 
+/// What a step does while it runs; it is given the step's `item.id` input, or `""`.
+type Hook = Arc<dyn Fn(&str) + Send + Sync>;
+
 #[derive(Clone)]
 struct Probe {
-    store: Arc<InMemoryPoolStore>,
+    store: Pools,
     seen: Arc<Mutex<Vec<Seen>>>,
     /// A run the `cancel` step marks `cancelling`, as a host does.
     persistence: Arc<Mutex<Option<Arc<dyn WorkflowPersistence>>>>,
     cancel_run: Arc<Mutex<Option<String>>>,
+    hooks: Arc<Mutex<HashMap<String, Hook>>>,
 }
 
 impl Probe {
-    fn new(store: &Arc<InMemoryPoolStore>) -> Self {
+    fn new(store: &Pools) -> Self {
         Self {
             store: Arc::clone(store),
             seen: Arc::default(),
             persistence: Arc::default(),
             cancel_run: Arc::default(),
+            hooks: Arc::default(),
         }
+    }
+
+    /// Call `hook` in each step `name`, after the step has noted the places.
+    fn during(&self, name: &str, hook: impl Fn(&str) + Send + Sync + 'static) {
+        let hook: Hook = Arc::new(hook);
+        self.hooks.lock().unwrap().insert(name.to_string(), hook);
     }
 
     fn seen(&self, name: &str) -> Vec<Seen> {
@@ -233,6 +296,10 @@ impl ActionExecutor for Probe {
             name: params.name.clone(),
             places: self.snapshot(),
         });
+        let hook = self.hooks.lock().unwrap().get(&params.name).cloned();
+        if let Some(hook) = hook {
+            hook(params.inputs.get("item.id").map_or("", String::as_str));
+        }
         if params.name == "reap" {
             // The run "dies" here as far as the pool knows: reaping after its lease would
             // have run out frees its place.
@@ -480,17 +547,16 @@ struct Harness {
 impl Harness {
     fn new(
         persistence: Arc<dyn WorkflowPersistence>,
-        store: &Arc<InMemoryPoolStore>,
+        store: &Pools,
         defs: &[WorkflowDef],
     ) -> Self {
-        let dyn_store: Arc<dyn PoolStore> = Arc::clone(store) as Arc<dyn PoolStore>;
         let probe = Probe::new(store);
         *probe.persistence.lock().unwrap() = Some(Arc::clone(&persistence));
         let events = VecSink::new();
         Self {
             engine: Arc::new(
                 FlowEngineBuilder::new()
-                    .pool_store(dyn_store)
+                    .pool_store(Arc::clone(store))
                     .gate_resolver(PendingReview)
                     .event_sink(Box::new(ForwardSink(Arc::clone(&events))))
                     .build()
@@ -1360,7 +1426,7 @@ fn a_resuming_root_gives_back_its_childs_place_when_its_own_pool_is_full(
 
 /// A run tree whose root needs `x` (full) to get to a descendant, which was granted `y`.
 struct GrantedChild {
-    store: Arc<InMemoryPoolStore>,
+    store: Pools,
     h: Harness,
     parent: WorkflowDef,
     run_id: String,
@@ -1869,7 +1935,7 @@ fn without_a_pool_store_resource_keys_are_ignored() {
 // ---------------------------------------------------------------------------
 
 /// A place a queue item holds, as the queue's runner takes it before starting the run.
-fn item_place(store: &InMemoryPoolStore, pool: &str, item: &str) -> Place {
+fn item_place(store: &Pools, pool: &str, item: &str) -> Place {
     store
         .acquire(
             &PoolKey::new(pool),
@@ -1983,7 +2049,7 @@ fn a_check_run_started_with_a_check_place_keeps_it() {
 /// A harness whose runs have no agent pool, with the engine's (capacity 1) taken.
 fn without_agent_pool(
     p: Arc<dyn WorkflowPersistence>,
-    store: &Arc<InMemoryPoolStore>,
+    store: &Pools,
     defs: &[WorkflowDef],
 ) -> Harness {
     occupy(store, "agent", "a-ticket-run");
@@ -2128,7 +2194,7 @@ fn eventually<T>(what: &str, check: impl Fn() -> Option<T>) -> T {
 }
 
 /// The holders of `pool`'s places now.
-fn holding(store: &InMemoryPoolStore, pool: &str) -> Vec<String> {
+fn holding(store: &Pools, pool: &str) -> Vec<String> {
     places(store)
         .into_iter()
         .filter(|(p, _)| p == pool)
@@ -2253,7 +2319,7 @@ fn the_gate_place_is_free_at_a_persons_gate_and_taken_again_for_the_next_step() 
 
 /// A `pr_checks` gate that passes at its third poll, and notes who holds `merge` at each.
 struct SlowChecks {
-    store: Arc<InMemoryPoolStore>,
+    store: Pools,
     held: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
@@ -2286,7 +2352,7 @@ fn an_automatic_gate_keeps_the_gate_place() {
     let mut h = Harness::new(memory(), &store, &[]);
     h.engine = Arc::new(
         FlowEngineBuilder::new()
-            .pool_store(Arc::clone(&store) as Arc<dyn PoolStore>)
+            .pool_store(Arc::clone(&store))
             .gate_resolver(SlowChecks {
                 store: Arc::clone(&store),
                 held: Arc::clone(&held),
@@ -2475,4 +2541,264 @@ fn a_step_on_the_gate_places_own_pool_uses_that_place() {
         holders_of(&h.probe.seen("a")[0], "merge"),
         vec!["item-1".to_string()]
     );
+}
+
+// ---------------------------------------------------------------------------
+// The pool's size at the step boundary (#386)
+// ---------------------------------------------------------------------------
+
+/// The one place in `pool` while the step ran.
+fn place_in(seen: &Seen, pool: &str) -> Place {
+    let held: Vec<&Place> = seen
+        .places
+        .iter()
+        .filter(|p| p.pool.as_str() == pool)
+        .collect();
+    assert_eq!(held.len(), 1, "{}: {held:?}", seen.name);
+    held[0].clone()
+}
+
+/// Two steps on `x`, one after the other.
+fn two_steps_on_x() -> WorkflowDef {
+    make_def("wf", vec![call("a", Some("x")), call("b", Some("x"))])
+}
+
+fn a_pool_set_to_0_during_a_step_holds_the_runs_next_step(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1), ("x", 1)]);
+    let h = Harness::new(memory(), &store, &[]);
+    let pools = Arc::clone(&store);
+    h.probe.during("a", move |_| set_size(&pools, "x", 0));
+    let def = two_steps_on_x();
+    let (run_id, result) = h.start(&def);
+
+    let suspension = result.suspended.expect("the pool holds nobody new");
+    assert_eq!(suspension.pool.as_str(), "x");
+    assert_eq!(suspension.step, "b");
+    assert!(h.probe.seen("b").is_empty());
+    assert!(places(&store).is_empty());
+    assert!(grant(&store, "x").is_empty());
+    let line = waiters(&store, "x");
+    assert_eq!(line.len(), 1);
+    assert_eq!(line[0].holder, Holder::run(run_id.clone(), "b"));
+
+    set_size(&store, "x", 1);
+    assert_eq!(grant(&store, "x"), vec![Holder::run(run_id.clone(), "b")]);
+    let resumed = h.resume(&def, &run_id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(h.probe.seen("a").len(), 1);
+    assert_eq!(h.probe.seen("b").len(), 1);
+    assert!(places(&store).is_empty());
+}
+
+fn of_three_runs_in_a_pool_lowered_to_2_exactly_one_gives_way(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1), ("x", 3)]);
+    let h = Harness::new(memory(), &store, &[]);
+    let pools = Arc::clone(&store);
+    let barrier = Barrier::new(3);
+    h.probe.during("a", move |_| {
+        // All three hold a place; one of them lowers the size, and they end the step together.
+        if barrier.wait().is_leader() {
+            set_size(&pools, "x", 2);
+        }
+        barrier.wait();
+    });
+    let def = two_steps_on_x();
+    let runs: Vec<_> = (0..3).map(|_| h.start_on_thread(&def)).collect();
+    let mut gave_way = Vec::new();
+    for (run_id, engine) in runs {
+        let result = engine.join().expect("the engine's thread");
+        if result.suspended.is_some() {
+            gave_way.push(run_id);
+        } else {
+            assert!(result.all_succeeded);
+        }
+    }
+    assert_eq!(gave_way.len(), 1, "one place was over the size");
+    assert_eq!(h.probe.seen("b").len(), 2);
+
+    let run_id = &gave_way[0];
+    assert_eq!(grant(&store, "x"), vec![Holder::run(run_id.clone(), "b")]);
+    assert!(h.resume(&def, run_id).all_succeeded);
+    assert_eq!(h.probe.seen("b").len(), 3);
+}
+
+fn a_kept_place_is_not_given_to_a_waiting_run(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1), ("x", 1)]);
+    let h = Harness::new(memory(), &store, &[]);
+    let pools = Arc::clone(&store);
+    h.probe.during("a", move |_| {
+        let other = Holder::run("other-run", "elsewhere");
+        let lease = chrono::Duration::minutes(5);
+        let place = pools
+            .acquire(&PoolKey::new("x"), &other, -1, lease, chrono::Utc::now())
+            .expect("acquire");
+        assert!(place.is_none(), "the run holds the only place");
+    });
+    let (run_id, result) = h.start(&two_steps_on_x());
+    assert!(result.all_succeeded && result.suspended.is_none());
+    let a = place_in(&h.probe.seen("a")[0], "x");
+    let b = place_in(&h.probe.seen("b")[0], "x");
+    assert_eq!(b.holder.id(), run_id);
+    assert_eq!(b.token, a.token, "the same place");
+    assert_eq!(b.granted_at, a.granted_at);
+    let line = waiters(&store, "x");
+    assert_eq!(line.len(), 1, "the other run still waits");
+    assert_eq!(line[0].holder.id(), "other-run");
+}
+
+fn a_raise_that_ended_no_longer_counts_at_the_next_step(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1), ("x", 1)]);
+    let h = Harness::new(memory(), &store, &[]);
+    let pools = Arc::clone(&store);
+    h.probe.during("a", move |_| {
+        let now = chrono::Utc::now();
+        let until = now + chrono::Duration::seconds(1);
+        pools
+            .set_capacity(&PoolKey::new("x"), 2, Some(until), now)
+            .expect("set_capacity");
+        occupy(&pools, "x", "other-run");
+        while chrono::Utc::now() <= until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    let def = two_steps_on_x();
+    let (run_id, result) = h.start(&def);
+    let suspension = result.suspended.expect("two holders, and one place again");
+    assert_eq!(suspension.step, "b");
+    assert_eq!(
+        places(&store),
+        vec![("x".to_string(), "other-run".to_string())]
+    );
+
+    set_size(&store, "x", 2);
+    assert_eq!(grant(&store, "x").len(), 1);
+    assert!(h.resume(&def, &run_id).all_succeeded);
+    assert_eq!(h.probe.seen("b").len(), 1);
+}
+
+fn the_place_names_the_step_that_runs(make_pools: MakePools) {
+    let def = make_def("wf", vec![call("a", None), call("b", None)]);
+    for with_start_place in [false, true] {
+        let store = make_pools(&[("agent", 1)]);
+        let mut h = Harness::new(memory(), &store, &[]);
+        if with_start_place {
+            h.exec.start_place = Some(item_place(&store, "agent", "item-1"));
+        }
+        let (run_id, result) = h.start(&def);
+        assert!(result.all_succeeded && result.suspended.is_none());
+        for step in ["a", "b"] {
+            assert_eq!(
+                place_in(&h.probe.seen(step)[0], "agent").holder,
+                Holder::run(run_id.clone(), step),
+                "with a start place: {with_start_place}"
+            );
+        }
+    }
+}
+
+fn a_child_goes_on_under_its_parents_place_in_a_pool_set_to_0(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1), ("x", 1)]);
+    let child = make_def("child", vec![call("c", Some("x")), call("d", Some("x"))]);
+    let h = Harness::new(memory(), &store, &[child]);
+    let pools = Arc::clone(&store);
+    h.probe.during("c", move |_| set_size(&pools, "x", 0));
+    let def = make_def("wf", vec![call_wf("child", Some("x")), call("b", Some("x"))]);
+    let (run_id, result) = h.start(&def);
+
+    let d = h.probe.seen("d");
+    assert_eq!(d.len(), 1, "the parent holds the place until the child ends");
+    assert_eq!(holders_of(&d[0], "x"), vec![run_id.clone()]);
+    let suspension = result.suspended.expect("the parent gives way now");
+    assert_eq!(suspension.run_id, run_id);
+    assert_eq!(suspension.step, "b");
+    assert!(h.probe.seen("b").is_empty());
+
+    set_size(&store, "x", 1);
+    assert_eq!(grant(&store, "x").len(), 1);
+    assert!(h.resume(&def, &run_id).all_succeeded);
+    assert_eq!(h.probe.seen("b").len(), 1);
+    assert_eq!(h.child_starts.load(Ordering::SeqCst), 1);
+}
+
+fn an_always_step_waits_in_process_in_a_pool_set_to_0(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1), ("x", 1)]);
+    let h = Harness::new(memory(), &store, &[]);
+    let pools = Arc::clone(&store);
+    h.probe.during("a", move |_| set_size(&pools, "x", 0));
+    let def = make_def_with_always(
+        "wf",
+        vec![script("s", "true", None)],
+        vec![call("a", Some("x")), call("b", Some("x"))],
+    );
+    let (run_id, engine) = h.start_on_thread(&def);
+    eventually("the run waits in line", || {
+        (waiters(&store, "x").len() == 1).then_some(())
+    });
+    assert!(h.probe.seen("b").is_empty());
+    assert!(holding(&store, "x").is_empty());
+
+    set_size(&store, "x", 1);
+    let result = engine.join().expect("the engine's thread");
+    assert!(result.suspended.is_none(), "always never suspends");
+    assert!(result.all_succeeded);
+    assert_eq!(holders_of(&h.probe.seen("b")[0], "x"), vec![run_id]);
+}
+
+fn a_gate_place_in_a_pool_set_to_0_goes_back_at_the_next_step(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let pools = Arc::clone(&store);
+    h.probe.during("a", move |_| set_size(&pools, "merge", 0));
+    let def = make_def("wf", vec![call("a", None), call("b", None)]);
+    let (run_id, result) = h.start(&def);
+
+    let suspension = result.suspended.expect("the run suspends");
+    assert_eq!(suspension.pool.as_str(), "merge");
+    assert_eq!(suspension.step, "b");
+    assert!(h.probe.seen("b").is_empty());
+    assert!(places(&store).is_empty(), "the run's agent place is free too");
+    let line = waiters(&store, "merge");
+    assert_eq!(line.len(), 1);
+    assert_eq!(line[0].holder, Holder::queue_item("item-1", "run"));
+    assert_eq!(line[0].priority, -7);
+
+    set_size(&store, "merge", 1);
+    assert_eq!(grant(&store, "merge").len(), 1);
+    let resumed = h.resume(&def, &run_id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    let b = h.probe.seen("b");
+    assert_eq!(b.len(), 1);
+    assert_eq!(holders_of(&b[0], "merge"), vec!["item-1".to_string()]);
+}
+
+fn a_gate_place_is_kept_in_a_pool_set_to_0_while_a_sibling_works(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 2), ("merge", 1)]);
+    item_place(&store, "merge", "item-1");
+    let child = make_def("child", vec![call("one", None), call("two", None)]);
+    let mut h =
+        Harness::new(memory(), &store, &[child]).with_items(vec![("i1", "one"), ("i2", "two")]);
+    h.exec.gate_place = Some(gate_place("merge"));
+    let (pools, probe) = (Arc::clone(&store), h.probe.clone());
+    let barrier = Barrier::new(2);
+    h.probe.during("one", move |item| {
+        barrier.wait();
+        if item == "i1" {
+            set_size(&pools, "merge", 0);
+            return;
+        }
+        // i2 works until i1 is in its next step, and then the pool has its size again.
+        eventually("the other child goes on", || {
+            (!probe.seen("two").is_empty()).then_some(())
+        });
+        set_size(&pools, "merge", 1);
+    });
+    let (_, result) = h.start(&make_def("wf", vec![foreach("child", 2, None)]));
+    assert!(result.all_succeeded && result.suspended.is_none());
+    let two = h.probe.seen("two");
+    assert_eq!(two.len(), 2);
+    for seen in &two {
+        assert_eq!(holders_of(seen, "merge"), vec!["item-1".to_string()]);
+    }
 }

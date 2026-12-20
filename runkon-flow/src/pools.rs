@@ -6,7 +6,11 @@
 //! place of its own. Before a step runs, [`enter_step`] compares the pool the step needs
 //! with the place the run holds:
 //!
-//! 1. the same pool: keep the place, so consecutive steps on one pool share it;
+//! 1. the same pool: keep the place, so consecutive steps on one pool share it. Only while
+//!    the pool has no more holders than its size now: when it has (its size was lowered, say),
+//!    the place goes back and the run waits for one, as in 3. The store decides both in one
+//!    step ([`PoolStore::reacquire`]), so only as many runs give way as are over the size. A
+//!    place that is kept takes the new step's name;
 //! 2. no pool: release the place, if any;
 //! 3. another pool: release the place, then `acquire` the next. Granted: go on. Not
 //!    granted: the run suspends ([`EngineError::Suspended`]), unless it is running its
@@ -14,7 +18,9 @@
 //!
 //! A pool an ancestor run holds (a parent's `call workflow` or `foreach` place) is used
 //! as it is: the child takes no place of its own for it, so a parent holding a capacity-1
-//! pool never blocks its own child.
+//! pool never blocks its own child. The parent's next boundary comes after the child ended,
+//! so that place stays held, whatever the pool's size, until then. A step that runs is never
+//! stopped either.
 //!
 //! The run's place is renewed by the engine's lease-refresh thread and released when the
 //! run ends or suspends, whatever the outcome. With no pool store nothing here does
@@ -29,7 +35,9 @@
 //!
 //! - A step that does anything first makes sure the holder has the place ([`enter_step`],
 //!   [`take_gate_place`]), and marks its run as working. When the pool is full the run
-//!   suspends, or waits in-process in its `always` block, as for a place of its own.
+//!   suspends, or waits in-process in its `always` block, as for a place of its own. So it
+//!   does when the pool has more holders than its size, which gives the holder's place back,
+//!   but only while no other run of the tree works: the place is in use then.
 //! - A run that waits at a gate for a person, or for its child runs, isn't working
 //!   ([`enter_person_gate`], [`stop_working`]). The gate's poll loop gives the place back
 //!   while no run of the tree works ([`release_idle_gate_place`]). Nothing else in the
@@ -146,29 +154,34 @@ impl SharedHold {
     /// has no room: the holder then waits in its line.
     fn take(&self, state: &ExecutionState, config: &PoolConfig, step_name: &str) -> Result<bool> {
         let mut hold = self.lock();
-        if !matches!(hold.place, HeldPlace::Held(_)) {
-            // Of an engine that lost the run, the place would be taken behind the back of the
-            // one that has it, and never be given back at a gate.
-            state.verify_lease()?;
+        // An engine that lost the run would take the place, or give it back, behind the back
+        // of the one that has it.
+        state.verify_lease()?;
+        let run_id = &state.workflow_run_id;
+        let GatePlace {
+            pool,
+            holder,
+            priority,
+        } = &self.gate;
+        let lease = place_lease(state.exec_config.lease_ttl_secs);
+        let now = chrono::Utc::now();
+        // Asked also when the place is known: it may have been reaped meanwhile, and the pool
+        // may have shrunk. While another run of the tree works under the place it isn't given
+        // back, whatever the pool's size.
+        let in_use = hold.working.iter().any(|id| id != run_id);
+        let place = if in_use {
+            config.store.acquire(pool, holder, *priority, lease, now)
+        } else {
+            config.store.reacquire(pool, holder, *priority, lease, now)
         }
-        // Asked also when the place is known: it may have been reaped meanwhile, and a holder
-        // that has it gets the same place again.
-        let place = config
-            .store
-            .acquire(
-                &self.gate.pool,
-                &self.gate.holder,
-                self.gate.priority,
-                place_lease(state.exec_config.lease_ttl_secs),
-                chrono::Utc::now(),
-            )
-            .map_err(|e| pool_err(step_name, e))?;
+        .map_err(|e| pool_err(step_name, e))?;
         let Some(place) = place else {
             hold.place = HeldPlace::Released;
+            hold.working.remove(run_id);
             return Ok(false);
         };
         hold.place = HeldPlace::Held(place);
-        hold.working.insert(state.workflow_run_id.clone());
+        hold.working.insert(run_id.clone());
         Ok(true)
     }
 
@@ -411,7 +424,8 @@ pub(crate) enum StepPool<'a> {
 }
 
 /// The step boundary: keep, release or swap the run's place for the step `step_name`,
-/// which needs `need`. Call it after the step's resume skip check and before its row is
+/// which needs `need`. A place in the pool the step needs is kept only while the pool isn't
+/// over its size. Call it after the step's resume skip check and before its row is
 /// written, so a skipped step takes no place.
 ///
 /// The step does something, so the run tree's gate place is taken first, if it has one.
@@ -455,7 +469,8 @@ pub(crate) fn enter_own_pool(
             release_current(state);
             Ok(())
         }
-        Some(pool) if held.as_ref() == Some(&pool) => Ok(()),
+        // The run's own place comes first, also in a pool the run tree holds.
+        Some(pool) if held.as_ref() == Some(&pool) => acquire(state, &config, step_name, &pool),
         Some(pool)
             if state.pools.inherited.contains(&pool) || state.pools.gate.pool() == Some(&pool) =>
         {
@@ -561,7 +576,11 @@ fn pool_err(step_name: &str, e: PoolError) -> EngineError {
     }
 }
 
-/// Take a place in `pool`, or suspend (or, with `never_suspend`, wait in-process).
+/// Keep the run's place in `pool`, or take one; with no room, suspend (or, with
+/// `never_suspend`, wait in-process). The run holds no place in another pool.
+///
+/// On an error the run still has the place it had, as far as the engine knows, and gives it
+/// back when it ends.
 fn acquire(
     state: &mut ExecutionState,
     config: &PoolConfig,
@@ -570,9 +589,13 @@ fn acquire(
 ) -> Result<()> {
     let holder = Holder::run(state.workflow_run_id.clone(), step_name);
     let try_acquire = |state: &ExecutionState| -> Result<bool> {
+        // The call may give the place back, which by now may be that of the run's new engine.
+        state.verify_lease()?;
+        // Locked across the call, so the refresh thread doesn't renew a place given back.
+        let mut slot = lock(&state.pools.current);
         let place = config
             .store
-            .acquire(
+            .reacquire(
                 pool,
                 &holder,
                 state.exec_config.pool_priority,
@@ -581,14 +604,12 @@ fn acquire(
             )
             .map_err(|e| pool_err(step_name, e))?;
         let granted = place.is_some();
-        if granted {
-            *lock(&state.pools.current) = place;
-        }
+        *slot = place;
         Ok(granted)
     };
     if try_acquire(state)? {
         tracing::debug!(
-            "run {}: step '{step_name}' took a place in pool {pool}",
+            "run {}: step '{step_name}' has a place in pool {pool}",
             state.workflow_run_id
         );
         return Ok(());
@@ -670,7 +691,7 @@ pub(crate) const START_PLACE_PART: &str = "<start>";
 /// ([`WorkflowExecConfig::start_place`](crate::types::WorkflowExecConfig::start_place)),
 /// with a fenced `transfer` to the run, and make it the run's own place. Call it once the
 /// run's lease is taken and before its first step, so the first step that needs the pool
-/// keeps the place instead of waiting behind it.
+/// keeps the place, unless the pool is over its size by then, instead of waiting behind it.
 ///
 /// The field is cleared whatever happens, so children (which copy the config) never adopt
 /// it. A stale place or a store error is logged and the run goes on, taking places as
@@ -949,10 +970,180 @@ mod tests {
         let first = state.pools.current_place().expect("a place");
         assert_eq!(first.pool.as_str(), "agent");
         enter_step(&mut state, "b", StepPool::DeclaredOrAgent(None)).expect("kept");
-        assert_eq!(state.pools.current_place(), Some(first));
+        let kept = Place {
+            holder: Holder::run(state.workflow_run_id.clone(), "b"),
+            ..first
+        };
+        assert_eq!(
+            state.pools.current_place(),
+            Some(kept.clone()),
+            "the same place, named after the step that uses it now"
+        );
+        assert_eq!(places(&store, "agent"), vec![kept]);
         enter_step(&mut state, "c", StepPool::None).expect("released");
         assert!(state.pools.current_place().is_none());
         assert!(places(&store, "agent").is_empty());
+    }
+
+    fn set_size(store: &InMemoryPoolStore, pool: &str, size: u32) {
+        store
+            .set_capacity(&PoolKey::new(pool), size, None, chrono::Utc::now())
+            .expect("set_capacity");
+    }
+
+    #[test]
+    fn a_pool_set_to_0_suspends_the_run_at_its_next_step() {
+        let store = store(&[("x", 1)]);
+        let mut state = state_with(&store);
+        state.exec_config.pool_priority = 7;
+        enter_step(&mut state, "a", StepPool::Declared(Some("x"))).expect("granted");
+        set_size(&store, "x", 0);
+        let err = enter_step(&mut state, "b", StepPool::Declared(Some("x"))).expect_err("size 0");
+        assert!(
+            matches!(&err, EngineError::Suspended(s) if s.pool.as_str() == "x" && s.step == "b"),
+            "{err:?}"
+        );
+        assert!(state.pools.current_place().is_none());
+        let status = store.status(chrono::Utc::now()).expect("status");
+        assert!(status[0].places.is_empty());
+        assert_eq!(status[0].waiters.len(), 1);
+        assert_eq!(status[0].waiters[0].priority, 7);
+
+        set_size(&store, "x", 1);
+        enter_step(&mut state, "b", StepPool::Declared(Some("x"))).expect("room again");
+        assert_eq!(places(&store, "x")[0].holder.part(), "b");
+    }
+
+    /// An error at the boundary is the one a run with no place gets, and the run keeps what it
+    /// has until it ends.
+    #[test]
+    fn an_error_at_the_boundary_is_that_of_asking_for_a_place() {
+        // A lease that runs past the year 9999, which every store refuses.
+        const REFUSED_TTL: i64 = 400_000_000_000;
+        let store = store(&[("x", 2)]);
+        let mut holding = state_with(&store);
+        enter_step(&mut holding, "a", StepPool::Declared(Some("x"))).expect("granted");
+        let place = holding.pools.current_place();
+        assert!(place.is_some());
+        holding.exec_config.lease_ttl_secs = REFUSED_TTL;
+        let kept = enter_step(&mut holding, "b", StepPool::Declared(Some("x"))).expect_err("lease");
+
+        let mut without = state_with(&store);
+        without.workflow_run_id = "run-2".into();
+        without.exec_config.lease_ttl_secs = REFUSED_TTL;
+        let asked =
+            enter_step(&mut without, "b", StepPool::Declared(Some("x"))).expect_err("lease");
+
+        assert!(matches!(kept, EngineError::Persistence(_)), "{kept:?}");
+        assert_eq!(kept.to_string(), asked.to_string());
+        assert_eq!(holding.pools.current_place(), place);
+        release_all(&mut holding);
+        assert!(places(&store, "x").is_empty());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn a_store_that_cannot_be_read_at_the_boundary_is_a_persistence_error() {
+        use runkon_pool::{SchemaStore, SqlitePoolStore};
+        let conn = rusqlite::Connection::open_in_memory().expect("open");
+        let conn = Arc::new(Mutex::new(conn));
+        let store = SqlitePoolStore::open_checked(Arc::clone(&conn), vec![PoolSpec::new("x", 1)])
+            .expect("open_checked");
+        store.migrate().expect("migrate");
+        let mut state = bare_state();
+        let config = PoolConfig::new(Arc::new(store), DEFAULT_AGENT_POOL);
+        state.pools.set_config(Arc::new(config));
+        enter_step(&mut state, "a", StepPool::Declared(Some("x"))).expect("granted");
+        conn.lock()
+            .expect("lock")
+            .execute_batch("DROP TABLE runkon_pool_places")
+            .expect("drop the table");
+        let err = enter_step(&mut state, "b", StepPool::Declared(Some("x"))).expect_err("no table");
+        assert!(
+            matches!(&err, EngineError::Persistence(m) if m.contains("step 'b': pool store")),
+            "{err:?}"
+        );
+        assert!(state.pools.current_place().is_some());
+    }
+
+    #[test]
+    fn an_engine_that_lost_the_run_gives_nothing_back_at_the_boundary() {
+        use crate::cancellation_reason::CancellationReason;
+        use crate::traits::persistence::NewRun;
+        let store = store(&[("x", 1)]);
+        let mut state = state_with(&store);
+        let now = chrono::Utc::now();
+        let new = NewRun {
+            workflow_name: "wf".into(),
+            parent_run_id: String::new(),
+            parent_workflow_run_id: None,
+            dry_run: false,
+            trigger: "test".into(),
+            definition_snapshot: None,
+        };
+        let persistence = Arc::clone(&state.persistence);
+        let run = persistence.create_run(new, now).expect("create_run").id;
+        let lease = |token: &str| {
+            persistence
+                .acquire_lease(&run, token, 3600, now)
+                .expect("acquire_lease")
+                .expect("the lease is free")
+        };
+        let generation = lease("old");
+        state.workflow_run_id = run.clone();
+        state.owner_token = Some("old".into());
+        state.lease_generation = Some(generation);
+        enter_step(&mut state, "a", StepPool::Declared(Some("x"))).expect("granted");
+
+        // Another engine takes the run over, and the pool is set to 0.
+        assert!(persistence
+            .release_lease(&run, "old", generation)
+            .expect("release_lease"));
+        lease("new");
+        set_size(&store, "x", 0);
+        let err = enter_step(&mut state, "b", StepPool::Declared(Some("x"))).expect_err("lost");
+        assert!(
+            matches!(err, EngineError::Cancelled(CancellationReason::LeaseLost)),
+            "{err:?}"
+        );
+        let held = places(&store, "x");
+        assert_eq!(held.len(), 1, "the new engine's place stays");
+        assert_eq!(held[0].holder.part(), "a");
+    }
+
+    #[test]
+    fn a_reaped_place_is_taken_again_at_the_boundary() {
+        let store = store(&[("x", 1)]);
+        let mut state = state_with(&store);
+        enter_step(&mut state, "a", StepPool::Declared(Some("x"))).expect("granted");
+        let first = state.pools.current_place().expect("place");
+        let later = first.lease_until + chrono::Duration::seconds(1);
+        assert_eq!(store.reap_expired(later).expect("reap").len(), 1);
+        enter_step(&mut state, "b", StepPool::Declared(Some("x"))).expect("granted again");
+        let second = state.pools.current_place().expect("place");
+        assert_ne!(second.token, first.token);
+        assert_eq!(places(&store, "x"), vec![second]);
+    }
+
+    #[test]
+    fn a_start_place_takes_the_name_of_the_first_step() {
+        let store = store(&[("agent", 1)]);
+        let item = Holder::queue_item("item-1", "run");
+        let lease = chrono::Duration::seconds(60);
+        let place = store
+            .acquire(&PoolKey::new("agent"), &item, 0, lease, chrono::Utc::now())
+            .expect("acquire")
+            .expect("granted");
+        let mut state = state_with(&store);
+        state.exec_config.start_place = Some(place);
+        adopt_start_place(&mut state);
+        let adopted = state.pools.current_place().expect("adopted");
+        assert_eq!(adopted.holder.part(), START_PLACE_PART);
+        enter_step(&mut state, "a", StepPool::DeclaredOrAgent(None)).expect("kept");
+        let held = places(&store, "agent");
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].holder.part(), "a");
+        assert_eq!(held[0].token, adopted.token);
     }
 
     #[test]

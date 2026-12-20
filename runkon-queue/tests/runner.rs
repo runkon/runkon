@@ -2400,6 +2400,16 @@ impl PoolStore for CountingPools {
     ) -> Result<Option<Place>, PoolError> {
         self.inner.acquire(pool, holder, priority, lease, now)
     }
+    fn reacquire(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<Place>, PoolError> {
+        self.inner.reacquire(pool, holder, priority, lease, now)
+    }
     fn reinstate(
         &self,
         pool: &PoolKey,
