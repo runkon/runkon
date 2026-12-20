@@ -1,5 +1,19 @@
 # Changelog — runkon-flow
 
+## 0.21.0 — Breaking
+
+- **Added:** with the `utoipa` feature, `GatePlace` derives `ToSchema`. The feature now turns on `runkon-pool`'s `utoipa` feature too.
+
+- **Fixed:** a pool's size counts at every step boundary, also when the next step needs the pool whose place the run holds. The run keeps the place while the pool has no more holders than its size now. Otherwise it gives the place back and suspends, or waits in-process in an `always` block, and goes on once there is room. So with the size set to 0, no run starts another step on the pool, and with a smaller size only as many runs give way as are over it. Before, a run whose steps followed each other on one pool went on whatever its size. A step that runs is never stopped, and a place a parent run holds for a child run stays held until the child ends. With an unchanged size, consecutive steps still share one place.
+- **Fixed:** the place in `WorkflowExecConfig::gate_place` follows the same rule before each step, while no other run of the tree works.
+- **Fixed:** a place kept for the next step takes that step's name, so `PoolStore::status` names the step that runs now, and no longer the step that took the place or `<start>`.
+- **Changed (breaking):** the engine calls the new `PoolStore::reacquire` of `runkon-pool`, so a pool store of your own must implement it.
+
+- **Fixed:** a run that waits in its process for a pool place, or for its `gate_place`, sees the host's shutdown flag (`WorkflowExecConfig::shutdown`) within 50 ms. It leaves the pool's line and ends cancelled with `CancellationReason::EngineShutdown`, also when the wait is in an `always` block. Before, it went on waiting until it got a place, so a host that set the flag and joined the run's thread hung.
+- **Fixed:** a run that waits at a gate sees the shutdown flag within 50 ms too, and a cancelled token as fast instead of after a whole `poll_interval`. The flag ends the run cancelled, and a cancelled run can't be resumed: a host that wants to resume a run at its open gate after a restart must not set the flag for that run.
+- **Changed:** a run whose `call workflow` or `foreach` child was ended by an engine shutdown ends cancelled with `EngineShutdown`, and doesn't start the child again. Before, it counted the child as failed, retried it and ended failed, so it could be resumed; now it can't.
+- **Changed (breaking):** the engine no longer sets `WorkflowExecConfig::shutdown`, which parent, child and other runs may share: `FlowEngine::cancel_run`, a lost lease and dropping the engine cancel only their own run. An executor that stopped because it saw the flag must implement `ActionExecutor::cancel`, which the engine now also calls for the branches of a `parallel` block and for the steps of a child run whose parent is cancelled.
+
 ## 0.20.0 — Breaking
 
 - **Changed (breaking):** `GateWait` has the new public field `step_id: Option<String>`, the id of the gate's step row. Add it to struct literals and to patterns that name every field. The engine always sets it; a value stored before this change reads as `None`. A store backend that rebuilds an ancestor's own gate wait from its waiting row sets it to that row's id.
