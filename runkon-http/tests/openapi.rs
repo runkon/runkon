@@ -255,8 +255,10 @@ fn matches(api: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), S
                 // Each part describes some of the fields, so a part sees only its own, and
                 // between them they must describe every one.
                 let parts = rule.as_array().unwrap();
-                let own: Vec<BTreeSet<&str>> =
-                    parts.iter().map(|part| described_fields(api, part)).collect();
+                let own: Vec<BTreeSet<&str>> = parts
+                    .iter()
+                    .map(|part| described_fields(api, part))
+                    .collect();
                 for (name, _) in value.as_object().into_iter().flatten() {
                     if !own.iter().any(|names| names.contains(name.as_str())) {
                         return wrong(format!("{name} isn't described"));
