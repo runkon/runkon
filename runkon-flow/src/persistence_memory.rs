@@ -503,11 +503,7 @@ impl RunStore for InMemoryWorkflowPersistence {
             })
             .collect();
         runs.sort_by(|a, b| b.id.cmp(&a.id));
-        Ok(runs
-            .into_iter()
-            .take(limit)
-            .map(RunSummary::from)
-            .collect())
+        Ok(runs.into_iter().take(limit).map(RunSummary::from).collect())
     }
 
     fn update_run_status(
