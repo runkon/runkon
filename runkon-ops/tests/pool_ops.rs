@@ -179,9 +179,7 @@ fn get_shows_a_pool_in_use(open: Open) {
     let waiter = Holder::queue_item("i1", "finish");
     assert!(take(&store, "merge:shop/main", &waiter, later).is_none());
 
-    let view = PoolOps::new(store)
-        .get("merge:shop~2Fmain", later)
-        .unwrap();
+    let view = PoolOps::new(store).get("merge:shop~2Fmain", later).unwrap();
     assert_eq!(
         serde_json::to_value(&view).unwrap(),
         serde_json::json!({

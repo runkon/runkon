@@ -161,11 +161,7 @@ impl PoolOps {
     ///
     /// Refusals: `invalid_pool_id` (as for [`set_capacity`](Self::set_capacity)),
     /// `unknown_pool`.
-    pub fn reset_capacity(
-        &self,
-        pool: &str,
-        now: DateTime<Utc>,
-    ) -> Result<CapacityReset, OpError> {
+    pub fn reset_capacity(&self, pool: &str, now: DateTime<Utc>) -> Result<CapacityReset, OpError> {
         let key = parse(pool)?;
         let before = self.read_known(&key, pool, now)?;
         let had_override = self
