@@ -112,6 +112,8 @@ pub enum Operation {
     SetPoolCapacity,
     /// `DELETE /pools/{pool}/capacity`.
     ResetPoolCapacity,
+    /// `GET /events`. It is asked about once, when the stream opens.
+    WatchEvents,
 }
 
 impl Operation {
@@ -123,13 +125,14 @@ impl Operation {
             Self::GetPool => "pools.get",
             Self::SetPoolCapacity => "pools.set_capacity",
             Self::ResetPoolCapacity => "pools.reset_capacity",
+            Self::WatchEvents => "events.watch",
         }
     }
 
     /// Whether it only reads.
     pub fn is_read(self) -> bool {
         match self {
-            Self::ListPools | Self::GetPool => true,
+            Self::ListPools | Self::GetPool | Self::WatchEvents => true,
             Self::SetPoolCapacity | Self::ResetPoolCapacity => false,
         }
     }

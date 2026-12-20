@@ -1,10 +1,11 @@
-//! A host with the pool routes at `/api`, behind a token, beside a route of its own.
+//! A host with the pool routes and live updates at `/api`, behind a token, beside a route
+//! of its own.
 //!
 //! ```bash
 //! RUNKON_TOKEN=secret cargo run -p runkon-http --example token_host
 //! ```
 //!
-//! It listens on 127.0.0.1 only and prints commands to try.
+//! It listens on 127.0.0.1 only and prints commands to try. Ctrl-C stops it.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -14,8 +15,8 @@ use axum::http::request::Parts;
 use axum::routing::get;
 use axum::Router;
 use chrono::{Duration, Utc};
-use runkon_http::{with_changes, Action, Actor, Authorizer, Denied, HttpConfig};
-use runkon_ops::PoolOps;
+use runkon_http::{with_changes, Action, Actor, Authorizer, Denied, HttpConfig, LiveUpdates};
+use runkon_ops::{ChangeWatcher, PoolOps};
 use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore};
 
 const ADDRESS: &str = "127.0.0.1:3000";
@@ -55,12 +56,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err("set RUNKON_TOKEN to the token that callers must send".into());
     }
 
-    let api = with_changes(
-        pools()?,
+    let pools = pools()?;
+    let live = LiveUpdates::new(ChangeWatcher::new(pools.clone()));
+    let config = HttpConfig::default()
         // A page served from here sends this origin with its changes.
-        HttpConfig::default().with_origins([format!("http://{ADDRESS}")])?,
-        TokenAuthorizer { token },
-    );
+        .with_origins([format!("http://{ADDRESS}")])?
+        .with_live_updates(live.clone());
+    let api = with_changes(pools, config, TokenAuthorizer { token });
     let app = Router::new()
         .route("/", get(|| async { "The pools are at /api/pools.\n" }))
         .nest("/api", api);
@@ -75,11 +77,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
             " -X PUT --json '{\"capacity\": 2}'",
         ),
         ("/pools/merge:*/capacity", " -X DELETE"),
+        // Stays open: change a size in another terminal.
+        ("/events", " -N"),
     ] {
         let login = r#"-H "Authorization: Bearer $RUNKON_TOKEN""#;
         println!("  curl {login} 'http://{ADDRESS}/api{path}'{options}");
     }
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            if let Err(error) = tokio::signal::ctrl_c().await {
+                eprintln!("Can't wait for Ctrl-C, so stopping: {error}");
+            }
+            // The server waits for open responses, and `/events` doesn't end by itself.
+            live.close();
+        })
+        .await?;
     Ok(())
 }
 

@@ -40,11 +40,45 @@ pub(crate) struct Docs {
     pub(crate) summary: &'static str,
     /// The body it takes, if any.
     pub(crate) request: Option<SchemaOf>,
-    /// The body of its 200.
-    pub(crate) success: SchemaOf,
+    pub(crate) success: Success,
     /// The refusals of its operation.
     pub(crate) refusals: &'static [RefusalCode],
 }
+
+/// The body of a 200.
+pub(crate) enum Success {
+    Json(SchemaOf),
+    /// Server-sent events, each with this as its `data`.
+    Events(SchemaOf),
+}
+
+impl Success {
+    fn schema(&self) -> &SchemaOf {
+        match self {
+            Self::Json(schema) | Self::Events(schema) => schema,
+        }
+    }
+
+    fn response(&self) -> Response {
+        let (description, media) = match self {
+            Self::Json(_) => ("Done", "application/json"),
+            Self::Events(_) => (EVENTS, "text/event-stream"),
+        };
+        let content = ContentBuilder::new()
+            .schema(Some(self.schema().reference()))
+            .build();
+        ResponseBuilder::new()
+            .description(description)
+            .content(media, content)
+            .build()
+    }
+}
+
+/// OpenAPI can't say that a body is a stream of messages, so the text does.
+const EVENTS: &str = "A stream of server-sent events that stays open. Each `changed` event has \
+    this schema as the JSON in its `data`, and names the topics to fetch again. The first one, \
+    and one to a client that fell behind, names every topic. Lines that start with a colon are \
+    comments that keep the connection open.";
 
 type Schemas = Vec<(String, RefOr<Schema>)>;
 
@@ -79,7 +113,7 @@ fn describe(with_changes: bool) -> OpenApi {
     (error.collect)(&mut schemas);
     let mut paths = Paths::new();
     for route in mounted(with_changes) {
-        (route.docs.success.collect)(&mut schemas);
+        (route.docs.success.schema().collect)(&mut schemas);
         if let Some(request) = &route.docs.request {
             (request.collect)(&mut schemas);
         }
@@ -94,7 +128,7 @@ fn describe(with_changes: bool) -> OpenApi {
         .info(
             InfoBuilder::new()
                 .title("runkon")
-                .description(Some("See and control runkon's pools."))
+                .description(Some("See and control runkon's pools, with live updates."))
                 .version(env!("CARGO_PKG_VERSION")),
         )
         .paths(paths)
@@ -106,16 +140,10 @@ fn describe(with_changes: bool) -> OpenApi {
 
 fn operation(route: &Route, with_authorizer: bool) -> OperationBuilder {
     let docs = &route.docs;
-    let success = ResponseBuilder::new().description("Done").content(
-        "application/json",
-        ContentBuilder::new()
-            .schema(Some(docs.success.reference()))
-            .build(),
-    );
     let mut operation = OperationBuilder::new()
         .operation_id(Some(route.operation.as_str()))
         .summary(Some(docs.summary))
-        .response("200", success);
+        .response("200", docs.success.response());
     for name in parameters(route.path) {
         operation = operation.parameter(
             ParameterBuilder::new()
@@ -157,7 +185,11 @@ fn errors(
     route: &Route,
     with_authorizer: bool,
 ) -> BTreeMap<StatusCode, Vec<(&'static str, &'static str)>> {
-    let mut codes = vec![ApiCode::ForeignHost, ApiCode::Failed];
+    let mut codes = vec![ApiCode::ForeignHost];
+    // A stream has begun before the store is read, and a failure doesn't end it.
+    if matches!(route.docs.success, Success::Json(_)) {
+        codes.push(ApiCode::Failed);
+    }
     if !route.operation.is_read() {
         codes.push(ApiCode::ForeignOrigin);
     }

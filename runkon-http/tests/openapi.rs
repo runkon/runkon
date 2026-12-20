@@ -9,7 +9,9 @@ use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
 use chrono::{DateTime, Utc};
-use common::{disk_error, empty, json_request, ops, request, send, working_ops, Fixed, Reply};
+use common::{
+    disk_error, empty, json_request, ops, request, send, working_ops, Events, Fixed, Reply,
+};
 use runkon_http::{openapi, read_only, with_changes, Actor, Denied, HttpConfig};
 use serde_json::{json, Value};
 
@@ -108,10 +110,16 @@ async fn seen(api: &Value, routers: &[Router]) -> BTreeSet<Answer> {
 fn check_reply(api: &Value, operation: &Value, reply: &Reply, id: &str) {
     let what = format!("{id} {}", reply.status);
     let response = &operation["responses"][reply.status.to_string()];
-    let content = &response["content"]["application/json"];
-    assert!(content.is_object(), "{what} isn't described");
-    assert_eq!(reply.headers["content-type"], "application/json", "{what}");
-    check(api, &content["schema"], &reply.body, &what);
+    let media = reply.headers["content-type"].to_str().unwrap();
+    let content = &response["content"][media];
+    assert!(content.is_object(), "{what} isn't described as {media}");
+    if media == "text/event-stream" {
+        // Its messages have a test of their own.
+        assert!(content["schema"].is_object(), "{what} has no schema");
+    } else {
+        assert_eq!(media, "application/json", "{what}");
+        check(api, &content["schema"], &reply.body, &what);
+    }
     let described: BTreeSet<String> = response["headers"]
         .as_object()
         .map(|headers| headers.keys().map(|name| name.to_lowercase()).collect())
@@ -274,6 +282,17 @@ async fn the_description_with_changes_is_what_the_router_does() {
     assert_eq!(seen(&api, &routers).await, described(&api));
 }
 
+#[tokio::test]
+async fn a_message_of_the_event_stream_matches_its_schema() {
+    let router = read_only(working_ops(), HttpConfig::default());
+    let message = Events::open(&router).await.next().await.unwrap();
+    for api in descriptions() {
+        let answer = &api["paths"]["/events"]["get"]["responses"]["200"];
+        let schema = &answer["content"]["text/event-stream"]["schema"];
+        check(&api, schema, &message, "a message");
+    }
+}
+
 #[test]
 fn the_descriptions_list_their_routes() {
     let [reads, all] = descriptions().map(|api| {
@@ -281,10 +300,11 @@ fn the_descriptions_list_their_routes() {
         ids.sort();
         ids
     });
-    assert_eq!(reads, ["pools.get", "pools.list"]);
+    assert_eq!(reads, ["events.watch", "pools.get", "pools.list"]);
     assert_eq!(
         all,
         [
+            "events.watch",
             "pools.get",
             "pools.list",
             "pools.reset_capacity",

@@ -5,15 +5,18 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::rejection::PathRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request};
 use axum::middleware::from_fn_with_state;
+use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::on;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
-use runkon_ops::{OpError, Refusal, RefusalCode};
+use futures_util::stream;
+use runkon_ops::{ChangeWatcher, OpError, Refusal, RefusalCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -22,16 +25,22 @@ use crate::auth::{Action, Actor, Authorizer};
 use crate::config::HttpConfig;
 use crate::error::{ApiCode, ApiError};
 use crate::guard::guard;
+use crate::live::{LiveUpdates, Subscription};
 use crate::routes::{mounted, Route};
 use crate::Ops;
 
 /// The largest body read, in bytes.
 const BODY_LIMIT: usize = 64 * 1024;
 
+/// How long an event stream may be silent before it sends a comment. Proxies cut a silent
+/// connection, and only a write tells that a client is gone.
+const KEEP_ALIVE: Duration = Duration::from_secs(15);
+
 struct Shared {
     ops: Ops,
     authorizer: Option<Arc<dyn Authorizer>>,
     permits: Arc<Semaphore>,
+    live: LiveUpdates,
 }
 
 /// The routes behind their checks. Without an authorizer there are only the reads.
@@ -43,10 +52,15 @@ pub(crate) fn router(
     // `Semaphore::new` panics above its maximum.
     let permits = config.max_blocking().min(Semaphore::MAX_PERMITS);
     let with_changes = authorizer.is_some();
+    let live = match config.live_updates() {
+        Some(live) => live.clone(),
+        None => LiveUpdates::new(ChangeWatcher::new(ops.pools.clone())),
+    };
     let shared = Arc::new(Shared {
         ops,
         authorizer,
         permits: Arc::new(Semaphore::new(permits)),
+        live,
     });
     mounted(with_changes)
         .fold(Router::new(), |router, route| {
@@ -132,6 +146,13 @@ impl Call {
         Ok(body)
     }
 
+    /// Answer with the live updates, as server-sent events that go on until the client leaves
+    /// or the host closes them.
+    pub(crate) fn events(self) -> Response {
+        let subscription = self.shared.live.subscribe();
+        Sse::new(stream::unfold(subscription, next_event)).into_response()
+    }
+
     /// Run `operation` on a blocking thread, once there is room for it, and answer with what
     /// it returns. It gets the time at which it starts.
     pub(crate) async fn run<T, F>(self, operation: F) -> Result<Response, ApiError>
@@ -175,6 +196,17 @@ impl Call {
     }
 }
 
+/// The next message of an event stream, or a comment when there is none for a while.
+async fn next_event(
+    mut subscription: Subscription,
+) -> Option<(Result<Event, axum::Error>, Subscription)> {
+    let event = match tokio::time::timeout(KEEP_ALIVE, subscription.next()).await {
+        Ok(changes) => Event::default().event("changed").json_data(changes?),
+        Err(_) => Ok(Event::default().comment("keep-alive")),
+    };
+    Some((event, subscription))
+}
+
 /// Log a change or a failure, and leave out of the answer what only the log may say.
 fn finish<T>(
     result: Result<T, OpError>,
@@ -193,14 +225,19 @@ fn finish<T>(
         }
         Err(OpError::Refused(refusal)) => Err(refusal.into()),
         Err(failed) => {
-            let error = match &failed {
-                // Its own text repeats the source's.
-                OpError::Failed(source) => chain(&**source),
-                other => chain(other),
-            };
+            let error = cause(&failed);
             tracing::error!(error, actor, %operation, pool, "an operation failed");
             Err(ApiError::new(ApiCode::Failed))
         }
+    }
+}
+
+/// What the log says of an operation's error.
+pub(crate) fn cause(error: &OpError) -> String {
+    match error {
+        // Its own text repeats the source's.
+        OpError::Failed(source) => chain(&**source),
+        other => chain(other),
     }
 }
 

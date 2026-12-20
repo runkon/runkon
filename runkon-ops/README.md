@@ -1,6 +1,6 @@
 # runkon-ops
 
-What people do with runkon from a CLI, a terminal UI or a web app, as functions with a typed request, result and refusal. So far it covers the pools: list them, and set and reset their sizes.
+What people do with runkon from a CLI, a terminal UI or a web app, as functions with a typed request, result and refusal. So far it covers the pools: list them, set and reset their sizes, and find out when they changed.
 
 [![crates.io](https://img.shields.io/crates/v/runkon-ops.svg)](https://crates.io/crates/runkon-ops)
 [![docs.rs](https://docs.rs/runkon-ops/badge.svg)](https://docs.rs/runkon-ops)
@@ -26,6 +26,27 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 - **Lowering a size takes no place back.** The result shows more holders than places until they leave. 0 holds the pool. `with_max_capacity` sets an upper limit; there is none by default.
 - **Several steps.** The check that a pool is known and the write are separate steps in the store. At worst, a size is set for a pool that was just forgotten.
 
+### Live updates
+
+`ChangeWatcher::poll(now)` reads the pools, compares them with its last reading and returns the topics that differ, so far only `pools`. It sees changes by any process, and what no write announces, such as a size whose time limit ran out. A renewed lease is no change. The first poll only records, and a failed one keeps the last reading. It has no thread or timer, so call it in your own loop:
+
+```rust
+use runkon_ops::{ChangeWatcher, OpError, PoolOps};
+
+fn watch(pools: PoolOps) -> Result<(), OpError> {
+    let mut watcher = ChangeWatcher::new(pools.clone());
+    watcher.poll(chrono::Utc::now())?; // Only records, so nothing after it is missed.
+    loop {
+        println!("{} pools", pools.list(chrono::Utc::now())?.len());
+        while watcher.poll(chrono::Utc::now())?.is_empty() {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+    }
+}
+```
+
+Labels are compared too. The hook runs for every row at every poll, and a label with a running time in it, such as "for 5 min", is reported each time it moves.
+
 The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. For a web or phone app, [`runkon-http`](../runkon-http/) has the routes. The plan for the queue and the runs is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
 
 ## Install
@@ -37,7 +58,7 @@ runkon-ops = "0.20.0-alpha"
 
 Optional features:
 
-- `utoipa` — OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request and refusals
+- `utoipa` — OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request, changes and refusals
 
 ## Usage
 

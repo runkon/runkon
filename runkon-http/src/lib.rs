@@ -61,6 +61,7 @@
 //! | `GET /pools/{pool}` | [`PoolOps::get`] | [`PoolView`] |
 //! | `PUT /pools/{pool}/capacity` | [`PoolOps::set_capacity`] with a [`SetCapacity`] | [`CapacitySet`] |
 //! | `DELETE /pools/{pool}/capacity` | [`PoolOps::reset_capacity`] | [`CapacityReset`] |
+//! | `GET /events` | [live updates](#live-updates) | a stream of [`Changes`] |
 //!
 //! `{pool}` is the pool's id, which every view has as `id`, and not its key:
 //! `merge:shop/main` is at `/pools/merge:shop~2Fmain`, and the pattern `merge:*` at
@@ -69,6 +70,37 @@
 //! **Pools named exactly `.` or `..` can't be reached** by a path. Their ids are the same
 //! text, and URL clients drop such a segment, also when it is written `%2E`. They are in
 //! `GET /pools`, but give pools other names.
+//!
+//! # Live updates
+//!
+//! `GET /events` is a stream of server-sent events with one kind of message, which names the
+//! [`Topic`]s that changed, so a screen knows when to fetch them again:
+//!
+//! ```text
+//! event: changed
+//! data: {"topics":["pools"]}
+//! ```
+//!
+//! - **The first message names every topic.** It comes once the store was read, so a client that
+//!   fetches after it misses no later change. One that fell behind gets the same message.
+//!   Nothing is replayed.
+//! - **A change is found by comparing readings,** every 2 seconds, as [`ChangeWatcher`] does.
+//!   So it doesn't matter which process made it, and one that was undone before the next
+//!   reading isn't seen. All connections share the readings, and there are none while nobody
+//!   is connected.
+//! - **A store that fails** doesn't end the stream. It is logged and read again.
+//! - A silent stream gets a comment every 15 seconds.
+//!
+//! [`LiveUpdates`], given to [`HttpConfig::with_live_updates`], sets another interval, and lets
+//! the host [listen](LiveUpdates::subscribe) too, for an event stream of its own.
+//!
+//! **A host that shuts down gracefully must call [`LiveUpdates::close`]** when it begins to.
+//! Otherwise the server waits for the open streams, which don't end by themselves.
+//!
+//! The [`Authorizer`] is asked once, when the stream opens: a login that ends later doesn't end
+//! the stream. A browser's `EventSource` can't send an `Authorization` header, so use a cookie
+//! or read the stream with `fetch`. A timeout or compression layer that the host puts around
+//! the router acts on this stream too, and may cut it or hold messages back.
 //!
 //! # What is checked, in order
 //!
@@ -108,7 +140,8 @@
 //!
 //! Operations block on the store, so each runs on one of tokio's blocking threads, at most
 //! [`HttpConfig::with_max_blocking`] at once (8 by default). An operation whose caller has
-//! gone still finishes. The router must be served on a tokio runtime.
+//! gone still finishes. The readings for the live updates come on top, one at a time. The
+//! router must be served on a tokio runtime, with its timer enabled.
 //!
 //! # Features
 //!
@@ -122,12 +155,16 @@
 //! [`SetCapacity`]: runkon_ops::SetCapacity
 //! [`CapacitySet`]: runkon_ops::CapacitySet
 //! [`CapacityReset`]: runkon_ops::CapacityReset
+//! [`ChangeWatcher`]: runkon_ops::ChangeWatcher
+//! [`Changes`]: runkon_ops::Changes
+//! [`Topic`]: runkon_ops::Topic
 
 mod auth;
 mod config;
 mod dispatch;
 mod error;
 mod guard;
+mod live;
 #[cfg(feature = "utoipa")]
 pub mod openapi;
 mod routes;
@@ -140,6 +177,7 @@ use runkon_ops::PoolOps;
 pub use auth::{Action, Actor, Authorizer, Denied, Operation};
 pub use config::{ConfigError, HttpConfig, LOOPBACK_HOSTS};
 pub use error::ErrorBody;
+pub use live::{LiveUpdates, Subscription};
 pub use routes::PoolList;
 
 /// The operations behind the routes. Made from a [`PoolOps`].
