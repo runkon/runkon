@@ -822,6 +822,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "runkon-ops"
+version = "0.20.0-alpha"
+dependencies = [
+ "chrono",
+ "runkon-pool",
+ "runkon-test-support",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "utoipa",
+]
+
+[[package]]
 name = "runkon-pool"
 version = "0.20.0-alpha"
 dependencies = [

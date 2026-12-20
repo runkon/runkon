@@ -16,7 +16,8 @@ use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::traits::persistence::{GateStepInfo, NewRun, NewStep, StepUpdate};
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, NO_AGENT_POOL};
 use runkon_pool::{
-    Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSpec, PoolStatus, PoolStore,
+    Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus,
+    PoolStore,
 };
 use runkon_queue::{
     Admission, AfterEnd, AfterTarget, AttemptEnd, BlockerStatus, Claim, ClaimEnd, ClaimEnded,
@@ -2442,6 +2443,9 @@ impl PoolStore for CountingPools {
             });
         }
         self.inner.status(now)
+    }
+    fn sizes(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<PoolSize>, PoolError> {
+        self.inner.sizes(now)
     }
     fn set_capacity(
         &self,

@@ -4,7 +4,7 @@
 //! the count and the insert in `acquire` are atomic across connections and processes, not
 //! only across the threads sharing this store's connection.
 //!
-//! `status` and `grantable` only read, so each runs in one deferred transaction: it sees one
+//! `status`, `sizes` and `grantable` only read, so each runs in one deferred transaction: it sees one
 //! committed state and never takes the write lock. In WAL mode they don't wait for a writer,
 //! nor a writer for them. [`SqlitePoolStore::open`] sets WAL mode; a host that passes its own
 //! connection to [`SqlitePoolStore::open_checked`] sets it itself, and without it a read can
@@ -29,7 +29,7 @@ use crate::error::PoolError;
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
 use crate::spec::{self, Capacities, Entry, Override};
 use crate::store::PoolStore;
-use crate::types::{Fenced, Holder, Place, PoolKey, PoolSpec, PoolStatus, Waiter};
+use crate::types::{Fenced, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
 
 /// The pool tables and their indexes, as [`SchemaStore::migrate`] creates them.
 ///
@@ -89,7 +89,7 @@ const MIGRATIONS: [(i64, &str); 3] = [
 ];
 
 const PLACE_COLUMNS: &str =
-    "pool, holder_kind, holder_id, holder_part, token, generation, lease_until";
+    "pool, holder_kind, holder_id, holder_part, token, generation, lease_until, granted_at";
 const WAITER_COLUMNS: &str = "holder_kind, holder_id, holder_part, priority, waiting_since";
 
 /// Wrap a SQLite error, saying which operation (`op`, with its pool or path) and which
@@ -121,11 +121,11 @@ fn generation_to_sql(generation: u64, op: &str) -> Result<i64, PoolError> {
         .map_err(|_| PoolError::backend(format!("{op}: generation {generation} is out of range")))
 }
 
-type PlaceRow = (String, String, String, String, String, i64, String);
+type PlaceRow = (String, String, String, String, String, i64, String, String);
 type WaiterRow = (String, String, String, i64, String);
 
 fn place_from(row: PlaceRow) -> Result<Place, PoolError> {
-    let (pool, kind, id, part, token, generation, lease_until) = row;
+    let (pool, kind, id, part, token, generation, lease_until, granted_at) = row;
     let at = format!("place row of {kind} {id:?} in pool {pool}");
     Ok(Place {
         holder: holder_from(&kind, id, part, &at)?,
@@ -134,6 +134,7 @@ fn place_from(row: PlaceRow) -> Result<Place, PoolError> {
         generation: u64::try_from(generation)
             .map_err(|_| PoolError::backend(format!("{at}: negative generation {generation}")))?,
         lease_until: parse_time(&lease_until, &at)?,
+        granted_at: parse_time(&granted_at, &at)?,
     })
 }
 
@@ -156,6 +157,7 @@ fn read_place_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlaceRow> {
         r.get(4)?,
         r.get(5)?,
         r.get(6)?,
+        r.get(7)?,
     ))
 }
 
@@ -277,6 +279,7 @@ fn grant_place(
         token: ulid::Ulid::new().to_string(),
         generation: next_generation(tx, op, pool)?,
         lease_until,
+        granted_at: now,
     };
     tx.execute(
         "INSERT INTO runkon_pool_places \
@@ -877,6 +880,7 @@ impl PoolStore for SqlitePoolStore {
             token: ulid::Ulid::new().to_string(),
             generation,
             lease_until,
+            granted_at: spec::truncate(now),
         };
         remove_waiter(&tx, &op, &place.pool, to)?;
         // Re-key the row in place, so the pool's count of places never changes and the
@@ -894,7 +898,7 @@ impl PoolStore for SqlitePoolStore {
                     moved.token,
                     generation_to_sql(generation, &op)?,
                     sqlite_time(lease_until),
-                    sqlite_time(spec::truncate(now)),
+                    sqlite_time(moved.granted_at),
                     place.pool.as_str(),
                     place.holder.kind(),
                     place.holder.id(),
@@ -1013,6 +1017,15 @@ impl PoolStore for SqlitePoolStore {
         Ok(out)
     }
 
+    fn sizes(&self, now: DateTime<Utc>) -> Result<Vec<PoolSize>, PoolError> {
+        let op = "sizes";
+        let conn = self.lock()?;
+        let tx = deferred(&conn, op)?;
+        let sizes = self.capacities(&tx, op)?.sizes(now);
+        tx.commit().map_err(db_err(op, "commit"))?;
+        Ok(sizes)
+    }
+
     fn set_capacity(
         &self,
         key: &PoolKey,
@@ -1020,7 +1033,7 @@ impl PoolStore for SqlitePoolStore {
         until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), PoolError> {
-        spec::validate_key(key)?;
+        key.validate()?;
         let until = spec::override_until(until, now)?;
         let op = format!("set_capacity of {key}");
         let conn = self.lock()?;
@@ -1038,7 +1051,7 @@ impl PoolStore for SqlitePoolStore {
     }
 
     fn reset_capacity(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<bool, PoolError> {
-        spec::validate_key(key)?;
+        key.validate()?;
         let op = format!("reset_capacity of {key}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
@@ -1251,8 +1264,12 @@ mod tests {
         let before = store.status(t0()).unwrap();
         assert_eq!(before[0].capacity, 1);
         assert_eq!(before[0].default_capacity, Some(1));
+        let sizes = store.sizes(t0()).unwrap();
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes[0].default_capacity, Some(1));
 
         store.migrate().unwrap();
+        assert_eq!(store.sizes(t0()).unwrap(), sizes);
         assert_eq!(table_count(&conn), 4);
         assert_eq!(version_rows(&conn), vec![1, 2, 3]);
         assert!(store.schema_version().unwrap().is_current());
@@ -1664,6 +1681,7 @@ mod tests {
         assert_eq!(status[0].places.len(), 1, "the delete isn't committed");
         assert_eq!(status[0].waiters.len(), 1);
         assert!(store.grantable(&agent, t0()).unwrap().is_empty());
+        assert_eq!(store.sizes(t0()).unwrap()[0].capacity, 1);
         assert!(store.schema_version().unwrap().is_current());
 
         let opened = SqlitePoolStore::open(&path, vec![]).unwrap();

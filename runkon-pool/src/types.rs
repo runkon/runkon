@@ -5,6 +5,8 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::error::PoolError;
+
 /// The name of a pool, with an optional scope after the first `:`.
 ///
 /// `agent`, `check` and `simulator` are plain names; `merge:conductor-ai/release/0.34.0`
@@ -46,6 +48,21 @@ impl PoolKey {
     /// Whether the key is a pattern (ends in `*`) rather than a concrete key.
     pub fn is_pattern(&self) -> bool {
         self.0.ends_with('*')
+    }
+
+    /// Whether a size can be stored under this key: it isn't empty, and a `*` appears only
+    /// at its end. Otherwise [`PoolError::InvalidSpec`].
+    pub fn validate(&self) -> Result<(), PoolError> {
+        let text = self.as_str();
+        if text.is_empty() {
+            return Err(PoolError::InvalidSpec("empty pool key".into()));
+        }
+        match text.find('*') {
+            Some(i) if i + 1 != text.len() => Err(PoolError::InvalidSpec(format!(
+                "{text}: `*` may appear only at the end of a pattern"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Whether this key covers `other`: a pattern covers every key that starts with the
@@ -215,6 +232,18 @@ pub struct Place {
     /// frees the place once `now` is past it.
     #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub lease_until: DateTime<Utc>,
+    /// When the holder got the place: the caller's `now` (truncated to whole microseconds)
+    /// of the [`acquire`](crate::PoolStore::acquire),
+    /// [`reinstate`](crate::PoolStore::reinstate) or
+    /// [`transfer`](crate::PoolStore::transfer) that granted it. A renewal keeps it, and so
+    /// does a `reinstate` of a place still held.
+    ///
+    /// Informational: no store reads the caller's copy, and only `token` and `generation`
+    /// fence a place. It is the Unix epoch in a place read from JSON that a build without
+    /// this field wrote, and never in one a store returns.
+    #[serde(default)]
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
+    pub granted_at: DateTime<Utc>,
 }
 
 /// A holder waiting for a place.
@@ -271,6 +300,70 @@ pub struct PoolStatus {
     pub places: Vec<Place>,
     /// The waiters, in grant order.
     pub waiters: Vec<Waiter>,
+}
+
+/// The size stored for one key or pattern, as [`sizes`](crate::PoolStore::sizes) returns it,
+/// whether or not a pool it sizes is in use.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct PoolSize {
+    /// The concrete key or the pattern the size is stored under.
+    pub key: PoolKey,
+    /// The capacity in force: the override if there is one, else the default. A pattern
+    /// gives each concrete key it sizes this many places.
+    pub capacity: u32,
+    /// The stored default, from the specs of the latest open that listed the key, or `None`
+    /// when only an override was set.
+    #[serde(default)]
+    pub default_capacity: Option<u32>,
+    /// The override set with [`set_capacity`](crate::PoolStore::set_capacity), or `None`
+    /// when the default applies. An override whose time limit has passed isn't reported.
+    #[serde(default)]
+    pub override_capacity: Option<u32>,
+    /// When the override stops counting, or `None` when there is no override or it has no
+    /// time limit.
+    #[serde(default)]
+    #[cfg_attr(
+        feature = "utoipa",
+        schema(value_type = Option<String>, format = DateTime)
+    )]
+    pub override_until: Option<DateTime<Utc>>,
+}
+
+impl PoolSize {
+    /// The entry of `sizes` (from [`PoolStore::sizes`](crate::PoolStore::sizes)) that sizes
+    /// `pool`, or `None` when none does.
+    ///
+    /// An entry with exactly that key wins, so a pattern finds its own entry. Otherwise a
+    /// concrete key gets the longest pattern that covers it, the choice
+    /// [`acquire`](crate::PoolStore::acquire) enforces and
+    /// [`PoolStatus::sized_by`] names. A pattern that isn't stored itself has no size, also
+    /// when another pattern covers it.
+    pub fn sizing<'a>(sizes: &'a [PoolSize], pool: &PoolKey) -> Option<&'a PoolSize> {
+        resolve_sizing(
+            pool,
+            sizes.iter().find(|s| s.key == *pool),
+            sizes.iter().map(|s| (&s.key, s)),
+        )
+    }
+}
+
+/// The rule for which entry sizes `pool`: `exact`, the one stored under its own key, else
+/// for a concrete key the one under the longest pattern that covers it. `entries` may
+/// include concrete keys, which are passed over. Give only entries in force.
+pub(crate) fn resolve_sizing<'a, T>(
+    pool: &PoolKey,
+    exact: Option<T>,
+    entries: impl IntoIterator<Item = (&'a PoolKey, T)>,
+) -> Option<T> {
+    if exact.is_some() || pool.is_pattern() {
+        return exact;
+    }
+    entries
+        .into_iter()
+        .filter(|(key, _)| key.is_pattern() && key.covers(pool))
+        .max_by_key(|(key, _)| key.as_str().len())
+        .map(|(_, entry)| entry)
 }
 
 /// The outcome of a fenced call: it was applied, or the caller's place is stale (its
@@ -363,6 +456,33 @@ mod tests {
             assert_eq!(back, Some(h));
         }
         assert_eq!(Holder::from_parts("other", "x".into(), "y".into()), None);
+    }
+
+    #[test]
+    fn sizing_finds_the_exact_key_then_the_longest_pattern() {
+        let sizes = ["agent", "merge:*", "merge:main", "merge:repo/*"].map(|key| PoolSize {
+            key: PoolKey::new(key),
+            capacity: 1,
+            default_capacity: Some(1),
+            override_capacity: None,
+            override_until: None,
+        });
+        for (pool, expected) in [
+            ("agent", Some("agent")),
+            ("merge:main", Some("merge:main")),
+            ("merge:a", Some("merge:*")),
+            ("merge:repo/main", Some("merge:repo/*")),
+            ("merge:*", Some("merge:*")),
+            ("merge:repo/*", Some("merge:repo/*")),
+            // A pattern that isn't stored has no size, though `merge:*` covers it.
+            ("merge:sh*", None),
+            ("agents", None),
+            ("merg:a", None),
+        ] {
+            let found = PoolSize::sizing(&sizes, &PoolKey::new(pool));
+            assert_eq!(found.map(|s| s.key.as_str()), expected, "{pool}");
+        }
+        assert_eq!(PoolSize::sizing(&[], &PoolKey::new("agent")), None);
     }
 
     #[test]

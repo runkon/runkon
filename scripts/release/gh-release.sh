@@ -40,6 +40,7 @@ Crates published to crates.io:
 - [runkon-anthropic ${version}](https://crates.io/crates/runkon-anthropic/${version})
 - [runkon-google ${version}](https://crates.io/crates/runkon-google/${version})
 - [runkon-notify ${version}](https://crates.io/crates/runkon-notify/${version})
+- [runkon-ops ${version}](https://crates.io/crates/runkon-ops/${version})
 - [runkon-pool ${version}](https://crates.io/crates/runkon-pool/${version})
 - [runkon-queue ${version}](https://crates.io/crates/runkon-queue/${version})
 
@@ -50,6 +51,7 @@ Per-crate tags pointing at this release commit:
 - \`runkon-anthropic-v${version}\`
 - \`runkon-google-v${version}\`
 - \`runkon-notify-v${version}\`
+- \`runkon-ops-v${version}\`
 - \`runkon-pool-v${version}\`
 - \`runkon-queue-v${version}\`
 

@@ -15,6 +15,7 @@ Portable workflow execution engine and supporting harness crates for building ag
 | [`runkon-anthropic`](runkon-anthropic/) [![crates.io](https://img.shields.io/crates/v/runkon-anthropic.svg)](https://crates.io/crates/runkon-anthropic) [![docs.rs](https://docs.rs/runkon-anthropic/badge.svg)](https://docs.rs/runkon-anthropic) | Anthropic API client + Claude agent executor (API and CLI subprocess modes). |
 | [`runkon-google`](runkon-google/) [![crates.io](https://img.shields.io/crates/v/runkon-google.svg)](https://crates.io/crates/runkon-google) [![docs.rs](https://docs.rs/runkon-google/badge.svg)](https://docs.rs/runkon-google) | Google Gemini API client + agent executor (API and generic subprocess modes). |
 | [`runkon-pool`](runkon-pool/) [![crates.io](https://img.shields.io/crates/v/runkon-pool.svg)](https://crates.io/crates/runkon-pool) [![docs.rs](https://docs.rs/runkon-pool/badge.svg)](https://docs.rs/runkon-pool) | Pools of places with leases and fencing, to limit how many runs use an agent, simulator or merge lane at once. In-memory + SQLite stores. Depends on no other runkon crate. |
+| [`runkon-ops`](runkon-ops/) [![crates.io](https://img.shields.io/crates/v/runkon-ops.svg)](https://crates.io/crates/runkon-ops) [![docs.rs](https://docs.rs/runkon-ops/badge.svg)](https://docs.rs/runkon-ops) | What people do with runkon from a CLI, a terminal UI or a web app, as functions with typed results and refusals. So far the pools: list them with who holds and who waits, set and reset sizes. No async runtime, no HTTP. Depends on `runkon-pool`. |
 | [`runkon-queue`](runkon-queue/) [![crates.io](https://img.shields.io/crates/v/runkon-queue.svg)](https://crates.io/crates/runkon-queue) [![docs.rs](https://docs.rs/runkon-queue/badge.svg)](https://docs.rs/runkon-queue) | A queue of work items that move through host-defined phases, with parking and retry options, `after` holds, fenced claims with an attempt cap, and the wait of each item. A runner schedules it: it starts and resumes runs through the host, grants pool places, resumes dead runs and asks admission ([docs/queue-runner.md](docs/queue-runner.md)). In-memory and SQLite stores. Depends on `runkon-flow` and `runkon-pool`. |
 
 Future vendor integrations (`runkon-openai`, `runkon-codex`, etc.) follow the same shape — depend on `runkon-flow`/`runkon-flow-executors`/`runkon-runtimes`, export vendor-specific executors.
@@ -54,6 +55,12 @@ cargo run --example full_engine_minimal --features test-utils
 Anthropic-specific composition lives in `runkon-anthropic/examples/standalone_flow.rs`.
 
 Google Gemini composition lives in `runkon-google/examples/standalone_flow.rs`.
+
+`runkon-ops/examples/pools.rs` lists the pools in a SQLite database and sets their sizes, from a process with no runner. With no arguments it uses a temporary database:
+
+```bash
+cargo run -p runkon-ops --example pools
+```
 
 ## License
 
