@@ -2281,7 +2281,10 @@ fn the_default_remembered_many_puts_each_error_in_its_subjects_entry() {
     assert_eq!(results.len(), 2, "one per distinct subject: {results:?}");
     for subject in [TICKET, "missing"] {
         let entry = &results[subject];
-        assert!(matches!(entry, Err(QueueError::Backend { .. })), "{entry:?}");
+        assert!(
+            matches!(entry, Err(QueueError::Backend { .. })),
+            "{entry:?}"
+        );
     }
     assert!(queue.remembered_many(&[], &check).expect("read").is_empty());
 }
