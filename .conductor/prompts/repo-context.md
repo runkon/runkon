@@ -2,7 +2,7 @@
 
 ### All reviewers
 
-runkon is a Rust workspace of crates published to crates.io: `runkon-flow` is the embeddable core (the workflow DSL, the engine and its trait surface, optional SQLite persistence behind the `sqlite` feature); `runkon-runtimes`, `runkon-flow-executors`, `runkon-anthropic`, `runkon-google` and `runkon-notify` build on top; `runkon-pool` holds the resource pools, `runkon-queue` the queue on top of both, and `runkon-ops` the operations people run from a CLI or web app (pools so far, so it depends on `runkon-pool` only; no async runtime, no HTTP); `runkon-test-support` holds shared test helpers. conductor and other hosts embed it. The SQLite schema lives in Rust source (`runkon-flow/src/persistence_sqlite.rs`), not in migration files.
+runkon is a Rust workspace of crates published to crates.io: `runkon-flow` is the embeddable core (the workflow DSL, the engine and its trait surface, optional SQLite persistence behind the `sqlite` feature); `runkon-runtimes`, `runkon-flow-executors`, `runkon-anthropic`, `runkon-google` and `runkon-notify` build on top; `runkon-pool` holds the resource pools, `runkon-queue` the queue on top of both, and `runkon-ops` the operations people run from a CLI or web app (pools so far, so it depends on `runkon-pool` only; no async runtime, no HTTP), and `runkon-http` an axum router over those operations that a host mounts in its own server; `runkon-test-support` holds shared test helpers. conductor and other hosts embed it. The SQLite schema lives in Rust source (`runkon-flow/src/persistence_sqlite.rs`), not in migration files.
 
 ### Architecture
 
@@ -16,6 +16,7 @@ runkon is a Rust workspace of crates published to crates.io: `runkon-flow` is th
 
 - SQL in `runkon-flow/src/persistence_sqlite.rs` uses bound parameters.
 - Script steps and agent runtimes spawn processes: command injection through workflow inputs, variables or step output reaching a shell or `Command` argument.
+- `runkon-http`: every route comes from the table in `runkon-http/src/routes.rs` and goes through the dispatcher in `runkon-http/src/dispatch.rs`, which asks the authorizer before the body is read; the `Host` and `Origin` checks run before both. A route mounted another way skips them.
 - Unsafe deserialization of workflow files, step output (FLOW_OUTPUT) and provider API responses.
 
 ### Test coverage

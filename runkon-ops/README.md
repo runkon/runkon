@@ -21,12 +21,12 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 - **`pool` is a pool's id**, the text of a `runkon_pool::PoolId`. Every view has the `id` to pass back.
 - **Views.** A `PoolView` has the capacity, the default, the override and when it ends, the key or pattern the size comes from (`sized_by`), whether it is a pattern, and the holders and waiters, each with a label and since when.
 - **Labels** come from the host through `with_labels`. Without one, a holder is shown by its kind and id, such as `run 01J…`. The hook runs for every row, so it must not use the network.
-- **Refusals.** `OpError::Refused` means nothing changed and the caller can act on it. Its `Refusal` has a stable `code`, a message for a person and the ids involved. `OpError::Failed` is a store or host error.
+- **Refusals.** `OpError::Refused` means nothing changed and the caller can act on it. Its `Refusal` has a stable `code`, a message for a person and the ids involved. `code.kind()` says whether something isn't there, the state doesn't allow it, or the request can't be right. `OpError::Failed` is a store or host error.
 - **Typos.** A pool that is neither configured nor in use is refused as `unknown_pool`, so a typo doesn't create one. A name that a pattern covers is accepted: giving `merge:mian` a size of its own works while `merge:*` is configured, and that size stays until it is reset.
 - **Lowering a size takes no place back.** The result shows more holders than places until they leave. 0 holds the pool. `with_max_capacity` sets an upper limit; there is none by default.
 - **Several steps.** The check that a pool is known and the write are separate steps in the store. At worst, a size is set for a pool that was just forgotten.
 
-The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. The plan for the queue, the runs and an HTTP layer is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
+The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. For a web or phone app, [`runkon-http`](../runkon-http/) has the routes. The plan for the queue and the runs is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
 
 ## Install
 

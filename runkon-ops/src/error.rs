@@ -115,12 +115,35 @@ impl RefusalCode {
             Self::CapacityTooLarge => "capacity_too_large",
         }
     }
+
+    /// What kind of reason it is, for a caller that answers with a status of its own, as an
+    /// HTTP layer does. Codes that a later release adds have one too.
+    pub fn kind(self) -> RefusalKind {
+        match self {
+            Self::UnknownPool => RefusalKind::NotFound,
+            Self::InvalidPoolId | Self::InvalidUntil | Self::CapacityTooLarge => {
+                RefusalKind::Invalid
+            }
+        }
+    }
 }
 
 impl fmt::Display for RefusalCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// The kinds of [`RefusalCode`]. There are no others, so a `match` needs no wildcard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefusalKind {
+    /// What the request names isn't there. 404 in HTTP.
+    NotFound,
+    /// The request is fine, but the state doesn't allow it now. 409 in HTTP. No code is of
+    /// this kind yet.
+    Conflict,
+    /// The request can't be right, whatever the state. 422 in HTTP.
+    Invalid,
 }
 
 /// An id a [`Refusal`] is about.
@@ -158,6 +181,18 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
             assert_eq!(code.to_string(), code.as_str());
+        }
+    }
+
+    #[test]
+    fn each_code_has_its_kind() {
+        for (code, kind) in [
+            (RefusalCode::UnknownPool, RefusalKind::NotFound),
+            (RefusalCode::InvalidPoolId, RefusalKind::Invalid),
+            (RefusalCode::InvalidUntil, RefusalKind::Invalid),
+            (RefusalCode::CapacityTooLarge, RefusalKind::Invalid),
+        ] {
+            assert_eq!(code.kind(), kind, "{code}");
         }
     }
 

@@ -103,8 +103,9 @@ jobs:
       # runkon-pool/sqlite gates the SQLite pool store and its conformance run (#283);
       # runkon-queue/sqlite gates the SQLite queue store and its conformance run (#286);
       # runkon-ops/utoipa gates the OpenAPI schemas and their test (#368), as
-      # runkon-queue/utoipa and runkon-pool/utoipa do for the queue's and the pool's (#371).
-      - run: cargo test --locked --workspace --features runkon-flow/test-utils,runkon-flow/sqlite,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa
+      # runkon-queue/utoipa and runkon-pool/utoipa do for the queue's and the pool's (#371);
+      # runkon-http/utoipa gates the API description and its test (#369).
+      - run: cargo test --locked --workspace --features runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa
 
   # Packages every crate and builds each from its packaged sources, as the
   # Release workflow's publish does, so packaging breaks fail here instead of
