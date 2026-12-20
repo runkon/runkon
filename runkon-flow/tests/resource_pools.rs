@@ -545,11 +545,7 @@ struct Harness {
 }
 
 impl Harness {
-    fn new(
-        persistence: Arc<dyn WorkflowPersistence>,
-        store: &Pools,
-        defs: &[WorkflowDef],
-    ) -> Self {
+    fn new(persistence: Arc<dyn WorkflowPersistence>, store: &Pools, defs: &[WorkflowDef]) -> Self {
         let probe = Probe::new(store);
         *probe.persistence.lock().unwrap() = Some(Arc::clone(&persistence));
         let events = VecSink::new();
@@ -2702,11 +2698,18 @@ fn a_child_goes_on_under_its_parents_place_in_a_pool_set_to_0(make_pools: MakePo
     let h = Harness::new(memory(), &store, &[child]);
     let pools = Arc::clone(&store);
     h.probe.during("c", move |_| set_size(&pools, "x", 0));
-    let def = make_def("wf", vec![call_wf("child", Some("x")), call("b", Some("x"))]);
+    let def = make_def(
+        "wf",
+        vec![call_wf("child", Some("x")), call("b", Some("x"))],
+    );
     let (run_id, result) = h.start(&def);
 
     let d = h.probe.seen("d");
-    assert_eq!(d.len(), 1, "the parent holds the place until the child ends");
+    assert_eq!(
+        d.len(),
+        1,
+        "the parent holds the place until the child ends"
+    );
     assert_eq!(holders_of(&d[0], "x"), vec![run_id.clone()]);
     let suspension = result.suspended.expect("the parent gives way now");
     assert_eq!(suspension.run_id, run_id);
@@ -2758,7 +2761,10 @@ fn a_gate_place_in_a_pool_set_to_0_goes_back_at_the_next_step(make_pools: MakePo
     assert_eq!(suspension.pool.as_str(), "merge");
     assert_eq!(suspension.step, "b");
     assert!(h.probe.seen("b").is_empty());
-    assert!(places(&store).is_empty(), "the run's agent place is free too");
+    assert!(
+        places(&store).is_empty(),
+        "the run's agent place is free too"
+    );
     let line = waiters(&store, "merge");
     assert_eq!(line.len(), 1);
     assert_eq!(line[0].holder, Holder::queue_item("item-1", "run"));
