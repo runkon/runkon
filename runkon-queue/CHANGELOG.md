@@ -1,5 +1,17 @@
 # Changelog — runkon-queue
 
+## 0.21.0 — Breaking
+
+- **Added:** `QueueStore::remembered_many(subjects, phase)`, which reads the remembered results of many subjects for one phase in one call and returns them in a map by subject. A subject with nothing stored has no entry, and one given twice has one entry. A stored result that can't be read is an `Err` in its own subject's entry, so the others stay usable; the call itself fails only when the whole read does. `InMemoryQueueStore` reads under one lock and `SqliteQueueStore` with one query, for a list of any length. An outside `QueueStore` still compiles: the default method calls `remembered` once per distinct subject and puts every error in the entries. Override it to answer with one read.
+
+- **Changed (breaking):** the runner stores which items' starts the host holds, and why, so another process can show it. `RunnerStore::heartbeat` is now `heartbeat(lease, ttl, holds, start_holds, now)`: it takes the whole list of `StartHold`s, and the runner passes it with every heartbeat. An outside `RunnerStore` must store the list as given, also when `drop_holds` was called, return it in the record, and clear it in `release_runner` and `acquire_runner`; write it only when it differs from the stored one. `runkon_test_support::runner_store_conformance!` checks it. A caller with nothing to report passes `&[]`.
+- **Changed (breaking):** `RunnerRecord` has a new field, `start_holds`. Code that builds one with a struct literal must add it. A record in JSON from an older build reads with an empty list.
+- **Changed (breaking):** queue schema version 8 adds the `start_holds` column to `runkon_queue_runner`. Call `SchemaStore::migrate` at startup, before any process reads the runner: until then `RunnerStore::runner` and the runner's other calls fail on a 0.20.0-alpha database. The migration keeps every row. An older build refuses to open a migrated database, so upgrade every process that opens it.
+- **Added:** `RunnerRecord::start_holds_at(now)`, the stored start holds while the runner is live and none otherwise. A poll's heartbeat comes before its starts, so the list may be one poll old: match an entry's phase as well as its item. A stored reason is cut to 500 characters; `Runner::start_holds()` still has it whole.
+- **Added:** a `utoipa` feature that derives `ToSchema` on the serializable types. It turns on the same feature of `runkon-flow` and `runkon-pool`.
+
+- **Fixed:** a smaller pool size, 0 included, now stops the run of a phase that runs agents, or of one marked to give its place back at a gate, at its next step when the pool has more holders than its size. The run suspends, the item's place goes back, and the runner resumes the run when there is room. Other phases keep the place until they end.
+
 ## 0.20.0 — Breaking
 
 - **Changed (breaking):** `QueueStore` has a new required method, `list_open()`: every item that isn't done, parked ones included, in the order of `list()`. `InMemoryQueueStore` and `SqliteQueueStore` implement it. An outside `QueueStore` must implement it too, filtering in its query so finished items aren't read, and passes `runkon_test_support::queue_store_conformance!`'s new cases when it does. `list()` still returns every item, for callers that need the history.
