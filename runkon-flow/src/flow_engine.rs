@@ -37,7 +37,6 @@ use crate::workflow_resolver_directory::DirectoryWorkflowResolver;
 /// a single `Mutex<HashMap>` so register/deregister/drain are each one lock.
 struct ActiveRunEntry {
     token: CancellationToken,
-    shutdown: Arc<AtomicBool>,
     persistence: Arc<dyn WorkflowPersistence>,
     registry: Arc<ActionRegistry>,
     /// (executor_label, step_id) of the step currently in flight, if any.
@@ -62,7 +61,6 @@ struct RefreshContext {
     refresh_interval: Duration,
     stop: Arc<AtomicBool>,
     cancellation: CancellationToken,
-    shutdown: Arc<AtomicBool>,
     registry: Arc<ActionRegistry>,
     exec_info: Arc<Mutex<Option<(String, String)>>>,
     /// Renews the run's pool place after each lease refresh; `None` without a pool store.
@@ -94,33 +92,42 @@ fn refresh_lease_loop(ctx: RefreshContext) {
                     "run {}: lease reclaimed by another engine, aborting",
                     ctx.run_id
                 );
-                signal_lease_abort(ctx.shutdown, ctx.cancellation, ctx.registry, ctx.exec_info);
+                abort_run(
+                    &ctx.cancellation,
+                    CancellationReason::LeaseLost,
+                    &ctx.registry,
+                    &ctx.exec_info,
+                );
                 return;
             }
             Err(e) => {
                 tracing::warn!("run {}: lease refresh DB error: {e}, aborting", ctx.run_id);
-                signal_lease_abort(ctx.shutdown, ctx.cancellation, ctx.registry, ctx.exec_info);
+                abort_run(
+                    &ctx.cancellation,
+                    CancellationReason::LeaseLost,
+                    &ctx.registry,
+                    &ctx.exec_info,
+                );
                 return;
             }
         }
     }
 }
 
-fn signal_lease_abort(
-    shutdown: Arc<AtomicBool>,
-    cancellation: CancellationToken,
-    registry: Arc<ActionRegistry>,
-    exec_info: Arc<Mutex<Option<(String, String)>>>,
+/// Stop one run: cancel its token, then ask the executor of the step in flight to stop.
+///
+/// The host's shutdown flag ([`WorkflowExecConfig::shutdown`]) is never written: other
+/// runs may share it.
+fn abort_run(
+    token: &CancellationToken,
+    reason: CancellationReason,
+    registry: &Arc<ActionRegistry>,
+    exec_info: &Mutex<Option<(String, String)>>,
 ) {
-    shutdown.store(true, Ordering::SeqCst);
-    cancellation.cancel(CancellationReason::LeaseLost);
+    token.cancel(reason);
     let snap = exec_info.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Some((exec_label, step_id)) = snap {
-        std::thread::spawn(move || {
-            if let Err(e) = registry.cancel(&exec_label, &step_id) {
-                tracing::warn!("lease abort: cancel step '{step_id}' failed: {e}");
-            }
-        });
+        crate::executors::cancel_step_executor(registry, exec_label, step_id);
     }
 }
 
@@ -552,13 +559,6 @@ impl FlowEngine {
         // phase) takes it over now, before its first step needs the pool.
         crate::pools::adopt_start_place(state);
 
-        // Ensure the exec_config.shutdown arc exists so cancel_run() can set it.
-        let shutdown_arc = state
-            .exec_config
-            .shutdown
-            .get_or_insert_with(|| Arc::new(AtomicBool::new(false)))
-            .clone();
-
         let run_id = state.workflow_run_id.clone();
 
         // Spawn the background refresh thread.
@@ -575,7 +575,6 @@ impl FlowEngine {
                 refresh_interval,
                 stop: Arc::clone(&refresh_stop),
                 cancellation: state.cancellation.clone(),
-                shutdown: Arc::clone(&shutdown_arc),
                 registry: Arc::clone(&state.action_registry),
                 exec_info: Arc::clone(&state.current_execution_id),
                 places: state.pools.renewer(lease_ttl_secs),
@@ -592,7 +591,6 @@ impl FlowEngine {
                 run_id.clone(),
                 ActiveRunEntry {
                     token: state.cancellation.clone(),
-                    shutdown: shutdown_arc,
                     persistence: Arc::clone(&state.persistence),
                     registry: Arc::clone(&state.action_registry),
                     exec_info: Arc::clone(&state.current_execution_id),
@@ -851,7 +849,8 @@ impl FlowEngine {
     ///
     /// Marks the DB run as `Cancelling`, signals the in-memory token so the engine
     /// halts at the next step boundary, and fire-and-forgets `executor.cancel()`
-    /// for the step currently in flight.
+    /// for the step currently in flight. It doesn't set the host's shutdown flag
+    /// ([`WorkflowExecConfig::shutdown`]).
     ///
     /// Returns `Err` if the run is not currently active in this engine instance.
     pub fn cancel_run(
@@ -865,7 +864,6 @@ impl FlowEngine {
             runs.get(run_id).map(|e| {
                 (
                     e.token.clone(),
-                    Arc::clone(&e.shutdown),
                     Arc::clone(&e.persistence),
                     Arc::clone(&e.registry),
                     Arc::clone(&e.exec_info),
@@ -875,15 +873,14 @@ impl FlowEngine {
             })
         };
 
-        let (token, shutdown, persistence, registry, exec_info, refresh_stop, refresh_thread) =
-            match entry {
-                Some(e) => e,
-                None => {
-                    return Err(EngineError::Workflow(format!(
-                        "cancel_run: run '{run_id}' is not active in this engine instance"
-                    )))
-                }
-            };
+        let (token, persistence, registry, exec_info, refresh_stop, refresh_thread) = match entry {
+            Some(e) => e,
+            None => {
+                return Err(EngineError::Workflow(format!(
+                    "cancel_run: run '{run_id}' is not active in this engine instance"
+                )))
+            }
+        };
 
         // Mark DB as Cancelling so cross-process engines also observe the signal. A run
         // that has already ended keeps its status.
@@ -903,23 +900,7 @@ impl FlowEngine {
             }
         }
 
-        // Set the executor shutdown flag so the in-flight step stops promptly.
-        shutdown.store(true, Ordering::SeqCst);
-
-        // Signal the cancellation token so the engine halts at the next step boundary.
-        token.cancel(reason);
-
-        // Fire-and-forget: call executor.cancel() on the currently running step, if any.
-        let exec_snap = exec_info.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if let Some((exec_label, step_id)) = exec_snap {
-            std::thread::spawn(move || {
-                if let Err(e) = registry.cancel(&exec_label, &step_id) {
-                    tracing::warn!(
-                        "cancel_run: executor.cancel() for '{exec_label}' step '{step_id}' failed: {e}"
-                    );
-                }
-            });
-        }
+        abort_run(&token, reason, &registry, &exec_info);
 
         // Stop the refresh thread (does not join — run() teardown handles the join).
         stop_refresh_thread(&refresh_stop, refresh_thread.as_ref());
@@ -1332,8 +1313,12 @@ impl Drop for FlowEngine {
             // Stop the refresh thread first so it exits before we cancel the token.
             stop_refresh_thread(&entry.refresh_stop, entry.refresh_thread.as_ref());
             // Dropping refresh_handle detaches the thread; no join in Drop to avoid deadlock.
-            entry.shutdown.store(true, Ordering::SeqCst);
-            entry.token.cancel(CancellationReason::EngineShutdown);
+            abort_run(
+                &entry.token,
+                CancellationReason::EngineShutdown,
+                &entry.registry,
+                &entry.exec_info,
+            );
         }
     }
 }
@@ -2531,7 +2516,6 @@ mod tests {
                 run.id.clone(),
                 ActiveRunEntry {
                     token: crate::cancellation::CancellationToken::new(),
-                    shutdown: Arc::new(AtomicBool::new(false)),
                     persistence: Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>,
                     registry: Arc::new(ActionRegistry::new(HashMap::new(), None)),
                     exec_info: Arc::new(Mutex::new(None)),
@@ -4280,74 +4264,218 @@ mod tests {
         );
     }
 
+    /// An executor that runs until `cancel()` is called for its step, and fails after 30 s
+    /// without it. It counts the steps that started, and those that `cancel()` ended.
+    struct UntilCancelled {
+        name: &'static str,
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        stopped: Arc<std::sync::atomic::AtomicUsize>,
+        cancelled: Mutex<std::collections::HashSet<String>>,
+    }
+
+    impl UntilCancelled {
+        fn new(
+            name: &'static str,
+            started: &Arc<std::sync::atomic::AtomicUsize>,
+            stopped: &Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Self {
+            Self {
+                name,
+                started: Arc::clone(started),
+                stopped: Arc::clone(stopped),
+                cancelled: Mutex::default(),
+            }
+        }
+    }
+
+    impl crate::traits::action_executor::ActionExecutor for UntilCancelled {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn execute(
+            &self,
+            _ctx: &dyn crate::traits::run_context::RunContext,
+            info: &crate::traits::action_executor::StepInfo,
+            _: &crate::traits::action_executor::ActionParams,
+        ) -> Result<crate::traits::action_executor::ActionOutput, EngineError> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !self.cancelled.lock().unwrap().contains(&info.step_id) {
+                if std::time::Instant::now() > deadline {
+                    return Err(EngineError::Workflow("cancel() was never called".into()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            self.stopped.fetch_add(1, Ordering::SeqCst);
+            Ok(Default::default())
+        }
+
+        fn cancel(&self, execution_id: &str) -> Result<(), EngineError> {
+            self.cancelled
+                .lock()
+                .unwrap()
+                .insert(execution_id.to_string());
+            Ok(())
+        }
+    }
+
+    /// Run `nodes`, call `stop` once `steps` executors run, and check that all of them are
+    /// cancelled and that the host's shutdown flag stays unset.
+    fn assert_executors_are_cancelled(
+        nodes: Vec<crate::dsl::WorkflowNode>,
+        steps: usize,
+        cancellation: CancellationToken,
+        stop: impl FnOnce(&FlowEngine, &str, &dyn WorkflowPersistence),
+    ) {
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+
+        let persistence = Arc::new(InMemoryWorkflowPersistence::new());
+        let run = make_test_run(&persistence);
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut executors: HashMap<
+            String,
+            Box<dyn crate::traits::action_executor::ActionExecutor>,
+        > = HashMap::new();
+        for name in ["alpha", "beta"] {
+            executors.insert(
+                name.to_string(),
+                Box::new(UntilCancelled::new(name, &started, &stopped)),
+            );
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut state = make_bare_state("wf");
+        state.persistence = Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>;
+        state.action_registry = Arc::new(ActionRegistry::new(executors, None));
+        state.workflow_run_id = run.id.clone();
+        state.cancellation = cancellation;
+        state.exec_config.shutdown = Some(Arc::clone(&flag));
+        let engine = FlowEngineBuilder::new().build().unwrap();
+        let def = make_def("wf", nodes);
+
+        let result = std::thread::scope(|scope| {
+            let running = scope.spawn(|| engine.run(&def, &mut state));
+            while started.load(Ordering::SeqCst) < steps && !running.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            stop(&engine, &run.id, persistence.as_ref());
+            running.join().expect("the engine's thread")
+        });
+
+        assert_eq!(started.load(Ordering::SeqCst), steps);
+        assert!(!flag.load(Ordering::SeqCst));
+        // The result doesn't tell: a cancelled run reports the cancel also when an executor
+        // gave up waiting.
+        assert_eq!(stopped.load(Ordering::SeqCst), steps, "{result:?}");
+        assert!(state.cancellation.is_cancelled());
+    }
+
+    // A `call` in a child run has a token derived from its parent's, and no one calls
+    // `cancel_run` for it.
+    #[test]
+    fn a_cancelled_parent_token_cancels_the_executor_in_flight() {
+        let parent = CancellationToken::new();
+        assert_executors_are_cancelled(vec![call_node("alpha")], 1, parent.child(), |_, _, _| {
+            parent.cancel(CancellationReason::LeaseLost)
+        });
+    }
+
+    // A cancel from another process reaches the engine only through the store.
+    #[test]
+    fn a_cancel_in_the_store_cancels_the_executor_in_flight() {
+        let token = CancellationToken::new();
+        assert_executors_are_cancelled(
+            vec![call_node("alpha")],
+            1,
+            token.clone(),
+            |_, run, persistence| {
+                let write = persistence
+                    .update_run_status(
+                        run,
+                        WorkflowRunStatus::Cancelling,
+                        None,
+                        None,
+                        chrono::Utc::now(),
+                    )
+                    .expect("mark the run as cancelling");
+                assert_eq!(write, crate::traits::persistence::RunStatusWrite::Applied);
+            },
+        );
+        assert_eq!(
+            token.reason(),
+            Some(CancellationReason::UserRequested(None))
+        );
+    }
+
+    #[test]
+    fn cancel_run_cancels_every_branch_of_a_parallel_block() {
+        let block = crate::dsl::WorkflowNode::Parallel(crate::dsl::ParallelNode {
+            fail_fast: false,
+            min_success: None,
+            calls: ["alpha", "beta"]
+                .map(|n| crate::dsl::AgentRef::Name(n.to_string()))
+                .to_vec(),
+            output: None,
+            call_outputs: HashMap::new(),
+            with: vec![],
+            call_with: HashMap::new(),
+            call_if: HashMap::new(),
+            call_retries: HashMap::new(),
+            call_require_output: HashMap::new(),
+            resource: None,
+        });
+        assert_executors_are_cancelled(
+            vec![block],
+            2,
+            CancellationToken::new(),
+            |engine, run, _| {
+                engine
+                    .cancel_run(run, CancellationReason::UserRequested(None))
+                    .expect("the run is active")
+            },
+        );
+    }
+
     // AC: refresh_lease_loop Err path — DB error during refresh triggers LeaseLost abort.
     //
-    // Setup: executor blocks until its shutdown flag is set; fail_acquire_lease is flipped
+    // Setup: executor blocks until its cancel() is called; fail_acquire_lease is flipped
     // from a side thread once the executor is running so the initial acquire() in run()
-    // still succeeds. The first refresh tick then returns Err, calling signal_lease_abort
-    // which sets shutdown=true. The executor exits, and run() returns Err(Cancelled(LeaseLost)).
+    // still succeeds. The first refresh tick then returns Err, calling abort_run
+    // which calls cancel(). The executor exits, and run() returns Err(Cancelled(LeaseLost)).
+    // The host's shutdown flag stays unset.
     #[test]
     fn refresh_db_error_causes_lease_lost_abort() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::action_executor::{ActionOutput, ActionParams};
         use crate::traits::persistence::prelude::*;
         use std::sync::atomic::Ordering;
         use std::thread;
         use std::time::Duration;
 
-        struct BlockingExecutor {
-            started: Arc<AtomicBool>,
-            shutdown: Arc<AtomicBool>,
-        }
-        impl ActionExecutor for BlockingExecutor {
-            fn name(&self) -> &str {
-                "alpha"
-            }
-            fn execute(
-                &self,
-                _ctx: &dyn crate::traits::run_context::RunContext,
-                _info: &crate::traits::action_executor::StepInfo,
-                _: &ActionParams,
-            ) -> Result<ActionOutput, EngineError> {
-                self.started.store(true, Ordering::SeqCst);
-                // Spin until the engine's shutdown flag is set by signal_lease_abort.
-                loop {
-                    if self.shutdown.load(Ordering::Relaxed) {
-                        return Ok(ActionOutput::default());
-                    }
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-            }
-        }
-
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
 
-        let started = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let started_clone = Arc::clone(&started);
         let persistence_clone = Arc::clone(&persistence);
 
         // Side thread: wait until the executor has started (initial acquire done),
         // then flip fail_acquire_lease so the next refresh tick returns Err.
         let watcher = thread::spawn(move || {
-            while !started_clone.load(Ordering::Relaxed) {
+            while started_clone.load(Ordering::SeqCst) == 0 {
                 std::thread::sleep(Duration::from_millis(1));
             }
             persistence_clone.set_fail_acquire_lease(true);
         });
 
-        // Pre-set the shutdown arc so the refresh thread's signal_lease_abort sets the
-        // same instance we hand to BlockingExecutor — FlowEngine::run() reuses it when
-        // exec_config.shutdown is already populated.
         let shared_shutdown = Arc::new(AtomicBool::new(false));
 
         let mut m = HashMap::new();
         m.insert(
             "alpha".to_string(),
-            Box::new(BlockingExecutor {
-                started: Arc::clone(&started),
-                shutdown: Arc::clone(&shared_shutdown),
-            }) as Box<dyn crate::traits::action_executor::ActionExecutor>,
+            Box::new(UntilCancelled::new("alpha", &started, &stopped))
+                as Box<dyn crate::traits::action_executor::ActionExecutor>,
         );
         let mut state = make_bare_state("wf");
         state.persistence = Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>;
@@ -4363,6 +4491,7 @@ mod tests {
         let result = engine.run(&def, &mut state);
         watcher.join().unwrap();
 
+        assert_eq!(stopped.load(Ordering::SeqCst), 1, "{result:?}");
         assert!(
             matches!(
                 result,
@@ -4370,6 +4499,7 @@ mod tests {
             ),
             "DB error in refresh should abort with LeaseLost; got {result:?}"
         );
+        assert!(!shared_shutdown.load(Ordering::SeqCst));
     }
 
     // AC: stale generation on step write — when another engine steals the lease mid-run,

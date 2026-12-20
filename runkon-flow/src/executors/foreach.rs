@@ -163,7 +163,8 @@ fn build_foreach_structured_output(
 enum ChildOutcome {
     Succeeded,
     Failed,
-    /// The child was user-cancelled; the run is cancelled with this reason.
+    /// The user or an engine shutdown cancelled the child; the run is cancelled with this
+    /// reason.
     Cancelled(crate::cancellation_reason::CancellationReason),
     /// The child suspended, waiting for a pool place. Not terminal: the item stays
     /// `running` with its child run id and is resumed when the run resumes.
@@ -181,8 +182,10 @@ fn child_outcome(
     item_db_id: &str,
 ) -> (ChildOutcome, Option<String>) {
     let cancel = match child_token {
-        Some(token) => super::child_user_cancel(&res, token),
-        None => super::child_user_cancel(&res, &crate::cancellation::CancellationToken::new()),
+        Some(token) => super::child_cancel_to_propagate(&res, token),
+        None => {
+            super::child_cancel_to_propagate(&res, &crate::cancellation::CancellationToken::new())
+        }
     };
     let (outcome, run_id) = match super::child_suspension(res) {
         Err((run_id, s)) => (ChildOutcome::Suspended(s), run_id),
@@ -199,7 +202,8 @@ fn child_outcome(
             (ChildOutcome::Failed, None)
         }
     };
-    // A user cancel of the child wins over however it ended, its suspension included.
+    // A cancel of the child that cancels the run wins over however it ended, its suspension
+    // included.
     match cancel {
         Some(reason) => (ChildOutcome::Cancelled(reason), run_id),
         None => (outcome, run_id),
@@ -550,8 +554,9 @@ pub fn execute_foreach(
                 continue;
             }
 
-            // A user cancel in the child cancels the run. The item is skipped (there is no
-            // cancelled item status) and is neither a failure nor subject to on_child_fail.
+            // A user cancel or an engine shutdown in the child cancels the run. The item is
+            // skipped (there is no cancelled item status) and is neither a failure nor
+            // subject to on_child_fail.
             if let ChildOutcome::Cancelled(reason) = &outcome {
                 state.cancellation.cancel(reason.clone());
                 tracing::info!("foreach '{}': item '{}' → cancelled", node.name, item_ref);
@@ -841,7 +846,7 @@ pub fn execute_foreach(
 
     let generation = state.expect_lease_generation();
 
-    // A cancelled run (a child's user cancel, or an external cancel) ends cancelled, not
+    // A cancelled run (a child's cancel passed up, or an external cancel) ends cancelled, not
     // completed or failed. There is no Cancelled step status, so the row is Failed with no
     // step_error, as in `call.rs`.
     if state.cancellation.is_cancelled() {

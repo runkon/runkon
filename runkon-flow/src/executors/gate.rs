@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::dsl::{
@@ -477,12 +476,14 @@ fn waited_before_resume(gate_name: &str, started_at: Option<&str>) -> Duration {
 ///
 /// While waiting, the registered `GateResolver` is polled synchronously on this thread.
 /// A gate with `timeout_secs: None` (`timeout = none`) has no time limit: it waits until
-/// it is answered, the run is cancelled, or its lease is lost.
+/// it is answered, the run is cancelled, its lease is lost, or the host sets the shutdown
+/// flag ([`WorkflowExecConfig::shutdown`](crate::types::WorkflowExecConfig::shutdown)). The
+/// flag ends the run cancelled with `EngineShutdown`, and a cancelled run can't be resumed.
 /// The limit counts from when the gate began to wait, also across resumes: a gate resumed
 /// after its limit times out at once, unless a decision was recorded before then.
-/// `timeout_secs` and run cancellation are checked only between polls, so a resolver call
-/// that blocks overshoots both by however long it runs. The engine does not bound the call;
-/// resolvers must bound their own I/O (see `GateResolver::poll`).
+/// `timeout_secs`, run cancellation and the shutdown flag are checked only between polls, so
+/// a resolver call that blocks overshoots them by however long it runs. The engine does not
+/// bound the call; resolvers must bound their own I/O (see `GateResolver::poll`).
 ///
 /// The gate prompt is rendered with the run's workflow variables when the gate starts. The
 /// rendered text is stored and passed to the resolver; an unknown `{{name}}` stays literal.
@@ -668,8 +669,8 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
     loop {
         // The refresh thread flags a lost lease on the token; stop polling rather than
         // act on a decision for a run another engine now owns. This and the cancel checks
-        // below also end a wait that has no time limit.
-        state.cancellation.error_if_cancelled()?;
+        // below also end a wait that has no time limit, and so does the shutdown flag.
+        state.error_if_cancelled_or_shut_down()?;
 
         let read = state.persistence.get_gate_approval(&step_id);
         let over_limit = node.timeout_secs.is_some_and(|limit| {
@@ -737,7 +738,7 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
                 if waits_on_person {
                     crate::pools::release_idle_gate_place(state)?;
                 }
-                thread::sleep(state.exec_config.poll_interval);
+                state.sleep_unless_cancelled(state.exec_config.poll_interval)?;
             }
         }
 
@@ -1291,7 +1292,7 @@ mod tests {
 
     // ---- resolver polling (#132) ----
 
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use crate::cancellation_reason::CancellationReason;
@@ -1729,6 +1730,61 @@ mod tests {
     #[test]
     fn losing_the_lease_ends_a_wait_with_no_limit() {
         cancelled_no_limit_wait(CancellationReason::LeaseLost);
+    }
+
+    /// A state whose host gave it a shutdown flag and whose resolver for `kind` never
+    /// decides, with a poll interval far longer than the test may take.
+    fn slow_poll_with_shutdown_flag(
+        kind: GateKind,
+    ) -> (ExecutionState, Arc<AtomicBool>, Arc<AtomicUsize>) {
+        let (mut state, _cp, _run_id) = make_state(VecSink::new());
+        let (polls, _seen) = install_resolver_for(&mut state, kind, |_, _| GatePoll::Pending);
+        state.exec_config.poll_interval = Duration::from_secs(30);
+        let flag = Arc::new(AtomicBool::new(false));
+        state.exec_config.shutdown = Some(Arc::clone(&flag));
+        (state, flag, polls)
+    }
+
+    #[test]
+    fn the_shutdown_flag_ends_a_gates_wait() {
+        for kind in [GateKind::HumanReview, GateKind::PrChecks] {
+            let (mut state, flag, polls) = slow_poll_with_shutdown_flag(kind.clone());
+            let host = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                flag.store(true, Ordering::SeqCst);
+            });
+            let node = GateNode {
+                gate_type: kind.clone(),
+                ..gate_node(None, 30)
+            };
+            let started = Instant::now();
+            let err = execute_gate(&mut state, &node, 0).unwrap_err();
+            host.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10), "{kind}");
+            assert!(
+                matches!(
+                    err,
+                    EngineError::Cancelled(CancellationReason::EngineShutdown)
+                ),
+                "{kind}: {err}"
+            );
+            assert_eq!(polls.load(Ordering::SeqCst), 1, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_shutdown_flag_set_before_the_gate_ends_it_without_polling() {
+        let (mut state, flag, polls) = slow_poll_with_shutdown_flag(GateKind::PrChecks);
+        flag.store(true, Ordering::SeqCst);
+        let err = execute_gate(&mut state, &pr_checks_node(), 0).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EngineError::Cancelled(CancellationReason::EngineShutdown)
+            ),
+            "{err}"
+        );
+        assert_eq!(polls.load(Ordering::SeqCst), 0);
     }
 
     #[test]
