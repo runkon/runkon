@@ -145,8 +145,10 @@ mod tests {
     fn a_working_run_a_full_list_left_out_still_counts() {
         let run = pending_run();
         let mut full = vec![pending_run(); ACTIVE_LIST_CAP];
-        full.iter_mut()
-            .for_each(|r| r.status = WorkflowRunStatus::Waiting);
+        for (n, r) in full.iter_mut().enumerate() {
+            r.id = format!("listed-{n}");
+            r.status = WorkflowRunStatus::Waiting;
+        }
         let busy = any_working(
             &[run.id.as_str()],
             &full,
