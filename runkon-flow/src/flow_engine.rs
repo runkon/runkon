@@ -4406,7 +4406,6 @@ mod tests {
     #[test]
     fn refresh_db_error_causes_lease_lost_abort() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
-        use crate::traits::action_executor::{ActionOutput, ActionParams};
         use crate::traits::persistence::prelude::*;
         use std::sync::atomic::Ordering;
         use std::thread;

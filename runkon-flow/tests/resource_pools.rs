@@ -3144,7 +3144,7 @@ fn cancelling_one_run_leaves_another_with_the_same_shutdown_flag_waiting() {
     assert!(!second_engine.is_finished());
     assert_eq!(waiters(&store, "x").len(), 1);
 
-    store.release(&place).expect("release");
+    assert!(store.release(&place).expect("release").is_applied());
     let result = ends_within(Duration::from_secs(5), second_engine);
     assert_eq!(cancel_reason(&result), None);
     assert_eq!(h.run(&second).status, WorkflowRunStatus::Completed);
@@ -3181,7 +3181,7 @@ fn a_foreach_child_that_loses_its_lease_leaves_its_sibling_waiting() {
     assert!(!engine.is_finished());
     assert_eq!(waiters(&store, "x").len(), 1);
 
-    store.release(&place).expect("release");
+    assert!(store.release(&place).expect("release").is_applied());
     let result = ends_within(Duration::from_secs(5), engine);
     assert_eq!(cancel_reason(&result), None);
     assert_eq!(h.probe.seen("a").len(), 1, "the sibling ran its step");
