@@ -13,7 +13,7 @@
 //! database's clock. The tables are described in neutral terms in
 //! `docs/storage/queue-tables.md`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -1481,7 +1481,7 @@ impl QueueStore for SqliteQueueStore {
         subject: &str,
         phase: &PhaseName,
     ) -> Result<Option<RememberedResult>, QueueError> {
-        let op = format!("remembered result of subject {subject:?} in phase {phase}");
+        let op = result_op(subject, phase);
         let rows = self.read(&op, |conn| {
             query_all(
                 conn,
@@ -1490,28 +1490,52 @@ impl QueueStore for SqliteQueueStore {
                 "SELECT fingerprint, outcome, run_id, recorded_at FROM runkon_queue_results \
                  WHERE subject = ?1 AND phase = ?2",
                 params![subject, phase.as_str()],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                },
+                |r| read_result_row(r, 0),
             )
         })?;
-        let Some((fingerprint, outcome, run_id, recorded_at)) = rows.into_iter().next() else {
-            return Ok(None);
-        };
-        let at = format!("SQLite queue store: {op}");
-        Ok(Some(RememberedResult {
-            subject: subject.to_string(),
-            phase: phase.clone(),
-            fingerprint,
-            outcome: from_json(&outcome, &format!("{at}: outcome"))?,
-            run_id,
-            recorded_at: parse_time(&recorded_at, &format!("{at}: recorded_at"))?,
-        }))
+        rows.into_iter()
+            .next()
+            .map(|row| result_from(subject, phase, row))
+            .transpose()
+    }
+
+    fn remembered_many(
+        &self,
+        subjects: &[&str],
+        phase: &PhaseName,
+    ) -> Result<BTreeMap<String, Result<RememberedResult, QueueError>>, QueueError> {
+        if subjects.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let op = format!(
+            "remembered results of {} subjects in phase {phase}",
+            subjects.len()
+        );
+        // One JSON array, so the number of subjects isn't limited by SQLite's bound
+        // parameters.
+        let keys = to_json(subjects, &op, "the subjects")?;
+        let rows = self.read(&op, |conn| {
+            query_all(
+                conn,
+                &op,
+                "read the results",
+                "SELECT subject, fingerprint, outcome, run_id, recorded_at \
+                 FROM runkon_queue_results \
+                 WHERE subject IN (SELECT value FROM json_each(?1)) AND phase = ?2",
+                params![keys, phase.as_str()],
+                // A column that can't be read fails only its own subject's entry.
+                |r| Ok((r.get::<_, String>(0)?, read_result_row(r, 1))),
+            )
+        })?;
+        Ok(rows
+            .into_iter()
+            .map(|(subject, row)| {
+                let result = row
+                    .map_err(db_err(&result_op(&subject, phase), "read the result"))
+                    .and_then(|row| result_from(&subject, phase, row));
+                (subject, result)
+            })
+            .collect())
     }
 
     fn remember(&self, result: &RememberedResult) -> Result<(), QueueError> {
@@ -1556,6 +1580,45 @@ impl QueueStore for SqliteQueueStore {
             .map_err(db_err(&op, "delete the results"))
         })
     }
+}
+
+/// One `runkon_queue_results` row, as read, without its key.
+struct ResultRow {
+    fingerprint: String,
+    outcome: String,
+    run_id: Option<String>,
+    recorded_at: String,
+}
+
+/// Read `fingerprint, outcome, run_id, recorded_at` from column `first` on.
+fn read_result_row(r: &Row<'_>, first: usize) -> rusqlite::Result<ResultRow> {
+    Ok(ResultRow {
+        fingerprint: r.get(first)?,
+        outcome: r.get(first + 1)?,
+        run_id: r.get(first + 2)?,
+        recorded_at: r.get(first + 3)?,
+    })
+}
+
+/// What an error about one remembered result calls it.
+fn result_op(subject: &str, phase: &PhaseName) -> String {
+    format!("remembered result of subject {subject:?} in phase {phase}")
+}
+
+fn result_from(
+    subject: &str,
+    phase: &PhaseName,
+    row: ResultRow,
+) -> Result<RememberedResult, QueueError> {
+    let at = format!("SQLite queue store: {}", result_op(subject, phase));
+    Ok(RememberedResult {
+        subject: subject.to_string(),
+        phase: phase.clone(),
+        fingerprint: row.fingerprint,
+        outcome: from_json(&row.outcome, &format!("{at}: outcome"))?,
+        run_id: row.run_id,
+        recorded_at: parse_time(&row.recorded_at, &format!("{at}: recorded_at"))?,
+    })
 }
 
 /// The record and token of a runner row, read by column name.
@@ -2562,6 +2625,52 @@ mod tests {
         assert!(matches!(err, QueueError::Backend { .. }), "{err}");
         let msg = err.to_string();
         assert!(msg.contains("ticket-1") && msg.contains("outcome"), "{msg}");
+    }
+
+    #[test]
+    fn an_unreadable_result_is_an_error_in_its_own_entry_only() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let subjects = ["bad-outcome", "bad-time", "bad-type", "good"];
+        for subject in subjects {
+            let result = RememberedResult {
+                subject: subject.into(),
+                ..remembered_park()
+            };
+            store.remember(&result).unwrap();
+        }
+        for (subject, set) in [
+            ("bad-outcome", "outcome = '{'"),
+            ("bad-time", "recorded_at = 'yesterday'"),
+            ("bad-type", "fingerprint = x'00'"),
+        ] {
+            let sql = format!("UPDATE runkon_queue_results SET {set} WHERE subject = ?1");
+            let changed = conn.lock().unwrap().execute(&sql, [subject]).unwrap();
+            assert_eq!(changed, 1, "{subject}");
+        }
+
+        let mut results = store.remembered_many(&subjects, &"check".into()).unwrap();
+        let good = results.remove("good").unwrap().unwrap();
+        assert_eq!(good.subject, "good");
+        assert_eq!(good.outcome, remembered_park().outcome);
+        assert_eq!(results.len(), 3);
+        for (subject, result) in results {
+            let err = result.unwrap_err();
+            assert!(matches!(err, QueueError::Backend { .. }), "{err}");
+            assert!(err.to_string().contains(&subject), "{err}");
+            let single = store.remembered(&subject, &"check".into());
+            assert_eq!(err.to_string(), message(single), "as `remembered` says it");
+        }
+    }
+
+    #[test]
+    fn remembered_many_reads_nothing_for_an_empty_list() {
+        // Without the tables, any read fails.
+        let store = SqliteQueueStore::open_checked(in_memory()).unwrap();
+        let results = store.remembered_many(&[], &"check".into()).unwrap();
+        assert!(results.is_empty());
+        let err = store.remembered_many(&["t"], &"check".into()).unwrap_err();
+        assert!(matches!(err, QueueError::Backend { .. }), "{err}");
     }
 
     #[test]

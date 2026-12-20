@@ -58,7 +58,9 @@
 /// claim racing it; remembered results replaced by
 /// `remember`, read by subject and phase, whole (an advance with or without
 /// its note) and with times truncated, removed for every phase of a subject by `forget`,
-/// and outliving the removal of their item; `remove_unchanged` removing every item or none,
+/// and outliving the removal of their item; `remembered_many` giving each distinct subject
+/// what `remembered` gives it, with no entry for one without a result, for an empty list and
+/// for 40,000 subjects; `remove_unchanged` removing every item or none,
 /// naming each changed, missing or claimed one, also with a claim racing it; unique keys
 /// through `enqueue` (concurrent ones too), `enqueue_at` and `update`, free again once the
 /// item is done or removed.
@@ -1653,6 +1655,83 @@ macro_rules! queue_store_conformance {
                 assert_eq!(remembered(p, "t1", "run"), None);
                 assert_eq!(remembered(p, "t2", "check").as_ref(), Some(&results[2]));
                 assert_eq!(p.forget("t1").expect("forget again"), 0);
+            }
+
+            /// `remembered_many`, with every entry readable.
+            fn remembered_many(
+                p: &dyn QueueStore,
+                subjects: &[&str],
+                phase: &str,
+            ) -> ::std::collections::BTreeMap<String, RememberedResult> {
+                p.remembered_many(subjects, &phase.into())
+                    .expect("remembered_many")
+                    .into_iter()
+                    .map(|(subject, result)| (subject, result.expect("a readable result")))
+                    .collect()
+            }
+
+            /// `remembered_many` keys each result by its subject, as `remembered` reads it.
+            /// It leaves out a subject with none in the phase, gives one entry for a subject
+            /// given twice, and none for a stored subject not asked for.
+            #[test]
+            fn remembered_many_gives_each_subject_its_own_result() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let odd = "it's \"t2\" \\ \u{1F4C4}";
+                for result in [
+                    result("t1", "check", "a", now),
+                    result("t1", "run", "b", now),
+                    RememberedResult {
+                        outcome: RememberedOutcome::Park {
+                            kind: "questions".into(),
+                            reason: "which page?".into(),
+                        },
+                        run_id: Some("run-1".into()),
+                        ..result(odd, "check", "c", now)
+                    },
+                    result("only-run", "run", "d", now),
+                    result("not-asked", "check", "e", now),
+                ] {
+                    p.remember(&result).expect("remember");
+                }
+
+                let asked = ["t1", "missing", odd, "only-run", "t1"];
+                let results = remembered_many(p, &asked, "check");
+                assert_eq!(results.len(), 2, "{results:?}");
+                for subject in ["t1", odd] {
+                    let single = remembered(p, subject, "check");
+                    assert!(single.is_some(), "{subject}");
+                    assert_eq!(results.get(subject), single.as_ref());
+                }
+            }
+
+            /// An empty list gives an empty map, also with results stored.
+            #[test]
+            fn remembered_many_of_no_subjects_is_empty() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                p.remember(&result("t", "check", "v1", now)).expect("remember");
+                assert!(remembered_many(p, &[], "check").is_empty());
+            }
+
+            /// `remembered_many` takes more subjects than a database may bind as parameters
+            /// (32,766 by default in SQLite).
+            #[test]
+            fn remembered_many_takes_a_long_list() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let now = FakeClock::new().now();
+                let subjects: Vec<String> = (0..40_000).map(|n| format!("t{n}")).collect();
+                let stored = ["t0", "t20000", "t39999"];
+                for subject in stored {
+                    p.remember(&result(subject, "check", "v1", now)).expect("remember");
+                }
+                let asked: Vec<&str> = subjects.iter().map(String::as_str).collect();
+                let results = remembered_many(p, &asked, "check");
+                let found: Vec<&str> = results.keys().map(String::as_str).collect();
+                assert_eq!(found, stored);
             }
 
             /// Removing an item keeps the results remembered under its id.
