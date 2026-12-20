@@ -223,6 +223,17 @@ impl PoolStore for HookedStore {
         self.inner.acquire(pool, holder, priority, lease, now)
     }
 
+    fn reacquire(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Place>, PoolError> {
+        self.inner.reacquire(pool, holder, priority, lease, now)
+    }
+
     fn reinstate(
         &self,
         pool: &PoolKey,

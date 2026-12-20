@@ -502,6 +502,12 @@ whatever the capacity, because the work is already happening. The pool may then 
 places than its capacity, as after a lowered one. Nothing else starts in it until the count is
 below the capacity.
 
+A smaller size, 0 included, doesn't stop a run between steps in such a phase: the item holds the
+place until the phase ends. The runs of a phase that runs agents, and of one marked to
+[give its place back](#giving-the-place-back-at-a-gate), wait at their next step when the pool
+has more holders than its size (see [`resource-pools.md`](resource-pools.md#the-step-boundary)),
+and the runner resumes them when there is room.
+
 Items line up in queue order. In each pool the runner grants in priority order and stops at
 the first holder it can't grant, so a later item never overtakes an earlier one, except an
 item the host holds or whose start failed (see
@@ -578,6 +584,9 @@ PhaseDef::new("finish", "verify-and-merge", "merge:main")
 - An answered run goes **ahead of every item that hasn't started the phase**, whatever their
   positions. Several answered runs go in queue order. The runner keeps the item's turn from the
   poll that sees the answer, also while the run's engine is dead.
+- A pool made smaller, to 0 for example, stops the run at its next step in the same way: the
+  item's place goes back, the run suspends, and it goes on ahead of the items still to start
+  once there is room.
 - The run still counts as the item's phase run: the item keeps its claim, and a suspended run
   isn't a failure.
 

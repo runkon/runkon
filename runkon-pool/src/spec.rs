@@ -1,5 +1,5 @@
 //! Rules both backends share: capacity resolution, lease and time limit validation, time
-//! truncation and grant order.
+//! truncation, grant order, and who gets or keeps a place.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Datelike, Duration, DurationRound, Utc};
 
 use crate::error::PoolError;
-use crate::types::{resolve_sizing, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
+use crate::types::{
+    resolve_sizing, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter,
+};
 
 /// A live override of a capacity, from `set_capacity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -345,10 +347,38 @@ pub(crate) fn may_take(candidate: &Waiter, waiters: &[Waiter], free: u32) -> boo
     (ahead as u64) < u64::from(free)
 }
 
+/// For a `holder` with no place: `None` when it may take one of the `free` places now,
+/// else the waiter row it stands in line with, which is the row it has among `waiters`, or
+/// a new one with `priority`, waiting since `now`.
+pub(crate) fn must_wait(
+    holder: &Holder,
+    priority: i64,
+    now: DateTime<Utc>,
+    waiters: &[Waiter],
+    free: u32,
+) -> Option<Waiter> {
+    let candidate = waiters
+        .iter()
+        .find(|w| w.holder.same_as(holder))
+        .cloned()
+        .unwrap_or_else(|| Waiter {
+            holder: holder.clone(),
+            priority,
+            waiting_since: now,
+        });
+    (!may_take(&candidate, waiters, free)).then_some(candidate)
+}
+
+/// Whether a holder that asks again with `reacquire` keeps its place: the pool, with
+/// `taken` places of which one is the holder's, isn't over its `capacity`. One that doesn't
+/// gives the place back and asks as a holder with none.
+pub(crate) fn keeps_place(taken: u32, capacity: u32) -> bool {
+    taken <= capacity
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::Holder;
     use chrono::TimeZone;
 
     fn t0() -> DateTime<Utc> {
@@ -774,5 +804,36 @@ mod tests {
         assert!(may_take(&w("a", 0), &line, 1));
         assert!(!may_take(&w("b", 5), &line, 1));
         assert!(!may_take(&w("a", 0), &line, 0));
+    }
+
+    #[test]
+    fn must_wait_keeps_the_row_a_holder_has() {
+        let now = t0() + Duration::seconds(1);
+        let row = |id: &str, priority| Waiter {
+            holder: Holder::run(id, "s"),
+            priority,
+            waiting_since: t0(),
+        };
+        let line = vec![row("a", 0), row("b", 5)];
+        let ask = |id: &str, free| must_wait(&Holder::run(id, "next"), 9, now, &line, free);
+        assert_eq!(ask("a", 1), None);
+        assert_eq!(ask("b", 1), Some(row("b", 5)));
+        assert_eq!(
+            ask("new", 2),
+            Some(Waiter {
+                holder: Holder::run("new", "next"),
+                priority: 9,
+                waiting_since: now,
+            })
+        );
+        assert_eq!(ask("new", 3), None);
+    }
+
+    #[test]
+    fn a_place_is_kept_while_the_pool_is_not_over_its_capacity() {
+        assert!(keeps_place(1, 2));
+        assert!(keeps_place(2, 2));
+        assert!(!keeps_place(3, 2));
+        assert!(!keeps_place(1, 0));
     }
 }
