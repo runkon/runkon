@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::traits::persistence::{WorkflowPersistence, ACTIVE_RUNS_LIMIT};
 use runkon_flow::types::WorkflowRun;
 
 use super::{flow_err, lease_ran_out, phase_run};
@@ -39,7 +39,7 @@ pub fn queue_busy(
 ///
 /// It reads `runs` once with `list_active_runs`. A run the list leaves out has ended, so
 /// it doesn't count, and the reads don't grow with the items. Only a list as long as a
-/// backend's cap ([`ACTIVE_LIST_CAP`]) may have cut a working run off, and then each
+/// backend's cap ([`ACTIVE_RUNS_LIMIT`]) may have cut a working run off, and then each
 /// run it left out is read with `get_run`.
 pub fn queue_busy_in(
     items: &[StoredItem],
@@ -68,10 +68,6 @@ pub fn queue_busy_in(
     )
 }
 
-/// How many runs a backend's `list_active_runs` returns at most, the SQLite one's `LIMIT`.
-/// A shorter list is whole, so a run it doesn't hold isn't active.
-const ACTIVE_LIST_CAP: usize = 500;
-
 /// Whether any of `run_ids` works at `now`. A run in `listed` is judged from there. One
 /// that isn't has ended, unless `listed` is as long as a backend's cap: then it may have
 /// been cut off, and it is read with `lookup` so that a working run still counts.
@@ -91,7 +87,7 @@ fn any_working(
             None => unlisted.push(run_id),
         }
     }
-    if listed.len() < ACTIVE_LIST_CAP {
+    if listed.len() < ACTIVE_RUNS_LIMIT {
         return Ok(false);
     }
     for run_id in unlisted {
@@ -144,7 +140,7 @@ mod tests {
     #[test]
     fn a_working_run_a_full_list_left_out_still_counts() {
         let run = pending_run();
-        let mut full = vec![pending_run(); ACTIVE_LIST_CAP];
+        let mut full = vec![pending_run(); ACTIVE_RUNS_LIMIT];
         for (n, r) in full.iter_mut().enumerate() {
             r.id = format!("listed-{n}");
             r.status = WorkflowRunStatus::Waiting;
