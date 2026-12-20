@@ -29,6 +29,14 @@ type LabelHook = dyn Fn(&Holder) -> Option<String> + Send + Sync;
 /// as `merg:*`. It can't catch one a pattern covers: giving `merge:mian` a size of its own is
 /// accepted, and that size stays until it is reset.
 ///
+/// # Cost
+///
+/// The store has no read of a single pool. So [`get`](Self::get) reads every pool to answer
+/// about one, and [`set_capacity`](Self::set_capacity) and
+/// [`reset_capacity`](Self::reset_capacity) read every pool twice, before and after the
+/// change. A host that polls should call [`list`](Self::list) once rather than `get` for
+/// each pool.
+///
 /// # Several steps
 ///
 /// Each store call is one atomic step, but an operation makes several: it reads the pools,
@@ -131,7 +139,7 @@ impl PoolOps {
         request: &SetCapacity,
         now: DateTime<Utc>,
     ) -> Result<CapacitySet, OpError> {
-        let key = parse(pool)?;
+        let key = parse_sizable(pool)?;
         if let Some(max) = self.max_capacity.filter(|max| request.capacity > *max) {
             return Err(Refusal::new(
                 RefusalCode::CapacityTooLarge,
@@ -162,7 +170,7 @@ impl PoolOps {
     /// Refusals: `invalid_pool_id` (as for [`set_capacity`](Self::set_capacity)),
     /// `unknown_pool`.
     pub fn reset_capacity(&self, pool: &str, now: DateTime<Utc>) -> Result<CapacityReset, OpError> {
-        let key = parse(pool)?;
+        let key = parse_sizable(pool)?;
         let before = self.read_known(&key, pool, now)?;
         let had_override = self
             .store
@@ -307,6 +315,15 @@ fn parse(pool: &str) -> Result<PoolKey, OpError> {
         Ok(id) if !pool.is_empty() => Ok(id.key()),
         _ => Err(invalid_pool_id(pool, "it isn't the id of a pool")),
     }
+}
+
+/// [`parse`] for a change of size: also refuses a key that can't have one, before the pool
+/// is looked for.
+fn parse_sizable(pool: &str) -> Result<PoolKey, OpError> {
+    let key = parse(pool)?;
+    key.validate()
+        .map_err(|error| refused_or_failed(error, pool))?;
+    Ok(key)
 }
 
 fn invalid_pool_id(pool: &str, reason: &str) -> OpError {

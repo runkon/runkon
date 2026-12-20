@@ -5,6 +5,8 @@ use std::fmt;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::error::PoolError;
+
 /// The name of a pool, with an optional scope after the first `:`.
 ///
 /// `agent`, `check` and `simulator` are plain names; `merge:conductor-ai/release/0.34.0`
@@ -46,6 +48,21 @@ impl PoolKey {
     /// Whether the key is a pattern (ends in `*`) rather than a concrete key.
     pub fn is_pattern(&self) -> bool {
         self.0.ends_with('*')
+    }
+
+    /// Whether a size can be stored under this key: it isn't empty, and a `*` appears only
+    /// at its end. Otherwise [`PoolError::InvalidSpec`].
+    pub fn validate(&self) -> Result<(), PoolError> {
+        let text = self.as_str();
+        if text.is_empty() {
+            return Err(PoolError::InvalidSpec("empty pool key".into()));
+        }
+        match text.find('*') {
+            Some(i) if i + 1 != text.len() => Err(PoolError::InvalidSpec(format!(
+                "{text}: `*` may appear only at the end of a pattern"
+            ))),
+            _ => Ok(()),
+        }
     }
 
     /// Whether this key covers `other`: a pattern covers every key that starts with the
@@ -323,17 +340,30 @@ impl PoolSize {
     /// [`PoolStatus::sized_by`] names. A pattern that isn't stored itself has no size, also
     /// when another pattern covers it.
     pub fn sizing<'a>(sizes: &'a [PoolSize], pool: &PoolKey) -> Option<&'a PoolSize> {
-        if let Some(own) = sizes.iter().find(|s| s.key == *pool) {
-            return Some(own);
-        }
-        if pool.is_pattern() {
-            return None;
-        }
-        sizes
-            .iter()
-            .filter(|s| s.key.is_pattern() && s.key.covers(pool))
-            .max_by_key(|s| s.key.as_str().len())
+        resolve_sizing(
+            pool,
+            sizes.iter().find(|s| s.key == *pool),
+            sizes.iter().map(|s| (&s.key, s)),
+        )
     }
+}
+
+/// The rule for which entry sizes `pool`: `exact`, the one stored under its own key, else
+/// for a concrete key the one under the longest pattern that covers it. `entries` may
+/// include concrete keys, which are passed over. Give only entries in force.
+pub(crate) fn resolve_sizing<'a, T>(
+    pool: &PoolKey,
+    exact: Option<T>,
+    entries: impl IntoIterator<Item = (&'a PoolKey, T)>,
+) -> Option<T> {
+    if exact.is_some() || pool.is_pattern() {
+        return exact;
+    }
+    entries
+        .into_iter()
+        .filter(|(key, _)| key.is_pattern() && key.covers(pool))
+        .max_by_key(|(key, _)| key.as_str().len())
+        .map(|(_, entry)| entry)
 }
 
 /// The outcome of a fenced call: it was applied, or the caller's place is stale (its

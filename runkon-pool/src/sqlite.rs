@@ -1033,7 +1033,7 @@ impl PoolStore for SqlitePoolStore {
         until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), PoolError> {
-        spec::validate_key(key)?;
+        key.validate()?;
         let until = spec::override_until(until, now)?;
         let op = format!("set_capacity of {key}");
         let conn = self.lock()?;
@@ -1051,7 +1051,7 @@ impl PoolStore for SqlitePoolStore {
     }
 
     fn reset_capacity(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<bool, PoolError> {
-        spec::validate_key(key)?;
+        key.validate()?;
         let op = format!("reset_capacity of {key}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;

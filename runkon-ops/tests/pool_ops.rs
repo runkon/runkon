@@ -440,12 +440,18 @@ fn an_invalid_pool_id_is_refused(open: Open) {
         });
         refused(&store, code, id, || pools.reset_capacity(id, now()));
     }
-    // An id whose key can't have a size, though a pattern covers it.
-    let id = "merge:*x";
-    refused(&store, code, id, || {
-        pools.set_capacity(id, &places(2), now())
-    });
-    refused(&store, code, id, || pools.reset_capacity(id, now()));
+    // Ids whose key can't have a size, whether or not a pattern covers it.
+    let limited = pools.clone().with_max_capacity(1);
+    for id in ["merge:*x", "lane:*x"] {
+        refused(&store, code, id, || {
+            pools.set_capacity(id, &places(2), now())
+        });
+        // Checked before the limit.
+        refused(&store, code, id, || {
+            limited.set_capacity(id, &places(2), now())
+        });
+        refused(&store, code, id, || pools.reset_capacity(id, now()));
+    }
 }
 
 fn an_unknown_pool_is_refused(open: Open) {

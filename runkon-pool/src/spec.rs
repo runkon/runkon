@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Datelike, Duration, DurationRound, Utc};
 
 use crate::error::PoolError;
-use crate::types::{Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
+use crate::types::{resolve_sizing, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
 
 /// A live override of a capacity, from `set_capacity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,21 +42,6 @@ impl Entry {
     }
 }
 
-/// Check that `key` may name a key or a pattern: it is not empty, and a `*` appears only
-/// at its end. Otherwise [`PoolError::InvalidSpec`].
-pub(crate) fn validate_key(key: &PoolKey) -> Result<(), PoolError> {
-    let text = key.as_str();
-    if text.is_empty() {
-        return Err(PoolError::InvalidSpec("empty pool key".into()));
-    }
-    match text.find('*') {
-        Some(i) if i + 1 != text.len() => Err(PoolError::InvalidSpec(format!(
-            "{text}: `*` may appear only at the end of a pattern"
-        ))),
-        _ => Ok(()),
-    }
-}
-
 /// The capacities a store resolves pools with: an [`Entry`] per exact key and per
 /// pattern.
 #[derive(Debug, Clone, Default)]
@@ -72,7 +57,7 @@ impl Capacities {
     pub(crate) fn new(specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
         let mut seen = BTreeSet::new();
         for spec in &specs {
-            validate_key(&spec.key)?;
+            spec.key.validate()?;
             if !seen.insert(spec.key.as_str()) {
                 return Err(PoolError::InvalidSpec(format!(
                     "{}: duplicate key",
@@ -144,7 +129,7 @@ impl Capacities {
         until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), PoolError> {
-        validate_key(key)?;
+        key.validate()?;
         let until = override_until(until, now)?;
         self.entry_mut(key.as_str()).override_ = Some(Override { capacity, until });
         Ok(())
@@ -159,7 +144,7 @@ impl Capacities {
         key: &PoolKey,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
-        validate_key(key)?;
+        key.validate()?;
         let text = key.as_str();
         let entry = if key.is_pattern() {
             self.patterns
@@ -193,20 +178,18 @@ impl Capacities {
         pool: &'a PoolKey,
         now: DateTime<Utc>,
     ) -> Option<(&'a PoolKey, &'a Entry)> {
-        let key = pool.as_str();
-        if pool.is_pattern() {
-            return None;
-        }
-        self.exact
-            .get(key)
+        // A pattern key is never in `exact`, so it gets no winner.
+        let exact = self
+            .exact
+            .get(pool.as_str())
             .filter(|e| e.in_force(now).is_some())
-            .map(|e| (pool, e))
-            .or_else(|| {
-                self.patterns
-                    .iter()
-                    .filter(|(_, e)| e.in_force(now).is_some())
-                    .find_map(|(p, e)| p.covers(pool).then_some((p, e)))
-            })
+            .map(|e| (pool, e));
+        let patterns = self
+            .patterns
+            .iter()
+            .filter(|(_, e)| e.in_force(now).is_some())
+            .map(|(p, e)| (p, (p, e)));
+        resolve_sizing(pool, exact, patterns)
     }
 
     /// The capacity in force for a concrete key at `now`: the winning entry's override, else its
