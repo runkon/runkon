@@ -1159,6 +1159,7 @@ pub struct FlowEngineBuilder {
     event_sinks: Vec<Arc<dyn EventSink>>,
     pool_store: Option<Arc<dyn runkon_pool::PoolStore>>,
     agent_pool: Option<crate::types::PoolKey>,
+    long_tool_calls: crate::pools::LongToolCalls,
 }
 
 impl FlowEngineBuilder {
@@ -1172,6 +1173,7 @@ impl FlowEngineBuilder {
             event_sinks: Vec::new(),
             pool_store: None,
             agent_pool: None,
+            long_tool_calls: crate::pools::LongToolCalls::Hold,
         }
     }
 
@@ -1191,6 +1193,18 @@ impl FlowEngineBuilder {
     /// only with a [`pool_store`](Self::pool_store).
     pub fn agent_pool(mut self, pool: impl Into<crate::types::PoolKey>) -> Self {
         self.agent_pool = Some(pool.into());
+        self
+    }
+
+    /// Whether agent `call` steps give their own pool place back while their agent waits
+    /// for long tool calls (see `docs/resource-pools.md`). Defaults to
+    /// [`LongToolCalls::Hold`](crate::pools::LongToolCalls::Hold). A run overrides it with
+    /// [`WorkflowExecConfig::long_tool_calls`](crate::types::WorkflowExecConfig::long_tool_calls).
+    /// Used only with a [`pool_store`](Self::pool_store), and only for agent executors that
+    /// report their agent's tool calls to the
+    /// [`ToolCallReporter`](crate::extensions::ToolCallReporter) in `ActionParams.extensions`.
+    pub fn long_tool_calls(mut self, long_tool_calls: crate::pools::LongToolCalls) -> Self {
+        self.long_tool_calls = long_tool_calls;
         self
     }
 
@@ -1290,7 +1304,8 @@ impl FlowEngineBuilder {
                     self.agent_pool.unwrap_or_else(|| {
                         crate::types::PoolKey::new(crate::pools::DEFAULT_AGENT_POOL)
                     }),
-                ))
+                )
+                .with_long_tool_calls(self.long_tool_calls))
             }),
             active_runs: Mutex::new(HashMap::new()),
         })
