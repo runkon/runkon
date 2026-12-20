@@ -311,7 +311,9 @@ impl LineEventParser for ClaudeLineEventParser {
     }
 
     fn extra_events(&mut self, value: &serde_json::Value) -> Vec<RuntimeEvent> {
-        let block_type = |b: &serde_json::Value| b.get("type").and_then(|v| v.as_str());
+        fn block_type(b: &serde_json::Value) -> Option<&str> {
+            b.get("type").and_then(|v| v.as_str())
+        }
         match value.get("type").and_then(|v| v.as_str()).unwrap_or("") {
             "assistant" => top_level_blocks(value)
                 .iter()
