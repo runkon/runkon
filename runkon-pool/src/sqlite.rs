@@ -275,6 +275,34 @@ fn remove_waiter(
     Ok(())
 }
 
+/// Put `holder` in `pool`'s line at `now` (truncated), unless it is there already: its row
+/// then keeps its priority and `waiting_since`. Returns whether a row was added.
+fn add_waiter(
+    tx: &Transaction<'_>,
+    op: &str,
+    pool: &PoolKey,
+    holder: &Holder,
+    priority: i64,
+    now: DateTime<Utc>,
+) -> Result<bool, PoolError> {
+    let added = tx
+        .execute(
+            "INSERT OR IGNORE INTO runkon_pool_waiters \
+             (pool, holder_kind, holder_id, holder_part, priority, waiting_since) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                pool.as_str(),
+                holder.kind(),
+                holder.id(),
+                holder.part(),
+                priority,
+                sqlite_time(now),
+            ],
+        )
+        .map_err(db_err(op, "join the waiters"))?;
+    Ok(added > 0)
+}
+
 /// Give `holder`, which has no place in `pool`, a new one, granted at `now` (truncated), and
 /// remove its waiter row. The caller has decided that it may have one, in the same
 /// transaction.
@@ -312,6 +340,29 @@ fn grant_place(
     )
     .map_err(db_err(op, "insert the place"))?;
     Ok(place)
+}
+
+/// Grant `holder`, which has no place in `pool`, one if there is room and its turn has come,
+/// and otherwise put it in line, keeping a waiter row it has. `capacity` was read in the same
+/// transaction, and `now` is truncated.
+#[allow(clippy::too_many_arguments)]
+fn grant_or_join(
+    tx: &Transaction<'_>,
+    op: &str,
+    pool: &PoolKey,
+    holder: &Holder,
+    priority: i64,
+    capacity: u32,
+    lease_until: DateTime<Utc>,
+    now: DateTime<Utc>,
+) -> Result<Option<Place>, PoolError> {
+    let waiters = waiters_in(tx, op, pool)?;
+    let free = capacity.saturating_sub(place_count(tx, op, pool)?);
+    if spec::must_wait(holder, priority, now, &waiters, free).is_none() {
+        return grant_place(tx, op, pool, holder, lease_until, now).map(Some);
+    }
+    add_waiter(tx, op, pool, holder, priority, now)?;
+    Ok(None)
 }
 
 /// The waiters that `filter` (a `WHERE` clause, or nothing for all of them) selects, by
@@ -707,41 +758,55 @@ impl PoolStore for SqlitePoolStore {
             return Ok(Some(place));
         }
 
-        let waiters = waiters_in(&tx, &op, pool)?;
-        let candidate = waiters
-            .iter()
-            .find(|w| w.holder.same_as(holder))
-            .cloned()
-            .unwrap_or_else(|| Waiter {
-                holder: holder.clone(),
-                priority,
-                waiting_since: now,
-            });
-        let free = capacity.saturating_sub(place_count(&tx, &op, pool)?);
+        let place = grant_or_join(&tx, &op, pool, holder, priority, capacity, lease_until, now)?;
+        tx.commit().map_err(db_err(&op, "commit"))?;
+        Ok(place)
+    }
 
-        if spec::may_take(&candidate, &waiters, free) {
-            let place = grant_place(&tx, &op, pool, holder, lease_until, now)?;
-            tx.commit().map_err(db_err(&op, "commit"))?;
-            return Ok(Some(place));
+    fn reacquire(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Place>, PoolError> {
+        let lease_until = spec::lease_until(now, lease)?;
+        let now = spec::truncate(now);
+
+        let op = format!("reacquire in pool {pool}");
+        let conn = self.lock()?;
+        let tx = immediate(&conn, &op)?;
+        let capacity = self.capacity_of(&tx, &op, pool, now)?;
+
+        if let Some(held) = place_of(&tx, &op, pool, holder)? {
+            if spec::keeps_place(place_count(&tx, &op, pool)?, capacity) {
+                if held.holder.part() != holder.part() {
+                    tx.execute(
+                        "UPDATE runkon_pool_places SET holder_part = ?1 \
+                         WHERE pool = ?2 AND holder_kind = ?3 AND holder_id = ?4",
+                        params![holder.part(), pool.as_str(), holder.kind(), holder.id()],
+                    )
+                    .map_err(db_err(&op, "name the step that uses the place"))?;
+                }
+                tx.commit().map_err(db_err(&op, "commit"))?;
+                return Ok(Some(Place {
+                    holder: holder.clone(),
+                    ..held
+                }));
+            }
+            // The other places still fill the pool, so the holder joins the line below.
+            tx.execute(
+                "DELETE FROM runkon_pool_places \
+                 WHERE pool = ?1 AND holder_kind = ?2 AND holder_id = ?3",
+                params![pool.as_str(), holder.kind(), holder.id()],
+            )
+            .map_err(db_err(&op, "delete the place"))?;
         }
 
-        // INSERT OR IGNORE keeps an existing waiter row (its priority and waiting_since).
-        tx.execute(
-            "INSERT OR IGNORE INTO runkon_pool_waiters \
-             (pool, holder_kind, holder_id, holder_part, priority, waiting_since) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                pool.as_str(),
-                holder.kind(),
-                holder.id(),
-                holder.part(),
-                priority,
-                sqlite_time(now),
-            ],
-        )
-        .map_err(db_err(&op, "join the waiters"))?;
+        let place = grant_or_join(&tx, &op, pool, holder, priority, capacity, lease_until, now)?;
         tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(None)
+        Ok(place)
     }
 
     fn reinstate(
@@ -862,24 +927,9 @@ impl PoolStore for SqlitePoolStore {
             tx.commit().map_err(db_err(&op, "commit"))?;
             return Ok(false);
         }
-        // INSERT OR IGNORE keeps an existing waiter row (its priority and waiting_since).
-        let added = tx
-            .execute(
-                "INSERT OR IGNORE INTO runkon_pool_waiters \
-                 (pool, holder_kind, holder_id, holder_part, priority, waiting_since) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    pool.as_str(),
-                    holder.kind(),
-                    holder.id(),
-                    holder.part(),
-                    priority,
-                    sqlite_time(now),
-                ],
-            )
-            .map_err(db_err(&op, "join the waiters"))?;
+        let added = add_waiter(&tx, &op, pool, holder, priority, now)?;
         tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(added > 0)
+        Ok(added)
     }
 
     fn transfer(

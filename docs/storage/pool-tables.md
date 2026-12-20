@@ -39,17 +39,17 @@ One row per place taken.
 | `pool` | key | The pool. |
 | `holder_kind` | enum | `run` or `queue_item`. |
 | `holder_id` | text | The run id or queue item id. |
-| `holder_part` | text | The step or phase that took the place. |
+| `holder_part` | text | The step or phase that uses the place: the one that took it, until `reacquire` keeps the place for another. Not part of the key. |
 | `token` | id | Made on every grant. Fences `renew` and `release`. |
 | `generation` | integer | One more than the highest generation among the pool's places at the grant, or 1 in an empty pool. Fences `renew` and `release` with the token. |
-| `lease_until` | timestamp | The lease holds until this time, inclusive. Set to `now + lease` by `acquire`, `reinstate`, `renew` and `transfer`. |
-| `granted_at` | timestamp | The `now` of the `acquire`, `reinstate` or `transfer` that granted the place; a renewal keeps it, and so does a `reinstate` of a place still held. Returned as `Place::granted_at`. Informational: nothing is decided by it. |
+| `lease_until` | timestamp | The lease holds until this time, inclusive. Set to `now + lease` by `acquire`, `reinstate`, a `reacquire` that grants a place, `renew` and `transfer`. |
+| `granted_at` | timestamp | The `now` of the `acquire`, `reacquire`, `reinstate` or `transfer` that granted the place; a renewal keeps it, and so does a `reinstate` or `reacquire` of a place still held. Returned as `Place::granted_at`. Informational: nothing is decided by it. |
 
 Primary key: `(pool, holder_kind, holder_id)`.
 
 Index: `lease_until`, for `reap_expired`, which finds the places in every pool whose `lease_until` is before `now`.
 
-**Capacity.** `acquire` adds a row only while the pool holds fewer than `capacity`, enforced inside the call rather than by the schema: in one atomic step (`BEGIN IMMEDIATE` on SQLite; a serializable transaction or a lock on another database) `acquire` reads the pool's capacity from `runkon_pool_specs`, counts the pool's rows, ranks the holder among the waiters and inserts its row only when a place is free and fewer than that many waiters rank ahead of it. Rows whose lease ran out still count until `reap_expired` removes them. Capacity must be read in the same atomic step as the count, so a change made by another process is enforced at once; `join` and `set_priority` read it the same way, in their own atomic writing step. `grantable`, `status` and `sizes` only read: they read capacity in the same snapshot as the rows, which needs no write lock (a deferred transaction on SQLite; a repeatable-read, read-only transaction on another database). Lowering capacity below the count deletes no row: holders keep their places and new holders wait. `reinstate` may also take a pool over its capacity, so a schema must not enforce the limit: in one atomic step it checks that the pool is known, sets `lease_until` on the holder's row if it has one (keeping `token`, `generation`, `holder_part` and `granted_at`) or else inserts a row whatever the count and the waiters, and deletes the holder's waiter row.
+**Capacity.** `acquire` adds a row only while the pool holds fewer than `capacity`, enforced inside the call rather than by the schema: in one atomic step (`BEGIN IMMEDIATE` on SQLite; a serializable transaction or a lock on another database) `acquire` reads the pool's capacity from `runkon_pool_specs`, counts the pool's rows, ranks the holder among the waiters and inserts its row only when a place is free and fewer than that many waiters rank ahead of it. Rows whose lease ran out still count until `reap_expired` removes them. Capacity must be read in the same atomic step as the count, so a change made by another process is enforced at once; `join` and `set_priority` read it the same way, in their own atomic writing step. `grantable`, `status` and `sizes` only read: they read capacity in the same snapshot as the rows, which needs no write lock (a deferred transaction on SQLite; a repeatable-read, read-only transaction on another database). Lowering capacity below the count deletes no row by itself: holders keep their places and new holders wait. `reacquire`, which a holder calls before its next piece of work, reads the capacity and counts the rows in one atomic writing step like `acquire`. When the holder has a row and the count is at most the capacity, it sets `holder_part` and changes nothing else. When the count is above the capacity, it deletes the holder's row and adds its waiter row in the same step, so of several holders that ask at once only as many lose their row as are over the capacity. When the holder has no row, it does what `acquire` does. `reinstate` may also take a pool over its capacity, so a schema must not enforce the limit: in one atomic step it checks that the pool is known, sets `lease_until` on the holder's row if it has one (keeping `token`, `generation`, `holder_part` and `granted_at`) or else inserts a row whatever the count and the waiters, and deletes the holder's waiter row.
 
 ## `runkon_pool_waiters`
 
@@ -62,7 +62,7 @@ One row per holder waiting for a place.
 | `holder_id` | text | The run id or queue item id. |
 | `holder_part` | text | The step or phase that asked. |
 | `priority` | integer | Lower values are granted first (the queue passes an item's position). Changed only by `set_priority`, which the queue runner calls each poll to keep it equal to the item's current position after the queue is reordered; `waiting_since` never changes. |
-| `waiting_since` | timestamp | The `now` of the `acquire` that first added the row. A repeated `acquire` keeps the row as it is. |
+| `waiting_since` | timestamp | The `now` of the `acquire`, `join` or `reacquire` that added the row. A repeated call keeps the row as it is. |
 
 Primary key: `(pool, holder_kind, holder_id)`.
 

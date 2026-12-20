@@ -137,14 +137,14 @@ pub enum Holder {
     Run {
         /// The run's id.
         run_id: String,
-        /// The step that asked for the place.
+        /// The step that asked for the place, or that uses it now.
         step: String,
     },
     /// A queue item, in one of its phases.
     QueueItem {
         /// The queue item's id.
         item_id: String,
-        /// The phase that asked for the place.
+        /// The phase that asked for the place, or that uses it now.
         phase: String,
     },
 }
@@ -222,7 +222,7 @@ impl Holder {
 pub struct Place {
     /// The pool the place is in.
     pub pool: PoolKey,
-    /// Who holds it, with the step or phase that took it.
+    /// Who holds it, with the step or phase that uses it.
     pub holder: Holder,
     /// A ULID made by the crate on every grant.
     pub token: String,

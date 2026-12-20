@@ -135,6 +135,9 @@ pub struct Place {
 pub trait PoolStore: Send + Sync {
     /// Take a place now if one is free; otherwise join the pool's waiters (idempotent) and return None.
     fn acquire(&self, pool: &PoolKey, holder: &Holder, priority: i64, lease: Duration) -> Result<Option<Place>>;
+    /// Between two pieces of work: keep the holder's place, under its new step's name, or, when the pool has more
+    /// places taken than its capacity, give it back and join the waiters (#386). With no place: as `acquire`.
+    fn reacquire(&self, pool: &PoolKey, holder: &Holder, priority: i64, lease: Duration) -> Result<Option<Place>>;
     /// For a holder whose work is already going: renew its place, or take one again whatever the capacity and line (#329).
     fn reinstate(&self, pool: &PoolKey, holder: &Holder, lease: Duration) -> Result<Place>;
     fn renew(&self, place: &Place, lease: Duration) -> Result<()>;        // fenced by token + generation
@@ -182,7 +185,7 @@ These come from the #266 read. File references are to `runkon-flow/src` at `4000
 
 The engine moves between steps at `engine.rs:1013-1028` (`execute_nodes` → `execute_single_node`). Before each step it now works out the step's resource and compares it with the place the run holds:
 
-1. **Same resource:** keep the place and go on (decision 2).
+1. **Same resource:** keep the place and go on (decision 2), while the pool has no more holders than its size. Otherwise give it back and ask again, as in 3 (#386).
 2. **No resource:** release the place, if any, and go on.
 3. **A different resource:** release the current place, then `acquire` the next one.
    - **Granted:** go on in the same process. No restart when the pool has room.

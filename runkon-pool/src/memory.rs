@@ -35,9 +35,12 @@ impl PoolState {
         waiters
     }
 
+    fn taken(&self) -> u32 {
+        u32::try_from(self.places.len()).unwrap_or(u32::MAX)
+    }
+
     fn free(&self, capacity: u32) -> u32 {
-        let taken = u32::try_from(self.places.len()).unwrap_or(u32::MAX);
-        capacity.saturating_sub(taken)
+        capacity.saturating_sub(self.taken())
     }
 
     /// One more than the highest generation among the places.
@@ -68,6 +71,28 @@ impl PoolState {
         };
         self.places.insert(key, place.clone());
         place
+    }
+
+    /// Grant `holder`, which has no place here, one if there is room and its turn has come,
+    /// and otherwise put it in line, keeping a waiter row it has. `now` is truncated.
+    fn grant_or_join(
+        &mut self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        capacity: u32,
+        lease_until: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Option<Place> {
+        let waiters: Vec<Waiter> = self.waiters.values().cloned().collect();
+        let free = self.free(capacity);
+        match spec::must_wait(holder, priority, now, &waiters, free) {
+            Some(waiter) => {
+                self.waiters.entry(holder_key(holder)).or_insert(waiter);
+                None
+            }
+            None => Some(self.grant(pool, holder, lease_until, now)),
+        }
     }
 }
 
@@ -151,24 +176,38 @@ impl PoolStore for InMemoryPoolStore {
         let State { capacities, pools } = &mut *guard;
         let capacity = capacities.capacity_for(pool, now)?;
         let state = pools.entry(pool.clone()).or_default();
-        let key = holder_key(holder);
-
-        if let Some(place) = state.places.get(&key) {
+        if let Some(place) = state.places.get(&holder_key(holder)) {
             return Ok(Some(place.clone()));
         }
+        Ok(state.grant_or_join(pool, holder, priority, capacity, lease_until, now))
+    }
 
-        let candidate = state.waiters.get(&key).cloned().unwrap_or_else(|| Waiter {
-            holder: holder.clone(),
-            priority,
-            waiting_since: now,
-        });
-        let waiters: Vec<Waiter> = state.waiters.values().cloned().collect();
-        if spec::may_take(&candidate, &waiters, state.free(capacity)) {
-            return Ok(Some(state.grant(pool, holder, lease_until, now)));
+    fn reacquire(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        priority: i64,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Place>, PoolError> {
+        let lease_until = spec::lease_until(now, lease)?;
+        let now = spec::truncate(now);
+
+        let mut guard = self.lock()?;
+        let State { capacities, pools } = &mut *guard;
+        let capacity = capacities.capacity_for(pool, now)?;
+        let state = pools.entry(pool.clone()).or_default();
+        let key = holder_key(holder);
+        let keeps = spec::keeps_place(state.taken(), capacity);
+        if let Some(place) = state.places.get_mut(&key) {
+            if keeps {
+                place.holder = holder.clone();
+                return Ok(Some(place.clone()));
+            }
+            // The other places still fill the pool, so the holder joins the line below.
+            state.places.remove(&key);
         }
-
-        state.waiters.entry(key).or_insert(candidate);
-        Ok(None)
+        Ok(state.grant_or_join(pool, holder, priority, capacity, lease_until, now))
     }
 
     fn reinstate(

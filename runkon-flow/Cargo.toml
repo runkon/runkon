@@ -36,6 +36,8 @@ runkon-pool = { workspace = true }
 
 [dev-dependencies]
 runkon-test-support = { path = "../runkon-test-support" }
+# The SQLite pool store, for the step boundary tests. Path only, so `cargo publish` strips it.
+runkon-pool = { path = "../runkon-pool", features = ["sqlite"] }
 
 [[example]]
 name = "echo_executor"

@@ -48,7 +48,10 @@
 /// cancelling a wait twice as no-ops; `join` without a grant; fenced `transfer` to another
 /// holder; `reinstate` over a full pool and a capacity of 0, ahead of waiters, removing the
 /// holder's own waiter row, renewing a held or expired place and granting a reaped one anew;
-/// re-acquiring returning the held place; pattern
+/// re-acquiring returning the held place; `reacquire` keeping a place under its new step's
+/// name, giving back only the places over the capacity (one by one and concurrently),
+/// following temporary capacities, joining the line in grant order, doing what `acquire` does
+/// for a holder with no place and changing nothing on an error; pattern
 /// capacity per concrete key; unknown pools and invalid leases; times from the caller and
 /// ULID tokens; `set_priority` reordering a waiter while keeping its `waiting_since`, and
 /// returning `false` for a holder not waiting or holding a place; `set_capacity` raising,
@@ -395,6 +398,229 @@ macro_rules! pool_store_conformance {
                 let status = pool_status(p, "agent", clock.now());
                 assert_eq!(status.places, vec![place]);
                 assert!(status.waiters.is_empty());
+            }
+
+            fn reacquire(
+                p: &dyn PoolStore,
+                pool: &str,
+                holder: &Holder,
+                priority: i64,
+                now: Time,
+            ) -> Option<Place> {
+                p.reacquire(&key(pool), holder, priority, lease(), now)
+                    .expect("reacquire")
+            }
+
+            /// `reacquire` in a pool that isn't over its capacity keeps the place, whoever
+            /// waits, and stores the step that uses it now.
+            #[test]
+            fn reacquire_keeps_the_place_and_names_its_new_step() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let place = granted(p, "agent", &Holder::run("a", "build"), clock.now());
+                assert_eq!(acquire(p, "agent", &run("ahead"), -5, clock.advance(1)), None);
+
+                let kept = p
+                    .reacquire(
+                        &key("agent"),
+                        &Holder::run("a", "test"),
+                        9,
+                        ::chrono::Duration::seconds(600),
+                        clock.advance(30),
+                    )
+                    .expect("reacquire");
+                let expected = Place {
+                    holder: Holder::run("a", "test"),
+                    ..place
+                };
+                assert_eq!(kept, Some(expected.clone()), "only the step changed");
+                let status = pool_status(p, "agent", clock.now());
+                assert_eq!(status.places, vec![expected.clone()]);
+                assert_eq!(status.waiters.len(), 1, "the waiter got nothing");
+
+                // Again, also once the lease ran out but before it is reaped.
+                let after = expected.lease_until + ::chrono::Duration::seconds(1);
+                let holder = Holder::run("a", "test");
+                assert_eq!(reacquire(p, "agent", &holder, 0, after), Some(expected.clone()));
+                assert!(p.renew(&expected, lease(), after).expect("renew").is_applied());
+            }
+
+            /// At a capacity of 0 `reacquire` gives the place back and puts the holder in
+            /// line, and a raise makes it grantable again.
+            #[test]
+            fn reacquire_at_capacity_0_gives_the_place_back_and_waits() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let place = granted(p, "agent", &Holder::run("a", "build"), clock.now());
+                p.set_capacity(&key("agent"), 0, None, clock.now()).expect("set_capacity");
+
+                let asked = clock.advance(5);
+                let holder = Holder::run("a", "test");
+                assert_eq!(reacquire(p, "agent", &holder, 4, asked), None);
+                assert_eq!(reacquire(p, "agent", &holder, 0, clock.advance(5)), None);
+                let status = pool_status(p, "agent", clock.now());
+                assert!(status.places.is_empty());
+                assert_eq!(status.waiters.len(), 1);
+                assert_eq!(status.waiters[0].holder, holder);
+                assert_eq!(status.waiters[0].priority, 4);
+                assert_eq!(status.waiters[0].waiting_since, asked);
+                assert_eq!(p.release(&place).expect("release"), Fenced::Stale);
+
+                p.set_capacity(&key("agent"), 1, None, clock.now()).expect("set_capacity");
+                assert_eq!(grantable_ids(p, "agent", clock.now()), ["a"]);
+                let again = reacquire(p, "agent", &holder, 0, clock.now()).expect("granted");
+                assert_ne!(again.token, place.token);
+                assert_eq!(again.granted_at, clock.now());
+                assert!(pool_status(p, "agent", clock.now()).waiters.is_empty());
+            }
+
+            /// Of three holders in a pool lowered to 2, the first to ask gives way and the
+            /// others keep their places.
+            #[test]
+            fn reacquire_takes_back_only_the_places_over_the_capacity() {
+                let store = ($make_store)(specs(&[("agent", 3)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let [_, b, c] = ["a", "b", "c"].map(|id| granted(p, "agent", &run(id), clock.now()));
+                p.set_capacity(&key("agent"), 2, None, clock.now()).expect("set_capacity");
+
+                assert_eq!(reacquire(p, "agent", &run("a"), 0, clock.advance(1)), None);
+                for _ in 0..2 {
+                    let now = clock.advance(1);
+                    assert_eq!(reacquire(p, "agent", &run("b"), 0, now), Some(b.clone()));
+                    assert_eq!(reacquire(p, "agent", &run("c"), 0, now), Some(c.clone()));
+                    assert_eq!(reacquire(p, "agent", &run("a"), 0, now), None);
+                }
+            }
+
+            /// Three holders that ask at the same moment in a pool lowered to 2: exactly one
+            /// gives way.
+            #[test]
+            fn concurrent_reacquires_take_back_only_the_places_over_the_capacity() {
+                const HOLDERS: [&str; 3] = ["a", "b", "c"];
+                let store = ::std::sync::Arc::new(($make_store)(specs(&[("agent", 3)])));
+                let now = FakeClock::new().now();
+                for id in HOLDERS {
+                    granted(&*store, "agent", &run(id), now);
+                }
+                store.set_capacity(&key("agent"), 2, None, now).expect("set_capacity");
+
+                let barrier = ::std::sync::Arc::new(::std::sync::Barrier::new(HOLDERS.len()));
+                let handles = HOLDERS.map(|id| {
+                    let store = ::std::sync::Arc::clone(&store);
+                    let barrier = ::std::sync::Arc::clone(&barrier);
+                    ::std::thread::spawn(move || {
+                        barrier.wait();
+                        reacquire(&*store, "agent", &run(id), 0, now)
+                    })
+                });
+                let kept = handles
+                    .into_iter()
+                    .filter_map(|h| h.join().expect("reacquire thread"))
+                    .count();
+                assert_eq!(kept, 2, "exactly one holder gives way");
+                let status = pool_status(&*store, "agent", now);
+                assert_eq!(status.places.len(), 2);
+                assert_eq!(status.waiters.len(), 1);
+            }
+
+            /// `reacquire` goes by the capacity in force at `now`: a temporary one counts
+            /// until just before its `until`, and the default from then on.
+            #[test]
+            fn reacquire_goes_by_a_temporary_capacity_until_it_ends() {
+                let store = ($make_store)(specs(&[("raised", 1), ("held", 1)]));
+                let p: &dyn PoolStore = &store;
+                let now = FakeClock::new().now();
+                let until = now + ::chrono::Duration::hours(1);
+                let last = until - ::chrono::Duration::microseconds(1);
+
+                p.set_capacity(&key("raised"), 2, Some(until), now).expect("set_capacity");
+                granted(p, "raised", &run("a"), now);
+                granted(p, "raised", &run("b"), now);
+                assert!(reacquire(p, "raised", &run("a"), 0, last).is_some());
+                assert_eq!(reacquire(p, "raised", &run("a"), 0, until), None);
+                assert!(reacquire(p, "raised", &run("b"), 0, until).is_some());
+
+                let place = granted(p, "held", &run("a"), now);
+                p.set_capacity(&key("held"), 0, Some(until), now).expect("set_capacity");
+                assert_eq!(reacquire(p, "held", &run("a"), 0, until), Some(place));
+                assert_eq!(reacquire(p, "held", &run("a"), 0, last), None);
+                assert_eq!(grantable_ids(p, "held", until), ["a"]);
+            }
+
+            /// A holder that gives way ranks among the waiters by priority, then time.
+            #[test]
+            fn a_holder_that_gives_way_waits_in_grant_order() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                granted(p, "agent", &run("a"), clock.now());
+                for (id, priority) in [("first", -1), ("earlier", 0), ("last", 5)] {
+                    assert_eq!(acquire(p, "agent", &run(id), priority, clock.advance(1)), None);
+                }
+                p.set_capacity(&key("agent"), 0, None, clock.now()).expect("set_capacity");
+                assert_eq!(reacquire(p, "agent", &run("a"), 0, clock.advance(1)), None);
+
+                p.set_capacity(&key("agent"), 4, None, clock.now()).expect("set_capacity");
+                assert_eq!(
+                    grantable_ids(p, "agent", clock.now()),
+                    ["first", "earlier", "a", "last"]
+                );
+            }
+
+            /// With no place held, never taken or reaped, `reacquire` is `acquire`: it
+            /// grants a free place, waits in a full pool and never overtakes.
+            #[test]
+            fn reacquire_without_a_place_is_acquire() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let t0 = clock.now();
+                let a = reacquire(p, "agent", &run("a"), 0, t0).expect("the pool has room");
+                assert_eq!(a.lease_until, t0 + lease());
+                assert_eq!(a.granted_at, t0);
+                assert_eq!(pool_status(p, "agent", t0).places, vec![a.clone()]);
+                assert_eq!(reacquire(p, "agent", &run("b"), 2, t0), None);
+                assert_eq!(pool_status(p, "agent", t0).waiters[0].priority, 2);
+
+                let after = a.lease_until + ::chrono::Duration::seconds(1);
+                assert_eq!(p.reap_expired(after).expect("reap").len(), 1);
+                assert_eq!(
+                    reacquire(p, "agent", &run("a"), 9, after),
+                    None,
+                    "b is ahead of the holder whose place was reaped"
+                );
+                assert!(reacquire(p, "agent", &run("b"), 0, after).is_some());
+            }
+
+            /// `reacquire` in an unknown pool or with a bad lease changes nothing.
+            #[test]
+            fn a_refused_reacquire_changes_nothing() {
+                let store = ($make_store)(specs(&[("agent", 1)]));
+                let p: &dyn PoolStore = &store;
+                let now = FakeClock::new().now();
+                let until = now + ::chrono::Duration::hours(1);
+                granted(p, "agent", &run("a"), now);
+                p.set_capacity(&key("agent"), 0, None, now).expect("set_capacity");
+                p.set_capacity(&key("simulator"), 1, Some(until), now).expect("set_capacity");
+                granted(p, "simulator", &run("a"), now);
+                let before = p.status(until).expect("status");
+
+                for pool in ["nope", "simulator"] {
+                    assert!(matches!(
+                        p.reacquire(&key(pool), &Holder::run("a", "next"), 0, lease(), until),
+                        Err(PoolError::UnknownPool(_))
+                    ));
+                }
+                for bad in [::chrono::Duration::zero(), ::chrono::Duration::seconds(-5)] {
+                    assert!(matches!(
+                        p.reacquire(&key("agent"), &Holder::run("a", "next"), 0, bad, until),
+                        Err(PoolError::InvalidLease(_))
+                    ));
+                }
+                assert_eq!(p.status(until).expect("status"), before);
             }
 
             /// A pattern spec gives each concrete key its own capacity, and an exact spec
