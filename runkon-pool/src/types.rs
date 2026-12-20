@@ -230,7 +230,6 @@ pub struct Place {
     pub generation: u64,
     /// The lease runs out after this time; [`reap_expired`](crate::PoolStore::reap_expired)
     /// frees the place once `now` is past it.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub lease_until: DateTime<Utc>,
     /// When the holder got the place: the caller's `now` (truncated to whole microseconds)
     /// of the [`acquire`](crate::PoolStore::acquire),
@@ -242,7 +241,6 @@ pub struct Place {
     /// fence a place. It is the Unix epoch in a place read from JSON that a build without
     /// this field wrote, and never in one a store returns.
     #[serde(default)]
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub granted_at: DateTime<Utc>,
 }
 
@@ -255,7 +253,6 @@ pub struct Waiter {
     /// Lower values are granted first.
     pub priority: i64,
     /// The caller's `now` when the holder first joined the waiters.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub waiting_since: DateTime<Utc>,
 }
 
@@ -280,10 +277,6 @@ pub struct PoolStatus {
     /// When the override stops counting, or `None` when there is no override or it has no
     /// time limit.
     #[serde(default)]
-    #[cfg_attr(
-        feature = "utoipa",
-        schema(value_type = Option<String>, format = DateTime)
-    )]
     pub override_until: Option<DateTime<Utc>>,
     /// The key or pattern that sizes the pool, whose override or default is the capacity
     /// in force: the one to pass to [`set_capacity`](crate::PoolStore::set_capacity) or
@@ -323,10 +316,6 @@ pub struct PoolSize {
     /// When the override stops counting, or `None` when there is no override or it has no
     /// time limit.
     #[serde(default)]
-    #[cfg_attr(
-        feature = "utoipa",
-        schema(value_type = Option<String>, format = DateTime)
-    )]
     pub override_until: Option<DateTime<Utc>>,
 }
 

@@ -46,6 +46,69 @@ mod sqlite {
     );
     runkon_test_support::runner_store_conformance!(sqlite_store);
 
+    /// Both suites on a database that 0.20.0-alpha made and this build migrated.
+    mod from_0_20_0_alpha {
+        use std::sync::Arc;
+
+        use runkon_queue::{SchemaStore, SqliteQueueStore};
+
+        use crate::support::in_memory;
+
+        fn upgraded_store() -> SqliteQueueStore {
+            let conn = in_memory();
+            conn.lock()
+                .expect("connection mutex")
+                .execute_batch(include_str!("support/queue_schema_v7.sql"))
+                .expect("create the version 7 tables");
+            let store = SqliteQueueStore::open_checked(Arc::clone(&conn)).expect("open_checked");
+            let before = store.schema_version().expect("schema_version");
+            assert_eq!(before.stored, Some(7));
+            store.migrate().expect("migrate");
+            assert!(store.schema_version().expect("version").is_current());
+            store
+        }
+
+        runkon_test_support::queue_store_conformance!(upgraded_store);
+        runkon_test_support::runner_store_conformance!(upgraded_store);
+    }
+
+    /// A reader with its own connection to the runner's database file sees which item the host
+    /// holds and why, and sees it go.
+    #[test]
+    fn start_holds_are_read_on_another_connection() {
+        use chrono::Duration;
+        use runkon_queue::{ItemId, RunnerClaim, RunnerInfo, RunnerStore, SchemaStore, StartHold};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("queue.db");
+        let runner = SqliteQueueStore::open(&path).expect("open");
+        runner.migrate().expect("migrate");
+        let reader = SqliteQueueStore::open(&path).expect("open");
+        let now = runkon_test_support::FakeClock::new().now();
+        let ttl = Duration::seconds(60);
+        let claim = runner.acquire_runner(&RunnerInfo::new("host"), ttl, now);
+        let Ok(RunnerClaim::Granted(lease)) = claim else {
+            panic!("expected a grant, got {claim:?}");
+        };
+        let read = || {
+            let record = reader.runner().expect("runner").expect("a record");
+            record.start_holds_at(now).to_vec()
+        };
+
+        let held = vec![StartHold {
+            item: ItemId::new(),
+            phase: "run".into(),
+            reason: "a merge is going on".into(),
+        }];
+        for start_holds in [held, Vec::new()] {
+            assert!(runner
+                .heartbeat(&lease, ttl, &[], &start_holds, now)
+                .expect("heartbeat")
+                .is_applied());
+            assert_eq!(read(), start_holds);
+        }
+    }
+
     /// Two runners on one database file, each with its own connection: the second is
     /// refused while the first is live, because both read the one runner row.
     #[test]

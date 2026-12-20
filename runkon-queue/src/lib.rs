@@ -46,7 +46,9 @@
 //!   whose run ended to their next phase, done or parked. Its lease, stop flag, [`Pause`],
 //!   resume counts and gate deaths live in a [`RunnerStore`]. A paused runner keeps the
 //!   queue's books but starts nothing new, except what its [`PauseAllow`] permits;
-//!   [`queue_busy`] says when a paused queue is idle.
+//!   [`queue_busy`] says when a paused queue is idle. Its record also says which items'
+//!   start the host holds, and why, for any process to read
+//!   ([`RunnerRecord::start_holds_at`]).
 //!   `docs/queue-runner.md` is the guide for a host adopting it.
 //!
 //! # Storage boundary
@@ -65,6 +67,9 @@
 //! SQLite stores; opening refuses a newer schema and never migrates, and the host calls
 //! [`SchemaStore::migrate`] at startup. `docs/storage/queue-tables.md` describes the
 //! tables in neutral terms, for a backend that writes its own DDL.
+//!
+//! With the `utoipa` feature, the serializable types derive `utoipa::ToSchema`, for a host
+//! that describes them in an OpenAPI document.
 //!
 //! ```
 //! use chrono::{Duration, Utc};
@@ -141,12 +146,11 @@ pub use remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries};
 pub use remove::{ItemRevision, RemoveBlock, RemoveBlocked, RemoveOutcome};
 pub use runkon_pool::{Fenced, PoolKey};
 pub use runner::{
-    queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, StartHold,
-    RUNNER_CLAIMANT,
+    queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT,
 };
 pub use runner_store::{
     GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease,
-    RunnerRecord, RunnerStore,
+    RunnerRecord, RunnerStore, StartHold,
 };
 pub use schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 #[cfg(feature = "sqlite")]

@@ -21,6 +21,8 @@ pub const DEFAULT_MAX_ATTEMPTS: u32 = 1;
 
 /// A queue item's id: a ULID the crate makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "utoipa", schema(value_type = String))]
 #[serde(transparent)]
 pub struct ItemId(Ulid);
 
@@ -63,6 +65,7 @@ impl FromStr for ItemId {
 /// something outside the queue (a pull request, an issue in another tracker), which the
 /// host resolves through [`QueueHost::blocker`](crate::QueueHost::blocker).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ItemRef {
     /// Another item in this queue.
@@ -92,6 +95,7 @@ impl ItemRef {
 /// [`StoredItem::decode`] convert. `claim`, `claim_generation` and `revision` belong to the
 /// store: [`QueueStore::update`](crate::QueueStore::update) ignores the caller's copies.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct QueueItem<P> {
     /// The item's id.
     pub id: ItemId,
@@ -293,6 +297,7 @@ impl StoredItem {
 /// An item to enqueue. Build one with [`NewItem::new`], whose id is fresh and whose
 /// position is "at the end".
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct NewItem<P> {
     /// The item's id. Enqueuing an id already in the store returns that item unchanged.
     pub id: ItemId,

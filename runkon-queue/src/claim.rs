@@ -25,6 +25,7 @@ use crate::store::QueueStore;
 
 /// Whether a claimant is a person or an agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimantKind {
     /// A person.
@@ -35,6 +36,7 @@ pub enum ClaimantKind {
 
 /// Who holds or asks for a claim. Identity is the kind and id.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Claimant {
     /// A person or an agent.
     pub kind: ClaimantKind,
@@ -67,6 +69,7 @@ impl Claimant {
 /// [`end_claim`](crate::QueueStore::end_claim) apply only while both still match the
 /// item's current claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Claim {
     /// The item claimed.
     pub item: ItemId,
@@ -93,6 +96,7 @@ impl Claim {
 
 /// Why a claim was refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "refusal", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ClaimRefusal {
@@ -121,6 +125,7 @@ pub enum ClaimRefusal {
 
 /// A claim granted, or why not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ClaimOutcome {
     /// The claim.
@@ -149,6 +154,7 @@ impl ClaimOutcome {
 
 /// What a claim call did: its outcome, and the expired claim it ended first, if any.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Claimed {
     /// Granted or refused.
     pub outcome: ClaimOutcome,
@@ -179,6 +185,7 @@ impl Claimed {
 
 /// How the claimant says a claim ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "end", rename_all = "snake_case")]
 pub enum ClaimEnd {
     /// The work under the claim went as it should. Not an attempt.
@@ -192,6 +199,7 @@ pub enum ClaimEnd {
 
 /// One failed or expired claim.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Attempt {
     /// Who held the claim.
     pub claimant: Claimant,
@@ -207,6 +215,7 @@ pub struct Attempt {
 
 /// Why an attempt ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "end", rename_all = "snake_case")]
 pub enum AttemptEnd {
     /// The claimant ended it as failed.
@@ -220,6 +229,7 @@ pub enum AttemptEnd {
 
 /// A claim that ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ClaimEnded {
     /// The item.
     pub item: ItemId,

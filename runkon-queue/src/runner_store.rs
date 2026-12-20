@@ -26,6 +26,11 @@
 //!   heartbeat stores no holds, whatever it was passed, and reports the request
 //!   ([`RunnerBeat::drop_holds`]) once. Neither a stop nor this request outlives the runner
 //!   it was made to.
+//! - **Start holds** ([`RunnerRecord::start_holds`]) are stored as the last heartbeat that
+//!   applied reported them, in its order, also when it stores no pool holds because of
+//!   `drop_holds`. Release and takeover clear them. The list can be long and seldom changes,
+//!   so a database backend should write it only when it differs from the stored one, which it
+//!   compares inside the same atomic step.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds. A backend never reads its own clock.
 //! - **Resume counts** are kept per run id until cleared, and survive a runner restart.
@@ -46,12 +51,14 @@ use runkon_pool::PoolKey;
 use serde::{Deserialize, Serialize};
 
 use crate::error::QueueError;
-use crate::phase::PhaseDef;
+use crate::item::ItemId;
+use crate::phase::{PhaseDef, PhaseName};
 use crate::wait::{RunnerState, UsageHold};
 use crate::Fenced;
 
 /// Who a runner is, as it asks for the lease.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RunnerInfo {
     /// The runner's id: unique per runner process (a ULID, say).
     pub id: String,
@@ -72,6 +79,7 @@ impl RunnerInfo {
 /// An admission hold the runner keeps on a pool that runs agents: no starts or resumes
 /// in the pool until it lifts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PoolHold {
     /// The pool.
     pub pool: PoolKey,
@@ -91,10 +99,28 @@ impl PoolHold {
     }
 }
 
+/// One item whose start the host holds ([`QueueHost::may_start`](crate::QueueHost::may_start),
+/// or a failed [`QueueHost::pool`](crate::QueueHost::pool) or
+/// [`QueueHost::fingerprint`](crate::QueueHost::fingerprint)), as of the runner's last
+/// poll. See [`Runner::start_holds`](crate::Runner::start_holds), and
+/// [`RunnerRecord::start_holds_at`] for another process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct StartHold {
+    /// The item.
+    pub item: ItemId,
+    /// The phase it waits to start.
+    pub phase: PhaseName,
+    /// Why, in the host's words, or the text of the error: from `pool`, `may_start` or
+    /// `fingerprint`, or from the store when it couldn't read a remembered result.
+    pub reason: String,
+}
+
 /// What may still go on while the runner is paused. Two separate permissions: whether
 /// suspended runs that already started go on ([`started_runs`](Self::started_runs)), and
 /// whether finishing phases may start ([`finish_phases`](Self::finish_phases)).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PauseAllow {
     /// Nothing new starts, and no suspended run is granted a place.
@@ -133,6 +159,7 @@ impl PauseAllow {
 /// renews and reaps, resumes dead runs) but starts nothing new, except what
 /// [`allow`](Self::allow) permits. Set with [`RunnerStore::set_paused`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Pause {
     /// Why, in the host's words.
     pub reason: String,
@@ -230,6 +257,7 @@ impl Pause {
 
 /// The runner's lease, as granted to it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RunnerLease {
     /// The runner's id.
     pub runner_id: String,
@@ -243,6 +271,7 @@ pub struct RunnerLease {
 
 /// The runner record a store keeps.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RunnerRecord {
     /// The runner's id.
     pub runner_id: String,
@@ -270,6 +299,11 @@ pub struct RunnerRecord {
     /// hasn't beaten since.
     #[serde(default)]
     pub drop_holds_requested: bool,
+    /// The items whose start the host held, as reported at its last heartbeat. Read them
+    /// with [`start_holds_at`](Self::start_holds_at), which leaves out those of a runner that
+    /// is no longer live. Empty in a record stored before this field existed.
+    #[serde(default)]
+    pub start_holds: Vec<StartHold>,
     /// The pause stored ([`RunnerStore::set_paused`]), kept apart from the lease: it
     /// survives a restart. It may have run out; [`pause_at`](Self::pause_at) says whether
     /// it holds.
@@ -281,6 +315,22 @@ impl RunnerRecord {
     /// The pause, when it holds at `now`.
     pub fn pause_at(&self, now: DateTime<Utc>) -> Option<&Pause> {
         self.paused.as_ref().filter(|p| p.is_active(now))
+    }
+
+    /// The items whose start the host holds, with the reasons, when the runner is live at
+    /// `now`; none otherwise. A runner that crashed leaves its list in the record until
+    /// another takes over, and nothing updates it meanwhile.
+    ///
+    /// A poll's heartbeat comes before its starts, so the list may be one poll old: an item in
+    /// it may have started, or moved to another phase, since. Use an entry only when both its
+    /// item and its phase match the item's next start. The runner shortens each reason to 500
+    /// characters.
+    pub fn start_holds_at(&self, now: DateTime<Utc>) -> &[StartHold] {
+        if self.is_live(now) {
+            &self.start_holds
+        } else {
+            &[]
+        }
     }
 
     /// Whether the runner is live at `now`: not released, and its lease holds.
@@ -308,13 +358,14 @@ impl RunnerRecord {
 
     /// Apply a heartbeat of `lease` at `now`, renewing it to `until`. Delivers a stop asked
     /// for, and a request to drop the holds: `holds` are then the ones to drop, so none are
-    /// stored.
+    /// stored. That request is about pools, so `start_holds` are stored either way.
     pub(crate) fn beat(
         &mut self,
         lease: &RunnerLease,
         until: DateTime<Utc>,
         now: DateTime<Utc>,
         holds: &[PoolHold],
+        start_holds: &[StartHold],
         pause: Option<&Pause>,
     ) -> RunnerBeat {
         self.lease_until = until;
@@ -325,6 +376,7 @@ impl RunnerRecord {
         } else {
             holds.to_vec()
         };
+        self.start_holds = start_holds.to_vec();
         self.stop_delivered = self.stop_requested;
         self.paused = pause.cloned();
         RunnerBeat {
@@ -368,12 +420,14 @@ impl RunnerRecord {
         self.stop_requested = false;
         self.stop_delivered = false;
         self.holds.clear();
+        self.start_holds.clear();
         self.drop_holds_requested = false;
     }
 }
 
 /// What [`acquire_runner`](RunnerStore::acquire_runner) did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerClaim {
     /// The caller is the runner now.
@@ -384,6 +438,7 @@ pub enum RunnerClaim {
 
 /// A heartbeat applied: the renewed lease and what was asked of the runner.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RunnerBeat {
     /// The lease, renewed.
     pub lease: RunnerLease,
@@ -401,6 +456,7 @@ pub struct RunnerBeat {
 /// towards [`max_resumes`](crate::RunnerConfig::max_resumes) unless the resume after it
 /// doesn't bring the tree back to a gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum GateDeath {
     /// The tree died waiting for a person, and hasn't been resumed since.
@@ -419,7 +475,8 @@ pub trait RunnerStore: Send + Sync {
     /// [`RunnerClaim::Held`] with it and changes nothing, whoever asks. Otherwise it
     /// replaces the record: `info`'s id and label, a fresh ULID token, the next
     /// generation, `started_at = heartbeat_at = now`, `lease_until = now + lease`, no stop
-    /// asked for, no holds and no request to drop them. The pause is kept, and the record carries it.
+    /// asked for, no holds, no start holds and no request to drop the holds. The pause is kept,
+    /// and the record carries it.
     ///
     /// Errors: [`QueueError::InvalidLease`], changing nothing.
     fn acquire_runner(
@@ -435,6 +492,11 @@ pub trait RunnerStore: Send + Sync {
     /// later heartbeat, and is marked delivered, so [`cancel_stop`](Self::cancel_stop) no
     /// longer withdraws it.
     ///
+    /// `start_holds` is the whole list of items whose start the host holds, and replaces the
+    /// stored one, whether or not [`drop_holds`](Self::drop_holds) was called. Store it as
+    /// given: the runner has sorted it by item and shortened the reasons. A database backend
+    /// should write it only when it differs from the stored list.
+    ///
     /// The runner calls it at the start of every poll, again while the poll goes on, from
     /// another thread, and right before it records, starts or resumes a run.
     ///
@@ -449,6 +511,7 @@ pub trait RunnerStore: Send + Sync {
         lease: &RunnerLease,
         ttl: Duration,
         holds: &[PoolHold],
+        start_holds: &[StartHold],
         now: DateTime<Utc>,
     ) -> Result<Fenced<RunnerBeat>, QueueError>;
 
@@ -478,12 +541,14 @@ pub trait RunnerStore: Send + Sync {
     ///
     /// The record's [`holds`](RunnerRecord::holds) go at the runner's next heartbeat, which may
     /// come during a poll, before the one that asks again. A pool
-    /// the host refuses again is held again.
+    /// the host refuses again is held again. The items whose own start the host holds
+    /// ([`start_holds`](RunnerRecord::start_holds)) are left alone: the host is asked about
+    /// them at every poll anyway.
     fn drop_holds(&self, now: DateTime<Utc>) -> Result<bool, QueueError>;
 
     /// Give the lease up at `now`: the record is kept, marked stopped (`stopped_at`), with
-    /// its stop flag, its holds and any request to drop them cleared (the pause is kept), so
-    /// another runner may start at once.
+    /// its stop flag, its holds, any request to drop them and its start holds cleared (the
+    /// pause is kept), so another runner may start at once.
     ///
     /// Fenced as [`heartbeat`](Self::heartbeat); a second call is [`Fenced::Stale`].
     fn release_runner(
@@ -573,6 +638,7 @@ pub(crate) fn acquire_runner_on(
         stop_delivered: false,
         holds: Vec::new(),
         drop_holds_requested: false,
+        start_holds: Vec::new(),
         paused: pause.cloned(),
     };
     Ok(Ok((record, ulid::Ulid::new().to_string())))
@@ -737,10 +803,39 @@ mod tests {
         let fields = json.as_object_mut().unwrap();
         assert!(fields.remove("stop_delivered").is_some());
         assert!(fields.remove("drop_holds_requested").is_some());
+        assert!(fields.remove("start_holds").is_some());
         assert_eq!(
             serde_json::from_value::<RunnerRecord>(json).unwrap(),
             record
         );
+    }
+
+    #[test]
+    fn start_holds_count_only_while_the_runner_is_live() {
+        let lease = Duration::seconds(60);
+        let (mut record, token) = acquire_runner_on(None, &info("a"), lease, t0(), None)
+            .unwrap()
+            .unwrap();
+        assert!(record.start_holds_at(t0()).is_empty());
+        let granted = RunnerLease::of(&record, token);
+        let held = [StartHold {
+            item: ItemId::new(),
+            phase: "run".into(),
+            reason: "a merge is going on".into(),
+        }];
+        record.beat(&granted, t0() + lease, t0(), &[], &held, None);
+        assert_eq!(record.start_holds_at(t0() + lease), held);
+        let late = t0() + lease + Duration::microseconds(1);
+        assert!(record.start_holds_at(late).is_empty(), "the lease ran out");
+        assert_eq!(record.start_holds, held, "the record still has them");
+
+        let (next, _) = acquire_runner_on(Some(&record), &info("b"), lease, late, None)
+            .unwrap()
+            .unwrap();
+        assert!(next.start_holds.is_empty(), "taken over");
+        record.release(t0());
+        assert!(record.start_holds.is_empty(), "released");
+        assert!(record.start_holds_at(t0()).is_empty());
     }
 
     #[test]
@@ -764,10 +859,10 @@ mod tests {
             .unwrap();
         let granted = RunnerLease::of(&record, token);
         let pause = Pause::new("r", t0()).until(t0() + Duration::seconds(10));
-        let beat = record.beat(&granted, t0() + lease, t0(), &[], Some(&pause));
+        let beat = record.beat(&granted, t0() + lease, t0(), &[], &[], Some(&pause));
         assert_eq!(beat.paused, Some(pause.clone()));
         let later = t0() + Duration::seconds(10);
-        let beat = record.beat(&granted, later + lease, later, &[], Some(&pause));
+        let beat = record.beat(&granted, later + lease, later, &[], &[], Some(&pause));
         assert_eq!(beat.paused, None);
         assert_eq!(
             record.paused,

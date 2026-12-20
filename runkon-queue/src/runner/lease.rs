@@ -17,8 +17,28 @@ use crate::error::QueueError;
 use crate::host::QueueHost;
 use crate::item::ItemId;
 use crate::phase::PhaseName;
-use crate::runner_store::{PoolHold, RunnerBeat};
+use crate::runner_store::{PoolHold, RunnerBeat, StartHold};
 use crate::Fenced;
+
+/// The most characters of a start hold's reason the runner stores. The list is in one row
+/// and may name every item of a long queue.
+const MAX_STORED_REASON: usize = 500;
+
+/// `hold` as the runner store keeps it: a reason of more than [`MAX_STORED_REASON`]
+/// characters is cut to that many, the last one being `…`.
+fn stored_hold(hold: &StartHold) -> StartHold {
+    let reason = match hold.reason.char_indices().nth(MAX_STORED_REASON) {
+        None => hold.reason.clone(),
+        Some(_) => {
+            let kept = hold.reason.chars().take(MAX_STORED_REASON - 1);
+            kept.chain(['…']).collect()
+        }
+    };
+    StartHold {
+        reason,
+        ..hold.clone()
+    }
+}
 
 /// The time during a poll: the `now` the poll was given, plus what has passed since. The
 /// caller's clock needn't be the machine's, so the machine's time is never used by itself.
@@ -67,11 +87,12 @@ where
     P: DeserializeOwned,
     H: QueueHost<P>,
 {
-    /// Renew the runner's lease at `now`, with its admission holds. A stale beat marks the
-    /// lease as lost, unless this runner released it itself. A request to drop the holds is
-    /// reported by one beat only, so it is kept for the next poll to carry out.
+    /// Renew the runner's lease at `now`, with its admission holds and the items whose
+    /// start the host holds. A stale beat marks the lease as lost, unless this runner released
+    /// it itself. A request to drop the holds is reported by one beat only, so it is kept for
+    /// the next poll to carry out.
     pub(super) fn beat(&self, now: DateTime<Utc>) -> Result<Fenced<RunnerBeat>, QueueError> {
-        let (lease, holds) = {
+        let (lease, holds, start_holds) = {
             let memory = self.memory();
             let holds: Vec<PoolHold> = match memory.drop_holds {
                 true => Vec::new(),
@@ -82,12 +103,19 @@ where
                     .cloned()
                     .collect(),
             };
-            (memory.lease.clone(), holds)
+            let mut start_holds: Vec<StartHold> =
+                memory.start_holds.values().map(stored_hold).collect();
+            // In one order at every beat, so a store can tell an unchanged list.
+            start_holds.sort_by_key(|hold| hold.item);
+            (memory.lease.clone(), holds, start_holds)
         };
-        let beat = self
-            .stores
-            .runner
-            .heartbeat(&lease, self.config.runner_lease, &holds, now)?;
+        let beat = self.stores.runner.heartbeat(
+            &lease,
+            self.config.runner_lease,
+            &holds,
+            &start_holds,
+            now,
+        )?;
         let mut memory = self.memory();
         match &beat {
             Fenced::Applied(beat) => {
@@ -255,6 +283,27 @@ mod tests {
             );
         }
         assert!(clock.now() >= t0());
+    }
+
+    #[test]
+    fn a_long_reason_is_shortened_by_characters() {
+        let stored = |reason: &str| {
+            let hold = StartHold {
+                item: ItemId::new(),
+                phase: "run".into(),
+                reason: reason.into(),
+            };
+            let stored = stored_hold(&hold);
+            assert_eq!((stored.item, &stored.phase), (hold.item, &hold.phase));
+            stored.reason
+        };
+        assert_eq!(stored(""), "");
+        let at_the_limit = "é".repeat(MAX_STORED_REASON);
+        assert_eq!(stored(&at_the_limit), at_the_limit);
+        let shortened = stored(&format!("{at_the_limit}é"));
+        assert_eq!(shortened.chars().count(), MAX_STORED_REASON);
+        let kept = "é".repeat(MAX_STORED_REASON - 1);
+        assert_eq!(shortened, format!("{kept}…"));
     }
 
     #[test]

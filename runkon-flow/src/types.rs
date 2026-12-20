@@ -550,6 +550,7 @@ pub struct WorkflowExecConfig {
 /// ([`WaitingOn::Resource`]) when the pool is full. While the tree only waits at gates for a
 /// person ([`GateKind::waits_on_person`]), the engine gives the place back. The engine doesn't
 /// renew the place, nor release it when the run ends or suspends: its owner does both.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatePlace {
     /// The pool the place is in.

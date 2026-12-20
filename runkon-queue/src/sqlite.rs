@@ -38,7 +38,7 @@ use crate::remember::RememberedResult;
 use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
     acquire_runner_on, GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
-    RunnerLease, RunnerRecord, RunnerStore,
+    RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::state::PhaseState;
@@ -146,7 +146,8 @@ CREATE TABLE IF NOT EXISTS runkon_queue_runner (
     stop_requested INTEGER NOT NULL CHECK (stop_requested IN (0, 1)),
     holds          TEXT    NOT NULL,
     stop_delivered INTEGER NOT NULL DEFAULT 0 CHECK (stop_delivered IN (0, 1)),
-    drop_holds_requested INTEGER NOT NULL DEFAULT 0 CHECK (drop_holds_requested IN (0, 1))
+    drop_holds_requested INTEGER NOT NULL DEFAULT 0 CHECK (drop_holds_requested IN (0, 1)),
+    start_holds    TEXT    NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS runkon_queue_run_resumes (
@@ -186,7 +187,7 @@ CREATE TABLE IF NOT EXISTS runkon_queue_gate_deaths (
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
 /// adds only the tables and indexes of the later versions. Columns a later version added to
 /// a table are in [`ADDED_COLUMNS`], and are added first: an index may need one.
-const MIGRATIONS: [(i64, &str); 7] = [
+const MIGRATIONS: [(i64, &str); 8] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
@@ -197,13 +198,14 @@ const MIGRATIONS: [(i64, &str); 7] = [
         "started runs under a pause, stop delivery, dropped holds",
     ),
     (7, "unique keys"),
+    (8, "start holds"),
 ];
 
 /// The columns added to a table after the version that created it: the version that added
 /// it, the table, the column and its definition, the same as in [`QUEUE_SCHEMA_DDL`]. Each
 /// has a default or may be null, so stored rows are kept and a write by an older build still
 /// open works.
-const ADDED_COLUMNS: [(i64, &str, &str, &str); 4] = [
+const ADDED_COLUMNS: [(i64, &str, &str, &str); 5] = [
     (
         6,
         "runkon_queue_runner",
@@ -223,10 +225,17 @@ const ADDED_COLUMNS: [(i64, &str, &str, &str); 4] = [
         "INTEGER NOT NULL DEFAULT 0 CHECK (allow_started_runs IN (0, 1))",
     ),
     (7, "runkon_queue_items", "unique_key", "TEXT"),
+    (
+        8,
+        "runkon_queue_runner",
+        "start_holds",
+        "TEXT NOT NULL DEFAULT '[]'",
+    ),
 ];
 
 const RUNNER_COLUMNS: &str = "runner_id, label, token, generation, started_at, heartbeat_at, \
-     lease_until, stopped_at, stop_requested, holds, stop_delivered, drop_holds_requested";
+     lease_until, stopped_at, stop_requested, holds, stop_delivered, drop_holds_requested, \
+     start_holds";
 
 const ITEM_COLUMNS: &str = "id, position, payload, phases, phase, depends_on, max_attempts, \
      claim_generation, revision, created_at, updated_at, unique_key";
@@ -1628,6 +1637,7 @@ fn record_from_row(
     let holds: String = r.get("holds")?;
     let stop_delivered = r.get("stop_delivered")?;
     let drop_holds_requested = r.get("drop_holds_requested")?;
+    let start_holds: String = r.get("start_holds")?;
     let parse = || {
         let at = format!("runner row of {runner_id:?}");
         let record = RunnerRecord {
@@ -1640,6 +1650,7 @@ fn record_from_row(
             stop_delivered,
             holds: from_json::<Vec<PoolHold>>(&holds, &at)?,
             drop_holds_requested,
+            start_holds: from_json::<Vec<StartHold>>(&start_holds, &at)?,
             // Kept in its own table: the caller fills it.
             paused: None,
             runner_id,
@@ -1758,8 +1769,8 @@ fn runner_with_pause(
     Ok(Some((record, token)))
 }
 
-/// Write the runner record and its token over the one row.
-fn save_runner(
+/// Write the record of a runner that takes the lease, and its token, over the one row.
+fn insert_runner(
     conn: &Connection,
     op: &str,
     record: &RunnerRecord,
@@ -1768,7 +1779,7 @@ fn save_runner(
     conn.execute(
         &format!(
             "INSERT OR REPLACE INTO runkon_queue_runner (id, {RUNNER_COLUMNS}) \
-             VALUES ('runner', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+             VALUES ('runner', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
         ),
         params![
             record.runner_id,
@@ -1783,9 +1794,44 @@ fn save_runner(
             to_json(&record.holds, op, "holds")?,
             record.stop_delivered,
             record.drop_holds_requested,
+            to_json(&record.start_holds, op, "start holds")?,
         ],
     )
     .map_err(db_err(op, "write the runner"))?;
+    Ok(())
+}
+
+/// Write back the runner record read in this transaction, whose stored start holds are
+/// `stored`. The columns an acquire sets for good are left alone, and so are the start holds
+/// when they didn't change: the list can be long, and every heartbeat comes here.
+fn update_runner(
+    conn: &Connection,
+    op: &str,
+    record: &RunnerRecord,
+    stored: &[StartHold],
+) -> Result<(), QueueError> {
+    conn.execute(
+        "UPDATE runkon_queue_runner SET heartbeat_at = ?1, lease_until = ?2, stopped_at = ?3, \
+         stop_requested = ?4, holds = ?5, stop_delivered = ?6, drop_holds_requested = ?7 \
+         WHERE id = 'runner'",
+        params![
+            sqlite_time(record.heartbeat_at),
+            sqlite_time(record.lease_until),
+            record.stopped_at.map(sqlite_time),
+            record.stop_requested,
+            to_json(&record.holds, op, "holds")?,
+            record.stop_delivered,
+            record.drop_holds_requested,
+        ],
+    )
+    .map_err(db_err(op, "write the runner"))?;
+    if record.start_holds != stored {
+        conn.execute(
+            "UPDATE runkon_queue_runner SET start_holds = ?1 WHERE id = 'runner'",
+            params![to_json(&record.start_holds, op, "start holds")?],
+        )
+        .map_err(db_err(op, "write the start holds"))?;
+    }
     Ok(())
 }
 
@@ -1805,8 +1851,9 @@ impl SqliteQueueStore {
             if !record.is_leased_by(&token, lease) {
                 return Ok(Fenced::Stale);
             }
+            let stored = record.start_holds.clone();
             let value = body(&mut record);
-            save_runner(conn, op, &record, &token)?;
+            update_runner(conn, op, &record, &stored)?;
             Ok(Fenced::Applied(value))
         })
     }
@@ -1821,13 +1868,14 @@ impl SqliteQueueStore {
     ) -> Result<bool, QueueError> {
         let now = truncate(now);
         self.write(op, |conn| {
-            let Some((mut record, token)) = runner_row(conn, op)? else {
+            let Some((mut record, _)) = runner_row(conn, op)? else {
                 return Ok(false);
             };
+            let stored = record.start_holds.clone();
             if !ask(&mut record, now) {
                 return Ok(false);
             }
-            save_runner(conn, op, &record, &token)?;
+            update_runner(conn, op, &record, &stored)?;
             Ok(true)
         })
     }
@@ -1848,7 +1896,7 @@ impl RunnerStore for SqliteQueueStore {
             Ok(
                 match acquire_runner_on(previous, info, lease, now, pause.as_ref())? {
                     Ok((record, token)) => {
-                        save_runner(conn, op, &record, &token)?;
+                        insert_runner(conn, op, &record, &token)?;
                         RunnerClaim::Granted(RunnerLease::of(&record, token))
                     }
                     Err(live) => RunnerClaim::Held(live),
@@ -1862,13 +1910,14 @@ impl RunnerStore for SqliteQueueStore {
         lease: &RunnerLease,
         ttl: Duration,
         holds: &[PoolHold],
+        start_holds: &[StartHold],
         now: DateTime<Utc>,
     ) -> Result<Fenced<RunnerBeat>, QueueError> {
         let now = truncate(now);
         let until = claim::lease_until(now, ttl)?;
         self.fenced_runner("heartbeat", lease, |record| {
             let pause = record.paused.clone();
-            record.beat(lease, until, now, holds, pause.as_ref())
+            record.beat(lease, until, now, holds, start_holds, pause.as_ref())
         })
     }
 
@@ -2050,7 +2099,7 @@ impl SchemaStore for SqliteQueueStore {
     /// the missing tables and indexes, and record versions 1 (the queue tables), 2 (the
     /// runner tables), 3 (the runner pause), 4 (the remembered results), 5 (the gate
     /// deaths), 6 (the columns for started runs under a pause, a delivered stop and dropped
-    /// holds) and 7 (the items' unique key), in one transaction.
+    /// holds), 7 (the items' unique key) and 8 (the runner's start holds), in one transaction.
     /// Upgrades a database of any earlier version and keeps its rows. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
@@ -2410,7 +2459,7 @@ mod tests {
         assert!(store.drop_holds(t0()).unwrap());
         assert!(store.runner().unwrap().unwrap().drop_holds_requested);
         let beat = store
-            .heartbeat(&lease, Duration::seconds(60), &[], t0())
+            .heartbeat(&lease, Duration::seconds(60), &[], &[], t0())
             .unwrap()
             .applied()
             .expect("the lease still holds");
@@ -2437,6 +2486,99 @@ mod tests {
         let again = new_item().with_unique_key("ticket-1");
         assert_eq!(store.enqueue(again, t0()).unwrap(), keyed);
         assert_eq!(store.list().unwrap().len(), before.len());
+    }
+
+    fn acquired(store: &SqliteQueueStore) -> RunnerLease {
+        let info = RunnerInfo::new("host");
+        let claim = store.acquire_runner(&info, Duration::seconds(60), t0());
+        let Ok(RunnerClaim::Granted(lease)) = claim else {
+            panic!("expected a grant, got {claim:?}");
+        };
+        lease
+    }
+
+    fn beat(
+        store: &SqliteQueueStore,
+        lease: &RunnerLease,
+        holds: &[PoolHold],
+        start_holds: &[StartHold],
+    ) {
+        assert!(store
+            .heartbeat(lease, Duration::seconds(60), holds, start_holds, t0())
+            .unwrap()
+            .is_applied());
+    }
+
+    fn start_hold(reason: &str) -> StartHold {
+        StartHold {
+            item: ItemId::new(),
+            phase: "run".into(),
+            reason: reason.into(),
+        }
+    }
+
+    /// What 0.20.0-alpha leaves.
+    #[test]
+    fn migrate_upgrades_a_version_7_database_and_keeps_its_runner_and_holds() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let lease = acquired(&store);
+        let holds = [PoolHold {
+            pool: "agent".into(),
+            until: None,
+            reason: "usage limit".into(),
+        }];
+        beat(&store, &lease, &holds, &[]);
+        let before = store.runner().unwrap();
+        roll_back(&conn, &store, 7);
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        let record = store.runner().unwrap().expect("the runner row is kept");
+        assert_eq!(record.holds, holds);
+        assert!(record.start_holds.is_empty());
+        assert_eq!(Some(record), before);
+
+        let held = [start_hold("a merge is going on")];
+        beat(&store, &lease, &holds, &held);
+        assert_eq!(store.runner().unwrap().unwrap().start_holds, held);
+    }
+
+    #[test]
+    fn start_holds_are_written_only_when_they_change() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        conn.lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE start_holds_writes (n INTEGER);
+                 CREATE TRIGGER count_start_holds_writes
+                 AFTER UPDATE OF start_holds ON runkon_queue_runner
+                 BEGIN INSERT INTO start_holds_writes VALUES (1); END;",
+            )
+            .unwrap();
+        let writes = || count(&conn, "start_holds_writes");
+        let lease = acquired(&store);
+        beat(&store, &lease, &[], &[]);
+        assert_eq!(writes(), 0, "none before and none after");
+
+        let held = [start_hold("a"), start_hold("b")];
+        for _ in 0..3 {
+            beat(&store, &lease, &[], &held);
+        }
+        assert_eq!(writes(), 1);
+        assert!(store.request_stop(t0()).unwrap());
+        assert!(store.cancel_stop(t0()).unwrap());
+        assert!(store.drop_holds(t0()).unwrap());
+        beat(&store, &lease, &[], &held);
+        assert_eq!(writes(), 1);
+        assert_eq!(store.runner().unwrap().unwrap().start_holds, held);
+
+        beat(&store, &lease, &[], &held[..1]);
+        assert_eq!(writes(), 2);
+        assert!(store.release_runner(&lease, t0()).unwrap().is_applied());
+        assert_eq!(writes(), 3);
+        assert!(store.runner().unwrap().unwrap().start_holds.is_empty());
     }
 
     /// The index holds for a write that goes around the store's own check.

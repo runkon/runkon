@@ -24,8 +24,9 @@
 /// generation, storing holds and reporting the stop flag; `request_stop` with and without
 /// a live runner; `cancel_stop` withdrawing a stop only before a heartbeat delivered it, also
 /// when the two race; `drop_holds` clearing the stored holds at the next heartbeat, which
-/// reports it once; neither outliving its runner; a second release being stale; resume counts kept per run until
-/// cleared; gate deaths kept per run across a runner restart, cleared by `record_resume`
+/// reports it once; neither outliving its runner; the start holds replaced by each heartbeat,
+/// left alone by `drop_holds`, and gone after a release or a takeover; a second release being
+/// stale; resume counts kept per run until cleared; gate deaths kept per run across a runner restart, cleared by `record_resume`
 /// and `clear_resumes`, and apart from the count otherwise; and the pause: set and cleared with no runner, kept across acquire, release,
 /// takeover and `request_stop`, carried by the record and (while active) the heartbeat,
 /// checked, truncated to whole microseconds, and kept with each `PauseAllow` value.
@@ -38,7 +39,7 @@ macro_rules! runner_store_conformance {
 
             use ::runkon_queue::{
                 Fenced, GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim,
-                RunnerInfo, RunnerLease, RunnerStore,
+                RunnerInfo, RunnerLease, RunnerStore, StartHold,
             };
             use $crate::FakeClock;
 
@@ -111,7 +112,7 @@ macro_rules! runner_store_conformance {
                 assert_eq!(second.generation, 2);
                 assert_ne!(second.token, first.token);
                 assert!(s
-                    .heartbeat(&first, lease(), &[], later)
+                    .heartbeat(&first, lease(), &[], &[], later)
                     .expect("heartbeat")
                     .is_stale());
                 assert!(s.release_runner(&first, later).expect("release").is_stale());
@@ -160,7 +161,7 @@ macro_rules! runner_store_conformance {
                 // Past the lease: an unreplaced lease still beats.
                 let now = clock.advance(90);
                 let beat = s
-                    .heartbeat(&lease0, lease(), &holds, now)
+                    .heartbeat(&lease0, lease(), &holds, &[], now)
                     .expect("heartbeat")
                     .applied()
                     .expect("the lease is current");
@@ -176,7 +177,7 @@ macro_rules! runner_store_conformance {
                     ..beat.lease.clone()
                 };
                 assert!(s
-                    .heartbeat(&forged, lease(), &[], now)
+                    .heartbeat(&forged, lease(), &[], &[], now)
                     .expect("heartbeat")
                     .is_stale());
                 let forged = RunnerLease {
@@ -184,13 +185,13 @@ macro_rules! runner_store_conformance {
                     ..beat.lease.clone()
                 };
                 assert!(s
-                    .heartbeat(&forged, lease(), &[], now)
+                    .heartbeat(&forged, lease(), &[], &[], now)
                     .expect("heartbeat")
                     .is_stale());
 
                 assert!(s.request_stop(now).expect("request_stop"));
                 let beat = s
-                    .heartbeat(&beat.lease, lease(), &[], clock.advance(1))
+                    .heartbeat(&beat.lease, lease(), &[], &[], clock.advance(1))
                     .expect("heartbeat")
                     .applied()
                     .expect("current");
@@ -228,7 +229,7 @@ macro_rules! runner_store_conformance {
                 );
                 assert!(s.release_runner(&first, now).expect("release").is_stale());
                 assert!(s
-                    .heartbeat(&first, lease(), &[], now)
+                    .heartbeat(&first, lease(), &[], &[], now)
                     .expect("heartbeat")
                     .is_stale());
                 let record = s.runner().expect("runner").expect("record");
@@ -255,10 +256,33 @@ macro_rules! runner_store_conformance {
                 holds: &[PoolHold],
                 now: ::chrono::DateTime<::chrono::Utc>,
             ) -> RunnerBeat {
-                s.heartbeat(lease0, lease(), holds, now)
+                beat_with(s, lease0, holds, &[], now)
+            }
+
+            /// [`beat`], with `start_holds` too.
+            fn beat_with(
+                s: &dyn RunnerStore,
+                lease0: &RunnerLease,
+                holds: &[PoolHold],
+                start_holds: &[StartHold],
+                now: ::chrono::DateTime<::chrono::Utc>,
+            ) -> RunnerBeat {
+                s.heartbeat(lease0, lease(), holds, start_holds, now)
                     .expect("heartbeat")
                     .applied()
                     .expect("the lease is current")
+            }
+
+            fn a_start_hold(reason: &str) -> StartHold {
+                StartHold {
+                    item: ::runkon_queue::ItemId::new(),
+                    phase: "run".into(),
+                    reason: reason.to_string(),
+                }
+            }
+
+            fn stored_start_holds(s: &dyn RunnerStore) -> Vec<StartHold> {
+                s.runner().expect("runner").expect("a record").start_holds
             }
 
             fn a_hold(clock: &FakeClock) -> PoolHold {
@@ -395,6 +419,104 @@ macro_rules! runner_store_conformance {
                 assert!(!beat(s, &first, &holds, now).drop_holds, "reported once");
                 let record = s.runner().expect("runner").expect("record");
                 assert_eq!(record.holds, holds);
+            }
+
+            /// Each heartbeat replaces the items whose start the host holds, in the order
+            /// given; a stale one changes nothing.
+            #[test]
+            fn heartbeats_replace_the_start_holds() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let now = FakeClock::new().now();
+                let first = granted(s.acquire_runner(&info("a"), lease(), now).expect("acquire"));
+                assert!(stored_start_holds(s).is_empty(), "a new runner has none");
+
+                let held = vec![a_start_hold("z: merging"), a_start_hold("a ‘b’")];
+                for _ in 0..2 {
+                    beat_with(s, &first, &[], &held, now);
+                    assert_eq!(stored_start_holds(s), held);
+                }
+                let record = s.runner().expect("runner").expect("record");
+                assert_eq!(record.start_holds_at(now), held);
+
+                // The same item, for another reason; the other one may start.
+                let changed = vec![StartHold {
+                    reason: "out of hours".to_string(),
+                    ..held[0].clone()
+                }];
+                beat_with(s, &first, &[], &changed, now);
+                assert_eq!(stored_start_holds(s), changed);
+
+                let forged = RunnerLease {
+                    token: ::ulid::Ulid::new().to_string(),
+                    ..first.clone()
+                };
+                assert!(s
+                    .heartbeat(&forged, lease(), &[], &held, now)
+                    .expect("heartbeat")
+                    .is_stale());
+                assert_eq!(stored_start_holds(s), changed);
+
+                // Asked of the runner from elsewhere, neither touches them.
+                assert!(s.request_stop(now).expect("request_stop"));
+                assert!(s.cancel_stop(now).expect("cancel_stop"));
+                assert_eq!(stored_start_holds(s), changed);
+
+                beat_with(s, &first, &[], &[], now);
+                assert!(stored_start_holds(s).is_empty());
+            }
+
+            /// A runner that released its lease, or lost it to another, leaves no start holds.
+            #[test]
+            fn start_holds_do_not_outlive_their_runner() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let now = FakeClock::new().now();
+                let held = vec![a_start_hold("a merge is going on")];
+                let first = granted(s.acquire_runner(&info("a"), lease(), now).expect("acquire"));
+                beat_with(s, &first, &[], &held, now);
+                assert!(s.release_runner(&first, now).expect("release").is_applied());
+                assert!(stored_start_holds(s).is_empty(), "released");
+
+                let second = granted(s.acquire_runner(&info("b"), lease(), now).expect("acquire"));
+                assert!(stored_start_holds(s).is_empty());
+                beat_with(s, &second, &[], &held, now);
+                let later = now + lease() + ::chrono::Duration::microseconds(1);
+                let record = s.runner().expect("runner").expect("record");
+                assert_eq!(record.start_holds_at(now), held);
+                assert!(record.start_holds_at(later).is_empty(), "no longer live");
+                granted(
+                    s.acquire_runner(&info("c"), lease(), later)
+                        .expect("acquire"),
+                );
+                assert!(stored_start_holds(s).is_empty(), "taken over");
+                assert!(s
+                    .heartbeat(&second, lease(), &[], &held, later)
+                    .expect("heartbeat")
+                    .is_stale());
+                assert!(stored_start_holds(s).is_empty());
+            }
+
+            /// A request to drop the holds is about pools: the heartbeat that carries it out
+            /// still stores the start holds.
+            #[test]
+            fn dropping_holds_leaves_the_start_holds() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let now = clock.now();
+                let first = granted(s.acquire_runner(&info("a"), lease(), now).expect("acquire"));
+                let holds = vec![a_hold(&clock)];
+                let held = vec![a_start_hold("a merge is going on")];
+                beat_with(s, &first, &holds, &held, now);
+                assert!(s.drop_holds(now).expect("drop_holds"));
+                assert_eq!(stored_start_holds(s), held);
+
+                let changed = vec![a_start_hold("out of hours")];
+                assert!(beat_with(s, &first, &holds, &changed, now).drop_holds);
+                let record = s.runner().expect("runner").expect("record");
+                assert!(record.holds.is_empty());
+                assert_eq!(record.start_holds, changed);
             }
 
             /// A request to drop the holds ends with the runner it was made to.
@@ -634,7 +756,7 @@ macro_rules! runner_store_conformance {
                         .expect("acquire"),
                 );
                 let beat = s
-                    .heartbeat(&lease0, lease(), &[], clock.now())
+                    .heartbeat(&lease0, lease(), &[], &[], clock.now())
                     .expect("heartbeat")
                     .applied()
                     .expect("applied");
@@ -645,7 +767,7 @@ macro_rules! runner_store_conformance {
                 s.set_paused(Some(pause.clone()), clock.now())
                     .expect("set_paused");
                 let beat = s
-                    .heartbeat(&beat.lease, lease(), &[], clock.now())
+                    .heartbeat(&beat.lease, lease(), &[], &[], clock.now())
                     .expect("heartbeat")
                     .applied()
                     .expect("applied");
@@ -653,7 +775,7 @@ macro_rules! runner_store_conformance {
 
                 clock.advance(30);
                 let beat = s
-                    .heartbeat(&beat.lease, lease(), &[], clock.now())
+                    .heartbeat(&beat.lease, lease(), &[], &[], clock.now())
                     .expect("heartbeat")
                     .applied()
                     .expect("applied");
