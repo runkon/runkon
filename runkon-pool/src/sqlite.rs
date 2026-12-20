@@ -357,17 +357,8 @@ fn grant_or_join(
     now: DateTime<Utc>,
 ) -> Result<Option<Place>, PoolError> {
     let waiters = waiters_in(tx, op, pool)?;
-    let candidate = waiters
-        .iter()
-        .find(|w| w.holder.same_as(holder))
-        .cloned()
-        .unwrap_or_else(|| Waiter {
-            holder: holder.clone(),
-            priority,
-            waiting_since: now,
-        });
     let free = capacity.saturating_sub(place_count(tx, op, pool)?);
-    if spec::may_take(&candidate, &waiters, free) {
+    if spec::must_wait(holder, priority, now, &waiters, free).is_none() {
         return grant_place(tx, op, pool, holder, lease_until, now).map(Some);
     }
     add_waiter(tx, op, pool, holder, priority, now)?;
@@ -789,7 +780,7 @@ impl PoolStore for SqlitePoolStore {
         let capacity = self.capacity_of(&tx, &op, pool, now)?;
 
         if let Some(held) = place_of(&tx, &op, pool, holder)? {
-            if place_count(&tx, &op, pool)? <= capacity {
+            if spec::keeps_place(place_count(&tx, &op, pool)?, capacity) {
                 if held.holder.part() != holder.part() {
                     tx.execute(
                         "UPDATE runkon_pool_places SET holder_part = ?1 \

@@ -84,18 +84,15 @@ impl PoolState {
         lease_until: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Option<Place> {
-        let key = holder_key(holder);
-        let candidate = self.waiters.get(&key).cloned().unwrap_or_else(|| Waiter {
-            holder: holder.clone(),
-            priority,
-            waiting_since: now,
-        });
         let waiters: Vec<Waiter> = self.waiters.values().cloned().collect();
-        if spec::may_take(&candidate, &waiters, self.free(capacity)) {
-            return Some(self.grant(pool, holder, lease_until, now));
+        let free = self.free(capacity);
+        match spec::must_wait(holder, priority, now, &waiters, free) {
+            Some(waiter) => {
+                self.waiters.entry(holder_key(holder)).or_insert(waiter);
+                None
+            }
+            None => Some(self.grant(pool, holder, lease_until, now)),
         }
-        self.waiters.entry(key).or_insert(candidate);
-        None
     }
 }
 
@@ -201,9 +198,9 @@ impl PoolStore for InMemoryPoolStore {
         let capacity = capacities.capacity_for(pool, now)?;
         let state = pools.entry(pool.clone()).or_default();
         let key = holder_key(holder);
-        let over = state.taken() > capacity;
+        let keeps = spec::keeps_place(state.taken(), capacity);
         if let Some(place) = state.places.get_mut(&key) {
-            if !over {
+            if keeps {
                 place.holder = holder.clone();
                 return Ok(Some(place.clone()));
             }
