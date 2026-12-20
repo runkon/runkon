@@ -185,8 +185,35 @@ impl AgentRuntime for ClaudeRuntime {
     }
 }
 
+/// The names of Claude's tools that run a subagent. A call of one of them reports
+/// `runs_agent: true`, so the agent counts as working while it is open.
+pub const SUBAGENT_TOOL_NAMES: &[&str] = &["Task", "Agent"];
+
 /// Classifies Claude CLI JSON stream events into vendor-neutral [`ParseSignal`]s.
+///
+/// It also reports the agent's tool calls ([`LineEventParser::extra_events`]): a `tool_use`
+/// block in an `assistant` line is a [`RuntimeEvent::ToolCallStarted`], and a `tool_result`
+/// block in a `user` line is a [`RuntimeEvent::ToolCallEnded`]. Lines from inside a subagent
+/// (`parent_tool_use_id` set) report no tool calls: the subagent's own call is open and
+/// counts as working.
 pub struct ClaudeLineEventParser;
+
+/// The content blocks of a top-level line's `message`, or none for a line from inside a
+/// subagent.
+fn top_level_blocks(value: &serde_json::Value) -> &[serde_json::Value] {
+    let nested = value
+        .get("parent_tool_use_id")
+        .is_some_and(|v| !v.is_null());
+    if nested {
+        return &[];
+    }
+    value
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
 
 impl LineEventParser for ClaudeLineEventParser {
     fn classify(&mut self, value: &serde_json::Value) -> ParseSignal {
@@ -280,6 +307,35 @@ impl LineEventParser for ClaudeLineEventParser {
                 }
             }
             _ => ParseSignal::Ignore,
+        }
+    }
+
+    fn extra_events(&mut self, value: &serde_json::Value) -> Vec<RuntimeEvent> {
+        fn block_type(b: &serde_json::Value) -> Option<&str> {
+            b.get("type").and_then(|v| v.as_str())
+        }
+        match value.get("type").and_then(|v| v.as_str()).unwrap_or("") {
+            "assistant" => top_level_blocks(value)
+                .iter()
+                .filter(|b| block_type(b) == Some("tool_use"))
+                .filter_map(|b| {
+                    let id = b.get("id").and_then(|v| v.as_str())?;
+                    let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                    Some(RuntimeEvent::ToolCallStarted {
+                        id: id.to_string(),
+                        runs_agent: SUBAGENT_TOOL_NAMES.contains(&name),
+                    })
+                })
+                .collect(),
+            "user" => top_level_blocks(value)
+                .iter()
+                .filter(|b| block_type(b) == Some("tool_result"))
+                .filter_map(|b| {
+                    let id = b.get("tool_use_id").and_then(|v| v.as_str())?;
+                    Some(RuntimeEvent::ToolCallEnded { id: id.to_string() })
+                })
+                .collect(),
+            _ => Vec::new(),
         }
     }
 }
@@ -1011,5 +1067,110 @@ mod tests {
             matches!(result, Err(PollError::Failed(ref msg)) if msg.contains("turn_cap_reached")),
             "expected Failed(turn_cap_reached), got: {result:?}"
         );
+    }
+    // ── ClaudeLineEventParser tool-call tests ──
+
+    fn tool_events(line: &str) -> Vec<RuntimeEvent> {
+        let value: serde_json::Value = serde_json::from_str(line).unwrap();
+        ClaudeLineEventParser.extra_events(&value)
+    }
+
+    #[test]
+    fn tool_use_blocks_report_started_calls() {
+        let events = tool_events(
+            r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[
+                {"type":"text","text":"running tests"},
+                {"type":"tool_use","id":"toolu_1","name":"Bash","input":{}},
+                {"type":"tool_use","id":"toolu_2","name":"Read","input":{}}
+            ]}}"#,
+        );
+        assert_eq!(events.len(), 2, "got: {events:?}");
+        assert!(matches!(
+            &events[0],
+            RuntimeEvent::ToolCallStarted { id, runs_agent: false } if id == "toolu_1"
+        ));
+        assert!(matches!(
+            &events[1],
+            RuntimeEvent::ToolCallStarted { id, runs_agent: false } if id == "toolu_2"
+        ));
+    }
+
+    #[test]
+    fn subagent_tools_report_runs_agent() {
+        for name in SUBAGENT_TOOL_NAMES {
+            let line = format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"toolu_9","name":"{name}","input":{{}}}}]}}}}"#
+            );
+            let events = tool_events(&line);
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [RuntimeEvent::ToolCallStarted { id, runs_agent: true }] if id == "toolu_9"
+                ),
+                "{name}: got {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tool_result_blocks_report_ended_calls() {
+        let events = tool_events(
+            r#"{"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"toolu_1","content":"ok"},
+                {"type":"tool_result","tool_use_id":"toolu_2","content":"ok"}
+            ]}}"#,
+        );
+        assert_eq!(events.len(), 2, "got: {events:?}");
+        assert!(matches!(&events[0], RuntimeEvent::ToolCallEnded { id } if id == "toolu_1"));
+        assert!(matches!(&events[1], RuntimeEvent::ToolCallEnded { id } if id == "toolu_2"));
+    }
+
+    #[test]
+    fn lines_from_inside_a_subagent_report_no_tool_calls() {
+        assert!(tool_events(
+            r#"{"type":"assistant","parent_tool_use_id":"toolu_9","message":{"content":[
+                {"type":"tool_use","id":"toolu_10","name":"Bash","input":{}}
+            ]}}"#,
+        )
+        .is_empty());
+        assert!(tool_events(
+            r#"{"type":"user","parent_tool_use_id":"toolu_9","message":{"content":[
+                {"type":"tool_result","tool_use_id":"toolu_10","content":"ok"}
+            ]}}"#,
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn blocks_without_an_id_and_other_lines_report_nothing() {
+        assert!(tool_events(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#,
+        )
+        .is_empty());
+        assert!(tool_events(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
+        )
+        .is_empty());
+        assert!(tool_events(r#"{"type":"user","message":{"content":"plain text"}}"#).is_empty());
+        assert!(tool_events(r#"{"type":"system","subtype":"init"}"#).is_empty());
+        assert!(tool_events(r#"{"type":"result","result":"done"}"#).is_empty());
+    }
+
+    #[test]
+    fn drain_sends_tool_calls_to_the_sink() {
+        let (outcome, sink) = run_drain(&[
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"toolu_1","name":"Bash","input":{}}],"usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_1","content":"ok"}]}}"#,
+            r#"{"type":"result","result":"done"}"#,
+        ]);
+        assert_eq!(outcome, runkon_runtimes::headless::DrainOutcome::Completed);
+        let events = sink.events.lock().unwrap();
+        assert!(matches!(
+            &events[0],
+            RuntimeEvent::ToolCallStarted { id, runs_agent: false } if id == "toolu_1"
+        ));
+        assert!(matches!(&events[1], RuntimeEvent::Tokens { .. }));
+        assert!(matches!(&events[2], RuntimeEvent::ToolCallEnded { id } if id == "toolu_1"));
+        assert!(matches!(&events[3], RuntimeEvent::Completed { .. }));
     }
 }
