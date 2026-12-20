@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::rejection::PathRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request};
+use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request};
 use axum::middleware::from_fn_with_state;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -16,7 +16,7 @@ use axum::routing::on;
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use futures_util::stream;
-use runkon_ops::{ChangeWatcher, OpError, Refusal, RefusalCode};
+use runkon_ops::{OpError, Refusal, RefusalCode};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use tokio::sync::Semaphore;
@@ -52,9 +52,10 @@ pub(crate) fn router(
     // `Semaphore::new` panics above its maximum.
     let permits = config.max_blocking().min(Semaphore::MAX_PERMITS);
     let with_changes = authorizer.is_some();
+    let has_queue = ops.queue.is_some();
     let live = match config.live_updates() {
         Some(live) => live.clone(),
-        None => LiveUpdates::new(ChangeWatcher::new(ops.pools.clone())),
+        None => LiveUpdates::new(ops.watcher()),
     };
     let shared = Arc::new(Shared {
         ops,
@@ -62,7 +63,7 @@ pub(crate) fn router(
         permits: Arc::new(Semaphore::new(permits)),
         live,
     });
-    mounted(with_changes)
+    mounted(with_changes, has_queue)
         .fold(Router::new(), |router, route| {
             let shared = Arc::clone(&shared);
             let handler = move |request: Request| dispatch(route, shared, request);
@@ -91,9 +92,12 @@ async fn handle(
         // By name: a host may nest the router under a prefix with parameters of its own.
         let Path(mut ids) = Path::<HashMap<String, String>>::from_request_parts(&mut parts, &())
             .await
-            .map_err(unreadable_path)?;
+            .map_err(|rejection| unreadable_path(route, rejection))?;
         if let Some(pool) = ids.remove("pool") {
             action = action.with_pool(pool);
+        }
+        if let Some(item) = ids.remove("item") {
+            action = action.with_item(item);
         }
     }
     let actor = match &shared.authorizer {
@@ -109,13 +113,16 @@ async fn handle(
     (route.handler)(call).await
 }
 
-fn unreadable_path(rejection: PathRejection) -> ApiError {
+fn unreadable_path(route: &Route, rejection: PathRejection) -> ApiError {
     match rejection {
-        PathRejection::FailedToDeserializePathParams(_) => Refusal::new(
-            RefusalCode::InvalidPoolId,
-            "the path isn't UTF-8 text once it is percent-decoded",
-        )
-        .into(),
+        PathRejection::FailedToDeserializePathParams(_) => {
+            let code = if route.path.contains("{item}") {
+                RefusalCode::InvalidItemId
+            } else {
+                RefusalCode::InvalidPoolId
+            };
+            Refusal::new(code, "the path isn't UTF-8 text once it is percent-decoded").into()
+        }
         other => {
             tracing::error!(error = %other, "runkon-http couldn't read the path of a request");
             ApiError::new(ApiCode::Failed)
@@ -137,6 +144,19 @@ impl Call {
     /// pool's id.
     pub(crate) fn pool(&self) -> String {
         self.action.pool().unwrap_or_default().to_string()
+    }
+
+    /// The queue item's id from the path. A route without one gets the empty text, which is
+    /// no item's id.
+    pub(crate) fn item(&self) -> String {
+        self.action.item().unwrap_or_default().to_string()
+    }
+
+    /// The query string, as `T`. A value it can't read is `invalid_query`; a name it doesn't
+    /// know is ignored.
+    pub(crate) fn query<T: DeserializeOwned>(&self) -> Result<T, ApiError> {
+        let Query(query) = Query::<T>::try_from_uri(self.request.uri())?;
+        Ok(query)
     }
 
     /// The body. It can be read once.
@@ -215,6 +235,7 @@ fn finish<T>(
 ) -> Result<T, ApiError> {
     let operation = action.operation();
     let pool = action.pool();
+    let item = action.item();
     let actor = actor.map(Actor::name);
     match result {
         Ok(value) => {
@@ -226,7 +247,7 @@ fn finish<T>(
         Err(OpError::Refused(refusal)) => Err(refusal.into()),
         Err(failed) => {
             let error = cause(&failed);
-            tracing::error!(error, actor, %operation, pool, "an operation failed");
+            tracing::error!(error, actor, %operation, pool, item, "an operation failed");
             Err(ApiError::new(ApiCode::Failed))
         }
     }

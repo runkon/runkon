@@ -103,6 +103,10 @@ pub enum RefusalCode {
     InvalidUntil,
     /// The capacity is over the host's limit.
     CapacityTooLarge,
+    /// No queue item has the id.
+    ItemNotFound,
+    /// The text isn't the id of a queue item.
+    InvalidItemId,
 }
 
 impl RefusalCode {
@@ -113,6 +117,8 @@ impl RefusalCode {
             Self::InvalidPoolId => "invalid_pool_id",
             Self::InvalidUntil => "invalid_until",
             Self::CapacityTooLarge => "capacity_too_large",
+            Self::ItemNotFound => "item_not_found",
+            Self::InvalidItemId => "invalid_item_id",
         }
     }
 
@@ -120,10 +126,11 @@ impl RefusalCode {
     /// HTTP layer does. Codes that a later release adds have one too.
     pub fn kind(self) -> RefusalKind {
         match self {
-            Self::UnknownPool => RefusalKind::NotFound,
-            Self::InvalidPoolId | Self::InvalidUntil | Self::CapacityTooLarge => {
-                RefusalKind::Invalid
-            }
+            Self::UnknownPool | Self::ItemNotFound => RefusalKind::NotFound,
+            Self::InvalidPoolId
+            | Self::InvalidUntil
+            | Self::CapacityTooLarge
+            | Self::InvalidItemId => RefusalKind::Invalid,
         }
     }
 }
@@ -153,7 +160,8 @@ pub enum RefusalKind {
 pub struct RefusedId {
     /// What the id names.
     pub kind: IdKind,
-    /// The id as the caller gave it, which for `invalid_pool_id` isn't a valid id.
+    /// The id as the caller gave it, which for `invalid_pool_id` and `invalid_item_id` isn't
+    /// a valid id.
     pub id: String,
 }
 
@@ -165,6 +173,8 @@ pub struct RefusedId {
 pub enum IdKind {
     /// A pool, by its [`PoolId`](runkon_pool::PoolId).
     Pool,
+    /// A queue item, by its [`ItemId`](runkon_queue::ItemId).
+    Item,
 }
 
 #[cfg(test)]
@@ -178,6 +188,8 @@ mod tests {
             RefusalCode::InvalidPoolId,
             RefusalCode::InvalidUntil,
             RefusalCode::CapacityTooLarge,
+            RefusalCode::ItemNotFound,
+            RefusalCode::InvalidItemId,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
             assert_eq!(code.to_string(), code.as_str());
@@ -191,6 +203,8 @@ mod tests {
             (RefusalCode::InvalidPoolId, RefusalKind::Invalid),
             (RefusalCode::InvalidUntil, RefusalKind::Invalid),
             (RefusalCode::CapacityTooLarge, RefusalKind::Invalid),
+            (RefusalCode::ItemNotFound, RefusalKind::NotFound),
+            (RefusalCode::InvalidItemId, RefusalKind::Invalid),
         ] {
             assert_eq!(code.kind(), kind, "{code}");
         }
@@ -212,6 +226,16 @@ mod tests {
         let error = OpError::from(refusal.clone());
         assert_eq!(error.to_string(), "no such pool");
         assert_eq!(error.refusal(), Some(&refusal));
+    }
+
+    #[test]
+    fn an_item_is_named_as_an_item() {
+        let refusal =
+            Refusal::new(RefusalCode::ItemNotFound, "no such item").about(IdKind::Item, "x");
+        assert_eq!(
+            serde_json::to_value(&refusal).unwrap()["ids"],
+            serde_json::json!([{ "kind": "item", "id": "x" }])
+        );
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! [`ErrorBody`], and which status each refusal, denial and failure gets.
 
-use axum::extract::rejection::JsonRejection;
+use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -38,6 +38,7 @@ pub(crate) enum ApiCode {
     BodyTooLarge,
     UnsupportedMediaType,
     InvalidBody,
+    InvalidQuery,
     Failed,
 }
 
@@ -52,6 +53,7 @@ impl ApiCode {
             Self::BodyTooLarge => "body_too_large",
             Self::UnsupportedMediaType => "unsupported_media_type",
             Self::InvalidBody => "invalid_body",
+            Self::InvalidQuery => "invalid_query",
             Self::Failed => "failed",
         }
     }
@@ -63,7 +65,7 @@ impl ApiCode {
             Self::MalformedBody => StatusCode::BAD_REQUEST,
             Self::BodyTooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Self::InvalidBody => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::InvalidBody | Self::InvalidQuery => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Failed => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -79,6 +81,7 @@ impl ApiCode {
             Self::BodyTooLarge => "the body is too large",
             Self::UnsupportedMediaType => "the body must be application/json",
             Self::InvalidBody => "the body doesn't have the right fields",
+            Self::InvalidQuery => "the query string has a wrong value",
             Self::Failed => "something went wrong on the server; its log says what",
         }
     }
@@ -160,6 +163,12 @@ impl From<JsonRejection> for ApiError {
             }
             _ => Self::with_message(ApiCode::MalformedBody, "the body couldn't be read"),
         }
+    }
+}
+
+impl From<QueryRejection> for ApiError {
+    fn from(rejection: QueryRejection) -> Self {
+        Self::with_message(ApiCode::InvalidQuery, rejection.body_text())
     }
 }
 

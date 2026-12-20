@@ -1,6 +1,6 @@
 # runkon-http
 
-The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/crates/axum) router that a host mounts in its own web server. So far it covers the pools: list them, and set and reset their sizes, and tell a screen when they changed.
+The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/crates/axum) router that a host mounts in its own web server. So far it covers the pools (list them, and set and reset their sizes) and the queue (list its items, each with what it waits for), and tells a screen when they changed.
 
 [![crates.io](https://img.shields.io/crates/v/runkon-http.svg)](https://crates.io/crates/runkon-http)
 [![docs.rs](https://docs.rs/runkon-http/badge.svg)](https://docs.rs/runkon-http)
@@ -15,9 +15,12 @@ The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/
 | `GET /pools/{pool}` | one pool or pattern | `unknown_pool`, `invalid_pool_id` |
 | `PUT /pools/{pool}/capacity` | set a size: `{"capacity": 2, "until": "2027-01-01T12:00:00Z"}`, where `until` is optional | `unknown_pool`, `invalid_pool_id`, `invalid_until`, `capacity_too_large` |
 | `DELETE /pools/{pool}/capacity` | clear it, so the default applies again | `unknown_pool`, `invalid_pool_id` |
+| `GET /queue` | the runner, whether the queue is busy, the pause, and the open items with what each waits for; `?items=all` for done items too | none (`invalid_query` for another `items`) |
+| `GET /queue/{item}` | one item, open or done | `item_not_found`, `invalid_item_id` |
 | `GET /events` | live updates: what changed, as it changes | none |
 
 - **`{pool}` is the pool's id**, which every pool in an answer has as `id`. `merge:shop/main` is at `/pools/merge:shop~2Fmain`, and the pattern `merge:*` at `/pools/merge:*`. Pools named exactly `.` or `..` can't be reached, because URL clients drop such a path segment, also when it is written `%2E`.
+- **The queue's routes** are there when the operations have a queue: `Ops::from(pools).with_queue(QueueOps::new(stores, phases, host))`, where `host` is your `runkon_ops::OpsHost`. Each item has runkon's fields, what it waits for as `wait`, and your own fields as `detail`. `{item}` is the item's id.
 - **Two routers.** `read_only(ops, config)` has the reads, `/events` included, and asks nobody. `with_changes(ops, config, authorizer)` has all routes, and doesn't compile without an authorizer.
 - **It opens no port.** The process, TLS, login and CORS are the host's.
 
@@ -27,23 +30,24 @@ The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/
 
 ```
 event: changed
-data: {"topics":["pools"]}
+data: {"topics":["pools","queue"]}
 ```
 
+The topics are `pools`, and `queue` when there is a queue. A runner's heartbeat or a renewed lease is no change, but a pause that runs out is.
+
 - **The first message names every topic,** and so does one to a client that fell behind. Nothing is replayed.
-- **One watcher serves every connection.** It reads the pools every 2 seconds, compares them with the last reading, and stops while nobody is connected. It sees changes by any process, and a size whose time limit ran out. It doesn't see a change that was undone between two readings.
-- **`LiveUpdates`** sets another interval, and lets you feed the changes into your own event stream with `subscribe()`. Pass it with `HttpConfig::with_live_updates`.
+- **One watcher serves every connection.** It reads the pools, and the queue, every 2 seconds, compares them with the last reading, and stops while nobody is connected. It sees changes by any process, and a size whose time limit ran out. It doesn't see a change that was undone between two readings.
+- **`LiveUpdates`** sets another interval, and lets you feed the changes into your own event stream with `subscribe()`. Pass it with `HttpConfig::with_live_updates`, and make it from `Ops::watcher()`, which watches the queue too.
 - **Close it when you shut down.** axum's graceful shutdown waits for open responses, and these don't end by themselves. Call `LiveUpdates::close()` when the shutdown begins:
 
 ```rust
 use axum::Router;
-use runkon_http::{HttpConfig, LiveUpdates};
-use runkon_ops::{ChangeWatcher, PoolOps};
+use runkon_http::{HttpConfig, LiveUpdates, Ops};
 
-async fn serve(listener: tokio::net::TcpListener, pools: PoolOps) -> std::io::Result<()> {
-    let live = LiveUpdates::new(ChangeWatcher::new(pools.clone()));
+async fn serve(listener: tokio::net::TcpListener, ops: Ops) -> std::io::Result<()> {
+    let live = LiveUpdates::new(ops.watcher());
     let config = HttpConfig::default().with_live_updates(live.clone());
-    let app = Router::new().nest("/api", runkon_http::read_only(pools, config));
+    let app = Router::new().nest("/api", runkon_http::read_only(ops, config));
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
@@ -57,7 +61,7 @@ The authorizer is asked once, when the stream opens, so a login that ends later 
 
 ## Who may do what
 
-**The authorizer** is yours to write. It gets the request without its body and the `Action` (the operation, the pool's id from the path, and whether it is a read), and returns the `Actor` who is calling or a denial. It is asked about reads too. There is none in the crate that allows everyone. It runs on the async runtime, so a slow login check belongs in your own middleware.
+**The authorizer** is yours to write. It gets the request without its body and the `Action` (the operation, the pool's or item's id from the path, and whether it is a read), and returns the `Actor` who is calling or a denial. It is asked about reads too. There is none in the crate that allows everyone. It runs on the async runtime, so a slow login check belongs in your own middleware.
 
 Two checks run before it, because any page open in a browser on the same machine can reach a local server:
 
@@ -87,7 +91,7 @@ It works with axum 0.8, whose `Router` and request types are part of its API. Th
 
 Optional features:
 
-- `utoipa` — the OpenAPI description, as `runkon_http::openapi::read_only()` and `with_changes()`. Nest it under the prefix you mount the router at, and add your security scheme.
+- `utoipa` — the OpenAPI description, as `runkon_http::openapi::read_only(&ops)` and `with_changes(&ops)`, with the routes those `ops` mount. Your item detail type then needs a schema (`utoipa::ToSchema`), which the description shows as each item's `detail`. Nest the description under the prefix you mount the router at, and add your security scheme.
 
 ## Usage
 

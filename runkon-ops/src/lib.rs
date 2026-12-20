@@ -3,7 +3,8 @@
 //! none of them writes the checks and the wording again.
 //!
 //! So far the crate covers pools ([`PoolOps`]): list them with who holds and who waits, and
-//! set or reset a size. [`ChangeWatcher`] tells a screen when to read them again.
+//! set or reset a size; and the queue ([`QueueOps`]): list its items, each with what it waits
+//! for. [`ChangeWatcher`] tells a screen when to read them again.
 //!
 //! - **Any process.** Operations work on the store, so no runner has to be live.
 //! - **Time is passed in** as `now`, as in the stores.
@@ -53,11 +54,88 @@
 //! # }
 //! ```
 //!
+//! # The queue
+//!
+//! [`QueueOps`] reads a runner's stores ([`RunnerStores`](runkon_queue::RunnerStores)) from
+//! any process, with no runner in it. [`list`](QueueOps::list) gives the runner, whether the
+//! queue is [busy](QueueView::busy), the pause, and the open items (or all of them); and
+//! [`get`](QueueOps::get) one item. Each [`ItemView`] has runkon's fields, what it waits for
+//! ([`Wait`](runkon_queue::Wait)) and the host's own `detail`.
+//!
+//! The host says how to show its items through [`OpsHost`], apart from its `QueueHost`, which
+//! only the runner's process has. Only [`OpsHost::item`] must be written: a label, a link and
+//! the detail. [`OpsHost::blocker`] resolves an outside dependency, and [`OpsHost::pool`] the
+//! pool of a phase. Each is called for every row, so it reads local data only.
+//!
+//! - **The waits are gathered here,** from one read each of the items, the pools and the
+//!   runner, however many items there are, and then
+//!   [`wait_for`](runkon_queue::wait_for) works each out. A host writes none of it.
+//! - **The pool of an item's next phase** is the one the runner put it in, as a holder or a
+//!   waiter. For an item not in a pool yet, it is what [`OpsHost::pool`] answers: by default the
+//!   phase's own. A host whose `QueueHost::pool` answers otherwise gives the same answer there.
+//! - **With no runner live,** an item that could start waits for
+//!   [`RunnerStopped`](runkon_queue::Wait::RunnerStopped): its place in a pool's line doesn't
+//!   count, since nothing would start it.
+//! - **No claim token** is shown, nor a lease's generation.
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use chrono::Utc;
+//! use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+//! use runkon_ops::{ItemFilter, ItemText, OpsHost, QueueOps};
+//! use runkon_pool::{InMemoryPoolStore, PoolSpec};
+//! use runkon_queue::{
+//!     InMemoryQueueStore, NewItem, PhaseDef, Phases, QueueItem, QueueStore, RunnerStores, Wait,
+//! };
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Serialize, Deserialize)]
+//! struct Ticket {
+//!     number: u32,
+//! }
+//!
+//! /// Shows a ticket by its number, with the number as its detail.
+//! struct Tickets;
+//!
+//! impl OpsHost<Ticket> for Tickets {
+//!     type ItemDetail = u32;
+//!
+//!     fn item(&self, item: &QueueItem<Ticket>) -> ItemText<u32> {
+//!         let number = item.payload.number;
+//!         ItemText::new(format!("Ticket {number}"), number)
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let queue = Arc::new(InMemoryQueueStore::new());
+//! let stores = RunnerStores {
+//!     queue: queue.clone(),
+//!     runner: queue.clone(),
+//!     pools: Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)])?),
+//!     runs: Arc::new(InMemoryWorkflowPersistence::new()),
+//! };
+//! let phases = Phases::new(vec![PhaseDef::new("run", "ticket-to-pr", "agent")])?;
+//! let now = Utc::now();
+//! let new = NewItem::new(Ticket { number: 7 }, phases.plan(&[])?);
+//! queue.enqueue(new.encode()?, now)?;
+//!
+//! let ops = QueueOps::new(stores, phases, Tickets);
+//! let view = ops.list(ItemFilter::Open, now)?;
+//! assert_eq!(view.items[0].label, "Ticket 7");
+//! assert_eq!(view.items[0].detail, 7);
+//! // No runner is live, so nothing would start it.
+//! assert_eq!(view.items[0].wait, Some(Wait::RunnerStopped));
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Live updates
 //!
-//! [`ChangeWatcher::poll`] reads the pools, compares them with its last reading and returns the
-//! [`Topic`]s that differ. It sees changes by any process, and it has no thread of its own, so
-//! a terminal UI calls it in its loop:
+//! [`ChangeWatcher::poll`] reads the pools, and the queue when it has one
+//! ([`with_queue`](ChangeWatcher::with_queue)), compares them with its last reading and returns
+//! the [`Topic`]s that differ. Heartbeats and renewed leases are no change. It sees changes
+//! by any process, and it has no thread of its own, so a terminal UI calls it in its loop:
 //!
 //! ```no_run
 //! use runkon_ops::{ChangeWatcher, OpError, PoolOps};
@@ -81,8 +159,12 @@
 
 pub mod changes;
 pub mod error;
+pub mod host;
 pub mod pools;
+pub mod queue;
 
 pub use changes::{ChangeWatcher, Changes, Topic};
 pub use error::{IdKind, OpError, Refusal, RefusalCode, RefusalKind, RefusedId};
+pub use host::{ItemText, OpsHost};
 pub use pools::{CapacityReset, CapacitySet, HolderView, PoolOps, PoolRef, PoolView, SetCapacity};
+pub use queue::{ClaimView, ItemFilter, ItemView, QueueOps, QueueReads, QueueView, RunnerView};

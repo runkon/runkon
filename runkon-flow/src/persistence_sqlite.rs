@@ -26,7 +26,7 @@ use crate::traits::persistence::{
     fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
     run_not_found, waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
     FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite,
-    RunStore, StepStore, StepUpdate,
+    RunStore, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT,
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{extract_workflow_title, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
@@ -1326,7 +1326,7 @@ impl RunStore for SqliteWorkflowPersistence {
             "SELECT {RUN_COLUMNS} FROM workflow_runs \
              WHERE status IN ({placeholders}) \
              ORDER BY started_at DESC \
-             LIMIT 500"
+             LIMIT {ACTIVE_RUNS_LIMIT}"
         );
         let status_strings: Vec<String> = effective.iter().map(|s| s.to_string()).collect();
         let mut stmt = conn.prepare(&sql).map_err(db_err)?;

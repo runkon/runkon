@@ -146,7 +146,8 @@ pub use remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries};
 pub use remove::{ItemRevision, RemoveBlock, RemoveBlocked, RemoveOutcome};
 pub use runkon_pool::{Fenced, PoolKey};
 pub use runner::{
-    queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT,
+    queue_busy, queue_busy_in, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores,
+    RUNNER_CLAIMANT,
 };
 pub use runner_store::{
     GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease,
@@ -158,8 +159,8 @@ pub use sqlite::{SqliteQueueStore, QUEUE_SCHEMA_DDL};
 pub use state::{PhaseState, PhaseStep, ResumeFrom};
 pub use store::QueueStore;
 pub use wait::{
-    place_in_line, pool_line, wait_for, Blocker, BlockerStatus, PersonRequest, PoolLine,
-    RunnerState, UsageHold, Wait, WaitFacts,
+    holds_or_waits, place_in_line, pool_line, wait_for, Blocker, BlockerStatus, PersonRequest,
+    PoolLine, RunnerState, UsageHold, Wait, WaitFacts,
 };
 
 /// Fixtures for the unit tests: plain values, no host or store.

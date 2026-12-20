@@ -4,18 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "What people do with runkon's pools from a CLI, a terminal UI or a web app: typed operations with views, checks and refusals"
+description = "What people do with runkon's pools and queue from a CLI, a terminal UI or a web app: typed operations with views, checks and refusals"
 readme = "README.md"
-keywords = ["pool", "operations", "workflow", "cli", "runkon"]
+keywords = ["pool", "queue", "operations", "workflow", "runkon"]
 categories = ["concurrency"]
 
 [features]
 # OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request, changes and refusals.
-utoipa = ["dep:utoipa", "runkon-pool/utoipa"]
+utoipa = ["dep:utoipa", "runkon-pool/utoipa", "runkon-queue/utoipa", "runkon-flow/utoipa"]
 
 [dependencies]
+runkon-flow = { workspace = true }
 runkon-pool = { workspace = true }
+runkon-queue = { workspace = true }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 chrono = { version = "0.4", features = ["serde"] }
 utoipa = { version = "5", features = ["chrono"], optional = true }
@@ -25,12 +28,15 @@ utoipa = { version = "5", features = ["chrono"], optional = true }
 runkon-test-support = { path = "../runkon-test-support" }
 # The SQLite store, for the tests that run on every store and for the example.
 runkon-pool = { workspace = true, features = ["sqlite"] }
+runkon-queue = { workspace = true, features = ["sqlite"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-serde_json = "1"
 tempfile = "3"
 
 [[test]]
 name = "pool_ops"
+
+[[test]]
+name = "queue_ops"
 
 [[test]]
 name = "change_watcher"

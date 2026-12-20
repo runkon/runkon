@@ -129,7 +129,7 @@ mod renew;
 mod start;
 
 pub use crate::runner_store::StartHold;
-pub use busy::queue_busy;
+pub use busy::{queue_busy, queue_busy_in};
 
 use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;

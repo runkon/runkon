@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "An axum router over runkon's pool operations that a host mounts in its own server, with an authorizer and Origin and Host checks"
+description = "An axum router over runkon's pool and queue operations that a host mounts in its own server, with an authorizer and Origin and Host checks"
 readme = "README.md"
 keywords = ["pool", "axum", "api", "workflow", "runkon"]
 categories = ["web-programming::http-server"]
@@ -15,7 +15,7 @@ utoipa = ["dep:utoipa", "dep:serde_json", "runkon-ops/utoipa"]
 
 [dependencies]
 runkon-ops = { workspace = true }
-axum = { version = "0.8", default-features = false, features = ["json"] }
+axum = { version = "0.8", default-features = false, features = ["json", "query"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -26,7 +26,9 @@ tracing = "0.1"
 utoipa = { version = "5", optional = true }
 
 [dev-dependencies]
+runkon-flow = { workspace = true }
 runkon-pool = { workspace = true }
+runkon-queue = { workspace = true }
 # With its default features, for the server in the example and the docs.
 axum = "0.8"
 serde_json = "1"
@@ -41,6 +43,9 @@ name = "guard"
 
 [[test]]
 name = "pools"
+
+[[test]]
+name = "queue"
 
 [[test]]
 name = "openapi"

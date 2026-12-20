@@ -4,12 +4,18 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_ops::{ChangeWatcher, Changes, PoolOps, Topic};
+use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+use runkon_ops::{ChangeWatcher, Changes, ItemText, OpsHost, PoolOps, QueueOps, Topic};
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore, SchemaStore,
     SqlitePoolStore,
 };
+use runkon_queue::{
+    Claimant, InMemoryQueueStore, NewItem, Pause, PhaseDef, Phases, QueueItem, QueueStore,
+    RunnerClaim, RunnerInfo, RunnerStore, RunnerStores,
+};
 use runkon_test_support::FakeClock;
+use serde_json::{json, Value};
 
 /// Two handles on the same pools: one to watch and one to change them. The directory, if
 /// any, has the database.
@@ -242,4 +248,101 @@ fn the_json_is_a_list_of_topics() {
     assert_eq!(serde_json::from_value::<Changes>(json).unwrap(), changes);
     assert_eq!(Topic::Pools.to_string(), "pools");
     assert_eq!(serde_json::to_value(Topic::Pools).unwrap(), "pools");
+}
+
+// ---------------------------------------------------------------------------------------
+// The queue
+
+/// Shows an item by its JSON.
+struct Plain;
+
+impl OpsHost<Value> for Plain {
+    type ItemDetail = ();
+
+    fn item(&self, item: &QueueItem<Value>) -> ItemText<()> {
+        ItemText::new(item.payload.to_string(), ())
+    }
+}
+
+/// A watcher of pools and a queue in memory, with the queue's store.
+fn watched_queue() -> (ChangeWatcher, Arc<InMemoryQueueStore>) {
+    let queue = Arc::new(InMemoryQueueStore::new());
+    let pools: Arc<dyn PoolStore> = Arc::new(InMemoryPoolStore::new(specs()).expect("specs"));
+    let stores = RunnerStores {
+        queue: queue.clone(),
+        runner: queue.clone(),
+        pools: Arc::clone(&pools),
+        runs: Arc::new(InMemoryWorkflowPersistence::new()),
+    };
+    let ops = QueueOps::new(stores, queue_phases(), Plain);
+    let watcher = ChangeWatcher::new(PoolOps::new(pools)).with_queue(ops);
+    (watcher, queue)
+}
+
+fn queue_phases() -> Phases {
+    Phases::new(vec![PhaseDef::new("run", "build", "agent")]).expect("valid phases")
+}
+
+fn enqueue(queue: &InMemoryQueueStore, n: u32) {
+    let plan = queue_phases().plan(&[]).expect("a plan");
+    let new = NewItem::new(json!({ "n": n }), plan);
+    queue.enqueue(new, now()).expect("enqueue");
+}
+
+#[test]
+fn every_topic_names_the_queue_when_it_is_watched() {
+    let (watcher, _) = watched_queue();
+    assert_eq!(watcher.every_topic().topics, [Topic::Pools, Topic::Queue]);
+}
+
+#[test]
+fn a_new_item_is_reported_on_the_queue_topic() {
+    let (mut watcher, queue) = watched_queue();
+    assert_eq!(poll(&mut watcher, now()), []);
+    enqueue(&queue, 1);
+    assert_eq!(poll(&mut watcher, now()), [Topic::Queue]);
+    assert_eq!(poll(&mut watcher, now()), []);
+}
+
+#[test]
+fn a_pause_that_runs_out_is_reported_on_the_queue_topic() {
+    let (mut watcher, queue) = watched_queue();
+    enqueue(&queue, 1);
+    let until = now() + Duration::hours(1);
+    let pause = Pause::new("release", now()).until(until);
+    queue.set_paused(Some(pause), now()).expect("set_paused");
+    assert_eq!(poll(&mut watcher, now()), []);
+    assert_eq!(poll(&mut watcher, until - Duration::seconds(1)), []);
+    assert_eq!(poll(&mut watcher, until), [Topic::Queue]);
+    assert_eq!(poll(&mut watcher, until), []);
+}
+
+#[test]
+fn a_heartbeat_or_a_claims_renewal_alone_is_no_change() {
+    let (mut watcher, queue) = watched_queue();
+    enqueue(&queue, 1);
+    let RunnerClaim::Granted(lease) = queue
+        .acquire_runner(&RunnerInfo::new("host-1"), Duration::minutes(5), now())
+        .expect("acquire_runner")
+    else {
+        panic!("held");
+    };
+    let item = queue.list_open().expect("list_open").remove(0);
+    let claim = queue
+        .claim(&item.id, &Claimant::agent("a"), Duration::minutes(5), now())
+        .expect("claim")
+        .into_granted()
+        .expect("granted");
+    assert_eq!(poll(&mut watcher, now()), []);
+
+    let later = now() + Duration::minutes(1);
+    let beat = queue.heartbeat(&lease, Duration::minutes(5), &[], &[], later);
+    assert!(beat.expect("heartbeat").is_applied());
+    let renewed = queue.renew_claim(&claim, Duration::minutes(5), later);
+    assert!(renewed.expect("renew_claim").is_applied());
+    assert_eq!(poll(&mut watcher, later), []);
+
+    // A runner whose lease ran out is a change.
+    let gone = later + Duration::minutes(6);
+    assert_eq!(poll(&mut watcher, gone), [Topic::Queue]);
 }
