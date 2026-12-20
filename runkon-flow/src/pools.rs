@@ -46,16 +46,37 @@
 //! - A `call workflow` step that resumes its child doesn't ask for the place, so a child
 //!   whose engine died at its gate gets back to the gate also while the pool is full.
 //! - A step whose own pool is the gate place's uses that place.
+//!
+//! # Giving the place back during long tool calls
+//!
+//! An agent `call` step that holds a place of its own may give it back while its agent only
+//! waits for tool calls ([`LongToolCalls`], off by default). The engine puts a
+//! [`ToolCallReporter`](crate::extensions::ToolCallReporter) in the step's
+//! `ActionParams.extensions`, and the executor reports its agent's tool calls to it:
+//!
+//! - While every open call has gone on longer than the threshold and none runs a subagent,
+//!   the place is released, so the pool may grant it and `status` doesn't list the run.
+//! - When that stops being true (a call ended, or a new one started), the run takes the
+//!   place back with [`PoolStore::reinstate`], whatever the pool's size, and its agent never
+//!   waits. The pool may then hold more places than its size; it grants nobody until it is
+//!   below it again, and a run over the size gives way at its next step boundary.
+//! - Only a place the run holds itself for one agent is given back: not a `parallel`
+//!   block's, a parent's, or the gate place.
+//! - When the step ends, however it ends, no later report changes anything. A place given
+//!   back by then stays given back: the run holds none, and its next step that needs the
+//!   pool asks for one at its boundary (a retry of the step does so too, before it starts).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use runkon_pool::{Fenced, Holder, Place, PoolError, PoolStore};
 
+use crate::cancellation::CancellationToken;
 use crate::engine::ExecutionState;
 use crate::engine_error::{EngineError, Result};
+use crate::extensions::ToolCallListener;
 use crate::status::WorkflowRunStatus;
 use crate::traits::persistence::walk_ancestors;
 use crate::types::{GatePlace, PoolKey, RunSuspension, WaitingOn, NO_AGENT_POOL};
@@ -63,10 +84,23 @@ use crate::types::{GatePlace, PoolKey, RunSuspension, WaitingOn, NO_AGENT_POOL};
 /// The agent pool's key when the host doesn't name one.
 pub const DEFAULT_AGENT_POOL: &str = "agent";
 
+/// Whether an agent `call` step gives its pool place back while its agent waits for long
+/// tool calls. See the module docs, "Giving the place back during long tool calls".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LongToolCalls {
+    /// Keep the place for the whole step (the default).
+    #[default]
+    Hold,
+    /// Give the place back while every open tool call of the agent has gone on longer than
+    /// this, and none runs a subagent. Take it back as soon as that stops being true.
+    GiveBackAfter(Duration),
+}
+
 /// The pool store a host gave the engine, and the key of its agent pool.
 pub struct PoolConfig {
     store: Arc<dyn PoolStore>,
     agent_pool: PoolKey,
+    long_tool_calls: LongToolCalls,
 }
 
 impl PoolConfig {
@@ -76,7 +110,21 @@ impl PoolConfig {
         Self {
             store,
             agent_pool: agent_pool.into(),
+            long_tool_calls: LongToolCalls::Hold,
         }
+    }
+
+    /// Whether agent steps give their place back during long tool calls, for runs that don't
+    /// choose ([`WorkflowExecConfig::long_tool_calls`](crate::types::WorkflowExecConfig::long_tool_calls)).
+    /// [`LongToolCalls::Hold`] by default.
+    pub fn with_long_tool_calls(mut self, long_tool_calls: LongToolCalls) -> Self {
+        self.long_tool_calls = long_tool_calls;
+        self
+    }
+
+    /// Whether agent steps give their place back during long tool calls.
+    pub fn long_tool_calls(&self) -> LongToolCalls {
+        self.long_tool_calls
     }
 
     /// The pool store.
@@ -438,8 +486,18 @@ pub(crate) fn enter_step(
     step_name: &str,
     need: StepPool<'_>,
 ) -> Result<()> {
+    enter_step_in(state, step_name, need).map(|_| ())
+}
+
+/// [`enter_step`], returning the pool the step resolved to need, if any (`None` also without
+/// a pool store).
+pub(crate) fn enter_step_in(
+    state: &mut ExecutionState,
+    step_name: &str,
+    need: StepPool<'_>,
+) -> Result<Option<PoolKey>> {
     take_gate_place(state, step_name)?;
-    enter_own_pool(state, step_name, need)
+    enter_own_pool_in(state, step_name, need)
 }
 
 /// [`enter_step`] for the run's own place alone, leaving the gate place as it is: for a step
@@ -449,8 +507,17 @@ pub(crate) fn enter_own_pool(
     step_name: &str,
     need: StepPool<'_>,
 ) -> Result<()> {
+    enter_own_pool_in(state, step_name, need).map(|_| ())
+}
+
+/// [`enter_own_pool`], returning the pool the step resolved to need, if any.
+fn enter_own_pool_in(
+    state: &mut ExecutionState,
+    step_name: &str,
+    need: StepPool<'_>,
+) -> Result<Option<PoolKey>> {
     let Some(config) = state.pools.config.clone() else {
-        return Ok(());
+        return Ok(None);
     };
     let pool = match need {
         StepPool::None | StepPool::Declared(None) => None,
@@ -464,24 +531,21 @@ pub(crate) fn enter_own_pool(
         }
     };
     let held = state.pools.current_place().map(|place| place.pool);
-    match pool {
-        None => {
-            release_current(state);
-            Ok(())
-        }
+    match &pool {
+        None => release_current(state),
         // The run's own place comes first, also in a pool the run tree holds.
-        Some(pool) if held.as_ref() == Some(&pool) => acquire(state, &config, step_name, &pool),
+        Some(pool) if held.as_ref() == Some(pool) => acquire(state, &config, step_name, pool)?,
         Some(pool)
-            if state.pools.inherited.contains(&pool) || state.pools.gate.pool() == Some(&pool) =>
+            if state.pools.inherited.contains(pool) || state.pools.gate.pool() == Some(pool) =>
         {
-            release_current(state);
-            Ok(())
+            release_current(state)
         }
         Some(pool) => {
             release_current(state);
-            acquire(state, &config, step_name, &pool)
+            acquire(state, &config, step_name, pool)?
         }
     }
+    Ok(pool)
 }
 
 /// The boundary of a gate a person answers: the run gives its own place back and works no
@@ -677,6 +741,216 @@ fn wait_in_process(
             return Ok(());
         }
     }
+}
+
+/// The tool-call lender for the agent `call` step `step_name`, which resolved to need
+/// `pool`, and which stops taking the place back once `cancellation` (the step's token: the
+/// run's, or its timeout's child of it) is cancelled: `Some` when the run's setting gives places back during long tool calls and the
+/// run holds a place of its own in `pool`. `None` otherwise (also without a pool store), and
+/// the step keeps its place as it is.
+pub(crate) fn tool_call_lender(
+    state: &ExecutionState,
+    step_name: &str,
+    pool: Option<&PoolKey>,
+    cancellation: CancellationToken,
+) -> Option<Arc<ToolCallLender>> {
+    let config = state.pools.config.as_ref()?;
+    let setting = state
+        .exec_config
+        .long_tool_calls
+        .unwrap_or(config.long_tool_calls);
+    let LongToolCalls::GiveBackAfter(threshold) = setting else {
+        return None;
+    };
+    let place = state.pools.current_place()?;
+    if Some(&place.pool) != pool {
+        return None;
+    }
+    Some(Arc::new(ToolCallLender {
+        config: Arc::clone(config),
+        current: Arc::clone(&state.pools.current),
+        pool: place.pool,
+        holder: Holder::run(state.workflow_run_id.clone(), step_name),
+        lease: place_lease(state.exec_config.lease_ttl_secs),
+        threshold,
+        cancellation,
+        run_id: state.workflow_run_id.clone(),
+        state: Mutex::default(),
+    }))
+}
+
+/// Gives a `call` step's own place back while its agent only waits for long tool calls, and
+/// takes it back with [`PoolStore::reinstate`] when that stops being true. One per dispatch
+/// attempt; [`close`](Self::close) it when the dispatch returns.
+///
+/// Lock order: the lender's state, then the run's `current` slot. The lease-refresh thread and
+/// [`release_current`] only take the slot.
+pub(crate) struct ToolCallLender {
+    config: Arc<PoolConfig>,
+    current: Arc<Mutex<Option<Place>>>,
+    pool: PoolKey,
+    holder: Holder,
+    lease: chrono::Duration,
+    threshold: Duration,
+    cancellation: CancellationToken,
+    run_id: String,
+    state: Mutex<LenderState>,
+}
+
+#[derive(Default)]
+struct LenderState {
+    /// The open tool calls by id: when each started, and whether it runs a subagent.
+    open: HashMap<String, (Instant, bool)>,
+    /// The place is given back.
+    lent: bool,
+    /// The step's dispatch returned: nothing changes any more.
+    closed: bool,
+}
+
+impl LenderState {
+    /// Whether the agent only waits: some call is open, and every open call has gone on
+    /// longer than `threshold` and runs no subagent.
+    fn waits(&self, threshold: Duration, now: Instant) -> bool {
+        !self.open.is_empty()
+            && self.open.values().all(|(started, runs_agent)| {
+                !runs_agent && now.saturating_duration_since(*started) > threshold
+            })
+    }
+}
+
+impl ToolCallLender {
+    fn lock(&self) -> MutexGuard<'_, LenderState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How often [`evaluate`](Self::evaluate) runs while the step's agent works: a quarter of
+    /// the threshold, at most a second and at least 10 ms.
+    pub(crate) fn tick(&self) -> Duration {
+        (self.threshold / 4)
+            .min(Duration::from_secs(1))
+            .max(Duration::from_millis(10))
+    }
+
+    /// Whether [`close`](Self::close) was called.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.lock().closed
+    }
+
+    /// Give the place back or take it back, as the open calls say. Called on every report and
+    /// on every tick, which turns "has gone on longer than the threshold" into a give-back.
+    pub(crate) fn evaluate(&self) {
+        let mut state = self.lock();
+        self.evaluate_locked(&mut state);
+    }
+
+    fn evaluate_locked(&self, state: &mut LenderState) {
+        if state.closed {
+            return;
+        }
+        let waits = state.waits(self.threshold, Instant::now());
+        if waits && !state.lent {
+            self.give_back(state);
+        } else if !waits && state.lent && !self.cancellation.is_cancelled() {
+            self.take_back(state);
+        }
+    }
+
+    fn give_back(&self, state: &mut LenderState) {
+        let mut slot = lock(&self.current);
+        // A place reaped meanwhile: nothing to give back.
+        let Some(place) = slot.take() else {
+            return;
+        };
+        match self.config.store.release(&place) {
+            Ok(Fenced::Applied(()) | Fenced::Stale) => {
+                tracing::info!(
+                    "run {}: gives its place in pool {} back while its agent waits for a tool \
+                     call",
+                    self.run_id,
+                    self.pool
+                );
+                state.lent = true;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "run {}: could not give its place in pool {} back during a long tool \
+                     call; trying again: {e}",
+                    self.run_id,
+                    self.pool
+                );
+                *slot = Some(place);
+            }
+        }
+    }
+
+    fn take_back(&self, state: &mut LenderState) {
+        let mut slot = lock(&self.current);
+        match self
+            .config
+            .store
+            .reinstate(&self.pool, &self.holder, self.lease, chrono::Utc::now())
+        {
+            Ok(place) => {
+                tracing::info!(
+                    "run {}: takes its place in pool {} back; its agent works again",
+                    self.run_id,
+                    self.pool
+                );
+                *slot = Some(place);
+                state.lent = false;
+            }
+            Err(e) => tracing::warn!(
+                "run {}: could not take its place in pool {} back; trying again: {e}",
+                self.run_id,
+                self.pool
+            ),
+        }
+    }
+
+    /// The step's dispatch returned: later reports and ticks change nothing. Returns whether
+    /// the place is given back, so the run holds none.
+    pub(crate) fn close(&self) -> bool {
+        let mut state = self.lock();
+        state.closed = true;
+        state.lent
+    }
+}
+
+impl ToolCallListener for ToolCallLender {
+    fn started(&self, id: &str, runs_agent: bool) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        state
+            .open
+            .insert(id.to_string(), (Instant::now(), runs_agent));
+        self.evaluate_locked(&mut state);
+    }
+
+    fn ended(&self, id: &str) {
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        state.open.remove(id);
+        self.evaluate_locked(&mut state);
+    }
+}
+
+/// Run `lender`'s ticks on a thread of their own until it is closed.
+pub(crate) fn spawn_lender_ticker(lender: &Arc<ToolCallLender>) {
+    let lender = Arc::clone(lender);
+    std::thread::spawn(move || {
+        let tick = lender.tick();
+        loop {
+            std::thread::sleep(tick);
+            if lender.is_closed() {
+                return;
+            }
+            lender.evaluate();
+        }
+    });
 }
 
 /// The step part of the holder a run adopts its start place as, before any step runs.
@@ -1326,5 +1600,314 @@ mod tests {
         );
         assert_eq!(descendant_grant_from("root", Some(&wait("root"))), None);
         assert_eq!(descendant_grant_from("root", None), None);
+    }
+    // ── Giving the place back during long tool calls ──
+
+    const LONG: Duration = Duration::from_millis(20);
+
+    fn lending_state(store: &Arc<dyn PoolStore>) -> ExecutionState {
+        let mut state = bare_state();
+        let config = PoolConfig::new(Arc::clone(store), DEFAULT_AGENT_POOL)
+            .with_long_tool_calls(LongToolCalls::GiveBackAfter(LONG));
+        state.pools.set_config(Arc::new(config));
+        state
+    }
+
+    /// A lender for the step "a", which took its place in the agent pool.
+    fn lender_for(state: &mut ExecutionState) -> Arc<ToolCallLender> {
+        let pool = enter_step_in(state, "a", StepPool::DeclaredOrAgent(None)).expect("granted");
+        tool_call_lender(state, "a", pool.as_ref(), state.cancellation.clone()).expect("a lender")
+    }
+
+    fn agent_places(store: &Arc<dyn PoolStore>) -> Vec<Place> {
+        store
+            .status(chrono::Utc::now())
+            .expect("status")
+            .into_iter()
+            .filter(|p| p.pool.as_str() == "agent")
+            .flat_map(|p| p.places)
+            .collect()
+    }
+
+    fn past_the_threshold() {
+        std::thread::sleep(LONG + Duration::from_millis(10));
+    }
+
+    #[test]
+    fn a_long_call_gives_the_place_back_and_its_end_takes_it_back() {
+        let store: Arc<dyn PoolStore> = store(&[("agent", 1)]);
+        let mut state = lending_state(&store);
+        let lender = lender_for(&mut state);
+        lender.started("t1", false);
+        lender.evaluate();
+        assert_eq!(agent_places(&store).len(), 1, "not long yet");
+        past_the_threshold();
+        lender.evaluate();
+        assert!(agent_places(&store).is_empty(), "given back");
+        assert!(state.pools.current_place().is_none());
+
+        // Another run takes the place meanwhile.
+        let other = store
+            .acquire(
+                &PoolKey::new("agent"),
+                &Holder::run("other", "s"),
+                0,
+                chrono::Duration::seconds(60),
+                chrono::Utc::now(),
+            )
+            .expect("acquire");
+        assert!(other.is_some(), "the place is free for another run");
+
+        lender.ended("t1");
+        let held = agent_places(&store);
+        assert_eq!(held.len(), 2, "taken back over the size: {held:?}");
+        let place = state
+            .pools
+            .current_place()
+            .expect("the run holds a place again");
+        assert_eq!(place.holder.part(), "a");
+        assert!(!lender.close());
+    }
+
+    #[test]
+    fn a_new_call_takes_the_place_back_at_once() {
+        let store: Arc<dyn PoolStore> = store(&[("agent", 1)]);
+        let mut state = lending_state(&store);
+        let lender = lender_for(&mut state);
+        lender.started("t1", false);
+        past_the_threshold();
+        lender.evaluate();
+        assert!(state.pools.current_place().is_none(), "given back");
+        lender.started("t2", false);
+        assert!(state.pools.current_place().is_some(), "a new call works");
+        assert_eq!(agent_places(&store).len(), 1);
+    }
+
+    #[test]
+    fn a_subagent_call_or_no_call_keeps_the_place() {
+        let store: Arc<dyn PoolStore> = store(&[("agent", 1)]);
+        let mut state = lending_state(&store);
+        let lender = lender_for(&mut state);
+        lender.evaluate();
+        lender.started("task", true);
+        past_the_threshold();
+        lender.evaluate();
+        assert!(state.pools.current_place().is_some());
+        assert_eq!(agent_places(&store).len(), 1);
+    }
+
+    #[test]
+    fn closing_while_the_place_is_given_back_leaves_none_behind() {
+        let store: Arc<dyn PoolStore> = store(&[("agent", 1)]);
+        let mut state = lending_state(&store);
+        let lender = lender_for(&mut state);
+        lender.started("t1", false);
+        past_the_threshold();
+        lender.evaluate();
+        assert!(lender.close(), "closed while given back");
+        lender.ended("t1");
+        lender.started("t2", false);
+        lender.evaluate();
+        assert!(state.pools.current_place().is_none());
+        assert!(
+            agent_places(&store).is_empty(),
+            "a late report takes nothing"
+        );
+        release_all(&mut state);
+        assert!(agent_places(&store).is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_run_does_not_take_the_place_back() {
+        let store: Arc<dyn PoolStore> = store(&[("agent", 1)]);
+        let mut state = lending_state(&store);
+        let lender = lender_for(&mut state);
+        lender.started("t1", false);
+        past_the_threshold();
+        lender.evaluate();
+        state
+            .cancellation
+            .cancel(crate::cancellation_reason::CancellationReason::UserRequested(None));
+        lender.ended("t1");
+        assert!(state.pools.current_place().is_none());
+        assert!(agent_places(&store).is_empty());
+    }
+
+    #[test]
+    fn hold_or_another_pool_gets_no_lender() {
+        let store: Arc<dyn PoolStore> = store(&[("agent", 1), ("x", 1)]);
+        let mut state = bare_state();
+        state.pools.set_config(Arc::new(PoolConfig::new(
+            Arc::clone(&store),
+            DEFAULT_AGENT_POOL,
+        )));
+        let pool = enter_step_in(&mut state, "a", StepPool::DeclaredOrAgent(None)).expect("ok");
+        assert!(
+            tool_call_lender(&state, "a", pool.as_ref(), state.cancellation.clone()).is_none(),
+            "Hold"
+        );
+        state.exec_config.long_tool_calls = Some(LongToolCalls::GiveBackAfter(LONG));
+        assert!(
+            tool_call_lender(&state, "a", pool.as_ref(), state.cancellation.clone()).is_some(),
+            "the run's own setting"
+        );
+        assert!(
+            tool_call_lender(
+                &state,
+                "a",
+                Some(&PoolKey::new("x")),
+                state.cancellation.clone()
+            )
+            .is_none(),
+            "not the pool the step needs"
+        );
+        let mut inherited = lending_state(&store);
+        inherited.pools.set_inherited(vec![PoolKey::new("agent")]);
+        let pool = enter_step_in(&mut inherited, "a", StepPool::DeclaredOrAgent(None)).expect("ok");
+        assert!(
+            tool_call_lender(
+                &inherited,
+                "a",
+                pool.as_ref(),
+                inherited.cancellation.clone()
+            )
+            .is_none(),
+            "a parent's place"
+        );
+        let mut off = lending_state(&store);
+        off.workflow_run_id = "run-3".into();
+        off.exec_config.long_tool_calls = Some(LongToolCalls::Hold);
+        release_all(&mut state);
+        let pool = enter_step_in(&mut off, "a", StepPool::DeclaredOrAgent(None)).expect("ok");
+        assert!(
+            tool_call_lender(&off, "a", pool.as_ref(), off.cancellation.clone()).is_none(),
+            "off for the run"
+        );
+    }
+
+    /// A store whose `release` and `reinstate` fail while `fail` is set.
+    struct FlakyStore {
+        inner: InMemoryPoolStore,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    impl FlakyStore {
+        fn check(&self) -> std::result::Result<(), PoolError> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(PoolError::InvalidLease("failing on purpose".into()));
+            }
+            Ok(())
+        }
+    }
+
+    type Pr<T> = std::result::Result<T, PoolError>;
+    type Now = chrono::DateTime<chrono::Utc>;
+
+    impl PoolStore for FlakyStore {
+        fn acquire(
+            &self,
+            p: &PoolKey,
+            h: &Holder,
+            pr: i64,
+            l: chrono::Duration,
+            n: Now,
+        ) -> Pr<Option<Place>> {
+            self.inner.acquire(p, h, pr, l, n)
+        }
+        fn reacquire(
+            &self,
+            p: &PoolKey,
+            h: &Holder,
+            pr: i64,
+            l: chrono::Duration,
+            n: Now,
+        ) -> Pr<Option<Place>> {
+            self.inner.reacquire(p, h, pr, l, n)
+        }
+        fn reinstate(&self, p: &PoolKey, h: &Holder, l: chrono::Duration, n: Now) -> Pr<Place> {
+            self.check()?;
+            self.inner.reinstate(p, h, l, n)
+        }
+        fn renew(&self, place: &Place, l: chrono::Duration, n: Now) -> Pr<Fenced<Place>> {
+            self.inner.renew(place, l, n)
+        }
+        fn release(&self, place: &Place) -> Pr<Fenced<()>> {
+            self.check()?;
+            self.inner.release(place)
+        }
+        fn join(&self, p: &PoolKey, h: &Holder, pr: i64, n: Now) -> Pr<bool> {
+            self.inner.join(p, h, pr, n)
+        }
+        fn transfer(
+            &self,
+            place: &Place,
+            to: &Holder,
+            l: chrono::Duration,
+            n: Now,
+        ) -> Pr<Fenced<Place>> {
+            self.inner.transfer(place, to, l, n)
+        }
+        fn cancel_wait(&self, p: &PoolKey, h: &Holder) -> Pr<bool> {
+            self.inner.cancel_wait(p, h)
+        }
+        fn set_priority(&self, p: &PoolKey, h: &Holder, pr: i64, n: Now) -> Pr<bool> {
+            self.inner.set_priority(p, h, pr, n)
+        }
+        fn grantable(&self, p: &PoolKey, n: Now) -> Pr<Vec<Holder>> {
+            self.inner.grantable(p, n)
+        }
+        fn reap_expired(&self, n: Now) -> Pr<Vec<Place>> {
+            self.inner.reap_expired(n)
+        }
+        fn status(&self, n: Now) -> Pr<Vec<runkon_pool::PoolStatus>> {
+            self.inner.status(n)
+        }
+        fn sizes(&self, n: Now) -> Pr<Vec<runkon_pool::PoolSize>> {
+            self.inner.sizes(n)
+        }
+        fn set_capacity(&self, k: &PoolKey, c: u32, u: Option<Now>, n: Now) -> Pr<()> {
+            self.inner.set_capacity(k, c, u, n)
+        }
+        fn reset_capacity(&self, k: &PoolKey, n: Now) -> Pr<bool> {
+            self.inner.reset_capacity(k, n)
+        }
+    }
+
+    #[test]
+    fn a_store_error_is_tried_again_on_the_next_tick() {
+        use std::sync::atomic::Ordering;
+        let flaky = Arc::new(FlakyStore {
+            inner: InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)]).expect("specs"),
+            fail: Default::default(),
+        });
+        let store: Arc<dyn PoolStore> = Arc::clone(&flaky) as Arc<dyn PoolStore>;
+        let mut state = lending_state(&store);
+        let lender = lender_for(&mut state);
+        lender.started("t1", false);
+        past_the_threshold();
+
+        flaky.fail.store(true, Ordering::SeqCst);
+        lender.evaluate();
+        assert!(
+            state.pools.current_place().is_some(),
+            "kept after a failed release"
+        );
+        flaky.fail.store(false, Ordering::SeqCst);
+        lender.evaluate();
+        assert!(
+            state.pools.current_place().is_none(),
+            "given back on the next tick"
+        );
+
+        flaky.fail.store(true, Ordering::SeqCst);
+        lender.ended("t1");
+        assert!(state.pools.current_place().is_none(), "not taken back yet");
+        flaky.fail.store(false, Ordering::SeqCst);
+        lender.evaluate();
+        assert!(
+            state.pools.current_place().is_some(),
+            "taken back on the next tick"
+        );
+        assert_eq!(agent_places(&store).len(), 1);
     }
 }
