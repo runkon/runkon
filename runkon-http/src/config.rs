@@ -1,9 +1,11 @@
-//! [`HttpConfig`]: which hosts and origins may use the routes, and how many operations run
-//! at once.
+//! [`HttpConfig`]: which hosts and origins may use the routes, how many operations run at
+//! once, and what drives the live updates.
 
 use std::num::NonZeroUsize;
 
 use axum::http::uri::Authority;
+
+use crate::live::LiveUpdates;
 
 /// The hosts allowed by default: the names of the local machine, on any port.
 pub const LOOPBACK_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
@@ -14,12 +16,13 @@ const DEFAULT_MAX_BLOCKING: NonZeroUsize = match NonZeroUsize::new(8) {
 };
 
 /// What the host decides about the routes. The default allows [`LOOPBACK_HOSTS`], no
-/// origins, and 8 operations at once.
+/// origins, and 8 operations at once, and looks for changes every 2 seconds.
 #[derive(Debug, Clone)]
 pub struct HttpConfig {
     hosts: Vec<HostName>,
     origins: Vec<Origin>,
     max_blocking: NonZeroUsize,
+    live: Option<LiveUpdates>,
 }
 
 impl Default for HttpConfig {
@@ -31,6 +34,7 @@ impl Default for HttpConfig {
                 .collect(),
             origins: Vec::new(),
             max_blocking: DEFAULT_MAX_BLOCKING,
+            live: None,
         }
     }
 }
@@ -97,6 +101,23 @@ impl HttpConfig {
     pub fn with_max_blocking(mut self, max: NonZeroUsize) -> Self {
         self.max_blocking = max;
         self
+    }
+
+    /// Send the changes that `live` finds to `GET /events`. Keep a clone to
+    /// [`close`](LiveUpdates::close) it: **a host that shuts down gracefully must do that**,
+    /// or an open `GET /events` holds the shutdown up.
+    ///
+    /// Routers that get the same `live`, also through a clone of this config, share its
+    /// watcher. Without this, each router has one of its own over its pools, which polls
+    /// every 2 seconds while someone is connected and can't be closed.
+    #[must_use]
+    pub fn with_live_updates(mut self, live: LiveUpdates) -> Self {
+        self.live = Some(live);
+        self
+    }
+
+    pub(crate) fn live_updates(&self) -> Option<&LiveUpdates> {
+        self.live.as_ref()
     }
 
     pub(crate) fn max_blocking(&self) -> usize {

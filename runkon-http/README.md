@@ -1,6 +1,6 @@
 # runkon-http
 
-The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/crates/axum) router that a host mounts in its own web server. So far it covers the pools: list them, and set and reset their sizes.
+The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/crates/axum) router that a host mounts in its own web server. So far it covers the pools: list them, and set and reset their sizes, and tell a screen when they changed.
 
 [![crates.io](https://img.shields.io/crates/v/runkon-http.svg)](https://crates.io/crates/runkon-http)
 [![docs.rs](https://docs.rs/runkon-http/badge.svg)](https://docs.rs/runkon-http)
@@ -15,10 +15,45 @@ The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/
 | `GET /pools/{pool}` | one pool or pattern | `unknown_pool`, `invalid_pool_id` |
 | `PUT /pools/{pool}/capacity` | set a size: `{"capacity": 2, "until": "2027-01-01T12:00:00Z"}`, where `until` is optional | `unknown_pool`, `invalid_pool_id`, `invalid_until`, `capacity_too_large` |
 | `DELETE /pools/{pool}/capacity` | clear it, so the default applies again | `unknown_pool`, `invalid_pool_id` |
+| `GET /events` | live updates: what changed, as it changes | none |
 
 - **`{pool}` is the pool's id**, which every pool in an answer has as `id`. `merge:shop/main` is at `/pools/merge:shop~2Fmain`, and the pattern `merge:*` at `/pools/merge:*`. Pools named exactly `.` or `..` can't be reached, because URL clients drop such a path segment, also when it is written `%2E`.
-- **Two routers.** `read_only(ops, config)` has the two reads and asks nobody. `with_changes(ops, config, authorizer)` has all four, and doesn't compile without an authorizer.
+- **Two routers.** `read_only(ops, config)` has the reads, `/events` included, and asks nobody. `with_changes(ops, config, authorizer)` has all routes, and doesn't compile without an authorizer.
 - **It opens no port.** The process, TLS, login and CORS are the host's.
+
+## Live updates
+
+`GET /events` is a stream of server-sent events with one kind of message. It names the topics that changed, and the client fetches what it shows again:
+
+```
+event: changed
+data: {"topics":["pools"]}
+```
+
+- **The first message names every topic,** and so does one to a client that fell behind. Nothing is replayed.
+- **One watcher serves every connection.** It reads the pools every 2 seconds, compares them with the last reading, and stops while nobody is connected. It sees changes by any process, and a size whose time limit ran out. It doesn't see a change that was undone between two readings.
+- **`LiveUpdates`** sets another interval, and lets you feed the changes into your own event stream with `subscribe()`. Pass it with `HttpConfig::with_live_updates`.
+- **Close it when you shut down.** axum's graceful shutdown waits for open responses, and these don't end by themselves. Call `LiveUpdates::close()` when the shutdown begins:
+
+```rust
+use axum::Router;
+use runkon_http::{HttpConfig, LiveUpdates};
+use runkon_ops::{ChangeWatcher, PoolOps};
+
+async fn serve(listener: tokio::net::TcpListener, pools: PoolOps) -> std::io::Result<()> {
+    let live = LiveUpdates::new(ChangeWatcher::new(pools.clone()));
+    let config = HttpConfig::default().with_live_updates(live.clone());
+    let app = Router::new().nest("/api", runkon_http::read_only(pools, config));
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            live.close();
+        })
+        .await
+}
+```
+
+The authorizer is asked once, when the stream opens, so a login that ends later doesn't end the stream. A browser's `EventSource` can't send an `Authorization` header: use a cookie, or read the stream with `fetch`. A timeout or compression layer around the router acts on this stream too, and may cut it or hold messages back.
 
 ## Who may do what
 
@@ -48,7 +83,7 @@ A refusal of the operation is a 404, 409 or 422. A failure is a 500 with the cod
 runkon-http = "0.20.0-alpha"
 ```
 
-It works with axum 0.8, whose `Router` and request types are part of its API. The router must run on a tokio runtime: operations block on the store, so they run on tokio's blocking threads, at most 8 at once unless `HttpConfig::with_max_blocking` says otherwise.
+It works with axum 0.8, whose `Router` and request types are part of its API. The router must run on a tokio runtime: operations block on the store, so they run on tokio's blocking threads, at most 8 at once unless `HttpConfig::with_max_blocking` says otherwise. The readings for the live updates come on top, one at a time.
 
 Optional features:
 

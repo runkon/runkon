@@ -7,7 +7,7 @@ use std::pin::Pin;
 use axum::response::Response;
 use axum::routing::MethodFilter;
 #[cfg(feature = "utoipa")]
-use runkon_ops::{CapacityReset, CapacitySet, RefusalCode};
+use runkon_ops::{CapacityReset, CapacitySet, Changes, RefusalCode};
 use runkon_ops::{PoolView, SetCapacity};
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +15,7 @@ use crate::auth::Operation;
 use crate::dispatch::Call;
 use crate::error::ApiError;
 #[cfg(feature = "utoipa")]
-use crate::openapi::{Docs, SchemaOf};
+use crate::openapi::{Docs, SchemaOf, Success};
 
 pub(crate) struct Route {
     pub(crate) operation: Operation,
@@ -56,7 +56,7 @@ static ROUTES: &[Route] = &[
         docs: Docs {
             summary: "Every pool in use, and every configured key and pattern",
             request: None,
-            success: SchemaOf::of::<PoolList>(),
+            success: Success::Json(SchemaOf::of::<PoolList>()),
             refusals: &[],
         },
     },
@@ -69,7 +69,7 @@ static ROUTES: &[Route] = &[
         docs: Docs {
             summary: "One pool or pattern",
             request: None,
-            success: SchemaOf::of::<PoolView>(),
+            success: Success::Json(SchemaOf::of::<PoolView>()),
             refusals: &[RefusalCode::InvalidPoolId, RefusalCode::UnknownPool],
         },
     },
@@ -82,7 +82,7 @@ static ROUTES: &[Route] = &[
         docs: Docs {
             summary: "Set the size of a pool or pattern, for good or until a time",
             request: Some(SchemaOf::of::<SetCapacity>()),
-            success: SchemaOf::of::<CapacitySet>(),
+            success: Success::Json(SchemaOf::of::<CapacitySet>()),
             refusals: &[
                 RefusalCode::InvalidPoolId,
                 RefusalCode::CapacityTooLarge,
@@ -100,8 +100,21 @@ static ROUTES: &[Route] = &[
         docs: Docs {
             summary: "Clear the size set on a pool or pattern, so its default applies again",
             request: None,
-            success: SchemaOf::of::<CapacityReset>(),
+            success: Success::Json(SchemaOf::of::<CapacityReset>()),
             refusals: &[RefusalCode::InvalidPoolId, RefusalCode::UnknownPool],
+        },
+    },
+    Route {
+        operation: Operation::WatchEvents,
+        method: Verb::Get,
+        path: "/events",
+        handler: watch_events,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Live updates: what changed, as it changes",
+            request: None,
+            success: Success::Events(SchemaOf::of::<Changes>()),
+            refusals: &[],
         },
     },
 ];
@@ -147,6 +160,10 @@ fn set_pool_capacity(mut call: Call) -> Handling {
 fn reset_pool_capacity(call: Call) -> Handling {
     let pool = call.pool();
     Box::pin(call.run(move |ops, now| ops.pools.reset_capacity(&pool, now)))
+}
+
+fn watch_events(call: Call) -> Handling {
+    Box::pin(std::future::ready(Ok(call.events())))
 }
 
 /// These walk the table, so a new route is covered as it is added.

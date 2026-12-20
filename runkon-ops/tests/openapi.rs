@@ -1,8 +1,8 @@
 //! The types a web API shows or takes have OpenAPI schemas (`utoipa` feature).
 
 use runkon_ops::{
-    CapacityReset, CapacitySet, HolderView, IdKind, PoolRef, PoolView, Refusal, RefusalCode,
-    RefusedId, SetCapacity,
+    CapacityReset, CapacitySet, Changes, HolderView, IdKind, PoolRef, PoolView, Refusal,
+    RefusalCode, RefusedId, SetCapacity, Topic,
 };
 use utoipa::OpenApi;
 
@@ -10,6 +10,7 @@ use utoipa::OpenApi;
 #[openapi(components(schemas(
     CapacityReset,
     CapacitySet,
+    Changes,
     HolderView,
     IdKind,
     PoolRef,
@@ -18,6 +19,7 @@ use utoipa::OpenApi;
     RefusalCode,
     RefusedId,
     SetCapacity,
+    Topic,
 )))]
 struct Api;
 
@@ -44,6 +46,7 @@ fn every_view_request_result_and_refusal_has_a_schema() {
     for name in [
         "CapacityReset",
         "CapacitySet",
+        "Changes",
         "HolderView",
         "IdKind",
         "PoolRef",
@@ -52,6 +55,7 @@ fn every_view_request_result_and_refusal_has_a_schema() {
         "RefusalCode",
         "RefusedId",
         "SetCapacity",
+        "Topic",
     ] {
         assert!(schemas[name].is_object(), "{name} has no schema");
     }
@@ -78,6 +82,7 @@ fn the_schemas_match_the_json() {
             "capacity_too_large"
         ])
     );
+    assert_eq!(schemas["Topic"]["enum"], serde_json::json!(["pools"]));
     let since = &schemas["HolderView"]["properties"]["since"];
     assert_eq!(since["format"], "date-time");
     let required = &schemas["SetCapacity"]["required"];
