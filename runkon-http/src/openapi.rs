@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::StatusCode;
 use runkon_ops::{
-    Added, AddedItem, BeingFixedCleared, ItemChanged, ItemView, QueueView, RefusalCode, Removed,
+    Added, BeingFixedCleared, ItemChanged, ItemView, QueueView, RefusalCode, Removed,
 };
 use runkon_queue::Placement;
 use serde_json::json;

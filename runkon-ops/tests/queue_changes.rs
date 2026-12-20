@@ -249,7 +249,8 @@ impl Setup {
             parent_workflow_run_id: None,
         };
         let run = self.runs.create_run(new, at).expect("create_run");
-        self.runs
+        let _ = self
+            .runs
             .update_run_status(&run.id, WorkflowRunStatus::Running, None, None, at)
             .expect("running");
         run.id
@@ -257,7 +258,8 @@ impl Setup {
 
     /// `run` ended with `status` at `at`.
     fn end_run(&self, run: &str, status: WorkflowRunStatus, at: DateTime<Utc>) {
-        self.runs
+        let _ = self
+            .runs
             .update_run_status(run, status, None, None, at)
             .expect("end the run");
     }

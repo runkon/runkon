@@ -252,8 +252,22 @@ fn matches(api: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), S
                 }
             }
             "allOf" => {
-                for part in rule.as_array().unwrap() {
-                    matches(api, part, value, at)?;
+                // Each part describes some of the fields, so a part sees only its own, and
+                // between them they must describe every one.
+                let parts = rule.as_array().unwrap();
+                let own: Vec<BTreeSet<&str>> =
+                    parts.iter().map(|part| described_fields(api, part)).collect();
+                for (name, _) in value.as_object().into_iter().flatten() {
+                    if !own.iter().any(|names| names.contains(name.as_str())) {
+                        return wrong(format!("{name} isn't described"));
+                    }
+                }
+                for (part, names) in parts.iter().zip(&own) {
+                    let mut seen = value.clone();
+                    if let Some(fields) = seen.as_object_mut() {
+                        fields.retain(|name, _| names.contains(name.as_str()));
+                    }
+                    matches(api, part, &seen, at)?;
                 }
             }
             "items" => {
@@ -283,6 +297,23 @@ fn matches(api: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// The names of the fields `schema` describes, through its `$ref` and `allOf`.
+fn described_fields<'a>(api: &'a Value, schema: &'a Value) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    if let Some(target) = schema["$ref"].as_str() {
+        names.extend(described_fields(api, resolve(api, target)));
+    }
+    if let Some(parts) = schema["allOf"].as_array().or(schema["oneOf"].as_array()) {
+        for part in parts {
+            names.extend(described_fields(api, part));
+        }
+    }
+    if let Some(properties) = schema["properties"].as_object() {
+        names.extend(properties.keys().map(String::as_str));
+    }
+    names
 }
 
 fn is_a(value: &Value, name: &str) -> bool {
