@@ -376,6 +376,10 @@ pub trait QueueHost<P>: Send + Sync {
     /// An error is logged, holds only this item (or its run) until the next poll and counts
     /// no attempt. An item it keeps from starting shows in
     /// [`Runner::start_holds`](crate::Runner::start_holds).
+    ///
+    /// A host that overrides this and shows its queue through `runkon-ops` gives
+    /// `runkon_ops::OpsHost::pool` the same answer: that process has no `QueueHost`, and
+    /// shows the phase's own pool for an item the runner hasn't lined up yet otherwise.
     fn pool(&self, item: &QueueItem<P>, phase: &PhaseDef) -> Result<PoolKey, QueueError> {
         let _ = item;
         Ok(phase.pool.clone())

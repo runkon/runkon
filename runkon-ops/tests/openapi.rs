@@ -1,23 +1,28 @@
 //! The types a web API shows or takes have OpenAPI schemas (`utoipa` feature).
 
 use runkon_ops::{
-    CapacityReset, CapacitySet, Changes, HolderView, IdKind, PoolRef, PoolView, Refusal,
-    RefusalCode, RefusedId, SetCapacity, Topic,
+    CapacityReset, CapacitySet, Changes, ClaimView, HolderView, IdKind, ItemFilter, ItemView,
+    PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId, RunnerView, SetCapacity, Topic,
 };
-use utoipa::OpenApi;
+use utoipa::openapi::schema::Schema;
+use utoipa::openapi::RefOr;
+use utoipa::{OpenApi, ToSchema};
 
 #[derive(OpenApi)]
 #[openapi(components(schemas(
     CapacityReset,
     CapacitySet,
     Changes,
+    ClaimView,
     HolderView,
     IdKind,
+    ItemFilter,
     PoolRef,
     PoolView,
     Refusal,
     RefusalCode,
     RefusedId,
+    RunnerView,
     SetCapacity,
     Topic,
 )))]
@@ -47,13 +52,16 @@ fn every_view_request_result_and_refusal_has_a_schema() {
         "CapacityReset",
         "CapacitySet",
         "Changes",
+        "ClaimView",
         "HolderView",
         "IdKind",
+        "ItemFilter",
         "PoolRef",
         "PoolView",
         "Refusal",
         "RefusalCode",
         "RefusedId",
+        "RunnerView",
         "SetCapacity",
         "Topic",
     ] {
@@ -79,12 +87,96 @@ fn the_schemas_match_the_json() {
             "unknown_pool",
             "invalid_pool_id",
             "invalid_until",
-            "capacity_too_large"
+            "capacity_too_large",
+            "item_not_found",
+            "invalid_item_id"
         ])
     );
-    assert_eq!(schemas["Topic"]["enum"], serde_json::json!(["pools"]));
+    assert_eq!(schemas["Topic"]["enum"], serde_json::json!(["pools", "queue"]));
     let since = &schemas["HolderView"]["properties"]["since"];
     assert_eq!(since["format"], "date-time");
     let required = &schemas["SetCapacity"]["required"];
     assert_eq!(*required, serde_json::json!(["capacity"]));
+}
+
+/// A host's detail.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[allow(dead_code)]
+struct TicketDetail {
+    repo: String,
+    number: u32,
+}
+
+/// Another host's detail.
+#[derive(serde::Serialize, utoipa::ToSchema)]
+#[allow(dead_code)]
+struct MessageDetail {
+    words: usize,
+}
+
+/// The schemas of `T` and of every type in it, as an OpenAPI description would have them.
+fn schemas_of<T: ToSchema>() -> serde_json::Value {
+    let mut schemas: Vec<(String, RefOr<Schema>)> = vec![(T::name().into_owned(), T::schema())];
+    T::schemas(&mut schemas);
+    let map: serde_json::Map<String, serde_json::Value> = schemas
+        .into_iter()
+        .map(|(name, schema)| (name, serde_json::to_value(schema).unwrap()))
+        .collect();
+    serde_json::Value::Object(map)
+}
+
+#[test]
+fn the_queue_views_have_schemas_with_the_hosts_detail() {
+    for (detail, field) in [("TicketDetail", "repo"), ("MessageDetail", "words")] {
+        let schemas = match detail {
+            "TicketDetail" => schemas_of::<QueueView<TicketDetail>>(),
+            _ => schemas_of::<QueueView<MessageDetail>>(),
+        };
+        for name in [
+            "QueueView",
+            "ItemView",
+            "RunnerView",
+            "ClaimView",
+            "Wait",
+            "Pause",
+            detail,
+        ] {
+            assert!(schemas[name].is_object(), "{name} has no schema");
+        }
+        let item = &schemas["ItemView"];
+        assert_eq!(
+            item["properties"]["detail"]["$ref"],
+            format!("#/components/schemas/{detail}")
+        );
+        assert!(item["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("detail")));
+        assert!(schemas[detail]["properties"][field].is_object());
+        assert_eq!(
+            schemas["QueueView"]["properties"]["items"]["items"]["$ref"],
+            "#/components/schemas/ItemView"
+        );
+
+        // Every reference leads to a schema that is there.
+        let mut found = Vec::new();
+        refs(&schemas, &mut found);
+        for target in found {
+            let name = target.trim_start_matches("#/components/schemas/");
+            assert!(schemas[name].is_object(), "{target} leads nowhere");
+        }
+    }
+}
+
+#[test]
+fn the_views_never_describe_a_token() {
+    let schemas = schemas_of::<ItemView<TicketDetail>>();
+    for name in ["ItemView", "ClaimView"] {
+        let properties = schemas[name]["properties"].as_object().unwrap();
+        assert!(!properties.contains_key("token"), "{name}");
+        assert!(!properties.contains_key("generation"), "{name}");
+    }
+    let runner = schemas_of::<RunnerView>();
+    let properties = runner["RunnerView"]["properties"].as_object().unwrap();
+    assert!(!properties.contains_key("generation"));
 }

@@ -146,7 +146,8 @@ pub use remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries};
 pub use remove::{ItemRevision, RemoveBlock, RemoveBlocked, RemoveOutcome};
 pub use runkon_pool::{Fenced, PoolKey};
 pub use runner::{
-    queue_busy, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores, RUNNER_CLAIMANT,
+    queue_busy, queue_busy_in, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores,
+    RUNNER_CLAIMANT,
 };
 pub use runner_store::{
     GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease,

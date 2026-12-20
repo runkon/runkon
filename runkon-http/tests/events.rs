@@ -11,10 +11,11 @@ use std::time::Duration;
 
 use axum::Router;
 use chrono::Utc;
-use common::{disk_error, empty, ops_and_store, request, send, Events, Fixed};
+use common::{disk_error, empty, ops_and_store, queue_ops, request, send, Events, Fixed};
 use runkon_http::{read_only, with_changes, Action, HttpConfig, LiveUpdates, Operation};
 use runkon_ops::{ChangeWatcher, PoolOps, Topic};
 use runkon_pool::{InMemoryPoolStore, PoolKey, PoolStore};
+use runkon_queue::{Pause, RunnerStore};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{sleep, timeout, Instant};
@@ -331,4 +332,25 @@ async fn an_open_stream_ends_when_the_server_shuts_down() {
     };
     let limit = Duration::from_secs(30);
     timeout(limit, client).await.expect("the shutdown hangs");
+}
+
+/// With the real clock: the pause runs out by the time of day.
+#[tokio::test]
+async fn a_pause_that_runs_out_is_reported_on_the_queue_topic() {
+    let (ops, queue) = queue_ops(|| Ok(()));
+    let until = Utc::now() + chrono::Duration::seconds(3);
+    let pause = Pause::new("release", Utc::now()).until(until);
+    queue
+        .set_paused(Some(pause), Utc::now())
+        .expect("set_paused");
+    let live = LiveUpdates::with_interval(ops.watcher(), Duration::from_millis(100));
+    let config = HttpConfig::default().with_live_updates(live);
+    let router = read_only(ops, config);
+    let mut events = Events::open(&router).await;
+    let first = events.next().await;
+    assert_eq!(first, Some(json!({ "topics": ["pools", "queue"] })));
+
+    let next = timeout(Duration::from_secs(30), events.next()).await;
+    assert_eq!(next.expect("a message"), Some(json!({ "topics": ["queue"] })));
+    assert!(Utc::now() >= until);
 }

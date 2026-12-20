@@ -10,6 +10,7 @@ use runkon_flow::types::WorkflowRun;
 
 use super::{flow_err, lease_ran_out, phase_run};
 use crate::error::QueueError;
+use crate::item::StoredItem;
 use crate::store::QueueStore;
 
 /// Whether any item of `queue` that isn't done has a phase run in `runs` that is working
@@ -29,7 +30,21 @@ pub fn queue_busy(
     runs: &dyn WorkflowPersistence,
     now: DateTime<Utc>,
 ) -> Result<bool, QueueError> {
-    let items = queue.list_open()?;
+    queue_busy_in(&queue.list_open()?, runs, now)
+}
+
+/// [`queue_busy`] over `items` the caller has already read with
+/// [`QueueStore::list_open`], for a caller that needs the items for something else too and
+/// so reads them once.
+///
+/// It reads `runs` once with `list_active_runs`, plus one `get_run` for each item's run
+/// that the list left out: a run that ended before the runner moved its item on, or one
+/// past a backend's cap on the list.
+pub fn queue_busy_in(
+    items: &[StoredItem],
+    runs: &dyn WorkflowPersistence,
+    now: DateTime<Utc>,
+) -> Result<bool, QueueError> {
     let run_ids: Vec<&str> = items.iter().filter_map(phase_run).collect();
     if run_ids.is_empty() {
         return Ok(false);
