@@ -885,12 +885,11 @@ impl ToolCallLender {
 
     fn take_back(&self, state: &mut LenderState) {
         let mut slot = lock(&self.current);
-        match self.config.store.reinstate(
-            &self.pool,
-            &self.holder,
-            self.lease,
-            chrono::Utc::now(),
-        ) {
+        match self
+            .config
+            .store
+            .reinstate(&self.pool, &self.holder, self.lease, chrono::Utc::now())
+        {
             Ok(place) => {
                 tracing::info!(
                     "run {}: takes its place in pool {} back; its agent works again",
@@ -1662,7 +1661,10 @@ mod tests {
         lender.ended("t1");
         let held = agent_places(&store);
         assert_eq!(held.len(), 2, "taken back over the size: {held:?}");
-        let place = state.pools.current_place().expect("the run holds a place again");
+        let place = state
+            .pools
+            .current_place()
+            .expect("the run holds a place again");
         assert_eq!(place.holder.part(), "a");
         assert!(!lender.close());
     }
@@ -1707,7 +1709,10 @@ mod tests {
         lender.started("t2", false);
         lender.evaluate();
         assert!(state.pools.current_place().is_none());
-        assert!(agent_places(&store).is_empty(), "a late report takes nothing");
+        assert!(
+            agent_places(&store).is_empty(),
+            "a late report takes nothing"
+        );
         release_all(&mut state);
         assert!(agent_places(&store).is_empty());
     }
@@ -1732,26 +1737,41 @@ mod tests {
     fn hold_or_another_pool_gets_no_lender() {
         let store: Arc<dyn PoolStore> = store(&[("agent", 1), ("x", 1)]);
         let mut state = bare_state();
-        state
-            .pools
-            .set_config(Arc::new(PoolConfig::new(Arc::clone(&store), DEFAULT_AGENT_POOL)));
+        state.pools.set_config(Arc::new(PoolConfig::new(
+            Arc::clone(&store),
+            DEFAULT_AGENT_POOL,
+        )));
         let pool = enter_step_in(&mut state, "a", StepPool::DeclaredOrAgent(None)).expect("ok");
-        assert!(tool_call_lender(&state, "a", pool.as_ref(), state.cancellation.clone()).is_none(), "Hold");
+        assert!(
+            tool_call_lender(&state, "a", pool.as_ref(), state.cancellation.clone()).is_none(),
+            "Hold"
+        );
         state.exec_config.long_tool_calls = Some(LongToolCalls::GiveBackAfter(LONG));
         assert!(
             tool_call_lender(&state, "a", pool.as_ref(), state.cancellation.clone()).is_some(),
             "the run's own setting"
         );
         assert!(
-            tool_call_lender(&state, "a", Some(&PoolKey::new("x")), state.cancellation.clone())
-                .is_none(),
+            tool_call_lender(
+                &state,
+                "a",
+                Some(&PoolKey::new("x")),
+                state.cancellation.clone()
+            )
+            .is_none(),
             "not the pool the step needs"
         );
         let mut inherited = lending_state(&store);
         inherited.pools.set_inherited(vec![PoolKey::new("agent")]);
         let pool = enter_step_in(&mut inherited, "a", StepPool::DeclaredOrAgent(None)).expect("ok");
         assert!(
-            tool_call_lender(&inherited, "a", pool.as_ref(), inherited.cancellation.clone()).is_none(),
+            tool_call_lender(
+                &inherited,
+                "a",
+                pool.as_ref(),
+                inherited.cancellation.clone()
+            )
+            .is_none(),
             "a parent's place"
         );
         let mut off = lending_state(&store);
@@ -1759,7 +1779,10 @@ mod tests {
         off.exec_config.long_tool_calls = Some(LongToolCalls::Hold);
         release_all(&mut state);
         let pool = enter_step_in(&mut off, "a", StepPool::DeclaredOrAgent(None)).expect("ok");
-        assert!(tool_call_lender(&off, "a", pool.as_ref(), off.cancellation.clone()).is_none(), "off for the run");
+        assert!(
+            tool_call_lender(&off, "a", pool.as_ref(), off.cancellation.clone()).is_none(),
+            "off for the run"
+        );
     }
 
     /// A store whose `release` and `reinstate` fail while `fail` is set.
@@ -1781,10 +1804,24 @@ mod tests {
     type Now = chrono::DateTime<chrono::Utc>;
 
     impl PoolStore for FlakyStore {
-        fn acquire(&self, p: &PoolKey, h: &Holder, pr: i64, l: chrono::Duration, n: Now) -> Pr<Option<Place>> {
+        fn acquire(
+            &self,
+            p: &PoolKey,
+            h: &Holder,
+            pr: i64,
+            l: chrono::Duration,
+            n: Now,
+        ) -> Pr<Option<Place>> {
             self.inner.acquire(p, h, pr, l, n)
         }
-        fn reacquire(&self, p: &PoolKey, h: &Holder, pr: i64, l: chrono::Duration, n: Now) -> Pr<Option<Place>> {
+        fn reacquire(
+            &self,
+            p: &PoolKey,
+            h: &Holder,
+            pr: i64,
+            l: chrono::Duration,
+            n: Now,
+        ) -> Pr<Option<Place>> {
             self.inner.reacquire(p, h, pr, l, n)
         }
         fn reinstate(&self, p: &PoolKey, h: &Holder, l: chrono::Duration, n: Now) -> Pr<Place> {
@@ -1801,7 +1838,13 @@ mod tests {
         fn join(&self, p: &PoolKey, h: &Holder, pr: i64, n: Now) -> Pr<bool> {
             self.inner.join(p, h, pr, n)
         }
-        fn transfer(&self, place: &Place, to: &Holder, l: chrono::Duration, n: Now) -> Pr<Fenced<Place>> {
+        fn transfer(
+            &self,
+            place: &Place,
+            to: &Holder,
+            l: chrono::Duration,
+            n: Now,
+        ) -> Pr<Fenced<Place>> {
             self.inner.transfer(place, to, l, n)
         }
         fn cancel_wait(&self, p: &PoolKey, h: &Holder) -> Pr<bool> {
@@ -1845,17 +1888,26 @@ mod tests {
 
         flaky.fail.store(true, Ordering::SeqCst);
         lender.evaluate();
-        assert!(state.pools.current_place().is_some(), "kept after a failed release");
+        assert!(
+            state.pools.current_place().is_some(),
+            "kept after a failed release"
+        );
         flaky.fail.store(false, Ordering::SeqCst);
         lender.evaluate();
-        assert!(state.pools.current_place().is_none(), "given back on the next tick");
+        assert!(
+            state.pools.current_place().is_none(),
+            "given back on the next tick"
+        );
 
         flaky.fail.store(true, Ordering::SeqCst);
         lender.ended("t1");
         assert!(state.pools.current_place().is_none(), "not taken back yet");
         flaky.fail.store(false, Ordering::SeqCst);
         lender.evaluate();
-        assert!(state.pools.current_place().is_some(), "taken back on the next tick");
+        assert!(
+            state.pools.current_place().is_some(),
+            "taken back on the next tick"
+        );
         assert_eq!(agent_places(&store).len(), 1);
     }
 }

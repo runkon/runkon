@@ -1299,13 +1299,15 @@ impl FlowEngineBuilder {
             workflow_resolver: self.workflow_resolver.map(Arc::from),
             event_sinks: self.event_sinks,
             pool_config: self.pool_store.map(|store| {
-                Arc::new(crate::pools::PoolConfig::new(
-                    store,
-                    self.agent_pool.unwrap_or_else(|| {
-                        crate::types::PoolKey::new(crate::pools::DEFAULT_AGENT_POOL)
-                    }),
+                Arc::new(
+                    crate::pools::PoolConfig::new(
+                        store,
+                        self.agent_pool.unwrap_or_else(|| {
+                            crate::types::PoolKey::new(crate::pools::DEFAULT_AGENT_POOL)
+                        }),
+                    )
+                    .with_long_tool_calls(self.long_tool_calls),
                 )
-                .with_long_tool_calls(self.long_tool_calls))
             }),
             active_runs: Mutex::new(HashMap::new()),
         })

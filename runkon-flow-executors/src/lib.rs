@@ -4,9 +4,9 @@ pub mod correction;
 pub mod error;
 pub mod output;
 pub mod path_env;
-pub mod tool_call_sink;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_support;
+pub mod tool_call_sink;
 
 pub use agent_loader::{find_agent, ConfigDir, DEFAULT_CONFIG_DIR};
 pub use channel_sink::ChannelEventSink;
