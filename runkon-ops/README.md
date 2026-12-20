@@ -1,6 +1,6 @@
 # runkon-ops
 
-What people do with runkon from a CLI, a terminal UI or a web app, as functions with a typed request, result and refusal. So far it covers the pools: list them, set and reset their sizes, and find out when they changed.
+What people do with runkon from a CLI, a terminal UI or a web app, as functions with a typed request, result and refusal. So far it covers the pools (list them, set and reset their sizes) and the queue (list its items, each with what it waits for), and finds out when they changed.
 
 [![crates.io](https://img.shields.io/crates/v/runkon-ops.svg)](https://crates.io/crates/runkon-ops)
 [![docs.rs](https://docs.rs/runkon-ops/badge.svg)](https://docs.rs/runkon-ops)
@@ -26,9 +26,26 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 - **Lowering a size takes no place back at once.** The result shows more holders than places until they leave, and a run over the size gives its place up at its next step. 0 holds the pool. `with_max_capacity` sets an upper limit; there is none by default.
 - **Several steps.** The check that a pool is known and the write are separate steps in the store. At worst, a size is set for a pool that was just forgotten.
 
+### The queue
+
+`QueueOps` reads a runner's stores (`runkon_queue::RunnerStores`) from any process, with no runner in it.
+
+| Operation | What it returns | Refusals |
+|---|---|---|
+| `list(filter, now)` | a `QueueView`: the runner, whether the queue is `busy`, the pause while it holds, and the open items (`ItemFilter::Open`) or all of them (`All`), in queue order | none |
+| `get(item, now)` | one item's `ItemView`, open or done | `item_not_found`, `invalid_item_id` |
+
+- **What each item waits for.** An `ItemView` has runkon's fields (phase, dependencies, `after` hold, park, claim, attempts), a `wait` and the host's `detail`. The wait is `runkon_queue::wait_for`'s answer, from facts gathered here: the item's open blockers, its `after` hold, the runner's pause, the host's hold on its start, its place in its pool's line, the runner, and a usage hold. A host writes none of that.
+- **The host's part is `OpsHost`**, apart from its `QueueHost`, which only the runner's process has. Only `item` must be written: a label, a link and the host's own detail, whose type the host chooses. `blocker` resolves a dependency outside the queue (by default it can't tell, so it blocks, shown by its kind and id), and `pool` the pool of a phase (by default the phase's own). Each is called for every row, so it must read local data only, never the network.
+- **The pool of an item's next phase** is the one the runner put it in, as a holder or a waiter. For an item not in a pool yet, it is `OpsHost::pool`'s answer. A host whose `QueueHost::pool` answers otherwise gives the same answer there.
+- **With no runner live**, an item that could start waits for `RunnerStopped`: its place in a pool's line doesn't count, since nothing would start it.
+- **The cost of a call is fixed.** `list` reads the items once, the pools once and the runner once (and the pause when no runner ever started), plus the active runs once for `busy`, however many items there are. Only a run that ended before the runner noticed is read on its own.
+- **No claim token** is shown, nor a lease's generation.
+- An item whose data isn't the host's type fails the whole call, as a store error does.
+
 ### Live updates
 
-`ChangeWatcher::poll(now)` reads the pools, compares them with its last reading and returns the topics that differ, so far only `pools`. It sees changes by any process, and what no write announces, such as a size whose time limit ran out. A renewed lease is no change. The first poll only records, and a failed one keeps the last reading. It has no thread or timer, so call it in your own loop:
+`ChangeWatcher::poll(now)` reads the pools, and the queue when it was given one with `with_queue`, compares them with its last reading and returns the topics that differ: `pools` and `queue`. It sees changes by any process, and what no write announces, such as a size whose time limit ran out or a pause that ran out. A renewed lease or a runner's heartbeat is no change. The first poll only records, and a failed one keeps the last reading. It has no thread or timer, so call it in your own loop:
 
 ```rust
 use runkon_ops::{ChangeWatcher, OpError, PoolOps};
@@ -47,7 +64,7 @@ fn watch(pools: PoolOps) -> Result<(), OpError> {
 
 Labels are compared too. The hook runs for every row at every poll, and a label with a running time in it, such as "for 5 min", is reported each time it moves.
 
-The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. For a web or phone app, [`runkon-http`](../runkon-http/) has the routes. The plan for the queue and the runs is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
+The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. For a web or phone app, [`runkon-http`](../runkon-http/) has the routes. The plan for the queue's changes and the runs is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
 
 ## Install
 
@@ -58,7 +75,7 @@ runkon-ops = "0.21.0-alpha"
 
 Optional features:
 
-- `utoipa` — OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request, changes and refusals
+- `utoipa` — OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request, changes and refusals. `QueueView<D>` and `ItemView<D>` are named without `D`, and their `detail` refers to `D`'s own schema
 
 ## Usage
 

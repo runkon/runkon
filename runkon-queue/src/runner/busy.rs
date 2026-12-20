@@ -5,11 +5,12 @@ use std::collections::HashMap;
 
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::traits::persistence::{WorkflowPersistence, ACTIVE_RUNS_LIMIT};
 use runkon_flow::types::WorkflowRun;
 
 use super::{flow_err, lease_ran_out, phase_run};
 use crate::error::QueueError;
+use crate::item::StoredItem;
 use crate::store::QueueStore;
 
 /// Whether any item of `queue` that isn't done has a phase run in `runs` that is working
@@ -29,7 +30,22 @@ pub fn queue_busy(
     runs: &dyn WorkflowPersistence,
     now: DateTime<Utc>,
 ) -> Result<bool, QueueError> {
-    let items = queue.list_open()?;
+    queue_busy_in(&queue.list_open()?, runs, now)
+}
+
+/// [`queue_busy`] over `items` the caller has already read with
+/// [`QueueStore::list_open`], for a caller that needs the items for something else too and
+/// so reads them once.
+///
+/// It reads `runs` once with `list_active_runs`. A run the list leaves out has ended, so
+/// it doesn't count, and the reads don't grow with the items. Only a list as long as a
+/// backend's cap ([`ACTIVE_RUNS_LIMIT`]) may have cut a working run off, and then each
+/// run it left out is read with `get_run`.
+pub fn queue_busy_in(
+    items: &[StoredItem],
+    runs: &dyn WorkflowPersistence,
+    now: DateTime<Utc>,
+) -> Result<bool, QueueError> {
     let run_ids: Vec<&str> = items.iter().filter_map(phase_run).collect();
     if run_ids.is_empty() {
         return Ok(false);
@@ -52,9 +68,9 @@ pub fn queue_busy(
     )
 }
 
-/// Whether any of `run_ids` works at `now`. A run in `listed` is judged from there; one
-/// that isn't is read with `lookup`, since a backend may cap its list (the SQLite one
-/// does) and a working run left out of it must still count.
+/// Whether any of `run_ids` works at `now`. A run in `listed` is judged from there. One
+/// that isn't has ended, unless `listed` is as long as a backend's cap: then it may have
+/// been cut off, and it is read with `lookup` so that a working run still counts.
 fn any_working(
     run_ids: &[&str],
     listed: &[WorkflowRun],
@@ -70,6 +86,9 @@ fn any_working(
             Some(_) => {}
             None => unlisted.push(run_id),
         }
+    }
+    if listed.len() < ACTIVE_RUNS_LIMIT {
+        return Ok(false);
     }
     for run_id in unlisted {
         if lookup(run_id)?.is_some_and(|run| is_working(&run, now)) {
@@ -119,15 +138,26 @@ mod tests {
     }
 
     #[test]
-    fn a_working_run_the_list_left_out_still_counts() {
+    fn a_working_run_a_full_list_left_out_still_counts() {
         let run = pending_run();
+        let mut full = vec![pending_run(); ACTIVE_RUNS_LIMIT];
+        for (n, r) in full.iter_mut().enumerate() {
+            r.id = format!("listed-{n}");
+            r.status = WorkflowRunStatus::Waiting;
+        }
         let busy = any_working(
             &[run.id.as_str()],
-            &[],
+            &full,
             |_| Ok(Some(run.clone())),
             Utc::now(),
         );
         assert!(busy.unwrap());
+    }
+
+    #[test]
+    fn a_run_a_short_list_left_out_is_not_looked_up() {
+        let busy = any_working(&["gone"], &[], |id| panic!("looked up {id}"), Utc::now());
+        assert!(!busy.unwrap());
     }
 
     #[test]

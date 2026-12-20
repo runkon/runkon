@@ -266,20 +266,34 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
 /// joined them.
 pub fn place_in_line(status: &PoolStatus, item: &ItemId) -> Option<PoolLine> {
     let id = item.to_string();
-    let is_item =
-        |holder: &Holder| matches!(holder, Holder::QueueItem { item_id, .. } if *item_id == id);
-    if status.places.iter().any(|p| is_item(&p.holder)) {
+    if status.places.iter().any(|p| is_item(&p.holder, &id, None)) {
         return None;
     }
     let place = status
         .waiters
         .iter()
-        .position(|w| is_item(&w.holder))
+        .position(|w| is_item(&w.holder, &id, None))
         .map(|i| i + 1);
     Some(PoolLine {
         pool: status.pool.clone(),
         place_in_line: place,
     })
+}
+
+/// Whether `item` holds a place in the pool `status` describes, or waits for one: for its
+/// phase `phase` when that is given, for any phase when it is `None`.
+pub fn holds_or_waits(status: &PoolStatus, item: &ItemId, phase: Option<&PhaseName>) -> bool {
+    let id = item.to_string();
+    status.places.iter().any(|p| is_item(&p.holder, &id, phase))
+        || status
+            .waiters
+            .iter()
+            .any(|w| is_item(&w.holder, &id, phase))
+}
+
+fn is_item(holder: &Holder, id: &str, phase: Option<&PhaseName>) -> bool {
+    matches!(holder, Holder::QueueItem { item_id, phase: at }
+        if item_id == id && phase.is_none_or(|p| at == p.as_str()))
 }
 
 /// `item`'s line in `pool`, the host's answer to
@@ -684,6 +698,28 @@ mod tests {
             Some(line(None))
         );
         assert_eq!(place_in_line(&status(&[&mine], &[]), &me), None);
+    }
+
+    #[test]
+    fn holds_or_waits_filters_by_phase() {
+        let me = ItemId::new();
+        let mine = me.to_string();
+        let other = ItemId::new().to_string();
+        let mut held = status(&[&mine], &[]);
+        let mut waits = status(&[], &[&mine]);
+        let run = PhaseName::new("run");
+        let merge = PhaseName::new("merge");
+        for s in [&held, &waits] {
+            assert!(holds_or_waits(s, &me, Some(&run)));
+            assert!(holds_or_waits(s, &me, None));
+            assert!(!holds_or_waits(s, &me, Some(&merge)));
+        }
+        assert!(!holds_or_waits(&status(&[&other], &[&other]), &me, None));
+        held.places[0].holder = Holder::run("r1", "s");
+        waits.waiters[0].holder = Holder::run("r1", "s");
+        for s in [&held, &waits] {
+            assert!(!holds_or_waits(s, &me, None));
+        }
     }
 
     #[test]

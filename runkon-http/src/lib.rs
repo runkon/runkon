@@ -61,6 +61,8 @@
 //! | `GET /pools/{pool}` | [`PoolOps::get`] | [`PoolView`] |
 //! | `PUT /pools/{pool}/capacity` | [`PoolOps::set_capacity`] with a [`SetCapacity`] | [`CapacitySet`] |
 //! | `DELETE /pools/{pool}/capacity` | [`PoolOps::reset_capacity`] | [`CapacityReset`] |
+//! | `GET /queue` | [`QueueOps::list`], `?items=open` (the default) or `?items=all` | [`QueueView`] |
+//! | `GET /queue/{item}` | [`QueueOps::get`] | [`ItemView`] |
 //! | `GET /events` | [live updates](#live-updates) | a stream of [`Changes`] |
 //!
 //! `{pool}` is the pool's id, which every view has as `id`, and not its key:
@@ -71,10 +73,53 @@
 //! text, and URL clients drop such a segment, also when it is written `%2E`. They are in
 //! `GET /pools`, but give pools other names.
 //!
+//! The queue's routes are there only when the [`Ops`] have a queue, given with
+//! [`Ops::with_queue`]. `{item}` is the item's id, `id` in its view. Each item has what it
+//! waits for, as `wait`, and the host's own fields, as `detail`, whose type the host's
+//! [`OpsHost`](runkon_ops::OpsHost) chooses:
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+//! use runkon_http::{HttpConfig, Ops};
+//! use runkon_ops::{ItemText, OpsHost, PoolOps, QueueOps};
+//! use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
+//! use runkon_queue::{InMemoryQueueStore, PhaseDef, Phases, QueueItem, RunnerStores};
+//!
+//! /// Shows an item by its JSON, with no detail of its own.
+//! struct Plain;
+//!
+//! impl OpsHost<serde_json::Value> for Plain {
+//!     type ItemDetail = String;
+//!
+//!     fn item(&self, item: &QueueItem<serde_json::Value>) -> ItemText<String> {
+//!         ItemText::new(item.payload.to_string(), String::new())
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let pools = InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)])?;
+//! let pools: Arc<dyn PoolStore> = Arc::new(pools);
+//! let queue = Arc::new(InMemoryQueueStore::new());
+//! let stores = RunnerStores {
+//!     queue: queue.clone(),
+//!     runner: queue,
+//!     pools: Arc::clone(&pools),
+//!     runs: Arc::new(InMemoryWorkflowPersistence::new()),
+//! };
+//! let phases = Phases::new(vec![PhaseDef::new("run", "build", "agent")])?;
+//! let ops = Ops::from(PoolOps::new(pools)).with_queue(QueueOps::new(stores, phases, Plain));
+//! let _api = runkon_http::read_only(ops, HttpConfig::default());
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Live updates
 //!
 //! `GET /events` is a stream of server-sent events with one kind of message, which names the
-//! [`Topic`]s that changed, so a screen knows when to fetch them again:
+//! [`Topic`]s that changed (`pools`, and `queue` when there is a queue), so a screen knows when
+//! to fetch them again:
 //!
 //! ```text
 //! event: changed
@@ -92,7 +137,8 @@
 //! - A silent stream gets a comment every 15 seconds.
 //!
 //! [`LiveUpdates`], given to [`HttpConfig::with_live_updates`], sets another interval, and lets
-//! the host [listen](LiveUpdates::subscribe) too, for an event stream of its own.
+//! the host [listen](LiveUpdates::subscribe) too, for an event stream of its own. Make it from
+//! [`Ops::watcher`], so it watches the queue too.
 //!
 //! **A host that shuts down gracefully must call [`LiveUpdates::close`]** when it begins to.
 //! Otherwise the server waits for the open streams, which don't end by themselves.
@@ -113,8 +159,8 @@
 //! 3. **The [`Authorizer`]**, under [`with_changes`]. The body isn't read before its yes.
 //!
 //! The checks cover this router only, not the host's other routes. [`read_only`] shows the
-//! pools, with their holders' labels, to anyone who can reach the server under an allowed
-//! name. The crate sends no CORS headers: a host whose pages are on another origin adds that
+//! pools, with their holders' labels, and the queue, with its items' labels and details, to
+//! anyone who can reach the server under an allowed name. The crate sends no CORS headers: a host whose pages are on another origin adds that
 //! layer itself.
 //!
 //! # Errors
@@ -131,6 +177,7 @@
 //! | 413 | `body_too_large`: over 64 KiB |
 //! | 415 | `unsupported_media_type`: not `application/json` |
 //! | 422 | `invalid_body`: JSON with wrong, missing or unknown fields |
+//! | 422 | `invalid_query`: a query string with a wrong value, such as `?items=done` |
 //! | 500 | `failed` |
 //!
 //! A 500 says nothing about the cause. That goes to the log, through `tracing`. So does each
@@ -145,7 +192,8 @@
 //!
 //! # Features
 //!
-//! - `utoipa`: the module `openapi` with the OpenAPI description of both routers.
+//! - `utoipa`: the module `openapi` with the OpenAPI description of both routers. The host's
+//!   item detail must then have a schema too ([`DetailSchema`]).
 //!
 //! [`PoolOps::list`]: runkon_ops::PoolOps::list
 //! [`PoolOps::get`]: runkon_ops::PoolOps::get
@@ -158,6 +206,10 @@
 //! [`ChangeWatcher`]: runkon_ops::ChangeWatcher
 //! [`Changes`]: runkon_ops::Changes
 //! [`Topic`]: runkon_ops::Topic
+//! [`QueueOps::list`]: runkon_ops::QueueOps::list
+//! [`QueueOps::get`]: runkon_ops::QueueOps::get
+//! [`QueueView`]: runkon_ops::QueueView
+//! [`ItemView`]: runkon_ops::ItemView
 
 mod auth;
 mod config;
@@ -169,10 +221,12 @@ mod live;
 pub mod openapi;
 mod routes;
 
+use std::fmt;
 use std::sync::Arc;
 
 use axum::Router;
-use runkon_ops::PoolOps;
+use runkon_ops::{ChangeWatcher, OpError, OpsHost, PoolOps, QueueOps, QueueReads};
+use serde::de::DeserializeOwned;
 
 pub use auth::{Action, Actor, Authorizer, Denied, Operation};
 pub use config::{ConfigError, HttpConfig, LOOPBACK_HOSTS};
@@ -180,20 +234,104 @@ pub use error::ErrorBody;
 pub use live::{LiveUpdates, Subscription};
 pub use routes::PoolList;
 
-/// The operations behind the routes. Made from a [`PoolOps`].
+/// The operations behind the routes. Made from a [`PoolOps`], with the queue's added by
+/// [`with_queue`](Self::with_queue).
 #[derive(Debug, Clone)]
 pub struct Ops {
     pub(crate) pools: PoolOps,
+    pub(crate) queue: Option<QueueRoutes>,
 }
 
 impl From<PoolOps> for Ops {
     fn from(pools: PoolOps) -> Self {
-        Self { pools }
+        Self { pools, queue: None }
     }
 }
 
+impl Ops {
+    /// The operations, with the queue's too: `GET /queue` and `GET /queue/{item}`, and the
+    /// `queue` topic of the live updates. Without this there are no queue routes.
+    ///
+    /// The host's [`ItemDetail`](OpsHost::ItemDetail) is each item's `detail` in the JSON.
+    /// With this crate's `utoipa` feature it must have a schema too ([`DetailSchema`]), which
+    /// the OpenAPI description shows.
+    #[must_use]
+    pub fn with_queue<P, H>(mut self, queue: QueueOps<P, H>) -> Self
+    where
+        P: DeserializeOwned + 'static,
+        H: OpsHost<P> + 'static,
+        H::ItemDetail: DetailSchema,
+    {
+        self.queue = Some(QueueRoutes {
+            reads: Arc::new(queue),
+            #[cfg(feature = "utoipa")]
+            schemas: openapi::QueueSchemas::of::<H::ItemDetail>(),
+        });
+        self
+    }
+
+    /// A watcher of everything these operations show: the pools, and the queue when there
+    /// is one. The routers make one when [`HttpConfig::with_live_updates`] gives none. A host
+    /// that makes its own [`LiveUpdates`] makes it from this.
+    pub fn watcher(&self) -> ChangeWatcher {
+        let watcher = ChangeWatcher::new(self.pools.clone());
+        match &self.queue {
+            Some(queue) => watcher.with_queue(Arc::clone(&queue.reads)),
+            None => watcher,
+        }
+    }
+
+    /// The queue's reads. The queue routes are mounted only when there are some.
+    pub(crate) fn queue(&self) -> Result<&dyn QueueReads, OpError> {
+        match &self.queue {
+            Some(queue) => Ok(queue.reads.as_ref()),
+            None => Err(OpError::failed("these operations have no queue")),
+        }
+    }
+}
+
+/// The queue's reads, and what the description says of them.
+#[derive(Clone)]
+pub(crate) struct QueueRoutes {
+    reads: Arc<dyn QueueReads>,
+    #[cfg(feature = "utoipa")]
+    pub(crate) schemas: openapi::QueueSchemas,
+}
+
+impl fmt::Debug for QueueRoutes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueRoutes")
+            .field("reads", &self.reads)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What the host's item detail needs, beyond `Serialize`, to be shown by the routes: with the
+/// `utoipa` feature, a schema (`utoipa::ToSchema`), for the OpenAPI description; without it,
+/// nothing. Every type that has what it needs has it.
+///
+/// So turning the feature on asks a schema of the host's detail type. Only the host builds
+/// this crate, so it is the host's choice.
+#[cfg(feature = "utoipa")]
+pub trait DetailSchema: utoipa::ToSchema {}
+
+#[cfg(feature = "utoipa")]
+impl<T: utoipa::ToSchema> DetailSchema for T {}
+
+/// What the host's item detail needs, beyond `Serialize`, to be shown by the routes: with the
+/// `utoipa` feature, a schema (`utoipa::ToSchema`), for the OpenAPI description; without it,
+/// nothing. Every type that has what it needs has it.
+///
+/// So turning the feature on asks a schema of the host's detail type. Only the host builds
+/// this crate, so it is the host's choice.
+#[cfg(not(feature = "utoipa"))]
+pub trait DetailSchema {}
+
+#[cfg(not(feature = "utoipa"))]
+impl<T: ?Sized> DetailSchema for T {}
+
 /// The reads. Nobody is asked who is calling: only the `Host` check stands between the pools
-/// and whoever can reach the server.
+/// and the queue and whoever can reach the server.
 pub fn read_only(ops: impl Into<Ops>, config: HttpConfig) -> Router {
     dispatch::router(ops.into(), config, None)
 }

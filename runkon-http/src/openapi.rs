@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::StatusCode;
-use runkon_ops::RefusalCode;
+use runkon_ops::{ItemView, QueueView, RefusalCode};
 use serde_json::json;
 use utoipa::openapi::content::ContentBuilder;
 use utoipa::openapi::example::ExampleBuilder;
@@ -18,21 +18,23 @@ use utoipa::openapi::header::HeaderBuilder;
 use utoipa::openapi::path::{HttpMethod, OperationBuilder, ParameterBuilder, ParameterIn};
 use utoipa::openapi::request_body::RequestBodyBuilder;
 use utoipa::openapi::response::{Response, ResponseBuilder};
-use utoipa::openapi::schema::{ComponentsBuilder, Object, Schema, Type};
+use utoipa::openapi::schema::{ComponentsBuilder, Object, ObjectBuilder, Schema, Type};
 use utoipa::openapi::{InfoBuilder, OpenApi, OpenApiBuilder, Paths, Ref, RefOr, Required};
 use utoipa::ToSchema;
 
 use crate::error::{refusal_status, ApiCode, ErrorBody};
 use crate::routes::{mounted, Route, Verb};
+use crate::Ops;
 
-/// The description of [`read_only`](crate::read_only)'s routes.
-pub fn read_only() -> OpenApi {
-    describe(false)
+/// The description of the routes [`read_only`](crate::read_only) makes from `ops`: the
+/// queue's are there when `ops` has a queue, with the host's item detail.
+pub fn read_only(ops: &Ops) -> OpenApi {
+    describe(ops, false)
 }
 
-/// The description of [`with_changes`](crate::with_changes)'s routes.
-pub fn with_changes() -> OpenApi {
-    describe(true)
+/// The description of the routes [`with_changes`](crate::with_changes) makes from `ops`.
+pub fn with_changes(ops: &Ops) -> OpenApi {
+    describe(ops, true)
 }
 
 /// What the description says of a route that the route itself doesn't.
@@ -43,6 +45,16 @@ pub(crate) struct Docs {
     pub(crate) success: Success,
     /// The refusals of its operation.
     pub(crate) refusals: &'static [RefusalCode],
+    /// The parameters of its query string.
+    pub(crate) query: &'static [QueryDocs],
+}
+
+/// A parameter of a query string, whose value is one of `values`.
+pub(crate) struct QueryDocs {
+    pub(crate) name: &'static str,
+    pub(crate) description: &'static str,
+    pub(crate) values: &'static [&'static str],
+    pub(crate) default: &'static str,
 }
 
 /// The body of a 200.
@@ -50,22 +62,30 @@ pub(crate) enum Success {
     Json(SchemaOf),
     /// Server-sent events, each with this as its `data`.
     Events(SchemaOf),
+    /// The queue's view, whose items have the host's detail.
+    QueueView,
+    /// An item's view, with the host's detail.
+    ItemView,
 }
 
 impl Success {
-    fn schema(&self) -> &SchemaOf {
+    /// The schema, which for the queue's views comes from `ops`.
+    fn schema<'a>(&'a self, ops: &'a Ops) -> Option<&'a SchemaOf> {
+        let queue = ops.queue.as_ref().map(|queue| &queue.schemas);
         match self {
-            Self::Json(schema) | Self::Events(schema) => schema,
+            Self::Json(schema) | Self::Events(schema) => Some(schema),
+            Self::QueueView => queue.map(|schemas| &schemas.queue),
+            Self::ItemView => queue.map(|schemas| &schemas.item),
         }
     }
 
-    fn response(&self) -> Response {
+    fn response(&self, schema: &SchemaOf) -> Response {
         let (description, media) = match self {
-            Self::Json(_) => ("Done", "application/json"),
+            Self::Json(_) | Self::QueueView | Self::ItemView => ("Done", "application/json"),
             Self::Events(_) => (EVENTS, "text/event-stream"),
         };
         let content = ContentBuilder::new()
-            .schema(Some(self.schema().reference()))
+            .schema(Some(schema.reference()))
             .build();
         ResponseBuilder::new()
             .description(description)
@@ -83,6 +103,7 @@ const EVENTS: &str = "A stream of server-sent events that stays open. Each `chan
 type Schemas = Vec<(String, RefOr<Schema>)>;
 
 /// A type with a schema, as a value.
+#[derive(Clone, Copy)]
 pub(crate) struct SchemaOf {
     name: fn() -> Cow<'static, str>,
     collect: fn(&mut Schemas),
@@ -107,13 +128,34 @@ fn collect<T: ToSchema>(schemas: &mut Schemas) {
     T::schemas(schemas);
 }
 
-fn describe(with_changes: bool) -> OpenApi {
+/// The schemas of the queue's views, with the host's item detail, which
+/// [`Ops::with_queue`](crate::Ops::with_queue) keeps.
+#[derive(Clone, Copy)]
+pub(crate) struct QueueSchemas {
+    queue: SchemaOf,
+    item: SchemaOf,
+}
+
+impl QueueSchemas {
+    pub(crate) fn of<D: ToSchema>() -> Self {
+        Self {
+            queue: SchemaOf::of::<QueueView<D>>(),
+            item: SchemaOf::of::<ItemView<D>>(),
+        }
+    }
+}
+
+fn describe(ops: &Ops, with_changes: bool) -> OpenApi {
     let error = SchemaOf::of::<ErrorBody>();
     let mut schemas = Schemas::new();
     (error.collect)(&mut schemas);
     let mut paths = Paths::new();
-    for route in mounted(with_changes) {
-        (route.docs.success.schema().collect)(&mut schemas);
+    for route in mounted(with_changes, ops.queue.is_some()) {
+        // Every route mounted has its schema: the queue's are mounted with a queue only.
+        let Some(success) = route.docs.success.schema(ops) else {
+            continue;
+        };
+        (success.collect)(&mut schemas);
         if let Some(request) = &route.docs.request {
             (request.collect)(&mut schemas);
         }
@@ -122,13 +164,16 @@ fn describe(with_changes: bool) -> OpenApi {
             Verb::Put => HttpMethod::Put,
             Verb::Delete => HttpMethod::Delete,
         };
-        paths.add_path_operation(route.path, vec![method], operation(route, with_changes));
+        let operation = operation(route, success, with_changes);
+        paths.add_path_operation(route.path, vec![method], operation);
     }
     OpenApiBuilder::new()
         .info(
             InfoBuilder::new()
                 .title("runkon")
-                .description(Some("See and control runkon's pools, with live updates."))
+                .description(Some(
+                    "See and control runkon's pools and queue, with live updates.",
+                ))
                 .version(env!("CARGO_PKG_VERSION")),
         )
         .paths(paths)
@@ -138,12 +183,12 @@ fn describe(with_changes: bool) -> OpenApi {
         .build()
 }
 
-fn operation(route: &Route, with_authorizer: bool) -> OperationBuilder {
+fn operation(route: &Route, success: &SchemaOf, with_authorizer: bool) -> OperationBuilder {
     let docs = &route.docs;
     let mut operation = OperationBuilder::new()
         .operation_id(Some(route.operation.as_str()))
         .summary(Some(docs.summary))
-        .response("200", docs.success.response());
+        .response("200", docs.success.response(success));
     for name in parameters(route.path) {
         operation = operation.parameter(
             ParameterBuilder::new()
@@ -152,9 +197,24 @@ fn operation(route: &Route, with_authorizer: bool) -> OperationBuilder {
                 .required(Required::True)
                 .description(match name {
                     "pool" => Some("The id of a pool or pattern, as `id` in a pool gives it"),
+                    "item" => Some("The id of a queue item, as `id` in an item gives it"),
                     _ => None,
                 })
                 .schema(Some(Object::with_type(Type::String))),
+        );
+    }
+    for query in docs.query {
+        let values = ObjectBuilder::new()
+            .schema_type(Type::String)
+            .enum_values(Some(query.values.iter().copied()))
+            .default(Some(json!(query.default)));
+        operation = operation.parameter(
+            ParameterBuilder::new()
+                .name(query.name)
+                .parameter_in(ParameterIn::Query)
+                .required(Required::False)
+                .description(Some(query.description))
+                .schema(Some(values)),
         );
     }
     if let Some(request) = &docs.request {
@@ -187,7 +247,7 @@ fn errors(
 ) -> BTreeMap<StatusCode, Vec<(&'static str, &'static str)>> {
     let mut codes = vec![ApiCode::ForeignHost];
     // A stream has begun before the store is read, and a failure doesn't end it.
-    if matches!(route.docs.success, Success::Json(_)) {
+    if !matches!(route.docs.success, Success::Events(_)) {
         codes.push(ApiCode::Failed);
     }
     if !route.operation.is_read() {
@@ -195,6 +255,9 @@ fn errors(
     }
     if with_authorizer {
         codes.extend([ApiCode::Unauthenticated, ApiCode::Forbidden]);
+    }
+    if !route.docs.query.is_empty() {
+        codes.push(ApiCode::InvalidQuery);
     }
     if route.docs.request.is_some() {
         codes.extend([

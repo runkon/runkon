@@ -59,6 +59,7 @@ impl<T: Authorizer + ?Sized> Authorizer for Arc<T> {
 pub struct Action {
     operation: Operation,
     pool: Option<String>,
+    item: Option<String>,
 }
 
 impl Action {
@@ -68,6 +69,7 @@ impl Action {
         Self {
             operation,
             pool: None,
+            item: None,
         }
     }
 
@@ -75,6 +77,13 @@ impl Action {
     #[must_use]
     pub fn with_pool(mut self, id: impl Into<String>) -> Self {
         self.pool = Some(id.into());
+        self
+    }
+
+    /// The action on the queue item with this id.
+    #[must_use]
+    pub fn with_item(mut self, id: impl Into<String>) -> Self {
+        self.item = Some(id.into());
         self
     }
 
@@ -91,6 +100,12 @@ impl Action {
     /// change to it changes every pool it sizes.
     pub fn pool(&self) -> Option<&str> {
         self.pool.as_deref()
+    }
+
+    /// The queue item's id from the path, if the route has one. It is the caller's text, so
+    /// it may be no item's id: the operation checks that later.
+    pub fn item(&self) -> Option<&str> {
+        self.item.as_deref()
     }
 
     /// Whether the operation only reads.
@@ -114,6 +129,10 @@ pub enum Operation {
     ResetPoolCapacity,
     /// `GET /events`. It is asked about once, when the stream opens.
     WatchEvents,
+    /// `GET /queue`.
+    ListQueue,
+    /// `GET /queue/{item}`.
+    GetItem,
 }
 
 impl Operation {
@@ -126,13 +145,19 @@ impl Operation {
             Self::SetPoolCapacity => "pools.set_capacity",
             Self::ResetPoolCapacity => "pools.reset_capacity",
             Self::WatchEvents => "events.watch",
+            Self::ListQueue => "queue.list",
+            Self::GetItem => "queue.get",
         }
     }
 
     /// Whether it only reads.
     pub fn is_read(self) -> bool {
         match self {
-            Self::ListPools | Self::GetPool | Self::WatchEvents => true,
+            Self::ListPools
+            | Self::GetPool
+            | Self::WatchEvents
+            | Self::ListQueue
+            | Self::GetItem => true,
             Self::SetPoolCapacity | Self::ResetPoolCapacity => false,
         }
     }

@@ -562,6 +562,11 @@ To show what an item waits for, pass the host's answer to `pool_line(&statuses, 
 &item.id)` and set the result as `WaitFacts::pool_line`. `wait_for` then names the concrete
 pool, even one nobody uses yet.
 
+`runkon_ops::QueueOps` gathers this and every other `WaitFacts` field for a host that shows its
+queue in another process. That process has no `QueueHost`, so it takes the pool the runner put
+the item in, and for an item not in a pool yet asks `OpsHost::pool`. A host that overrides
+`QueueHost::pool` gives the same answer there.
+
 ### Giving the place back at a gate
 
 By default an item keeps its place while its run waits at a gate, so one merge that waits for
@@ -785,6 +790,9 @@ facts.host_hold = held
   `Runner::start_holds()` has it whole.
 - The store writes the list only when it changed. Avoid a reason that differs at every poll,
   such as a countdown: each change is a write of the whole list.
+
+`runkon_ops::QueueOps` does this for each item it lists, with the other facts, from one read of
+the runner record.
 
 ### Transient start errors
 

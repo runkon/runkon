@@ -10,9 +10,10 @@ use axum::http::Request;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use common::{
-    disk_error, empty, json_request, ops, request, send, working_ops, Events, Fixed, Reply,
+    disk_error, empty, json_request, queue_ops, request, send, working_queue_ops, Events, Fixed,
+    Reply, DONE_ITEM, NO_ITEM, OPEN_ITEM,
 };
-use runkon_http::{openapi, read_only, with_changes, Actor, Denied, HttpConfig};
+use runkon_http::{openapi, read_only, with_changes, Actor, Denied, HttpConfig, Ops};
 use serde_json::{json, Value};
 
 /// An operation, a status, and the `code` if it is an error.
@@ -54,7 +55,7 @@ fn described(api: &Value) -> BTreeSet<Answer> {
 
 /// Requests for one route that between them get every answer its operation can give.
 fn requests(method: &str, path: &str) -> Vec<Request<Body>> {
-    let at = |pool: &str| path.replace("{pool}", pool);
+    let at = |id: &str| path.replace("{pool}", id).replace("{item}", id);
     let agent = at("agent");
     let until = Utc::now() + chrono::Duration::hours(1);
     let typed = |body: String| {
@@ -77,7 +78,12 @@ fn requests(method: &str, path: &str) -> Vec<Request<Body>> {
         typed(json!({ "capacity": 9 }).to_string()),
         typed(json!({ "capacity": 2, "until": "2020-01-01T00:00:00Z" }).to_string()),
         request(method, &agent).body(Body::from("{}")).unwrap(),
+        empty(request(method, &format!("{agent}?items=done"))),
+        empty(request(method, &format!("{agent}?items=all"))),
     ];
+    for item in [OPEN_ITEM, DONE_ITEM, NO_ITEM] {
+        requests.push(empty(request(method, &at(item))));
+    }
     for pool in ["agent", "merge:*", "merge:shop~2Fmain", "merg:*", "a~2"] {
         for body in [
             json!({ "capacity": 2 }),
@@ -253,8 +259,19 @@ fn refs<'a>(json: &'a Value, found: &mut Vec<&'a str>) {
     }
 }
 
+/// The descriptions of the routers over `ops`: the reads, and with the changes.
+fn descriptions_of(ops: &Ops) -> [Value; 2] {
+    [openapi::read_only(ops), openapi::with_changes(ops)]
+        .map(|api| serde_json::to_value(api).unwrap())
+}
+
+/// The descriptions of the routers over the pools and the queue of the tests.
 fn descriptions() -> [Value; 2] {
-    [openapi::read_only(), openapi::with_changes()].map(|api| serde_json::to_value(api).unwrap())
+    descriptions_of(&working_queue_ops())
+}
+
+fn failing_ops() -> Ops {
+    queue_ops(|| Err(disk_error())).0
 }
 
 #[tokio::test]
@@ -262,8 +279,8 @@ async fn the_read_only_description_is_what_the_router_does() {
     let [api, _] = descriptions();
     let config = HttpConfig::default;
     let routers = [
-        read_only(working_ops(), config()),
-        read_only(ops(|| Err(disk_error())), config()),
+        read_only(working_queue_ops(), config()),
+        read_only(failing_ops(), config()),
     ];
     assert_eq!(seen(&api, &routers).await, described(&api));
 }
@@ -272,19 +289,19 @@ async fn the_read_only_description_is_what_the_router_does() {
 async fn the_description_with_changes_is_what_the_router_does() {
     let [_, api] = descriptions();
     let config = HttpConfig::default;
-    let answering = |answer| with_changes(working_ops(), config(), Fixed::new(answer));
+    let answering = |answer| with_changes(working_queue_ops(), config(), Fixed::new(answer));
     let routers = [
         answering(Ok(Actor::new("ann"))),
         answering(Err(Denied::unauthenticated("log in first"))),
         answering(Err(Denied::forbidden("not you"))),
-        with_changes(ops(|| Err(disk_error())), config(), Fixed::yes()),
+        with_changes(failing_ops(), config(), Fixed::yes()),
     ];
     assert_eq!(seen(&api, &routers).await, described(&api));
 }
 
 #[tokio::test]
 async fn a_message_of_the_event_stream_matches_its_schema() {
-    let router = read_only(working_ops(), HttpConfig::default());
+    let router = read_only(working_queue_ops(), HttpConfig::default());
     let message = Events::open(&router).await.next().await.unwrap();
     for api in descriptions() {
         let answer = &api["paths"]["/events"]["get"]["responses"]["200"];
@@ -300,7 +317,16 @@ fn the_descriptions_list_their_routes() {
         ids.sort();
         ids
     });
-    assert_eq!(reads, ["events.watch", "pools.get", "pools.list"]);
+    assert_eq!(
+        reads,
+        [
+            "events.watch",
+            "pools.get",
+            "pools.list",
+            "queue.get",
+            "queue.list"
+        ]
+    );
     assert_eq!(
         all,
         [
@@ -308,9 +334,42 @@ fn the_descriptions_list_their_routes() {
             "pools.get",
             "pools.list",
             "pools.reset_capacity",
-            "pools.set_capacity"
+            "pools.set_capacity",
+            "queue.get",
+            "queue.list"
         ]
     );
+}
+
+#[test]
+fn without_a_queue_the_descriptions_have_no_queue_routes() {
+    let ops = Ops::from(common::working_ops());
+    for api in descriptions_of(&ops) {
+        let paths = api["paths"].as_object().unwrap();
+        assert!(paths.keys().all(|path| !path.starts_with("/queue")));
+        assert!(api["components"]["schemas"].get("ItemView").is_none());
+    }
+}
+
+#[test]
+fn an_items_detail_has_the_hosts_schema() {
+    for api in descriptions() {
+        let schemas = &api["components"]["schemas"];
+        let detail = &schemas["ItemView"]["properties"]["detail"];
+        assert_eq!(detail["$ref"], "#/components/schemas/TicketDetail");
+        let properties = schemas["TicketDetail"]["properties"].as_object().unwrap();
+        let mut names: Vec<&str> = properties.keys().map(String::as_str).collect();
+        names.sort();
+        assert_eq!(names, ["number", "repo"]);
+
+        let answer = &api["paths"]["/queue/{item}"]["get"]["responses"]["200"];
+        let schema = &answer["content"]["application/json"]["schema"]["$ref"];
+        assert_eq!(*schema, "#/components/schemas/ItemView");
+        let items = &api["paths"]["/queue"]["get"]["parameters"][0];
+        assert_eq!(items["name"], "items");
+        assert_eq!(items["in"], "query");
+        assert_eq!(items["schema"]["enum"], json!(["open", "all"]));
+    }
 }
 
 #[test]
@@ -325,7 +384,12 @@ fn the_descriptions_have_the_crates_version_and_every_schema() {
         }
         for (_, method, path) in operations(&api) {
             let operation = &api["paths"][&path][method.to_lowercase()];
-            let parameters = operation["parameters"].as_array().map_or(0, Vec::len);
+            let parameters = operation["parameters"].as_array().map_or(0, |parameters| {
+                let in_path = parameters
+                    .iter()
+                    .filter(|parameter| parameter["in"] == "path");
+                in_path.count()
+            });
             assert_eq!(parameters, path.matches('{').count(), "{path}");
         }
     }

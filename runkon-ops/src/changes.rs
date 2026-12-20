@@ -1,12 +1,14 @@
 //! [`ChangeWatcher`]: which topics changed since the last look.
 
 use std::fmt;
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::OpError;
 use crate::pools::{PoolOps, PoolView};
+use crate::queue::{ItemFilter, QueueReads, QueueView};
 
 /// Something a screen shows, that a [`ChangeWatcher`] can report as changed. Serialized as
 /// its [`as_str`](Self::as_str) text.
@@ -19,6 +21,9 @@ use crate::pools::{PoolOps, PoolView};
 pub enum Topic {
     /// The pools, as [`PoolOps::list`] shows them.
     Pools,
+    /// The queue, as [`QueueOps::list`](crate::QueueOps::list) shows its open items, and
+    /// each open item as [`QueueOps::get`](crate::QueueOps::get) shows it.
+    Queue,
 }
 
 impl Topic {
@@ -26,6 +31,7 @@ impl Topic {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pools => "pools",
+            Self::Queue => "queue",
         }
     }
 }
@@ -89,16 +95,50 @@ impl Changes {
 /// **Labels count too.** The hook of [`PoolOps::with_labels`] runs for every holder and waiter
 /// at every poll, and a label with a running time in it, such as "for 5 min", is reported as
 /// a change each time it moves.
+///
+/// # The queue
+///
+/// With [`with_queue`](Self::with_queue) it also reports [`Topic::Queue`]: whatever
+/// [`QueueOps::list`](crate::QueueOps::list) shows differently of the open items, the runner
+/// and the pause, including what an item waits for and the host's
+/// [`item`](crate::OpsHost::item) text.
+///
+/// What moves at every heartbeat or renewal is left out: the runner's `heartbeat_at` and
+/// `lease_until`, and each claim's `lease_until` and the item's `updated_at`, which a renewal
+/// moves too. A runner whose lease runs out does count, since it is no longer `live`. A pause
+/// that runs out counts too: it is gone from the view, and the items it held wait for
+/// something else.
 #[derive(Debug)]
 pub struct ChangeWatcher {
     pools: PoolOps,
-    last: Option<Vec<PoolView>>,
+    queue: Option<Arc<dyn QueueReads>>,
+    last: Option<Reading>,
+}
+
+/// What a poll read.
+#[derive(Debug, PartialEq)]
+struct Reading {
+    pools: Vec<PoolView>,
+    queue: Option<QueueView<serde_json::Value>>,
 }
 
 impl ChangeWatcher {
     /// A watcher of `pools` that has read nothing yet.
     pub fn new(pools: PoolOps) -> Self {
-        Self { pools, last: None }
+        Self {
+            pools,
+            queue: None,
+            last: None,
+        }
+    }
+
+    /// The watcher, watching `queue` too, as [`Topic::Queue`]. Pass the
+    /// [`QueueOps`](crate::QueueOps) the screens read. The next poll only records the queue.
+    #[must_use]
+    pub fn with_queue(mut self, queue: impl QueueReads + 'static) -> Self {
+        self.queue = Some(Arc::new(queue));
+        self.last = None;
+        self
     }
 
     /// Read the state at `now` and return the topics that differ from the last reading. The
@@ -106,25 +146,54 @@ impl ChangeWatcher {
     ///
     /// It blocks on the store, so an async host calls it on a blocking thread.
     ///
-    /// Errors: [`OpError::Failed`] when the store can't be read. The last reading stays, so
-    /// the next poll that works reports what changed in between.
+    /// Errors: [`OpError::Failed`] when a store can't be read. The last reading stays, of
+    /// the pools and the queue both, so the next poll that works reports what changed in
+    /// between.
     pub fn poll(&mut self, now: DateTime<Utc>) -> Result<Changes, OpError> {
-        // Nothing is stored before the read has returned, so a panic in it, as from the
-        // host's label hook, keeps the last reading too.
+        // Nothing is stored before every read has returned, so a failure or a panic in one,
+        // as from the host's hooks, keeps the whole last reading.
         let pools = self.pools.list(now)?;
+        let queue = match &self.queue {
+            Some(queue) => Some(steady(queue.list(ItemFilter::Open, now)?)),
+            None => None,
+        };
+        let reading = Reading { pools, queue };
         let mut changes = Changes::default();
-        if self.last.as_ref().is_some_and(|last| *last != pools) {
-            changes.topics.push(Topic::Pools);
+        if let Some(last) = &self.last {
+            if last.pools != reading.pools {
+                changes.topics.push(Topic::Pools);
+            }
+            if last.queue != reading.queue {
+                changes.topics.push(Topic::Queue);
+            }
         }
-        self.last = Some(pools);
+        self.last = Some(reading);
         Ok(changes)
     }
 
     /// Every topic this watcher covers, for someone who has seen nothing yet or may have
     /// missed something.
     pub fn every_topic(&self) -> Changes {
-        Changes {
-            topics: vec![Topic::Pools],
+        let mut topics = vec![Topic::Pools];
+        if self.queue.is_some() {
+            topics.push(Topic::Queue);
+        }
+        Changes { topics }
+    }
+}
+
+/// `view` without what moves at every heartbeat and renewal.
+fn steady(mut view: QueueView<serde_json::Value>) -> QueueView<serde_json::Value> {
+    let never = DateTime::<Utc>::UNIX_EPOCH;
+    if let Some(runner) = &mut view.runner {
+        runner.heartbeat_at = never;
+        runner.lease_until = never;
+    }
+    for item in &mut view.items {
+        item.updated_at = never;
+        if let Some(claim) = &mut item.claim {
+            claim.lease_until = never;
         }
     }
+    view
 }

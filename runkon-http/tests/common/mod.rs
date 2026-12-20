@@ -3,6 +3,7 @@
 // Each test binary uses a part of this.
 #![allow(dead_code)]
 
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::{to_bytes, Body, BodyDataStream};
@@ -11,12 +12,17 @@ use axum::http::{HeaderMap, Request};
 use axum::Router;
 use chrono::{DateTime, Duration, Utc};
 use futures_util::StreamExt;
-use runkon_http::{Action, Actor, Authorizer, Denied};
-use runkon_ops::PoolOps;
+use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+use runkon_http::{Action, Actor, Authorizer, Denied, Ops};
+use runkon_ops::{ItemText, OpsHost, PoolOps, QueueOps};
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus,
     PoolStore,
 };
+use runkon_queue::{
+    InMemoryQueueStore, ItemId, NewItem, PhaseDef, Phases, QueueItem, QueueStore, RunnerStores,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -39,6 +45,14 @@ pub fn ops(hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static) -> 
 pub fn ops_and_store(
     hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static,
 ) -> (PoolOps, InMemoryPoolStore) {
+    let (pools, other) = hooked(hook);
+    (PoolOps::new(pools).with_max_capacity(8), other)
+}
+
+/// The pools of [`ops`], with another handle on them.
+fn hooked(
+    hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static,
+) -> (Arc<dyn PoolStore>, InMemoryPoolStore) {
     let specs = vec![PoolSpec::new("agent", 1), PoolSpec::new("merge:*", 1)];
     let inner = InMemoryPoolStore::new(specs.clone()).expect("valid specs");
     let other = inner.reopen(specs).expect("reopen");
@@ -53,8 +67,94 @@ pub fn ops_and_store(
         .join(&lane, &Holder::queue_item("i2", "merge"), 0, now)
         .expect("join");
     let hook = Box::new(hook);
-    let ops = PoolOps::new(Arc::new(HookedStore { inner, hook })).with_max_capacity(8);
-    (ops, other)
+    (Arc::new(HookedStore { inner, hook }), other)
+}
+
+/// A ticket, the test host's item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ticket {
+    pub number: u32,
+}
+
+/// What the test host shows of a ticket.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct TicketDetail {
+    pub repo: String,
+    pub number: u32,
+}
+
+/// The test host: tickets of the repository `shop`.
+pub struct Tickets;
+
+impl OpsHost<Ticket> for Tickets {
+    type ItemDetail = TicketDetail;
+
+    fn item(&self, item: &QueueItem<Ticket>) -> ItemText<TicketDetail> {
+        let number = item.payload.number;
+        let detail = TicketDetail {
+            repo: "shop".to_string(),
+            number,
+        };
+        ItemText::new(format!("shop#{number}"), detail)
+            .with_link(format!("https://example.com/shop/issues/{number}"))
+    }
+}
+
+/// The open item of [`queue_ops`]: ticket 1, pending.
+pub const OPEN_ITEM: &str = "01JA0000000000000000000001";
+/// The done item of [`queue_ops`]: ticket 2, closed.
+pub const DONE_ITEM: &str = "01JA0000000000000000000002";
+/// The id of no item.
+pub const NO_ITEM: &str = "01JA0000000000000000000003";
+
+/// The phases of the test host.
+pub fn phases() -> Phases {
+    Phases::new(vec![
+        PhaseDef::new("run", "ticket-to-pr", "agent").running_agents(),
+        PhaseDef::new("merge", "verify-and-merge", "merge:shop/main"),
+    ])
+    .expect("valid phases")
+}
+
+/// The operations of [`ops`], with a queue in memory: [`OPEN_ITEM`] and [`DONE_ITEM`], and
+/// no runner. The queue reads the same pools, so `hook` fails it too. Also returns the
+/// queue's store, to change it behind the operations' back.
+pub fn queue_ops(
+    hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static,
+) -> (Ops, Arc<InMemoryQueueStore>) {
+    let (pools, _) = hooked(hook);
+    let queue = Arc::new(InMemoryQueueStore::new());
+    let now = Utc::now();
+    for (id, number) in [(OPEN_ITEM, 1), (DONE_ITEM, 2)] {
+        let id = ItemId::from_str(id).expect("a valid id");
+        let plan = phases().plan(&[]).expect("a plan");
+        let new = NewItem::new(Ticket { number }, plan).with_id(id);
+        queue
+            .enqueue(new.encode().expect("encode"), now)
+            .expect("enqueue");
+    }
+    let done = ItemId::from_str(DONE_ITEM).expect("a valid id");
+    let mut item = queue.get(&done).expect("get").expect("stored");
+    item.close_as_done(now).expect("close");
+    assert!(queue.update(&item, now).expect("update").is_applied());
+
+    let stores = RunnerStores {
+        queue: queue.clone(),
+        runner: queue.clone(),
+        pools: Arc::clone(&pools),
+        runs: Arc::new(InMemoryWorkflowPersistence::new()),
+    };
+    let ops = Ops::from(PoolOps::new(pools).with_max_capacity(8)).with_queue(QueueOps::new(
+        stores,
+        phases(),
+        Tickets,
+    ));
+    (ops, queue)
+}
+
+pub fn working_queue_ops() -> Ops {
+    queue_ops(|| Ok(())).0
 }
 
 pub fn working_ops() -> PoolOps {
