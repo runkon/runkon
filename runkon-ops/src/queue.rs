@@ -7,9 +7,9 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use runkon_pool::{Holder, PoolStatus};
+use runkon_pool::PoolStatus;
 use runkon_queue::{
-    after_status, pool_line, queue_busy_in, wait_for, After, Attempt, Blocker, BlockerStatus,
+    after_status, holds_or_waits, pool_line, queue_busy_in, wait_for, After, Attempt, Blocker, BlockerStatus,
     Claim, Claimant, ItemId, ItemRef, Park, Pause, PhaseName, PhaseState, Phases, PoolHold,
     PoolKey, QueueItem, RunnerRecord, RunnerState, RunnerStores, StartHold, StoredItem, Wait,
     WaitFacts,
@@ -38,9 +38,9 @@ use crate::host::{ItemText, OpsHost};
 /// [`busy`](QueueView::busy). After that it works from what it read, and asks the
 /// [`OpsHost`] about each row.
 ///
-/// One exception: `busy` reads a run on its own when the list of active runs leaves it out,
-/// which happens to a run that ended before the runner moved its item on, or past a store's
-/// cap on that list. See [`queue_busy_in`](runkon_queue::queue_busy_in).
+/// One exception: when the list of active runs is as long as a store's cap on it, `busy`
+/// reads each run the list left out on its own, as it may have been cut off. See
+/// [`queue_busy_in`](runkon_queue::queue_busy_in).
 ///
 /// # The pool of an item's next phase
 ///
@@ -323,17 +323,9 @@ fn decode<P: DeserializeOwned>(stored: &StoredItem) -> Result<QueueItem<P>, OpEr
 
 /// The pool where the runner put `item` for `phase`, as a holder or a waiter.
 fn lined_up(pools: &[PoolStatus], item: &ItemId, phase: &PhaseName) -> Option<PoolKey> {
-    let id = item.to_string();
-    let is_item = |holder: &Holder| match holder {
-        Holder::QueueItem { item_id, phase: at } => *item_id == id && at == phase.as_str(),
-        Holder::Run { .. } => false,
-    };
     pools
         .iter()
-        .find(|status| {
-            status.places.iter().any(|place| is_item(&place.holder))
-                || status.waiters.iter().any(|waiter| is_item(&waiter.holder))
-        })
+        .find(|status| holds_or_waits(status, item, Some(phase)))
         .map(|status| status.pool.clone())
 }
 
@@ -542,17 +534,8 @@ where
         filter: ItemFilter,
         now: DateTime<Utc>,
     ) -> Result<QueueView<serde_json::Value>, OpError> {
-        let view = QueueOps::list(self, filter, now)?;
-        Ok(QueueView {
-            runner: view.runner,
-            busy: view.busy,
-            pause: view.pause,
-            items: view
-                .items
-                .into_iter()
-                .map(as_json)
-                .collect::<Result<_, _>>()?,
-        })
+        QueueOps::list(self, filter, now)?
+            .map_details(|detail| serde_json::to_value(detail).map_err(OpError::failed))
     }
 
     fn get(&self, item: &str, now: DateTime<Utc>) -> Result<ItemView<serde_json::Value>, OpError> {
@@ -576,26 +559,76 @@ impl<T: QueueReads + ?Sized> QueueReads for Arc<T> {
 
 /// `view` with its detail as JSON.
 fn as_json<D: Serialize>(view: ItemView<D>) -> Result<ItemView<serde_json::Value>, OpError> {
-    let detail = serde_json::to_value(&view.detail).map_err(OpError::failed)?;
-    Ok(ItemView {
-        id: view.id,
-        position: view.position,
-        label: view.label,
-        link: view.link,
-        phases: view.phases,
-        phase: view.phase,
-        next_phase: view.next_phase,
-        depends_on: view.depends_on,
-        after: view.after,
-        park: view.park,
-        claim: view.claim,
-        attempts: view.attempts,
-        max_attempts: view.max_attempts,
-        created_at: view.created_at,
-        updated_at: view.updated_at,
-        wait: view.wait,
-        detail,
-    })
+    view.map_detail(|detail| serde_json::to_value(detail).map_err(OpError::failed))
+}
+
+impl<D> ItemView<D> {
+    /// This view with `f` applied to its detail, the one place the other fields are carried
+    /// over.
+    fn map_detail<E>(self, f: impl FnOnce(D) -> Result<E, OpError>) -> Result<ItemView<E>, OpError> {
+        let ItemView {
+            id,
+            position,
+            label,
+            link,
+            phases,
+            phase,
+            next_phase,
+            depends_on,
+            after,
+            park,
+            claim,
+            attempts,
+            max_attempts,
+            created_at,
+            updated_at,
+            wait,
+            detail,
+        } = self;
+        Ok(ItemView {
+            id,
+            position,
+            label,
+            link,
+            phases,
+            phase,
+            next_phase,
+            depends_on,
+            after,
+            park,
+            claim,
+            attempts,
+            max_attempts,
+            created_at,
+            updated_at,
+            wait,
+            detail: f(detail)?,
+        })
+    }
+}
+
+impl<D> QueueView<D> {
+    /// This view with `f` applied to each item's detail.
+    fn map_details<E>(
+        self,
+        f: impl Fn(D) -> Result<E, OpError>,
+    ) -> Result<QueueView<E>, OpError> {
+        let QueueView {
+            runner,
+            busy,
+            pause,
+            items,
+        } = self;
+        Ok(QueueView {
+            runner,
+            busy,
+            pause,
+            items: items
+                .into_iter()
+                .map(|item| item.map_detail(&f))
+                .collect::<Result<_, _>>()?,
+        })
+    }
 }
 
 /// The schemas of the views that carry the host's detail, written by hand: each is named

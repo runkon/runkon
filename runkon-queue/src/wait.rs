@@ -265,21 +265,30 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
 /// else its place among the waiters (1 is next), or `None` inside the line when it hasn't
 /// joined them.
 pub fn place_in_line(status: &PoolStatus, item: &ItemId) -> Option<PoolLine> {
-    let id = item.to_string();
-    let is_item =
-        |holder: &Holder| matches!(holder, Holder::QueueItem { item_id, .. } if *item_id == id);
-    if status.places.iter().any(|p| is_item(&p.holder)) {
+    if status.places.iter().any(|p| is_item(&p.holder, item, None)) {
         return None;
     }
     let place = status
         .waiters
         .iter()
-        .position(|w| is_item(&w.holder))
+        .position(|w| is_item(&w.holder, item, None))
         .map(|i| i + 1);
     Some(PoolLine {
         pool: status.pool.clone(),
         place_in_line: place,
     })
+}
+
+/// Whether `item` holds a place in the pool `status` describes, or waits for one: for its
+/// phase `phase` when that is given, for any phase when it is `None`.
+pub fn holds_or_waits(status: &PoolStatus, item: &ItemId, phase: Option<&PhaseName>) -> bool {
+    status.places.iter().any(|p| is_item(&p.holder, item, phase))
+        || status.waiters.iter().any(|w| is_item(&w.holder, item, phase))
+}
+
+fn is_item(holder: &Holder, item: &ItemId, phase: Option<&PhaseName>) -> bool {
+    matches!(holder, Holder::QueueItem { item_id, phase: at }
+        if *item_id == item.to_string() && phase.is_none_or(|p| at == p.as_str()))
 }
 
 /// `item`'s line in `pool`, the host's answer to

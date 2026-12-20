@@ -7,7 +7,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_ops::{
-    IdKind, ItemFilter, ItemText, OpError, OpsHost, QueueOps, QueueReads, Refusal, RefusalCode,
+    IdKind, ItemFilter, ItemText, ItemView, OpError, OpsHost, QueueOps, QueueReads, Refusal, RefusalCode,
 };
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus,
@@ -35,6 +35,7 @@ struct Ticket {
 
 /// What the ticket host shows of an item.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 struct TicketDetail {
     repo: String,
     number: u32,
@@ -739,6 +740,39 @@ fn get_reads_one_item(open: Open) {
     assert_eq!(got.id, item.id);
     assert_eq!(got.wait, None);
     assert!(matches!(got.phase, PhaseState::Done { .. }));
+}
+
+/// The hand-written schema of `ItemView` names every field the view serializes, and no
+/// other: a field added to the struct and missed in the schema fails here.
+#[cfg(feature = "utoipa")]
+#[test]
+fn the_item_schema_names_every_field_of_the_view() {
+    use utoipa::PartialSchema;
+
+    let setup = in_memory();
+    let item = setup.ticket(1);
+    let got = setup
+        .tickets()
+        .get(&item.id.to_string(), now())
+        .expect("get");
+    let mut serialized: Vec<String> = serde_json::to_value(&got)
+        .expect("serialize")
+        .as_object()
+        .expect("object")
+        .keys()
+        .cloned()
+        .collect();
+    let schema = serde_json::to_value(<ItemView<TicketDetail> as PartialSchema>::schema())
+        .expect("schema");
+    let mut described: Vec<String> = schema["properties"]
+        .as_object()
+        .expect("properties")
+        .keys()
+        .cloned()
+        .collect();
+    serialized.sort();
+    described.sort();
+    assert_eq!(serialized, described);
 }
 
 fn get_refuses_a_bad_or_unknown_id(open: Open) {

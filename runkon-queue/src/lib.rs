@@ -159,7 +159,7 @@ pub use sqlite::{SqliteQueueStore, QUEUE_SCHEMA_DDL};
 pub use state::{PhaseState, PhaseStep, ResumeFrom};
 pub use store::QueueStore;
 pub use wait::{
-    place_in_line, pool_line, wait_for, Blocker, BlockerStatus, PersonRequest, PoolLine,
+    holds_or_waits, place_in_line, pool_line, wait_for, Blocker, BlockerStatus, PersonRequest, PoolLine,
     RunnerState, UsageHold, Wait, WaitFacts,
 };
 
