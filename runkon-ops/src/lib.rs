@@ -3,7 +3,7 @@
 //! none of them writes the checks and the wording again.
 //!
 //! So far the crate covers pools ([`PoolOps`]): list them with who holds and who waits, and
-//! set or reset a size.
+//! set or reset a size. [`ChangeWatcher`] tells a screen when to read them again.
 //!
 //! - **Any process.** Operations work on the store, so no runner has to be live.
 //! - **Time is passed in** as `now`, as in the stores.
@@ -53,13 +53,36 @@
 //! # }
 //! ```
 //!
+//! # Live updates
+//!
+//! [`ChangeWatcher::poll`] reads the pools, compares them with its last reading and returns the
+//! [`Topic`]s that differ. It sees changes by any process, and it has no thread of its own, so
+//! a terminal UI calls it in its loop:
+//!
+//! ```no_run
+//! use runkon_ops::{ChangeWatcher, OpError, PoolOps};
+//!
+//! fn watch(pools: PoolOps) -> Result<(), OpError> {
+//!     let mut watcher = ChangeWatcher::new(pools.clone());
+//!     watcher.poll(chrono::Utc::now())?; // Only records, so nothing after it is missed.
+//!     loop {
+//!         println!("{} pools", pools.list(chrono::Utc::now())?.len());
+//!         while watcher.poll(chrono::Utc::now())?.is_empty() {
+//!             std::thread::sleep(std::time::Duration::from_secs(2));
+//!         }
+//!     }
+//! }
+//! ```
+//!
 //! # Features
 //!
-//! - `utoipa`: OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request and
-//!   refusals.
+//! - `utoipa`: OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request,
+//!   changes and refusals.
 
+pub mod changes;
 pub mod error;
 pub mod pools;
 
+pub use changes::{ChangeWatcher, Changes, Topic};
 pub use error::{IdKind, OpError, Refusal, RefusalCode, RefusalKind, RefusedId};
 pub use pools::{CapacityReset, CapacitySet, HolderView, PoolOps, PoolRef, PoolView, SetCapacity};

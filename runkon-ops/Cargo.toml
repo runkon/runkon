@@ -10,7 +10,7 @@ keywords = ["pool", "operations", "workflow", "cli", "runkon"]
 categories = ["concurrency"]
 
 [features]
-# OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request and refusals.
+# OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request, changes and refusals.
 utoipa = ["dep:utoipa", "runkon-pool/utoipa"]
 
 [dependencies]
@@ -31,6 +31,9 @@ tempfile = "3"
 
 [[test]]
 name = "pool_ops"
+
+[[test]]
+name = "change_watcher"
 
 [[test]]
 name = "openapi"

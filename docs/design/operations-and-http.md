@@ -240,11 +240,15 @@ event: changed
 data: {"topics": ["queue", "pools"]}
 ```
 
-The topics are `queue`, `pools` and `runs`; for `runs` the message also lists the run ids. The client fetches what it shows again. A new connection first gets `changed` with every topic, so nothing is replayed after a reconnect, and a client that falls behind gets the same message.
+The topics are `queue`, `pools` and `runs`; for `runs` the message also lists the run ids. The client fetches what it shows again. A new connection first gets `changed` with every topic, so nothing is replayed after a reconnect, and a client that falls behind gets the same message. The first message waits until the watcher has read the state, so whatever changes after the client's fetch is reported.
 
 **What drives it** is `ChangeWatcher` in `runkon-ops`. It reads the pools, the queue and the active runs at an interval (2 seconds by default), compares them with the last reading and reports the topics that differ. It ignores fields that move at every poll, such as heartbeats and lease times. Comparing readings works when the runner is another process, and it notices a pause that runs out, which no write announces. The runner's `QueueEvent`s can't do this, because they only exist in the runner's process.
 
-The watcher has no HTTP in it, so a terminal UI can use it too. One watcher serves every connection, and it can be shared with the host's own events.
+**What is compared** is what the operations show, so `GET /pools` for the pools. The host's labels are part of that, so a label shouldn't have a running time in it. A change that is undone between two readings isn't seen.
+
+The watcher has no HTTP in it, so a terminal UI can use it too. One watcher serves every connection, and it can be shared with the host's own events. In `runkon-http` that is `LiveUpdates`, which polls only while someone listens.
+
+**At shutdown the host calls `LiveUpdates::close()`,** which ends every stream. axum's graceful shutdown waits for open responses and doesn't tell them, so the crate can't do it by itself.
 
 ## How two hosts mount it
 

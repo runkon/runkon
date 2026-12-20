@@ -5,11 +5,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, BodyDataStream};
 use axum::http::request::{Builder, Parts};
 use axum::http::{HeaderMap, Request};
 use axum::Router;
 use chrono::{DateTime, Duration, Utc};
+use futures_util::StreamExt;
 use runkon_http::{Action, Actor, Authorizer, Denied};
 use runkon_ops::PoolOps;
 use runkon_pool::{
@@ -31,8 +32,16 @@ pub struct HookedStore {
 /// `agent` and `merge:*` with one place each. In `merge:shop/main`, `r1` has the place and an
 /// item waits. Sizes up to 8 are allowed.
 pub fn ops(hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static) -> PoolOps {
+    ops_and_store(hook).0
+}
+
+/// [`ops`], with another handle on its pools to change them behind its back.
+pub fn ops_and_store(
+    hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static,
+) -> (PoolOps, InMemoryPoolStore) {
     let specs = vec![PoolSpec::new("agent", 1), PoolSpec::new("merge:*", 1)];
-    let inner = InMemoryPoolStore::new(specs).expect("valid specs");
+    let inner = InMemoryPoolStore::new(specs.clone()).expect("valid specs");
+    let other = inner.reopen(specs).expect("reopen");
     let lane = PoolKey::new("merge:shop/main");
     let lease = Duration::minutes(5);
     let now = Utc::now();
@@ -44,7 +53,8 @@ pub fn ops(hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static) -> 
         .join(&lane, &Holder::queue_item("i2", "merge"), 0, now)
         .expect("join");
     let hook = Box::new(hook);
-    PoolOps::new(Arc::new(HookedStore { inner, hook })).with_max_capacity(8)
+    let ops = PoolOps::new(Arc::new(HookedStore { inner, hook })).with_max_capacity(8);
+    (ops, other)
 }
 
 pub fn working_ops() -> PoolOps {
@@ -94,7 +104,8 @@ impl Authorizer for Fixed {
 pub struct Reply {
     pub status: u16,
     pub headers: HeaderMap,
-    /// The JSON body, or null when it isn't JSON.
+    /// The JSON body, or null when it isn't JSON. Also null for an event stream, which has no
+    /// end to read to: see [`Events`].
     pub body: Value,
 }
 
@@ -128,6 +139,13 @@ pub async fn send(router: &Router, request: Request<Body>) -> Reply {
     let response = router.clone().oneshot(request).await.expect("infallible");
     let status = response.status().as_u16();
     let headers = response.headers().clone();
+    if is_event_stream(&headers) {
+        return Reply {
+            status,
+            headers,
+            body: Value::Null,
+        };
+    }
     let body = to_bytes(response.into_body(), usize::MAX)
         .await
         .expect("a whole body");
@@ -135,6 +153,61 @@ pub async fn send(router: &Router, request: Request<Body>) -> Reply {
         status,
         headers,
         body: serde_json::from_slice(&body).unwrap_or_default(),
+    }
+}
+
+fn is_event_stream(headers: &HeaderMap) -> bool {
+    headers
+        .get("content-type")
+        .is_some_and(|value| value == "text/event-stream")
+}
+
+/// An open `GET /events`. Dropping it is what a client does that leaves.
+pub struct Events {
+    body: BodyDataStream,
+    /// What was received and not returned yet.
+    received: String,
+}
+
+impl Events {
+    pub async fn open(router: &Router) -> Self {
+        let request = empty(request("GET", "/events"));
+        let response = router.clone().oneshot(request).await.expect("infallible");
+        assert_eq!(response.status(), 200);
+        assert!(is_event_stream(response.headers()));
+        Self {
+            body: response.into_body().into_data_stream(),
+            received: String::new(),
+        }
+    }
+
+    /// The next block of lines, a comment or a message, or `None` at the end of the stream.
+    pub async fn block(&mut self) -> Option<String> {
+        loop {
+            if let Some(end) = self.received.find("\n\n") {
+                let rest = self.received.split_off(end + 2);
+                let mut block = std::mem::replace(&mut self.received, rest);
+                block.truncate(end);
+                return Some(block);
+            }
+            let chunk = self.body.next().await?.expect("a chunk");
+            let text = std::str::from_utf8(&chunk).expect("text");
+            self.received.push_str(text);
+        }
+    }
+
+    /// The `data` of the next message, which must be a `changed`. Skips comments.
+    pub async fn next(&mut self) -> Option<Value> {
+        loop {
+            let block = self.block().await?;
+            if block.starts_with(':') {
+                continue;
+            }
+            let data = block
+                .strip_prefix("event: changed\ndata: ")
+                .unwrap_or_else(|| panic!("not a changed message: {block}"));
+            return Some(serde_json::from_str(data).expect("JSON"));
+        }
     }
 }
 
