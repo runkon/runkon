@@ -4403,7 +4403,10 @@ mod tests {
                     .expect("mark the run as cancelling");
             },
         );
-        assert_eq!(token.reason(), Some(CancellationReason::UserRequested(None)));
+        assert_eq!(
+            token.reason(),
+            Some(CancellationReason::UserRequested(None))
+        );
     }
 
     #[test]
