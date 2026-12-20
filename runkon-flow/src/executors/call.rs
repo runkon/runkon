@@ -208,12 +208,28 @@ fn execute_call_inner(
             let run_id = state.workflow_run_id.clone();
             let last_hb = Arc::clone(&state.last_heartbeat_at);
             let cancellation = state.cancellation.clone();
+            let registry = Arc::clone(&state.action_registry);
+            let executor_label = agent_label.to_string();
+            let executing_step = step_id.clone();
             std::thread::spawn(move || {
+                let mut cancel_sent = false;
+                let stop_executor = || {
+                    super::cancel_step_executor(
+                        &registry,
+                        executor_label.clone(),
+                        executing_step.clone(),
+                    )
+                };
                 let poll = std::time::Duration::from_millis(500);
                 loop {
                     std::thread::sleep(poll);
                     if done.load(Ordering::Relaxed) {
                         return;
+                    }
+                    // A cancel that came through the token alone, such as a parent run's.
+                    if !cancel_sent && cancellation.is_cancelled() {
+                        stop_executor();
+                        cancel_sent = true;
                     }
                     let now_secs = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -228,6 +244,10 @@ fn execute_call_inner(
                         Ok(true) => {
                             tracing::info!("run {run_id} cancelled externally");
                             cancellation.cancel(CancellationReason::UserRequested(None));
+                            // This thread ends here, so the token check above won't run.
+                            if !cancel_sent {
+                                stop_executor();
+                            }
                             return;
                         }
                         Ok(false) => {}

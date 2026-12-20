@@ -138,6 +138,16 @@ fn unmet_condition<'n>(
     (!has_marker).then_some((step.as_str(), marker.as_str()))
 }
 
+/// Cancel the executors of the branches still running.
+fn cancel_branches(
+    registry: &Arc<crate::traits::action_executor::ActionRegistry>,
+    in_flight: &std::collections::HashMap<String, String>,
+) {
+    for (step_id, agent_name) in in_flight {
+        super::cancel_step_executor(registry, agent_name.clone(), step_id.clone());
+    }
+}
+
 pub fn execute_parallel(
     state: &mut ExecutionState,
     node: &ParallelNode,
@@ -361,6 +371,12 @@ pub fn execute_parallel(
         Option<String>,
     )>();
 
+    // The branches still running, as `step_id` to agent name, to cancel their executors.
+    let mut in_flight: std::collections::HashMap<String, String> = dispatch_queue
+        .iter()
+        .map(|d| (d.step_id.clone(), d.agent_name.clone()))
+        .collect();
+
     for dispatch_input in dispatch_queue {
         let tx = completion_tx.clone();
         let registry = Arc::clone(&state.action_registry);
@@ -496,7 +512,12 @@ pub fn execute_parallel(
     let mut failures = 0u32;
     let mut results_count = 0u32;
     let mut cancelled_branches = 0u32;
+    let mut cancel_sent = false;
     loop {
+        if !cancel_sent && state.cancellation.is_cancelled() {
+            cancel_branches(&state.action_registry, &in_flight);
+            cancel_sent = true;
+        }
         match completion_rx.recv_timeout(std::time::Duration::from_millis(500)) {
             Ok((
                 step_id,
@@ -508,6 +529,7 @@ pub fn execute_parallel(
                 cancelled_text,
             )) => {
                 results_count += 1;
+                in_flight.remove(&step_id);
                 let pr = ParallelCallResult {
                     agent_name,
                     step_id,
@@ -550,6 +572,11 @@ pub fn execute_parallel(
                         _ => CancellationReason::EngineShutdown,
                     };
                     scope_token.cancel(reason);
+                    let lease_lost =
+                        matches!(e, EngineError::Cancelled(CancellationReason::LeaseLost));
+                    if !cancel_sent && (lease_lost || state.cancellation.is_cancelled()) {
+                        cancel_branches(&state.action_registry, &in_flight);
+                    }
                     super::emit_step_lifecycle(
                         state,
                         &block_name,
@@ -1808,8 +1835,11 @@ mod tests {
         }
         /// Fails its first attempt after a delay and has one retry budgeted. The retry
         /// only runs if the scope token is still live, so `attempts == 1` proves the
-        /// sibling observed the cancellation.
+        /// sibling observed the cancellation. It records its step and the steps `cancel()`
+        /// is called for.
         struct FlakySiblingExec {
+            step: Arc<std::sync::Mutex<Option<String>>>,
+            cancelled: Arc<std::sync::Mutex<Vec<String>>>,
             attempts: Arc<std::sync::atomic::AtomicUsize>,
             first_attempt_done: Arc<std::sync::atomic::AtomicBool>,
         }
@@ -1820,14 +1850,22 @@ mod tests {
             fn execute(
                 &self,
                 _ctx: &dyn crate::traits::run_context::RunContext,
-                _info: &crate::traits::action_executor::StepInfo,
+                info: &crate::traits::action_executor::StepInfo,
                 _params: &ActionParams,
             ) -> Result<ActionOutput, EngineError> {
                 use std::sync::atomic::Ordering;
+                *self.step.lock().unwrap() = Some(info.step_id.clone());
                 self.attempts.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 self.first_attempt_done.store(true, Ordering::SeqCst);
                 Err(EngineError::Workflow("flaky".to_string()))
+            }
+            fn cancel(&self, execution_id: &str) -> Result<(), EngineError> {
+                self.cancelled
+                    .lock()
+                    .unwrap()
+                    .push(execution_id.to_string());
+                Ok(())
             }
         }
 
@@ -1835,6 +1873,8 @@ mod tests {
         let (_persistence, conn, _run_id, mut state) = make_sqlite_state();
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let first_attempt_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling_step = Arc::new(std::sync::Mutex::new(None));
+        let cancelled = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut named = HashMap::new();
         named.insert(
             "steal".to_string(),
@@ -1845,6 +1885,8 @@ mod tests {
         named.insert(
             "sleepy".to_string(),
             Box::new(FlakySiblingExec {
+                step: Arc::clone(&sibling_step),
+                cancelled: Arc::clone(&cancelled),
                 attempts: Arc::clone(&attempts),
                 first_attempt_done: Arc::clone(&first_attempt_done),
             }) as Box<dyn ActionExecutor>,
@@ -1880,6 +1922,14 @@ mod tests {
             1,
             "sibling must see the cancelled scope token and skip its retry"
         );
+
+        // `cancel()` runs on its own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cancelled.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let sibling_step = sibling_step.lock().unwrap().clone().expect("sibling ran");
+        assert_eq!(*cancelled.lock().unwrap(), vec![sibling_step]);
     }
 
     /// A branch that fails mid-block has its row saved as `failed` before the slow

@@ -18,28 +18,34 @@ pub(super) fn p_err(e: impl std::fmt::Display) -> EngineError {
     EngineError::Persistence(format!("{}:{} — {e}", loc.file(), loc.line()))
 }
 
-/// The user-cancel reason of a child run, if the child was cancelled by the user.
+/// The reason a child run was cancelled, if it cancels the parent too: the user cancelled
+/// the child, or an engine shutdown ended it.
 ///
-/// `Err(Cancelled(UserRequested))` and a non-succeeded `Ok` result that carries a
-/// `RunCancellationCause` (or, from a runner that drops extensions, a child token) with a
-/// `UserRequested` reason count. Failures and `Timeout` / `FailFast` / `LeaseLost`
-/// cancellations return `None`.
-pub(crate) fn child_user_cancel(
+/// `Err(Cancelled(..))` and a non-succeeded `Ok` result that carries a
+/// `RunCancellationCause` (or, from a runner that drops extensions, a child token) count,
+/// with a `UserRequested` or `EngineShutdown` reason. Failures and `Timeout` / `FailFast` /
+/// `LeaseLost` cancellations return `None`.
+pub(crate) fn child_cancel_to_propagate(
     outcome: &crate::engine_error::Result<crate::types::WorkflowResult>,
     child_token: &crate::cancellation::CancellationToken,
 ) -> Option<crate::cancellation_reason::CancellationReason> {
     use crate::cancellation_reason::CancellationReason;
-    let is_user = |r: &CancellationReason| matches!(r, CancellationReason::UserRequested(_));
+    let propagates = |r: &CancellationReason| {
+        matches!(
+            r,
+            CancellationReason::UserRequested(_) | CancellationReason::EngineShutdown
+        )
+    };
     match outcome {
-        Err(EngineError::Cancelled(r)) => is_user(r).then(|| r.clone()),
+        Err(EngineError::Cancelled(r)) => propagates(r).then(|| r.clone()),
         Err(_) => None,
         Ok(r) if r.all_succeeded => None,
         Ok(r) => match r
             .extensions
             .get::<crate::extensions::RunCancellationCause>()
         {
-            Some(cause) => is_user(&cause.reason).then(|| cause.reason.clone()),
-            None => child_token.reason().filter(is_user),
+            Some(cause) => propagates(&cause.reason).then(|| cause.reason.clone()),
+            None => child_token.reason().filter(propagates),
         },
     }
 }
@@ -472,6 +478,22 @@ fn insert_step_inner(
             EngineError::Cancelled(_) => e,
             other => p_err(other),
         })
+}
+
+/// Ask the executor that runs `step_id` to stop, on a thread of its own so that a slow
+/// [`ActionExecutor::cancel`](crate::traits::action_executor::ActionExecutor::cancel) holds
+/// nothing up. A failure is logged.
+pub(crate) fn cancel_step_executor(
+    registry: &std::sync::Arc<crate::traits::action_executor::ActionRegistry>,
+    executor_label: String,
+    step_id: String,
+) {
+    let registry = std::sync::Arc::clone(registry);
+    std::thread::spawn(move || {
+        if let Err(e) = registry.cancel(&executor_label, &step_id) {
+            tracing::warn!("cancel of '{executor_label}' step '{step_id}' failed: {e}");
+        }
+    });
 }
 
 /// Everything needed to insert a step and immediately apply a non-Running status.
@@ -1079,32 +1101,55 @@ mod tests {
 
         let tok = CancellationToken::new();
         assert_eq!(
-            child_user_cancel(&Ok(result_with(false, Some(user.clone()))), &tok),
+            child_cancel_to_propagate(&Ok(result_with(false, Some(user.clone()))), &tok),
             Some(user.clone())
         );
         assert_eq!(
-            child_user_cancel(&Err(EngineError::Cancelled(user.clone())), &tok),
+            child_cancel_to_propagate(&Err(EngineError::Cancelled(user.clone())), &tok),
             Some(user.clone())
         );
         assert_eq!(
-            child_user_cancel(&Err(EngineError::Cancelled(R::Timeout)), &tok),
+            child_cancel_to_propagate(&Err(EngineError::Cancelled(R::Timeout)), &tok),
             None
         );
         assert_eq!(
-            child_user_cancel(&Ok(result_with(false, Some(R::Timeout))), &tok),
+            child_cancel_to_propagate(&Ok(result_with(false, Some(R::Timeout))), &tok),
             None
         );
-        assert_eq!(child_user_cancel(&Ok(result_with(false, None)), &tok), None);
         assert_eq!(
-            child_user_cancel(&Ok(result_with(true, Some(user.clone()))), &tok),
+            child_cancel_to_propagate(&Ok(result_with(false, None)), &tok),
+            None
+        );
+        assert_eq!(
+            child_cancel_to_propagate(&Ok(result_with(true, Some(user.clone()))), &tok),
             None
         );
 
         // Runner that drops extensions: fall back to the child token's reason.
         tok.cancel(user.clone());
         assert_eq!(
-            child_user_cancel(&Ok(result_with(false, None)), &tok),
+            child_cancel_to_propagate(&Ok(result_with(false, None)), &tok),
             Some(user)
+        );
+
+        // An engine shutdown goes up to the parent in each of the same ways.
+        let tok = CancellationToken::new();
+        assert_eq!(
+            child_cancel_to_propagate(&Ok(result_with(false, Some(R::EngineShutdown))), &tok),
+            Some(R::EngineShutdown)
+        );
+        assert_eq!(
+            child_cancel_to_propagate(&Err(EngineError::Cancelled(R::EngineShutdown)), &tok),
+            Some(R::EngineShutdown)
+        );
+        assert_eq!(
+            child_cancel_to_propagate(&Ok(result_with(true, Some(R::EngineShutdown))), &tok),
+            None
+        );
+        tok.cancel(R::EngineShutdown);
+        assert_eq!(
+            child_cancel_to_propagate(&Ok(result_with(false, None)), &tok),
+            Some(R::EngineShutdown)
         );
     }
 

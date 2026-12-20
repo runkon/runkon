@@ -15,6 +15,8 @@ pub trait ActionExecutor: Send + Sync {
         info: &StepInfo,
         params: &ActionParams,
     ) -> Result<ActionOutput, EngineError>;
+    /// Stop the step `execution_id`. The engine calls this when the step's run is cancelled
+    /// or loses its lease, and may call it more than once for a step.
     #[allow(dead_code)]
     fn cancel(&self, execution_id: &str) -> Result<(), EngineError> {
         let _ = execution_id;
