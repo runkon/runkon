@@ -1835,8 +1835,11 @@ mod tests {
         }
         /// Fails its first attempt after a delay and has one retry budgeted. The retry
         /// only runs if the scope token is still live, so `attempts == 1` proves the
-        /// sibling observed the cancellation.
+        /// sibling observed the cancellation. It records its step and the steps `cancel()`
+        /// is called for.
         struct FlakySiblingExec {
+            step: Arc<std::sync::Mutex<Option<String>>>,
+            cancelled: Arc<std::sync::Mutex<Vec<String>>>,
             attempts: Arc<std::sync::atomic::AtomicUsize>,
             first_attempt_done: Arc<std::sync::atomic::AtomicBool>,
         }
@@ -1847,14 +1850,22 @@ mod tests {
             fn execute(
                 &self,
                 _ctx: &dyn crate::traits::run_context::RunContext,
-                _info: &crate::traits::action_executor::StepInfo,
+                info: &crate::traits::action_executor::StepInfo,
                 _params: &ActionParams,
             ) -> Result<ActionOutput, EngineError> {
                 use std::sync::atomic::Ordering;
+                *self.step.lock().unwrap() = Some(info.step_id.clone());
                 self.attempts.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 self.first_attempt_done.store(true, Ordering::SeqCst);
                 Err(EngineError::Workflow("flaky".to_string()))
+            }
+            fn cancel(&self, execution_id: &str) -> Result<(), EngineError> {
+                self.cancelled
+                    .lock()
+                    .unwrap()
+                    .push(execution_id.to_string());
+                Ok(())
             }
         }
 
@@ -1862,6 +1873,8 @@ mod tests {
         let (_persistence, conn, _run_id, mut state) = make_sqlite_state();
         let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let first_attempt_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let sibling_step = Arc::new(std::sync::Mutex::new(None));
+        let cancelled = Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut named = HashMap::new();
         named.insert(
             "steal".to_string(),
@@ -1872,6 +1885,8 @@ mod tests {
         named.insert(
             "sleepy".to_string(),
             Box::new(FlakySiblingExec {
+                step: Arc::clone(&sibling_step),
+                cancelled: Arc::clone(&cancelled),
                 attempts: Arc::clone(&attempts),
                 first_attempt_done: Arc::clone(&first_attempt_done),
             }) as Box<dyn ActionExecutor>,
@@ -1907,6 +1922,14 @@ mod tests {
             1,
             "sibling must see the cancelled scope token and skip its retry"
         );
+
+        // `cancel()` runs on its own thread.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while cancelled.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let sibling_step = sibling_step.lock().unwrap().clone().expect("sibling ran");
+        assert_eq!(*cancelled.lock().unwrap(), vec![sibling_step]);
     }
 
     /// A branch that fails mid-block has its row saved as `failed` before the slow

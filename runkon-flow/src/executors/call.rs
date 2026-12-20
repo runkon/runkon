@@ -213,6 +213,13 @@ fn execute_call_inner(
             let executing_step = step_id.clone();
             std::thread::spawn(move || {
                 let mut cancel_sent = false;
+                let stop_executor = || {
+                    super::cancel_step_executor(
+                        &registry,
+                        executor_label.clone(),
+                        executing_step.clone(),
+                    )
+                };
                 let poll = std::time::Duration::from_millis(500);
                 loop {
                     std::thread::sleep(poll);
@@ -221,11 +228,7 @@ fn execute_call_inner(
                     }
                     // A cancel that came through the token alone, such as a parent run's.
                     if !cancel_sent && cancellation.is_cancelled() {
-                        super::cancel_step_executor(
-                            &registry,
-                            executor_label.clone(),
-                            executing_step.clone(),
-                        );
+                        stop_executor();
                         cancel_sent = true;
                     }
                     let now_secs = std::time::SystemTime::now()
@@ -241,6 +244,10 @@ fn execute_call_inner(
                         Ok(true) => {
                             tracing::info!("run {run_id} cancelled externally");
                             cancellation.cancel(CancellationReason::UserRequested(None));
+                            // This thread ends here, so the token check above won't run.
+                            if !cancel_sent {
+                                stop_executor();
+                            }
                             return;
                         }
                         Ok(false) => {}

@@ -4265,18 +4265,24 @@ mod tests {
     }
 
     /// An executor that runs until `cancel()` is called for its step, and fails after 30 s
-    /// without it. It counts the steps that started.
+    /// without it. It counts the steps that started, and those that `cancel()` ended.
     struct UntilCancelled {
         name: &'static str,
         started: Arc<std::sync::atomic::AtomicUsize>,
+        stopped: Arc<std::sync::atomic::AtomicUsize>,
         cancelled: Mutex<std::collections::HashSet<String>>,
     }
 
     impl UntilCancelled {
-        fn new(name: &'static str, started: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        fn new(
+            name: &'static str,
+            started: &Arc<std::sync::atomic::AtomicUsize>,
+            stopped: &Arc<std::sync::atomic::AtomicUsize>,
+        ) -> Self {
             Self {
                 name,
                 started: Arc::clone(started),
+                stopped: Arc::clone(stopped),
                 cancelled: Mutex::default(),
             }
         }
@@ -4301,6 +4307,7 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            self.stopped.fetch_add(1, Ordering::SeqCst);
             Ok(Default::default())
         }
 
@@ -4319,13 +4326,14 @@ mod tests {
         nodes: Vec<crate::dsl::WorkflowNode>,
         steps: usize,
         cancellation: CancellationToken,
-        stop: impl FnOnce(&FlowEngine, &str),
+        stop: impl FnOnce(&FlowEngine, &str, &dyn WorkflowPersistence),
     ) {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
 
         let persistence = Arc::new(InMemoryWorkflowPersistence::new());
         let run = make_test_run(&persistence);
         let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut executors: HashMap<
             String,
             Box<dyn crate::traits::action_executor::ActionExecutor>,
@@ -4333,12 +4341,12 @@ mod tests {
         for name in ["alpha", "beta"] {
             executors.insert(
                 name.to_string(),
-                Box::new(UntilCancelled::new(name, &started)),
+                Box::new(UntilCancelled::new(name, &started, &stopped)),
             );
         }
         let flag = Arc::new(AtomicBool::new(false));
         let mut state = make_bare_state("wf");
-        state.persistence = persistence;
+        state.persistence = Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>;
         state.action_registry = Arc::new(ActionRegistry::new(executors, None));
         state.workflow_run_id = run.id.clone();
         state.cancellation = cancellation;
@@ -4351,14 +4359,15 @@ mod tests {
             while started.load(Ordering::SeqCst) < steps && !running.is_finished() {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            stop(&engine, &run.id);
+            stop(&engine, &run.id, persistence.as_ref());
             running.join().expect("the engine's thread")
         });
 
         assert_eq!(started.load(Ordering::SeqCst), steps);
         assert!(!flag.load(Ordering::SeqCst));
-        let text = format!("{result:?}");
-        assert!(!text.contains("cancel() was never called"), "{text}");
+        // The result doesn't tell: a cancelled run reports the cancel also when an executor
+        // gave up waiting.
+        assert_eq!(stopped.load(Ordering::SeqCst), steps, "{result:?}");
         assert!(state.cancellation.is_cancelled());
     }
 
@@ -4367,9 +4376,34 @@ mod tests {
     #[test]
     fn a_cancelled_parent_token_cancels_the_executor_in_flight() {
         let parent = CancellationToken::new();
-        assert_executors_are_cancelled(vec![call_node("alpha")], 1, parent.child(), |_, _| {
+        assert_executors_are_cancelled(vec![call_node("alpha")], 1, parent.child(), |_, _, _| {
             parent.cancel(CancellationReason::LeaseLost)
         });
+    }
+
+    // A cancel from another process reaches the engine only through the store.
+    #[test]
+    fn a_cancel_in_the_store_cancels_the_executor_in_flight() {
+        use crate::traits::persistence::prelude::*;
+
+        let token = CancellationToken::new();
+        assert_executors_are_cancelled(
+            vec![call_node("alpha")],
+            1,
+            token.clone(),
+            |_, run, persistence| {
+                persistence
+                    .update_run_status(
+                        run,
+                        WorkflowRunStatus::Cancelling,
+                        None,
+                        None,
+                        chrono::Utc::now(),
+                    )
+                    .expect("mark the run as cancelling");
+            },
+        );
+        assert_eq!(token.reason(), Some(CancellationReason::UserRequested(None)));
     }
 
     #[test]
@@ -4389,11 +4423,16 @@ mod tests {
             call_require_output: HashMap::new(),
             resource: None,
         });
-        assert_executors_are_cancelled(vec![block], 2, CancellationToken::new(), |engine, run| {
-            engine
-                .cancel_run(run, CancellationReason::UserRequested(None))
-                .expect("the run is active")
-        });
+        assert_executors_are_cancelled(
+            vec![block],
+            2,
+            CancellationToken::new(),
+            |engine, run, _| {
+                engine
+                    .cancel_run(run, CancellationReason::UserRequested(None))
+                    .expect("the run is active")
+            },
+        );
     }
 
     // AC: refresh_lease_loop Err path — DB error during refresh triggers LeaseLost abort.
@@ -4415,6 +4454,7 @@ mod tests {
         let run = make_test_run(&persistence);
 
         let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let stopped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let started_clone = Arc::clone(&started);
         let persistence_clone = Arc::clone(&persistence);
 
@@ -4432,7 +4472,7 @@ mod tests {
         let mut m = HashMap::new();
         m.insert(
             "alpha".to_string(),
-            Box::new(UntilCancelled::new("alpha", &started))
+            Box::new(UntilCancelled::new("alpha", &started, &stopped))
                 as Box<dyn crate::traits::action_executor::ActionExecutor>,
         );
         let mut state = make_bare_state("wf");
@@ -4449,6 +4489,7 @@ mod tests {
         let result = engine.run(&def, &mut state);
         watcher.join().unwrap();
 
+        assert_eq!(stopped.load(Ordering::SeqCst), 1, "{result:?}");
         assert!(
             matches!(
                 result,
