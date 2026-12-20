@@ -1,0 +1,602 @@
+//! Every pool operation and every refusal, with the same cases on each store.
+
+use std::sync::{Arc, Mutex};
+
+use chrono::{DateTime, Duration, Utc};
+use runkon_ops::{
+    HolderView, IdKind, OpError, PoolOps, PoolView, Refusal, RefusalCode, SetCapacity,
+};
+use runkon_pool::{
+    Holder, InMemoryPoolStore, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, PoolStore,
+    SchemaStore, SqlitePoolStore,
+};
+use runkon_test_support::FakeClock;
+
+/// Opens a fresh store with these default sizes.
+type Open = fn(&[(&str, u32)]) -> Arc<dyn PoolStore>;
+
+fn specs(sizes: &[(&str, u32)]) -> Vec<PoolSpec> {
+    sizes.iter().map(|(k, c)| PoolSpec::new(*k, *c)).collect()
+}
+
+fn open_in_memory(sizes: &[(&str, u32)]) -> Arc<dyn PoolStore> {
+    Arc::new(InMemoryPoolStore::new(specs(sizes)).expect("valid specs"))
+}
+
+/// A store on a SQLite database that was never migrated.
+fn unmigrated_sqlite(sizes: &[(&str, u32)]) -> SqlitePoolStore {
+    let conn = rusqlite::Connection::open_in_memory().expect("open in-memory database");
+    SqlitePoolStore::open_checked(Arc::new(Mutex::new(conn)), specs(sizes)).expect("open_checked")
+}
+
+fn open_sqlite(sizes: &[(&str, u32)]) -> Arc<dyn PoolStore> {
+    let store = unmigrated_sqlite(sizes);
+    store.migrate().expect("migrate");
+    Arc::new(store)
+}
+
+/// Runs each case on every store.
+macro_rules! on_every_store {
+    ($($case:ident),* $(,)?) => {
+        mod in_memory {
+            $(#[test] fn $case() { super::$case(super::open_in_memory); })*
+        }
+        mod sqlite {
+            $(#[test] fn $case() { super::$case(super::open_sqlite); })*
+        }
+    };
+}
+
+on_every_store!(
+    list_has_each_pool_key_and_pattern_once,
+    get_shows_a_pool_in_use,
+    get_shows_an_idle_key,
+    a_pattern_works_with_no_pool_in_use,
+    setting_a_pattern_returns_every_pool_it_sizes,
+    setting_an_idle_pool_gives_it_a_size_of_its_own,
+    a_pool_in_use_that_nothing_sizes_is_known,
+    lowering_a_capacity_keeps_the_holders,
+    a_capacity_of_zero_holds_the_pool,
+    a_size_with_an_end_is_shown_until_it_passes,
+    setting_again_replaces_the_end,
+    reset_says_whether_there_was_an_override,
+    resetting_a_key_with_no_default_shows_the_pools_it_sized,
+    an_invalid_pool_id_is_refused,
+    an_unknown_pool_is_refused,
+    an_end_that_is_not_after_now_is_refused,
+    a_capacity_over_the_limit_is_refused,
+    refusals_are_checked_in_order,
+    since_stays_through_a_renewal_and_is_new_after_a_transfer,
+    labels_come_from_the_host_or_are_the_kind_and_id,
+);
+
+fn now() -> DateTime<Utc> {
+    FakeClock::new().now()
+}
+
+fn lease() -> Duration {
+    Duration::minutes(5)
+}
+
+fn take(
+    store: &Arc<dyn PoolStore>,
+    pool: &str,
+    holder: &Holder,
+    at: DateTime<Utc>,
+) -> Option<Place> {
+    store
+        .acquire(&PoolKey::new(pool), holder, 0, lease(), at)
+        .expect("acquire")
+}
+
+/// A run takes a place in `pool`, which must have one free.
+fn hold(store: &Arc<dyn PoolStore>, pool: &str, run: &str) -> Place {
+    take(store, pool, &Holder::run(run, "step"), now()).expect("a place is free")
+}
+
+fn places(capacity: u32) -> SetCapacity {
+    SetCapacity {
+        capacity,
+        until: None,
+    }
+}
+
+fn keys(pools: &[PoolView]) -> Vec<&str> {
+    pools.iter().map(|p| p.key.as_str()).collect()
+}
+
+fn holder_ids(holders: &[HolderView]) -> Vec<&str> {
+    holders.iter().map(|h| h.holder.id()).collect()
+}
+
+/// The key `pool` gets its size from.
+fn sized_by(pool: &PoolView) -> Option<&str> {
+    pool.sized_by.as_ref().map(|by| by.key.as_str())
+}
+
+/// The capacity in force, the default and the override.
+fn sizes(pool: &PoolView) -> (u32, Option<u32>, Option<u32>) {
+    (pool.capacity, pool.default_capacity, pool.override_capacity)
+}
+
+fn state(store: &Arc<dyn PoolStore>) -> (Vec<PoolStatus>, Vec<PoolSize>) {
+    (
+        store.status(now()).expect("status"),
+        store.sizes(now()).expect("sizes"),
+    )
+}
+
+/// Check that `call` is refused with `code`, names `id` and changes nothing.
+#[track_caller]
+fn refused<T: std::fmt::Debug>(
+    store: &Arc<dyn PoolStore>,
+    code: RefusalCode,
+    id: &str,
+    call: impl FnOnce() -> Result<T, OpError>,
+) -> Refusal {
+    let before = state(store);
+    let refusal = match call() {
+        Err(OpError::Refused(refusal)) => refusal,
+        other => panic!("{id:?}: expected {code}, got {other:?}"),
+    };
+    assert_eq!(refusal.code, code, "{id:?}");
+    assert!(!refusal.message.is_empty());
+    let ids: Vec<(IdKind, &str)> = refusal
+        .ids
+        .iter()
+        .map(|about| (about.kind, about.id.as_str()))
+        .collect();
+    assert_eq!(ids, [(IdKind::Pool, id)]);
+    assert_eq!(state(store), before, "a refusal changes nothing");
+    refusal
+}
+
+fn list_has_each_pool_key_and_pattern_once(open: Open) {
+    let store = open(&[("agent", 2), ("check", 1), ("merge:*", 1)]);
+    hold(&store, "agent", "r1");
+    hold(&store, "merge:shop/main", "r2");
+    let pools = PoolOps::new(store);
+
+    let list = pools.list(now()).unwrap();
+    assert_eq!(
+        keys(&list),
+        ["agent", "check", "merge:*", "merge:shop/main"]
+    );
+    let patterns: Vec<bool> = list.iter().map(|p| p.is_pattern).collect();
+    assert_eq!(patterns, [false, false, true, false]);
+    let held: Vec<usize> = list.iter().map(|p| p.holders.len()).collect();
+    assert_eq!(held, [1, 0, 0, 1], "a pattern has no holders itself");
+    assert_eq!(list[3].id.as_str(), "merge:shop~2Fmain");
+    for pool in &list {
+        assert_eq!(pools.get(pool.id.as_str(), now()).unwrap(), *pool);
+    }
+}
+
+fn get_shows_a_pool_in_use(open: Open) {
+    let store = open(&[("merge:*", 1)]);
+    hold(&store, "merge:shop/main", "r1");
+    let later = now() + Duration::seconds(30);
+    let waiter = Holder::queue_item("i1", "finish");
+    assert!(take(&store, "merge:shop/main", &waiter, later).is_none());
+
+    let view = PoolOps::new(store)
+        .get("merge:shop~2Fmain", later)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&view).unwrap(),
+        serde_json::json!({
+            "id": "merge:shop~2Fmain",
+            "key": "merge:shop/main",
+            "is_pattern": false,
+            "capacity": 1,
+            "default_capacity": 1,
+            "override_capacity": null,
+            "override_until": null,
+            "sized_by": { "id": "merge:*", "key": "merge:*" },
+            "holders": [{
+                "holder": { "kind": "run", "run_id": "r1", "step": "step" },
+                "label": "run r1",
+                "since": "2031-01-01T00:00:00Z",
+            }],
+            "waiters": [{
+                "holder": { "kind": "queue_item", "item_id": "i1", "phase": "finish" },
+                "label": "queue_item i1",
+                "since": "2031-01-01T00:00:30Z",
+            }],
+        })
+    );
+    let read: PoolView = serde_json::from_value(serde_json::to_value(&view).unwrap()).unwrap();
+    assert_eq!(read, view);
+}
+
+fn get_shows_an_idle_key(open: Open) {
+    let pools = PoolOps::new(open(&[("agent", 2)]));
+    let view = pools.get("agent", now()).unwrap();
+    assert_eq!(sizes(&view), (2, Some(2), None));
+    assert_eq!(sized_by(&view), Some("agent"));
+    assert!(!view.is_pattern);
+    assert!(view.holders.is_empty() && view.waiters.is_empty());
+}
+
+fn a_pattern_works_with_no_pool_in_use(open: Open) {
+    let store = open(&[("merge:*", 1)]);
+    let pools = PoolOps::new(Arc::clone(&store));
+
+    let pattern = pools.get("merge:*", now()).unwrap();
+    assert!(pattern.is_pattern);
+    assert_eq!(sizes(&pattern), (1, Some(1), None));
+    assert_eq!(sized_by(&pattern), Some("merge:*"));
+    assert!(pattern.holders.is_empty() && pattern.waiters.is_empty());
+    assert_eq!(pools.list(now()).unwrap(), [pattern]);
+
+    let set = pools.set_capacity("merge:*", &places(3), now()).unwrap();
+    assert_eq!(keys(&set.pools), ["merge:*"]);
+    assert_eq!(sizes(&set.pools[0]), (3, Some(1), Some(3)));
+
+    let idle = pools.get("merge:b", now()).unwrap();
+    assert!(!idle.is_pattern);
+    assert_eq!(sizes(&idle), (3, Some(1), Some(3)));
+    assert_eq!(sized_by(&idle), Some("merge:*"));
+    assert!(idle.holders.is_empty() && idle.waiters.is_empty());
+    assert_eq!(
+        keys(&pools.list(now()).unwrap()),
+        ["merge:*"],
+        "an idle pool that only a pattern sizes isn't listed"
+    );
+
+    let reset = pools.reset_capacity("merge:*", now()).unwrap();
+    assert!(reset.had_override);
+    assert_eq!(keys(&reset.pools), ["merge:*"]);
+    assert_eq!(sizes(&reset.pools[0]), (1, Some(1), None));
+
+    refused(&store, RefusalCode::UnknownPool, "merg:*", || {
+        pools.set_capacity("merg:*", &places(3), now())
+    });
+}
+
+fn setting_a_pattern_returns_every_pool_it_sizes(open: Open) {
+    let store = open(&[
+        ("agent", 1),
+        ("merge:*", 1),
+        ("merge:main", 1),
+        ("merge:repo/*", 1),
+    ]);
+    for pool in [
+        "agent",
+        "merge:b",
+        "merge:a",
+        "merge:main",
+        "merge:repo/main",
+    ] {
+        hold(&store, pool, "r1");
+    }
+    let pools = PoolOps::new(store);
+
+    let set = pools.set_capacity("merge:*", &places(4), now()).unwrap();
+    assert_eq!(keys(&set.pools), ["merge:*", "merge:a", "merge:b"]);
+    for pool in &set.pools {
+        assert_eq!(sizes(pool), (4, Some(1), Some(4)), "{}", pool.key);
+        assert_eq!(sized_by(pool), Some("merge:*"), "{}", pool.key);
+    }
+    assert_eq!(pools.get("merge:main", now()).unwrap().capacity, 1);
+
+    let reset = pools.reset_capacity("merge:*", now()).unwrap();
+    assert_eq!(keys(&reset.pools), ["merge:*", "merge:a", "merge:b"]);
+    assert!(reset.pools.iter().all(|p| p.capacity == 1));
+}
+
+fn setting_an_idle_pool_gives_it_a_size_of_its_own(open: Open) {
+    let store = open(&[("merge:*", 1)]);
+    hold(&store, "merge:a", "r1");
+    let pools = PoolOps::new(store);
+
+    let set = pools.set_capacity("merge:b", &places(2), now()).unwrap();
+    assert_eq!(keys(&set.pools), ["merge:b"]);
+    assert_eq!(sizes(&set.pools[0]), (2, None, Some(2)));
+    assert_eq!(sized_by(&set.pools[0]), Some("merge:b"));
+    assert_eq!(pools.get("merge:a", now()).unwrap().capacity, 1);
+    assert_eq!(
+        keys(&pools.list(now()).unwrap()),
+        ["merge:*", "merge:a", "merge:b"]
+    );
+
+    // Reset, it goes back to the pattern.
+    let reset = pools.reset_capacity("merge:b", now()).unwrap();
+    assert!(reset.had_override);
+    assert_eq!(keys(&reset.pools), ["merge:b"]);
+    assert_eq!(sizes(&reset.pools[0]), (1, Some(1), None));
+    assert_eq!(sized_by(&reset.pools[0]), Some("merge:*"));
+}
+
+fn a_pool_in_use_that_nothing_sizes_is_known(open: Open) {
+    let store = open(&[]);
+    let gone = PoolKey::new("gone");
+    store.set_capacity(&gone, 1, None, now()).unwrap();
+    hold(&store, "gone", "r1");
+    assert!(store.reset_capacity(&gone, now()).unwrap());
+    let pools = PoolOps::new(store);
+
+    let view = pools.get("gone", now()).unwrap();
+    assert_eq!(sizes(&view), (0, None, None));
+    assert_eq!(view.sized_by, None);
+    assert_eq!(pools.list(now()).unwrap(), [view]);
+
+    let set = pools.set_capacity("gone", &places(2), now()).unwrap();
+    assert_eq!(sizes(&set.pools[0]), (2, None, Some(2)));
+    assert_eq!(holder_ids(&set.pools[0].holders), ["r1"]);
+}
+
+fn lowering_a_capacity_keeps_the_holders(open: Open) {
+    let store = open(&[("agent", 3)]);
+    for run in ["r1", "r2", "r3"] {
+        hold(&store, "agent", run);
+    }
+    let pools = PoolOps::new(Arc::clone(&store));
+
+    let set = pools.set_capacity("agent", &places(1), now()).unwrap();
+    assert_eq!(keys(&set.pools), ["agent"]);
+    assert_eq!(sizes(&set.pools[0]), (1, Some(3), Some(1)));
+    assert_eq!(holder_ids(&set.pools[0].holders), ["r1", "r2", "r3"]);
+    assert!(take(&store, "agent", &Holder::run("r4", "step"), now()).is_none());
+}
+
+fn a_capacity_of_zero_holds_the_pool(open: Open) {
+    let store = open(&[("agent", 1)]);
+    let pools = PoolOps::new(Arc::clone(&store));
+    let set = pools.set_capacity("agent", &places(0), now()).unwrap();
+    assert_eq!(sizes(&set.pools[0]), (0, Some(1), Some(0)));
+    assert!(take(&store, "agent", &Holder::run("r1", "step"), now()).is_none());
+    let view = pools.get("agent", now()).unwrap();
+    assert_eq!(holder_ids(&view.waiters), ["r1"]);
+}
+
+fn a_size_with_an_end_is_shown_until_it_passes(open: Open) {
+    let pools = PoolOps::new(open(&[("agent", 1), ("merge:*", 1)]));
+    let until = now() + Duration::hours(1);
+    let request = SetCapacity {
+        capacity: 2,
+        until: Some(until),
+    };
+    for id in ["agent", "merge:*"] {
+        let set = pools.set_capacity(id, &request, now()).unwrap();
+        assert_eq!(sizes(&set.pools[0]), (2, Some(1), Some(2)), "{id}");
+        assert_eq!(set.pools[0].override_until, Some(until), "{id}");
+
+        let ended = pools.get(id, until).unwrap();
+        assert_eq!(sizes(&ended), (1, Some(1), None), "{id}");
+        assert_eq!(ended.override_until, None, "{id}");
+        let reset = pools.reset_capacity(id, until).unwrap();
+        assert!(!reset.had_override, "{id}: it had ended by itself");
+    }
+}
+
+fn setting_again_replaces_the_end(open: Open) {
+    let pools = PoolOps::new(open(&[("agent", 1)]));
+    let until = now() + Duration::hours(1);
+    let request = SetCapacity {
+        capacity: 2,
+        until: Some(until),
+    };
+    pools.set_capacity("agent", &request, now()).unwrap();
+    let set = pools.set_capacity("agent", &places(3), now()).unwrap();
+    assert_eq!(set.pools[0].override_until, None);
+    assert_eq!(pools.get("agent", until).unwrap().capacity, 3);
+}
+
+fn reset_says_whether_there_was_an_override(open: Open) {
+    let store = open(&[("agent", 1), ("merge:*", 1)]);
+    hold(&store, "merge:a", "r1");
+    let pools = PoolOps::new(store);
+    pools.set_capacity("agent", &places(5), now()).unwrap();
+    for had_override in [true, false] {
+        let reset = pools.reset_capacity("agent", now()).unwrap();
+        assert_eq!(reset.had_override, had_override);
+        assert_eq!(keys(&reset.pools), ["agent"]);
+        assert_eq!(sizes(&reset.pools[0]), (1, Some(1), None));
+    }
+
+    // The override is the pattern's, so there is none on the pool it sizes.
+    pools.set_capacity("merge:*", &places(5), now()).unwrap();
+    let reset = pools.reset_capacity("merge:a", now()).unwrap();
+    assert!(!reset.had_override);
+    assert_eq!(sizes(&reset.pools[0]), (5, Some(1), Some(5)));
+    assert_eq!(sized_by(&reset.pools[0]), Some("merge:*"));
+}
+
+fn resetting_a_key_with_no_default_shows_the_pools_it_sized(open: Open) {
+    let store = open(&[]);
+    for key in ["idle", "lane:*"] {
+        store
+            .set_capacity(&PoolKey::new(key), 1, None, now())
+            .unwrap();
+    }
+    hold(&store, "lane:a", "r1");
+    let pools = PoolOps::new(Arc::clone(&store));
+
+    let reset = pools.reset_capacity("lane:*", now()).unwrap();
+    assert!(reset.had_override);
+    assert_eq!(keys(&reset.pools), ["lane:a"], "the pattern is forgotten");
+    assert_eq!(sizes(&reset.pools[0]), (0, None, None));
+    assert_eq!(reset.pools[0].sized_by, None);
+    assert_eq!(holder_ids(&reset.pools[0].holders), ["r1"]);
+
+    let reset = pools.reset_capacity("idle", now()).unwrap();
+    assert!(reset.had_override);
+    assert!(reset.pools.is_empty(), "nothing is left to show");
+    for id in ["lane:*", "idle"] {
+        refused(&store, RefusalCode::UnknownPool, id, || {
+            pools.get(id, now())
+        });
+    }
+}
+
+fn an_invalid_pool_id_is_refused(open: Open) {
+    let store = open(&[("agent", 1), ("merge:*", 1)]);
+    let pools = PoolOps::new(Arc::clone(&store));
+    let code = RefusalCode::InvalidPoolId;
+    // A key instead of its id, a lower-case escape, a cut-off one, and no id at all.
+    for id in ["merge:shop/main", "merge:shop~2fmain", "merge:~2", ""] {
+        refused(&store, code, id, || pools.get(id, now()));
+        refused(&store, code, id, || {
+            pools.set_capacity(id, &places(2), now())
+        });
+        refused(&store, code, id, || pools.reset_capacity(id, now()));
+    }
+    // An id whose key can't have a size, though a pattern covers it.
+    let id = "merge:*x";
+    refused(&store, code, id, || {
+        pools.set_capacity(id, &places(2), now())
+    });
+    refused(&store, code, id, || pools.reset_capacity(id, now()));
+}
+
+fn an_unknown_pool_is_refused(open: Open) {
+    let store = open(&[("agent", 1), ("merge:*", 1)]);
+    hold(&store, "merge:shop/main", "r1");
+    let pools = PoolOps::new(Arc::clone(&store));
+    let code = RefusalCode::UnknownPool;
+    // `merge:sh*` is a pattern of its own, which nobody stored.
+    for id in ["agents", "merg:*", "merge", "merge:sh*"] {
+        let refusal = refused(&store, code, id, || pools.get(id, now()));
+        assert!(refusal.message.contains(id), "{}", refusal.message);
+        refused(&store, code, id, || {
+            pools.set_capacity(id, &places(2), now())
+        });
+        refused(&store, code, id, || pools.reset_capacity(id, now()));
+    }
+}
+
+fn an_end_that_is_not_after_now_is_refused(open: Open) {
+    let store = open(&[("agent", 1)]);
+    let pools = PoolOps::new(Arc::clone(&store));
+    for until in [
+        now(),
+        now() - Duration::hours(1),
+        now() + Duration::days(365 * 8000),
+    ] {
+        refused(&store, RefusalCode::InvalidUntil, "agent", || {
+            let request = SetCapacity {
+                capacity: 2,
+                until: Some(until),
+            };
+            pools.set_capacity("agent", &request, now())
+        });
+    }
+}
+
+fn a_capacity_over_the_limit_is_refused(open: Open) {
+    let store = open(&[("agent", 1)]);
+    let pools = PoolOps::new(Arc::clone(&store)).with_max_capacity(8);
+    let refusal = refused(&store, RefusalCode::CapacityTooLarge, "agent", || {
+        pools.set_capacity("agent", &places(9), now())
+    });
+    assert!(refusal.message.contains('8'), "{}", refusal.message);
+    let set = pools.set_capacity("agent", &places(8), now()).unwrap();
+    assert_eq!(set.pools[0].capacity, 8, "the limit itself is allowed");
+
+    let unlimited = PoolOps::new(store);
+    let set = unlimited
+        .set_capacity("agent", &places(u32::MAX), now())
+        .unwrap();
+    assert_eq!(set.pools[0].capacity, u32::MAX);
+}
+
+fn refusals_are_checked_in_order(open: Open) {
+    let store = open(&[("agent", 1)]);
+    let pools = PoolOps::new(Arc::clone(&store)).with_max_capacity(8);
+    let set = |id: &str, capacity| {
+        let request = SetCapacity {
+            capacity,
+            until: Some(now()),
+        };
+        pools.set_capacity(id, &request, now())
+    };
+    refused(&store, RefusalCode::InvalidPoolId, "a/b", || set("a/b", 9));
+    refused(&store, RefusalCode::CapacityTooLarge, "nope", || {
+        set("nope", 9)
+    });
+    refused(&store, RefusalCode::UnknownPool, "nope", || set("nope", 8));
+    refused(&store, RefusalCode::InvalidUntil, "agent", || {
+        set("agent", 8)
+    });
+}
+
+fn since_stays_through_a_renewal_and_is_new_after_a_transfer(open: Open) {
+    let store = open(&[("agent", 1)]);
+    let pools = PoolOps::new(Arc::clone(&store));
+    let item = Holder::queue_item("i1", "run");
+    let place = take(&store, "agent", &item, now()).expect("a place is free");
+    let holder = |at| {
+        let mut holders = pools.get("agent", at).unwrap().holders;
+        assert_eq!(holders.len(), 1);
+        holders.remove(0)
+    };
+    assert_eq!(holder(now()).since, now());
+
+    let t1 = now() + Duration::minutes(1);
+    assert!(store.renew(&place, lease(), t1).unwrap().is_applied());
+    assert_eq!(holder(t1).since, now());
+
+    let t2 = now() + Duration::minutes(2);
+    let run = Holder::run("r1", "build");
+    let moved = store.transfer(&place, &run, lease(), t2).unwrap();
+    assert!(moved.is_applied());
+    assert_eq!(holder(t2).holder, run);
+    assert_eq!(holder(t2).since, t2);
+
+    // A waiter's is when it began to wait, also when it asks again.
+    let waiter = Holder::run("r2", "build");
+    let t3 = now() + Duration::minutes(3);
+    for at in [t3, t3 + Duration::minutes(1)] {
+        assert!(take(&store, "agent", &waiter, at).is_none());
+        assert_eq!(pools.get("agent", at).unwrap().waiters[0].since, t3);
+    }
+}
+
+fn labels_come_from_the_host_or_are_the_kind_and_id(open: Open) {
+    let store = open(&[("agent", 2)]);
+    hold(&store, "agent", "r1");
+    hold(&store, "agent", "r2");
+    for holder in [Holder::run("r3", "step"), Holder::queue_item("i1", "run")] {
+        assert!(take(&store, "agent", &holder, now()).is_none());
+    }
+    let pools = PoolOps::new(store).with_labels(|holder| match holder {
+        Holder::Run { run_id, .. } if run_id != "r2" => Some(format!("Ticket of {run_id}")),
+        _ => None,
+    });
+
+    let view = pools.get("agent", now()).unwrap();
+    let labels = |holders: &[HolderView]| -> Vec<String> {
+        holders.iter().map(|h| h.label.clone()).collect()
+    };
+    assert_eq!(labels(&view.holders), ["Ticket of r1", "run r2"]);
+    assert_eq!(labels(&view.waiters), ["queue_item i1", "Ticket of r3"]);
+}
+
+#[test]
+fn a_store_error_is_a_failure_with_its_source() {
+    // Never migrated, so the tables are missing.
+    let pools = PoolOps::new(Arc::new(unmigrated_sqlite(&[("agent", 1)])));
+    let errors = [
+        pools.list(now()).unwrap_err(),
+        pools.get("agent", now()).unwrap_err(),
+        pools.set_capacity("agent", &places(2), now()).unwrap_err(),
+        pools.reset_capacity("agent", now()).unwrap_err(),
+    ];
+    for error in errors {
+        assert!(matches!(error, OpError::Failed(_)), "{error:?}");
+        let source = std::error::Error::source(&error).expect("a source");
+        assert!(source.to_string().contains("SQLite"), "{source}");
+    }
+}
+
+#[test]
+fn a_set_capacity_request_refuses_unknown_fields() {
+    let read = |json| serde_json::from_value::<SetCapacity>(json);
+    let no_end = read(serde_json::json!({ "capacity": 2 })).unwrap();
+    assert_eq!(no_end, places(2));
+    let with_end = read(serde_json::json!({ "capacity": 2, "until": "2031-01-01T00:00:00Z" }));
+    assert_eq!(with_end.unwrap().until, Some(now()));
+    let misspelled = serde_json::json!({ "capacity": 2, "untill": "2031-01-01T00:00:00Z" });
+    assert!(read(misspelled).is_err());
+}

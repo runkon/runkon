@@ -56,7 +56,7 @@ host (CLI, TUI, MCP server)      host's web server
    runkon-queue · runkon-flow · runkon-pool
 ```
 
-- `runkon-ops` depends on `runkon-queue`, `runkon-flow` and `runkon-pool`, and has no async runtime and no HTTP dependency. It needs its own crate because gate answers and wait reasons use all three.
+- `runkon-ops` depends on `runkon-queue`, `runkon-flow` and `runkon-pool`, and has no async runtime and no HTTP dependency. It needs its own crate because gate answers and wait reasons use all three. Until the queue operations arrive (part 6) it has `PoolOps` only and depends on `runkon-pool` only.
 - It has one struct per area, so a host takes what it uses: `PoolOps`, `QueueOps`, `RunOps`. A host with no queue can use `PoolOps` and `RunOps`.
 - `runkon-http` depends on `runkon-ops`, `axum` and, behind a `utoipa` feature, the OpenAPI types. The same feature goes on `runkon-pool`, `runkon-queue` and `runkon-ops`; `runkon-flow` and `runkon-runtimes` have it.
 
@@ -97,16 +97,23 @@ Conventions for all of them:
 
 | Operation | Request | Result | Refusals |
 |---|---|---|---|
-| `list` | none | `Vec<PoolView>`: id, key, capacity, default and override with its `until`, `sized_by`, holders and waiters with label, step or phase, and since | none |
-| `get` | pool id | `PoolView` | `unknown_pool`, `invalid_pool_id` |
-| `set_capacity` | pool id, capacity, until (optional) | the pools it sizes, after the change | `unknown_pool`, `invalid_pool_id`, `invalid_until`, `capacity_too_large` |
-| `reset_capacity` | pool id | the pools, and whether there was an override | `unknown_pool`, `invalid_pool_id` |
+| `list` | none | `Vec<PoolView>`: id, key, whether it is a pattern, capacity, default and override with its `until`, `sized_by`, holders and waiters with label, step or phase, and since. Every pool in use and every stored key and pattern, each once, by key | none |
+| `get` | pool id | `PoolView`, also of an idle pool or a pattern | `unknown_pool`, `invalid_pool_id` |
+| `set_capacity` | pool id, capacity, until (optional) | the key or pattern set, then the pools in use that it sizes, after the change | `unknown_pool`, `invalid_pool_id`, `invalid_until`, `capacity_too_large` |
+| `reset_capacity` | pool id | the same pools, and whether there was an override | `unknown_pool`, `invalid_pool_id` |
 
 - **`sized_by` is new in `runkon-pool`.** A concrete pool such as `merge:a` may get its size from the pattern `merge:*`, and `PoolStatus` doesn't say which key that is. Without it a caller can't tell which key to reset, or that a change also resizes other pools.
 - `PoolStore::set_capacity` accepts a key nothing knows, and makes it known. The operation refuses that as `unknown_pool`, so a typo doesn't create a pool.
 - A capacity of 0 is allowed: it holds the pool. Places already taken are kept, and the result shows more holders than places until they leave.
 - **An override may have an `until`.** The stores stop counting it once that passes, whichever process asks, as a pause does, so nothing has to reset it.
 - `capacity_too_large` is a limit the host sets when it builds `PoolOps`, with no default limit.
+- **`PoolStore::sizes` is new in `runkon-pool`.** It returns every stored key and pattern with its default, its override and the `until`, also when no pool uses it. `PoolStatus` lists a pattern only through the pools in use, so without it `merge:*` could be neither shown nor set while nothing merges.
+- **A pool is known** when it is in use, when its key or pattern is stored, or when a stored pattern sizes it. So `get` on an idle `merge:b` shows the size `merge:*` gives it, with no holders or waiters, and `set_capacity` can give it a size of its own. `merg:*` is refused. A typo that a pattern covers, such as `merge:mian`, isn't caught.
+- **A pattern's view** has its own size, names itself in `sized_by` and never has holders or waiters. `PoolView` says that it is a pattern.
+- **`since`** is a holder's `granted_at`, new in `Place`: a renewal keeps it and a `transfer` sets it. For a waiter it is `waiting_since`.
+- **The pools a change returns** are the key or pattern named first, if it is still known, then every other pool in use that it sizes now or sized before, by key. All are shown as they are after the change. So resetting a pattern with no default still shows the pools that lost their size.
+- **The check and the write are two steps** in the store, as are the reads of pools and sizes. At worst a size is set for a pool that was just forgotten, or a view misses a change that the next call shows.
+- A holder's label comes from a small hook the host gives `PoolOps`, which gets the `Holder`. Without one, or when it returns none, the label is the holder's kind and id.
 
 #### Pool ids
 

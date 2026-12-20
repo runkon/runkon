@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::{DateTime, Datelike, Duration, DurationRound, Utc};
 
 use crate::error::PoolError;
-use crate::types::{Place, PoolKey, PoolSpec, PoolStatus, Waiter};
+use crate::types::{Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
 
 /// A live override of a capacity, from `set_capacity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,6 +220,28 @@ impl Capacities {
         self.winner(pool, now)
             .and_then(|(_, entry)| entry.in_force(now))
             .ok_or_else(|| PoolError::UnknownPool(pool.clone()))
+    }
+
+    /// What `sizes` reports at `now`: every entry, exact or pattern, with a capacity in
+    /// force, in key order, each with its default and live override.
+    pub(crate) fn sizes(&self, now: DateTime<Utc>) -> Vec<PoolSize> {
+        let exact = self.exact.iter().map(|(k, e)| (PoolKey::new(k.clone()), e));
+        let patterns = self.patterns.iter().map(|(p, e)| (p.clone(), e));
+        let mut sizes: Vec<PoolSize> = exact
+            .chain(patterns)
+            .filter_map(|(key, entry)| {
+                let live = entry.live_override(now);
+                Some(PoolSize {
+                    key,
+                    capacity: entry.in_force(now)?,
+                    default_capacity: entry.default,
+                    override_capacity: live.map(|o| o.capacity),
+                    override_until: live.and_then(|o| o.until),
+                })
+            })
+            .collect();
+        sizes.sort_by(|a, b| a.key.cmp(&b.key));
+        sizes
     }
 
     /// What `status` reports at `now`: every exact-key entry with a capacity in force and
@@ -640,6 +662,42 @@ mod tests {
             .statuses(until, [], |_| Ok((Vec::new(), Vec::new())))
             .unwrap();
         assert!(listed.is_empty(), "nothing is in force: {listed:?}");
+    }
+
+    #[test]
+    fn sizes_lists_every_entry_in_force_in_key_order() {
+        let mut c = caps(&[("merge:*", 1), ("agent", 2), ("merge:main", 3)]).unwrap();
+        let until = t0() + Duration::hours(1);
+        for key in ["merge:*", "lane:*", "check"] {
+            c.set_override(&PoolKey::new(key), 5, Some(until), t0())
+                .unwrap();
+        }
+        let size = |key: &str, default_capacity, live: bool| PoolSize {
+            key: PoolKey::new(key),
+            capacity: if live { 5 } else { default_capacity.unwrap() },
+            default_capacity,
+            override_capacity: live.then_some(5),
+            override_until: live.then_some(until),
+        };
+        assert_eq!(
+            c.sizes(t0()),
+            [
+                size("agent", Some(2), false),
+                size("check", None, true),
+                size("lane:*", None, true),
+                size("merge:*", Some(1), true),
+                size("merge:main", Some(3), false),
+            ]
+        );
+        assert_eq!(
+            c.sizes(until),
+            [
+                size("agent", Some(2), false),
+                size("merge:*", Some(1), false),
+                size("merge:main", Some(3), false),
+            ],
+            "an entry with nothing in force is left out"
+        );
     }
 
     #[test]

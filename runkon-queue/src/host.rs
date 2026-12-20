@@ -875,6 +875,7 @@ mod tests {
             token: "t".into(),
             generation: 1,
             lease_until: crate::test_util::t0(),
+            granted_at: crate::test_util::t0(),
         };
         let gate_place = GatePlace {
             pool: PoolKey::new("merge"),
@@ -927,6 +928,39 @@ mod tests {
         let mut config = WorkflowExecConfig::default();
         start.apply(&mut config);
         assert_eq!(config.agent_pool, Some(PoolKey::new(NO_AGENT_POOL)));
+    }
+
+    #[test]
+    fn a_start_written_before_places_had_a_grant_time_still_reads() {
+        let start = RunStart {
+            launch: PhaseLaunch {
+                workflow: "wf".into(),
+                inputs: HashMap::new(),
+            },
+            start_place: Some(Place {
+                pool: PoolKey::new("agent"),
+                holder: runkon_pool::Holder::queue_item("i", "run"),
+                token: "t".into(),
+                generation: 1,
+                lease_until: crate::test_util::t0(),
+                granted_at: crate::test_util::t0(),
+            }),
+            agent_pool: None,
+            pool_priority: 0,
+            gate_place: None,
+        };
+        let mut json = serde_json::to_value(&start).unwrap();
+        let removed = json["start_place"]
+            .as_object_mut()
+            .unwrap()
+            .remove("granted_at");
+        assert!(removed.is_some());
+        let read: RunStart = serde_json::from_value(json).unwrap();
+        let expected = start.start_place.map(|place| Place {
+            granted_at: chrono::DateTime::UNIX_EPOCH,
+            ..place
+        });
+        assert_eq!(read.start_place, expected);
     }
 
     #[test]

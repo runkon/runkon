@@ -83,7 +83,7 @@ the store enforces the same number.
   override, which wins over the default; `reset_capacity(key_or_pattern, now)` clears it, so
   the stored default applies again everywhere. An open never touches an override, so it survives
   restarts. Every call (`acquire`, `reinstate`, `join`, `set_priority`, `grantable`,
-  `status`) reads the capacity in force inside its own atomic step.
+  `status`, `sizes`) reads the capacity in force inside its own atomic step.
 
 ```rust
 let now = Utc::now();
@@ -130,6 +130,14 @@ store.reset_capacity(&PoolKey::new("merge:*"), Utc::now())?;
   is the key or pattern they come from, and so the one to pass to `set_capacity` or
   `reset_capacity`: for the pool `merge:a` it may be `merge:*`, and changing that resizes
   every pool it sizes. It is `None` when nothing matches the pool.
+- `sizes(now)` reports every stored key and pattern with the same four numbers, also when no
+  pool uses it. `status` shows a pattern only through the pools in use, so use `sizes` to show
+  or find `merge:*` while nothing merges. `PoolSize::sizing` picks the entry that sizes a pool.
+- A `Place` has `granted_at`, when its holder got it. A renewal keeps it, and a `transfer` sets
+  it, so it says how long the current holder has had the place.
+- To let people see and change pools from a CLI, a terminal UI or a web app, use
+  [`runkon-ops`](../runkon-ops/README.md): its `PoolOps` adds labels, the check for a mistyped
+  key, a capacity limit and refusals with stable codes.
 - **SQLite needs `migrate`.** Capacity lives in the `runkon_pool_specs` table, added by
   pool schema version 2; version 3 added the time limit to it. `migrate` brings a database to
   the current version, keeping its places, waiters and capacities, and records the store's
