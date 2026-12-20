@@ -521,6 +521,11 @@ pub enum FanOutItemUpdate {
     Terminal { status: FanOutItemStatus },
 }
 
+/// The most runs [`RunStore::list_active_runs`] returns. A backend returns at most this
+/// many, newest first, and fewer only when fewer match, so a list shorter than this is
+/// whole and one this long may have been cut off.
+pub const ACTIVE_RUNS_LIMIT: usize = 500;
+
 /// Run rows: creating and reading runs, their status, and what a waiting run waits on.
 ///
 /// One of the five stores whose union is [`WorkflowPersistence`]. All methods acquire a
@@ -535,11 +540,6 @@ pub enum FanOutItemUpdate {
 /// and generation. `set_run_waiting` with the same wait and `clear_run_waiting` on a run
 /// that isn't waiting are idempotent. `started_at` and `ended_at` come from the caller's
 /// `now`, and run ids are crate-made ULIDs.
-/// The most runs [`RunStore::list_active_runs`] returns. A backend returns at most this
-/// many, newest first, and fewer only when fewer match, so a list shorter than this is
-/// whole and one this long may have been cut off.
-pub const ACTIVE_RUNS_LIMIT: usize = 500;
-
 pub trait RunStore: Send + Sync {
     /// Create a `pending` run with a new ULID id and `started_at = now`.
     fn create_run(&self, new_run: NewRun, now: DateTime<Utc>) -> Result<WorkflowRun, EngineError>;
