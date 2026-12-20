@@ -908,7 +908,7 @@ macro_rules! flow_store_conformance {
                 );
                 assert_eq!(
                     page(p, &RunFilter::new().statuses([WorkflowRunStatus::Completed]), None, 10),
-                    [completed.clone()]
+                    std::slice::from_ref(&completed)
                 );
                 assert_eq!(
                     page(
@@ -976,7 +976,7 @@ macro_rules! flow_store_conformance {
                 );
                 assert_eq!(
                     page(p, &RunFilter::new().children_of(child_a1.clone()), None, 10),
-                    [grandchild.clone()]
+                    std::slice::from_ref(&grandchild)
                 );
                 assert_eq!(
                     page(p, &RunFilter::new(), None, 10),
@@ -999,12 +999,12 @@ macro_rules! flow_store_conformance {
                     .workflow_name("wf")
                     .statuses([WorkflowRunStatus::Running])
                     .roots_only();
-                assert_eq!(page(p, &filter, None, 10), [root.clone()]);
+                assert_eq!(page(p, &filter, None, 10), std::slice::from_ref(&root));
                 let filter = RunFilter::new()
                     .workflow_name("wf")
                     .statuses([WorkflowRunStatus::Running])
                     .children_of(root.clone());
-                assert_eq!(page(p, &filter, None, 10), [child.clone()]);
+                assert_eq!(page(p, &filter, None, 10), std::slice::from_ref(&child));
                 let filter = RunFilter::new()
                     .workflow_name("other")
                     .statuses([WorkflowRunStatus::Running]);
@@ -1104,7 +1104,7 @@ macro_rules! flow_store_conformance {
                     page(p, &filter, Some(&newest[0].to_lowercase()), 10),
                     page(p, &filter, Some(&newest[0]), 10)
                 );
-                assert_eq!(page(p, &filter, Some(&newest[0]), 10), [newest[1].clone()]);
+                assert_eq!(page(p, &filter, Some(&newest[0]), 10), std::slice::from_ref(&newest[1]));
             }
 
             /// A list leaves the definition snapshot out and says whether the run has one;
@@ -1158,7 +1158,7 @@ macro_rules! flow_store_conformance {
                     ($dismiss)(&store, dismissed.as_str());
                     let p: &dyn WorkflowPersistence = &store;
                     assert!(run(p, &dismissed).dismissed, "the dismiss helper sets the flag");
-                    assert_eq!(page(p, &RunFilter::new(), None, 10), [kept.clone()]);
+                    assert_eq!(page(p, &RunFilter::new(), None, 10), std::slice::from_ref(&kept));
                     let listed = p
                         .list_runs(&RunFilter::new().include_dismissed(true), None, 10)
                         .expect("list_runs");
