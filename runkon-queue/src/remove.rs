@@ -10,6 +10,7 @@ use crate::item::{truncate, ItemId, QueueItem};
 
 /// An item and the revision the caller read it at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ItemRevision {
     /// The item.
     pub id: ItemId,
@@ -30,6 +31,7 @@ impl ItemRevision {
 /// What a [`QueueStore::remove_unchanged`](crate::QueueStore::remove_unchanged) did.
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RemoveOutcome {
     /// Every item given was removed.
@@ -56,6 +58,7 @@ impl RemoveOutcome {
 
 /// An item that stood in the way of a removal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RemoveBlock {
     /// The item.
     pub item: ItemId,
@@ -66,6 +69,7 @@ pub struct RemoveBlock {
 /// Why an item stood in the way of a removal. An item that is claimed and has changed too is
 /// reported as [`Claimed`](Self::Claimed).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "blocked", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RemoveBlocked {
@@ -81,6 +85,7 @@ pub enum RemoveBlocked {
         /// Who holds it.
         by: Claimant,
         /// Until when the lease holds.
+        #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
         lease_until: DateTime<Utc>,
     },
 }

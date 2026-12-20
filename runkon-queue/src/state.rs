@@ -19,6 +19,7 @@ use crate::remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries
 
 /// How far an item got in its current phase.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PhaseStep {
     /// Waiting to start: for a blocker, an `after` hold, a pool place, the runner or a
@@ -53,6 +54,7 @@ impl PhaseStep {
 /// Where a retried phase resumes: the run to resume and, optionally, the step to resume
 /// from (else the step that stopped it).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ResumeFrom {
     /// The run to resume.
     pub run_id: String,
@@ -73,6 +75,7 @@ pub(crate) enum StartOutcome {
 
 /// Which phase an item is in, and how far it got.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PhaseState {
     /// Enqueued; no phase started yet.
@@ -98,6 +101,7 @@ pub enum PhaseState {
         /// Whether a person closed it rather than it finishing its phases.
         closed_by_person: bool,
         /// When.
+        #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
         at: DateTime<Utc>,
     },
 }

@@ -865,6 +865,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "ulid",
+ "utoipa",
 ]
 
 [[package]]

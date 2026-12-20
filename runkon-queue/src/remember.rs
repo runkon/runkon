@@ -19,6 +19,7 @@ use crate::phase::PhaseName;
 
 /// How a remembered phase ended.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RememberedOutcome {
@@ -42,6 +43,7 @@ pub enum RememberedOutcome {
 /// The ending of a phase for one subject, against a fingerprint of its input. A store keeps
 /// at most one per subject and phase ([`QueueStore::remember`](crate::QueueStore::remember)).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RememberedResult {
     /// What the item worked on ([`QueueHost::subject`](crate::QueueHost::subject)).
     pub subject: String,
@@ -55,6 +57,7 @@ pub struct RememberedResult {
     /// The run that ended so; `None` for an answer brought from elsewhere.
     pub run_id: Option<String>,
     /// When it was recorded. A store truncates it to whole microseconds.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub recorded_at: DateTime<Utc>,
 }
 
@@ -63,6 +66,7 @@ pub struct RememberedResult {
 /// failed starts of its run, and whether that run gives its place back at gates. The queue sets
 /// it; leaving the phase clears it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct PhaseMemo {
     /// The fingerprint the phase's run saw when it started, or that of the stored result the
@@ -90,6 +94,7 @@ pub struct PhaseMemo {
 /// How starting a phase's run has gone while no engine has taken it. Stored with the item, so
 /// another runner goes on from it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct StartTries {
     /// How many starts of the run failed. Apart from the item's attempts; at `max_attempts`
@@ -99,6 +104,7 @@ pub struct StartTries {
     /// counted as timed out. The grace after it then counts nothing.
     pub settled: bool,
     /// When the run was last started. Truncated to whole microseconds.
+    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub at: DateTime<Utc>,
 }
 

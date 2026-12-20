@@ -686,7 +686,8 @@ read them from `RunnerStore::runner`. A new runner starts with none and asks aga
 When the reason for a hold is gone before its time, for example because the user switched
 accounts, call `RunnerStore::drop_holds(now)` from any process. The live runner drops all its
 holds at its next poll and asks admission again in that poll; a pool the host refuses again is
-held again. It returns `false`, changing nothing, when no runner is live.
+held again. It returns `false`, changing nothing, when no runner is live. The items the host
+holds with `may_start` are left alone: the runner asks about them at every poll anyway.
 
 ## Holding one item's start
 
@@ -740,10 +741,33 @@ An error from `may_start` is logged and holds the item, with the error as the re
 
 `Runner::start_holds()` lists the items held at the last poll with their reasons, among them
 the items whose [`pool`](#choosing-an-items-pool) or
-[`fingerprint`](#remembering-a-phases-ending) failed. In a
-process with no runner, ask the host's `may_start` itself. Either way, set the reason as
+[`fingerprint`](#remembering-a-phases-ending) failed. Set an item's reason as
 `WaitFacts::host_hold`, and `wait_for` reports `Wait::Host { reason }`, after a pause and
 before a pool wait.
+
+Another process, such as a web server or a status command, reads the same list from the
+store. The runner reports it with every heartbeat:
+
+```rust
+let record = runner_store.runner()?;
+let held = record.as_ref().map_or(&[][..], |r| r.start_holds_at(now));
+facts.host_hold = held
+    .iter()
+    .find(|hold| hold.item == item.id && Some(&hold.phase) == item.next_phase())
+    .map(|hold| hold.reason.clone());
+```
+
+- `start_holds_at(now)` is empty unless the runner is live. The list is cleared when the runner
+  gives its lease up and when another takes it over, but one that crashed leaves it in the
+  record until then.
+- A poll's heartbeat comes before its starts, so the stored list may be one poll old. A hold
+  shows from the next heartbeat on, and an item may still be listed just after it started, so
+  match the phase as well as the item. A heartbeat later in the same poll, such as the one
+  before a run starts, already carries the new list.
+- A stored reason has at most 500 characters; a longer one is cut and ends in `…`.
+  `Runner::start_holds()` has it whole.
+- The store writes the list only when it changed. Avoid a reason that differs at every poll,
+  such as a countdown: each change is a write of the whole list.
 
 ### Transient start errors
 

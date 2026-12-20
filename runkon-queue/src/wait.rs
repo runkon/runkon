@@ -32,6 +32,7 @@ use crate::state::{PhaseState, PhaseStep};
 
 /// What an item waits for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "wait", rename_all = "snake_case")]
 pub enum Wait {
     /// A person must act.
@@ -54,6 +55,7 @@ pub enum Wait {
         /// Why, in the host's words.
         reason: String,
         /// When the pause was set.
+        #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
         since: DateTime<Utc>,
     },
     /// The host doesn't let the item start its next phase yet
@@ -78,6 +80,7 @@ pub enum Wait {
 
 /// What a person is asked to do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum PersonRequest {
     /// Decide about a parked item.
@@ -98,6 +101,7 @@ pub enum PersonRequest {
 
 /// One open blocker of an item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Blocker {
     /// What the item depends on.
     pub item: ItemRef,
@@ -107,6 +111,7 @@ pub struct Blocker {
 
 /// Whether a dependency is done, as the host or the queue resolves it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum BlockerStatus {
     /// Done; it no longer blocks.
@@ -122,6 +127,7 @@ pub enum BlockerStatus {
 
 /// An item's place in the line for a pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PoolLine {
     /// The pool.
     pub pool: PoolKey,
@@ -131,8 +137,13 @@ pub struct PoolLine {
 
 /// A hold on agent work.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct UsageHold {
     /// When it lifts, if known.
+    #[cfg_attr(
+        feature = "utoipa",
+        schema(value_type = Option<String>, format = DateTime)
+    )]
     pub until: Option<DateTime<Utc>>,
     /// Why, in the host's words.
     pub reason: String,
@@ -140,6 +151,7 @@ pub struct UsageHold {
 
 /// Whether the runner that starts items is going.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum RunnerState {
     /// Going.
@@ -151,6 +163,7 @@ pub enum RunnerState {
 
 /// The facts [`wait_for`] needs beyond the item, gathered by the caller.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct WaitFacts {
     /// The item's open blockers (resolved through the queue and
     /// [`QueueHost::blocker`](crate::QueueHost::blocker)); empty when none.
@@ -174,7 +187,9 @@ pub struct WaitFacts {
     /// Why the host holds the item's next phase, when it does: the reason of the
     /// [`StartGate::NotYet`](crate::StartGate::NotYet) that
     /// [`QueueHost::may_start`](crate::QueueHost::may_start) answers (or its error's text),
-    /// or the item's entry in [`Runner::start_holds`](crate::Runner::start_holds).
+    /// or the item's entry, for that phase, in
+    /// [`Runner::start_holds`](crate::Runner::start_holds) or, in another process, in
+    /// [`RunnerRecord::start_holds_at`](crate::RunnerRecord::start_holds_at).
     #[serde(default)]
     pub host_hold: Option<String>,
 }

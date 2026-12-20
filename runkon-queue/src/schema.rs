@@ -16,7 +16,8 @@ use crate::error::QueueError;
 /// - 6: columns for whether a pause lets started runs go on, whether a stop was delivered
 ///   to the runner, and whether it was asked to drop its holds.
 /// - 7: the items' unique key, and a unique index on it over the items that aren't done.
-pub const QUEUE_SCHEMA_VERSION: i64 = 7;
+/// - 8: a column for the items whose start the host holds, as the runner last reported them.
+pub const QUEUE_SCHEMA_VERSION: i64 = 8;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

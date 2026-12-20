@@ -18,7 +18,7 @@ A queue of work items that move through host-defined phases, one workflow run pe
 - **Places at gates.** An item keeps its pool place for the whole phase, unless the phase runs agents or is marked `yielding_at_gates()`: then it gives the place back while its run waits at a gate for a person, and the answered run waits for a place again, ahead of the items still to start. The host can exempt an item (`keeps_place_at_gates`).
 - **`after` holds.** An item waits until another item is done. The hold ends with a reason when the other item fails, leaves or needs a person, and the waiting item's park keeps a copy of the other item's own park reason.
 - **Claims.** One claimant per item, with a lease and fencing. A failed or expired claim counts as an attempt; at the item's cap (1 by default) the item goes to a person with the attempts, their runs and why each ended. An agent's claim goes through the host's admission check.
-- **Waits.** `wait_for` says what an item waits for, in this order: a person, a blocker, its `after` hold, the runner's pause, the host's hold on its start, a pool place (with its place in line), a stopped runner, the usage hold.
+- **Waits.** `wait_for` says what an item waits for, in this order: a person, a blocker, its `after` hold, the runner's pause, the host's hold on its start, a pool place (with its place in line), a stopped runner, the usage hold. The host's hold on a start, with its reason, is in the runner's record (`RunnerRecord::start_holds_at`), so a process without the runner can show it.
 - **`QueueHost`**, what the queue asks of the host: what an item is, each phase's workflow and inputs, the pool an item takes its place in for a phase (`pool`, such as one merge at a time per repository and branch), whether an item keeps that place at gates (`keeps_place_at_gates`), blocker lookups, whether one item may start now (`may_start`), admission for pools that run agents, notifications, setup before a run, and what to do when a phase's run ends (`run_ended`: advance, park, fail or wait for the run to come back) or is missing (`run_missing`) or can't be started (`start_failed`: try again, fail, park or skip the phase), and, for remembered phases, what the item works on (`subject`) and a fingerprint of its input (`fingerprint`).
 
 The crate depends on `runkon-flow` (for gate waits) and `runkon-pool` (for pool keys and lines).
@@ -39,6 +39,7 @@ runkon-queue = "0.20.0-alpha"
 Optional features:
 
 - `sqlite` — `SqliteQueueStore`, a SQLite backend (bundled SQLite via `rusqlite`)
+- `utoipa` — OpenAPI schemas (`utoipa::ToSchema`) for the serializable types
 
 ## Usage
 

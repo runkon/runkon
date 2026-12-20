@@ -4367,6 +4367,76 @@ fn an_item_the_host_holds_lets_later_items_start_and_goes_first_once_let_go() {
     assert!(runner.start_holds().is_empty());
 }
 
+/// What another process reads of the items whose start the host holds.
+fn stored_start_holds(w: &World) -> Vec<StartHold> {
+    let record = w.queue.runner().expect("runner").expect("a record");
+    record.start_holds_at(w.clock.now()).to_vec()
+}
+
+#[test]
+fn a_held_start_is_stored_at_the_next_heartbeat_and_goes_once_let_go() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    w.gate(a, &[not_yet()]);
+    let runner = w.runner();
+    w.poll(&runner);
+    assert_eq!(runner.start_holds(), held(a));
+    assert!(stored_start_holds(&w).is_empty(), "the poll beat first");
+    for _ in 0..2 {
+        w.poll(&runner);
+        assert_eq!(stored_start_holds(&w), held(a));
+    }
+
+    // The runner beats again before it records the run it starts.
+    w.gate(a, &[StartGate::Go]);
+    assert_eq!(w.poll(&runner).started, vec![w.run_of(a)]);
+    assert!(stored_start_holds(&w).is_empty());
+}
+
+#[test]
+fn stored_start_holds_end_with_their_runner() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    w.gate(a, &[not_yet()]);
+    let first = w.runner();
+    w.poll(&first);
+    w.poll(&first);
+    assert_eq!(stored_start_holds(&w), held(a));
+    first.shutdown(w.clock.now()).expect("shutdown");
+    let record = w.queue.runner().unwrap().expect("record");
+    assert!(record.start_holds.is_empty(), "released");
+
+    let second = w.runner();
+    w.poll(&second);
+    w.poll(&second);
+    assert_eq!(stored_start_holds(&w), held(a));
+    // It stops without giving its lease up, and another takes over once that ran out.
+    w.clock.advance(61);
+    assert!(stored_start_holds(&w).is_empty(), "not live");
+    let third = w.runner();
+    let record = w.queue.runner().unwrap().expect("record");
+    assert_eq!(record.runner_id, third.info().id);
+    assert!(record.start_holds.is_empty(), "taken over");
+}
+
+#[test]
+fn a_long_reason_is_stored_shortened() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let reason = "é".repeat(2000);
+    let gate = StartGate::NotYet {
+        reason: reason.clone(),
+    };
+    w.gate(a, &[gate]);
+    let runner = w.runner();
+    w.poll(&runner);
+    w.poll(&runner);
+    assert_eq!(runner.start_holds()[0].reason, reason);
+    let stored = stored_start_holds(&w);
+    assert_eq!(stored[0].item, a);
+    assert_eq!(stored[0].reason, format!("{}…", "é".repeat(499)));
+}
+
 #[test]
 fn an_item_the_host_holds_holds_no_pool() {
     let w = world(1);
