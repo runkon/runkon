@@ -1,8 +1,11 @@
 //! The types a web API shows or takes have OpenAPI schemas (`utoipa` feature).
 
 use runkon_ops::{
-    CapacityReset, CapacitySet, Changes, ClaimView, HolderView, IdKind, ItemFilter, ItemView,
-    PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId, RunnerView, SetCapacity, Topic,
+    Added, BeingFixedCleared, CapacityReset, CapacitySet, Changes, ClaimView, HolderView,
+    HoldsDropped, IdKind, ItemChanged, ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved,
+    NoAdd, PauseRequest, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId,
+    RemoveItems, Removed, Resumed, RetryItem, RunnerView, SetAfter, SetCapacity, StopAsked,
+    StopCancelled, Topic,
 };
 use utoipa::openapi::schema::Schema;
 use utoipa::openapi::RefOr;
@@ -15,15 +18,28 @@ use utoipa::{OpenApi, ToSchema};
     Changes,
     ClaimView,
     HolderView,
+    HoldsDropped,
     IdKind,
     ItemFilter,
+    MarkBeingFixed,
+    MoveItems,
+    Moved,
+    NoAdd,
+    PauseRequest,
+    Paused,
     PoolRef,
     PoolView,
     Refusal,
     RefusalCode,
     RefusedId,
+    RemoveItems,
+    Resumed,
+    RetryItem,
     RunnerView,
+    SetAfter,
     SetCapacity,
+    StopAsked,
+    StopCancelled,
     Topic,
 )))]
 struct Api;
@@ -54,15 +70,28 @@ fn every_view_request_result_and_refusal_has_a_schema() {
         "Changes",
         "ClaimView",
         "HolderView",
+        "HoldsDropped",
         "IdKind",
         "ItemFilter",
+        "MarkBeingFixed",
+        "MoveItems",
+        "Moved",
+        "NoAdd",
+        "PauseRequest",
+        "Paused",
         "PoolRef",
         "PoolView",
         "Refusal",
         "RefusalCode",
         "RefusedId",
+        "RemoveItems",
+        "Resumed",
+        "RetryItem",
         "RunnerView",
+        "SetAfter",
         "SetCapacity",
+        "StopAsked",
+        "StopCancelled",
         "Topic",
     ] {
         assert!(schemas[name].is_object(), "{name} has no schema");
@@ -89,7 +118,21 @@ fn the_schemas_match_the_json() {
             "invalid_until",
             "capacity_too_large",
             "item_not_found",
-            "invalid_item_id"
+            "invalid_item_id",
+            "anchor_not_found",
+            "changed_meanwhile",
+            "item_in_flight",
+            "item_not_parked",
+            "item_parked",
+            "item_done",
+            "no_after_hold",
+            "option_not_offered",
+            "stop_already_delivered",
+            "not_allowed",
+            "invalid_placement",
+            "invalid_after",
+            "invalid_pause",
+            "invalid_request"
         ])
     );
     assert_eq!(
@@ -100,6 +143,52 @@ fn the_schemas_match_the_json() {
     assert_eq!(since["format"], "date-time");
     let required = &schemas["SetCapacity"]["required"];
     assert_eq!(*required, serde_json::json!(["capacity"]));
+
+    // A request's optional fields aren't required.
+    let required = &schemas["SetAfter"]["required"];
+    assert_eq!(*required, serde_json::json!(["other"]));
+    assert!(schemas["RetryItem"]["required"].is_null());
+    let required = &schemas["PauseRequest"]["required"];
+    assert_eq!(*required, serde_json::json!(["reason"]));
+    // A host that adds nothing takes no request: no value fits.
+    assert_eq!(schemas["NoAdd"]["enum"], serde_json::json!([]));
+}
+
+#[test]
+fn the_change_results_have_schemas_with_the_hosts_detail() {
+    let added = schemas_of::<Added<TicketDetail>>();
+    let removed = schemas_of::<Removed<TicketDetail>>();
+    let changed = schemas_of::<ItemChanged<TicketDetail>>();
+    let cleared = schemas_of::<BeingFixedCleared<TicketDetail>>();
+    for (schemas, names) in [
+        (&added, &["Added", "AddedItem", "ItemView", "TicketDetail"][..]),
+        (&removed, &["Removed", "ItemView", "TicketDetail"][..]),
+        (&changed, &["ItemChanged", "ItemView", "TicketDetail"][..]),
+        (&cleared, &["BeingFixedCleared", "ItemView", "TicketDetail"][..]),
+    ] {
+        for name in names {
+            assert!(schemas[*name].is_object(), "{name} has no schema");
+        }
+        assert_eq!(
+            schemas["ItemView"]["properties"]["detail"]["$ref"],
+            "#/components/schemas/TicketDetail"
+        );
+        let mut found = Vec::new();
+        refs(schemas, &mut found);
+        for target in found {
+            let name = target.trim_start_matches("#/components/schemas/");
+            assert!(schemas[name].is_object(), "{target} leads nowhere");
+        }
+    }
+    for (schemas, name) in [
+        (&added, "Added"),
+        (&removed, "Removed"),
+        (&changed, "ItemChanged"),
+        (&cleared, "BeingFixedCleared"),
+    ] {
+        let required = schemas[name]["required"].as_array().unwrap();
+        assert!(required.contains(&serde_json::json!("runner_live")), "{name}");
+    }
 }
 
 /// A host's detail.

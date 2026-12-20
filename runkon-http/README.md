@@ -1,6 +1,6 @@
 # runkon-http
 
-The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/crates/axum) router that a host mounts in its own web server. So far it covers the pools (list them, and set and reset their sizes) and the queue (list its items, each with what it waits for), and tells a screen when they changed.
+The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/crates/axum) router that a host mounts in its own web server. So far it covers the pools (list them, and set and reset their sizes) and the queue (list its items, each with what it waits for, and change it), and tells a screen when they changed.
 
 [![crates.io](https://img.shields.io/crates/v/runkon-http.svg)](https://crates.io/crates/runkon-http)
 [![docs.rs](https://docs.rs/runkon-http/badge.svg)](https://docs.rs/runkon-http)
@@ -17,10 +17,24 @@ The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/
 | `DELETE /pools/{pool}/capacity` | clear it, so the default applies again | `unknown_pool`, `invalid_pool_id` |
 | `GET /queue` | the runner, whether the queue is busy, the pause, and the open items with what each waits for; `?items=all` for done items too | none (`invalid_query` for another `items`) |
 | `GET /queue/{item}` | one item, open or done | `item_not_found`, `invalid_item_id` |
+| `POST /queue` | add the host's items as one block: `{"items": [...], "place": "first"}`, where `place` is optional (by default behind every item) | `invalid_request`, `anchor_not_found`, `invalid_placement` |
+| `POST /queue/move` | move items as one block: `{"items": ["01J…"], "place": {"before": "01J…"}}` | `anchor_not_found`, `invalid_placement` |
+| `POST /queue/remove` | remove items, all or none: `{"items": ["01J…"]}` | `item_in_flight`, `changed_meanwhile` |
+| `POST /queue/{item}/retry` | retry a parked item: `{"option": {"option": "start_over"}}`, where `option` is optional | `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
+| `POST /queue/{item}/after` | hold an item until another is done: `{"other": "01J…"}`, and for a parked item an `option` to retry with then | `item_done`, `invalid_after`, `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
+| `DELETE /queue/{item}/after` | end the hold | `item_parked`, `item_done`, `no_after_hold`, `changed_meanwhile` |
+| `POST /queue/{item}/fixing` | mark a parked item as being fixed by the caller: `{"note": "…", "until": "…"}` | `item_not_parked`, `invalid_until`, `changed_meanwhile` |
+| `DELETE /queue/{item}/fixing` | clear the mark | `item_not_parked`, `changed_meanwhile` |
+| `PUT /queue/pause` | pause the queue: `{"reason": "…", "until": "…", "allow": "finish_phases"}`, where `until` and `allow` are optional | `invalid_pause` |
+| `DELETE /queue/pause` | resume it | none |
+| `POST /queue/runner/stop` | ask the live runner to stop | none |
+| `POST /queue/runner/cancel-stop` | withdraw the stop before the runner is told | `stop_already_delivered` |
+| `POST /queue/runner/drop-holds` | drop the host's holds on starts | none |
 | `GET /events` | live updates: what changed, as it changes | none |
 
 - **`{pool}` is the pool's id**, which every pool in an answer has as `id`. `merge:shop/main` is at `/pools/merge:shop~2Fmain`, and the pattern `merge:*` at `/pools/merge:*`. Pools named exactly `.` or `..` can't be reached, because URL clients drop such a path segment, also when it is written `%2E`.
-- **The queue's routes** are there when the operations have a queue: `Ops::from(pools).with_queue(QueueOps::new(stores, phases, host))`, where `host` is your `runkon_ops::OpsHost`. Each item has runkon's fields, what it waits for as `wait`, and your own fields as `detail`. `{item}` is the item's id.
+- **The queue's routes** are there when the operations have a queue: `Ops::from(pools).with_queue(QueueOps::new(stores, phases, host))`, where `host` is your `runkon_ops::OpsHost`. Each item has runkon's fields, what it waits for as `wait`, and your own fields as `detail`. `{item}` is the item's id. A change of an item can also be refused with `invalid_item_id`, `item_not_found` and your host's own codes, such as `not_allowed`.
+- **Changing the queue.** Each answer has the items changed and `runner_live`: with no runner live, the change is stored but nothing acts on it until one starts. What `POST /queue` takes for each item is your `OpsHost::AddRequest`; a host that adds nothing has `NoAdd`, and every request is refused. Who is fixing an item is the `Actor` your authorizer returned, never part of the body. A change that loses a race with the runner five times is refused as `changed_meanwhile`, and can be sent again.
 - **Two routers.** `read_only(ops, config)` has the reads, `/events` included, and asks nobody. `with_changes(ops, config, authorizer)` has all routes, and doesn't compile without an authorizer.
 - **It opens no port.** The process, TLS, login and CORS are the host's.
 
@@ -91,7 +105,7 @@ It works with axum 0.8, whose `Router` and request types are part of its API. Th
 
 Optional features:
 
-- `utoipa` — the OpenAPI description, as `runkon_http::openapi::read_only(&ops)` and `with_changes(&ops)`, with the routes those `ops` mount. Your item detail type then needs a schema (`utoipa::ToSchema`), which the description shows as each item's `detail`. Nest the description under the prefix you mount the router at, and add your security scheme.
+- `utoipa` — the OpenAPI description, as `runkon_http::openapi::read_only(&ops)` and `with_changes(&ops)`, with the routes those `ops` mount. Your item detail type and your `AddRequest` then need a schema (`utoipa::ToSchema`), which the description shows as each item's `detail` and as the items `POST /queue` takes. Nest the description under the prefix you mount the router at, and add your security scheme.
 
 ## Usage
 

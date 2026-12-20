@@ -39,6 +39,9 @@ name = "pool_ops"
 name = "queue_ops"
 
 [[test]]
+name = "queue_changes"
+
+[[test]]
 name = "change_watcher"
 
 [[test]]

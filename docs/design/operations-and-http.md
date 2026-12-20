@@ -152,6 +152,8 @@ The proposal is a `PoolId` worked out from the key: letters, digits and `:`, `.`
 
 `remove` refuses an item whose run hasn't ended. An item whose run ended but that the runner hasn't noticed yet is removed: the operation ends the claim it read, and no newer one, and tries again.
 
+As built, every change's result also has `runner_live`, so a screen can say that nothing acts on the change until a runner starts. The changes of one item read, decide and write fenced by the item's revision, up to 5 times, then refuse `changed_meanwhile`. Beyond the codes above they refuse `invalid_item_id`, `item_parked`, `item_done` and `no_after_hold`, `invalid_until` for a mark that has run out already, and `invalid_request` for an add request that isn't the host's type. The requests the routes take are `MoveItems`, `RemoveItems`, `RetryItem`, `SetAfter`, `MarkBeingFixed` and `PauseRequest`, and `AddItems` in `runkon-http`, with the host's `AddRequest` for each item. Who is fixing an item is the caller, not part of `MarkBeingFixed`.
+
 **Why a host holds an item's start is in the runner's record.** When `QueueHost::may_start` holds an item, the runner reports the item, its phase and the reason at the heartbeat, next to its pool holds, and the store keeps them in `RunnerRecord::start_holds` (decision 8). `list` reads them with `start_holds_at(now)`, which counts them only while the runner is live, so it can fill `WaitFacts` fully. They may be one poll old, so `list` matches the phase as well as the item.
 
 ### Runs (`RunOps`)

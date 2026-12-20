@@ -107,6 +107,37 @@ pub enum RefusalCode {
     ItemNotFound,
     /// The text isn't the id of a queue item.
     InvalidItemId,
+    /// The item to place the others before or after isn't in the queue.
+    AnchorNotFound,
+    /// Someone else changed the item each time the operation tried, so it gave up. Read it
+    /// again and decide again.
+    ChangedMeanwhile,
+    /// The item's run hasn't ended, or the runner is starting or resuming it. The refusal
+    /// names each item and its run.
+    ItemInFlight,
+    /// The item isn't parked, so there is nothing to retry or mark.
+    ItemNotParked,
+    /// The item is parked: retry it instead.
+    ItemParked,
+    /// The item is done.
+    ItemDone,
+    /// The item has no `after` hold to release.
+    NoAfterHold,
+    /// The item's park doesn't offer that retry option. The message lists those it does.
+    OptionNotOffered,
+    /// The runner was already told to stop, so the stop can't be withdrawn: it is stopping.
+    StopAlreadyDelivered,
+    /// The host doesn't allow it.
+    NotAllowed,
+    /// The items can't be placed so: none given, one given twice, or the anchor among them.
+    InvalidPlacement,
+    /// The item can't wait for that one: itself, a done item or one not in the queue, or one
+    /// that waits for it in turn.
+    InvalidAfter,
+    /// The pause has no reason, or ends before now.
+    InvalidPause,
+    /// The request isn't one the host takes, such as an item to add that it can't read.
+    InvalidRequest,
 }
 
 impl RefusalCode {
@@ -119,6 +150,20 @@ impl RefusalCode {
             Self::CapacityTooLarge => "capacity_too_large",
             Self::ItemNotFound => "item_not_found",
             Self::InvalidItemId => "invalid_item_id",
+            Self::AnchorNotFound => "anchor_not_found",
+            Self::ChangedMeanwhile => "changed_meanwhile",
+            Self::ItemInFlight => "item_in_flight",
+            Self::ItemNotParked => "item_not_parked",
+            Self::ItemParked => "item_parked",
+            Self::ItemDone => "item_done",
+            Self::NoAfterHold => "no_after_hold",
+            Self::OptionNotOffered => "option_not_offered",
+            Self::StopAlreadyDelivered => "stop_already_delivered",
+            Self::NotAllowed => "not_allowed",
+            Self::InvalidPlacement => "invalid_placement",
+            Self::InvalidAfter => "invalid_after",
+            Self::InvalidPause => "invalid_pause",
+            Self::InvalidRequest => "invalid_request",
         }
     }
 
@@ -126,11 +171,24 @@ impl RefusalCode {
     /// HTTP layer does. Codes that a later release adds have one too.
     pub fn kind(self) -> RefusalKind {
         match self {
-            Self::UnknownPool | Self::ItemNotFound => RefusalKind::NotFound,
+            Self::UnknownPool | Self::ItemNotFound | Self::AnchorNotFound => RefusalKind::NotFound,
+            Self::ChangedMeanwhile
+            | Self::ItemInFlight
+            | Self::ItemNotParked
+            | Self::ItemParked
+            | Self::ItemDone
+            | Self::NoAfterHold
+            | Self::OptionNotOffered
+            | Self::StopAlreadyDelivered
+            | Self::NotAllowed => RefusalKind::Conflict,
             Self::InvalidPoolId
             | Self::InvalidUntil
             | Self::CapacityTooLarge
-            | Self::InvalidItemId => RefusalKind::Invalid,
+            | Self::InvalidItemId
+            | Self::InvalidPlacement
+            | Self::InvalidAfter
+            | Self::InvalidPause
+            | Self::InvalidRequest => RefusalKind::Invalid,
         }
     }
 }
@@ -146,8 +204,8 @@ impl fmt::Display for RefusalCode {
 pub enum RefusalKind {
     /// What the request names isn't there. 404 in HTTP.
     NotFound,
-    /// The request is fine, but the state doesn't allow it now. 409 in HTTP. No code is of
-    /// this kind yet.
+    /// The request is fine, but the state doesn't allow it now, or the host doesn't. 409 in
+    /// HTTP.
     Conflict,
     /// The request can't be right, whatever the state. 422 in HTTP.
     Invalid,
@@ -175,6 +233,8 @@ pub enum IdKind {
     Pool,
     /// A queue item, by its [`ItemId`](runkon_queue::ItemId).
     Item,
+    /// A workflow run, by its id.
+    Run,
 }
 
 #[cfg(test)]
@@ -190,6 +250,20 @@ mod tests {
             RefusalCode::CapacityTooLarge,
             RefusalCode::ItemNotFound,
             RefusalCode::InvalidItemId,
+            RefusalCode::AnchorNotFound,
+            RefusalCode::ChangedMeanwhile,
+            RefusalCode::ItemInFlight,
+            RefusalCode::ItemNotParked,
+            RefusalCode::ItemParked,
+            RefusalCode::ItemDone,
+            RefusalCode::NoAfterHold,
+            RefusalCode::OptionNotOffered,
+            RefusalCode::StopAlreadyDelivered,
+            RefusalCode::NotAllowed,
+            RefusalCode::InvalidPlacement,
+            RefusalCode::InvalidAfter,
+            RefusalCode::InvalidPause,
+            RefusalCode::InvalidRequest,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
             assert_eq!(code.to_string(), code.as_str());
@@ -205,6 +279,20 @@ mod tests {
             (RefusalCode::CapacityTooLarge, RefusalKind::Invalid),
             (RefusalCode::ItemNotFound, RefusalKind::NotFound),
             (RefusalCode::InvalidItemId, RefusalKind::Invalid),
+            (RefusalCode::AnchorNotFound, RefusalKind::NotFound),
+            (RefusalCode::ChangedMeanwhile, RefusalKind::Conflict),
+            (RefusalCode::ItemInFlight, RefusalKind::Conflict),
+            (RefusalCode::ItemNotParked, RefusalKind::Conflict),
+            (RefusalCode::ItemParked, RefusalKind::Conflict),
+            (RefusalCode::ItemDone, RefusalKind::Conflict),
+            (RefusalCode::NoAfterHold, RefusalKind::Conflict),
+            (RefusalCode::OptionNotOffered, RefusalKind::Conflict),
+            (RefusalCode::StopAlreadyDelivered, RefusalKind::Conflict),
+            (RefusalCode::NotAllowed, RefusalKind::Conflict),
+            (RefusalCode::InvalidPlacement, RefusalKind::Invalid),
+            (RefusalCode::InvalidAfter, RefusalKind::Invalid),
+            (RefusalCode::InvalidPause, RefusalKind::Invalid),
+            (RefusalCode::InvalidRequest, RefusalKind::Invalid),
         ] {
             assert_eq!(code.kind(), kind, "{code}");
         }
@@ -235,6 +323,17 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&refusal).unwrap()["ids"],
             serde_json::json!([{ "kind": "item", "id": "x" }])
+        );
+    }
+
+    #[test]
+    fn a_run_is_named_as_a_run() {
+        let refusal = Refusal::new(RefusalCode::ItemInFlight, "its run hasn't ended")
+            .about(IdKind::Item, "x")
+            .about(IdKind::Run, "r1");
+        assert_eq!(
+            serde_json::to_value(&refusal).unwrap()["ids"],
+            serde_json::json!([{ "kind": "item", "id": "x" }, { "kind": "run", "id": "r1" }])
         );
     }
 

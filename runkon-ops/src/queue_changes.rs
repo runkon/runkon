@@ -1,0 +1,1471 @@
+//! [`QueueOps`]' changes: add, move, remove, retry, hold and mark items, and pause, stop and
+//! ask the runner. Each checks what runkon checks and what the host's [`OpsHost::may`] adds,
+//! and tries again when another process wrote the item in between.
+
+use std::collections::HashSet;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use chrono::{DateTime, DurationRound, TimeDelta, Utc};
+use runkon_flow::types::WorkflowRun;
+use runkon_queue::{
+    AfterTarget, Claim, ClaimEnd, Fenced, ItemId, ItemRevision, Park, Pause, PauseAllow,
+    PhaseState, Placement, QueueError, QueueItem, RemoveOutcome, RetryOption, StoredItem,
+};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::error::{IdKind, OpError, Refusal, RefusalCode};
+use crate::host::{ItemAction, OpsHost};
+use crate::queue::{as_json, decode, not_found, parse_item_id, ItemView, QueueOps, QueueReads};
+
+/// How often an operation reads, decides and writes before it gives up with
+/// `changed_meanwhile`.
+const MAX_TRIES: usize = 5;
+
+impl<P, H> QueueOps<P, H>
+where
+    P: Serialize + DeserializeOwned,
+    H: OpsHost<P>,
+{
+    /// Add an item for each of `requests`, in the order given, as one block at `place`.
+    ///
+    /// [`OpsHost::new_item`] makes each item, and a refusal of any of them adds none. The
+    /// store then adds them in one step. An item whose id or
+    /// [unique key](runkon_queue::NewItem::unique_key) is already queued isn't added again:
+    /// its entry is that item, with [`already_queued`](AddedItem::already_queued).
+    ///
+    /// Refusals: the host's; `anchor_not_found`; `invalid_placement`. Errors:
+    /// [`OpError::Failed`] for a store's error, or an item the host made that the store
+    /// refuses (an empty phase plan, say).
+    pub fn add(
+        &self,
+        requests: Vec<H::AddRequest>,
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Added<H::ItemDetail>, OpError> {
+        let mut new = Vec::with_capacity(requests.len());
+        for request in requests {
+            let item = self.host.new_item(request)?;
+            new.push(item.encode().map_err(OpError::failed)?);
+        }
+        let made: Vec<ItemId> = new.iter().map(|item| item.id).collect();
+        let stored = self
+            .stores
+            .queue
+            .enqueue_at(new, place.clone(), now)
+            .map_err(|error| placement_refusal(error, &place))?;
+        let views = self.views(&stored, now)?;
+        let at = truncate(now);
+        let items = stored
+            .iter()
+            .zip(made)
+            .zip(views)
+            .map(|((stored, made), item)| AddedItem {
+                item,
+                already_queued: stored.id != made || stored.created_at != at,
+            })
+            .collect();
+        Ok(Added {
+            items,
+            runner_live: self.runner_live(now)?,
+        })
+    }
+}
+
+impl<P, H> QueueOps<P, H>
+where
+    P: DeserializeOwned,
+    H: OpsHost<P>,
+{
+    /// Move `items` as one block, in the order given, to `place`. Every other item keeps its
+    /// order. Order decides which item starts next; an item that started keeps its claim, its
+    /// run and its place in a pool.
+    ///
+    /// The items are read for the host's [`may`](OpsHost::may), and then moved in one step.
+    /// That step isn't fenced by what was read, so the host's answer may be about a copy a
+    /// moment old.
+    ///
+    /// Refusals: `invalid_item_id` and `item_not_found`, naming every such item; the host's;
+    /// `anchor_not_found`; `invalid_placement` (no items, one given twice, or the anchor among
+    /// them).
+    pub fn move_items<S: AsRef<str>>(
+        &self,
+        items: &[S],
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Moved, OpError> {
+        let given = parse_ids(items)?;
+        let stored = self.read_all(&given)?;
+        for item in &stored {
+            self.may(item, &ItemAction::Move)?;
+        }
+        let ids: Vec<ItemId> = given.iter().map(|(id, _)| *id).collect();
+        let order = self
+            .stores
+            .queue
+            .reposition(&ids, place.clone(), now)
+            .map_err(|error| placement_refusal(error, &place))?;
+        Ok(Moved {
+            order: order.iter().map(|item| item.id).collect(),
+            runner_live: self.runner_live(now)?,
+        })
+    }
+
+    /// Remove `items` from the queue, all of them or none.
+    ///
+    /// It refuses an item whose run hasn't ended, naming the item and its run
+    /// (`item_in_flight`):
+    ///
+    /// - a run of the item that isn't over, whether or not its engine is alive: the runner
+    ///   resumes a run whose engine died;
+    /// - a claim that holds, with no run yet or a resume chosen: the runner is starting it;
+    /// - a claim that holds, granted after its run ended: the runner is opening that run
+    ///   again. So is a claim on a run whose end time can't be read.
+    ///
+    /// A claim that holds on a run that ended after the claim was granted is one the runner
+    /// hasn't noticed yet. The operation ends that claim, the one it read and no newer one,
+    /// and tries again. A pool place the item held then runs out with its lease.
+    ///
+    /// The store removes the items only when none of them changed or was claimed since they
+    /// were read, so a runner that claims an item meanwhile keeps it, and nothing is removed:
+    /// the next try refuses. An item given twice is removed once.
+    ///
+    /// Refusals: `invalid_item_id` and `item_not_found`, naming every such item;
+    /// `item_in_flight`; the host's; `changed_meanwhile`.
+    pub fn remove<S: AsRef<str>>(
+        &self,
+        items: &[S],
+        now: DateTime<Utc>,
+    ) -> Result<Removed<H::ItemDetail>, OpError> {
+        let mut seen = HashSet::new();
+        let given: Vec<(ItemId, &str)> = parse_ids(items)?
+            .into_iter()
+            .filter(|(id, _)| seen.insert(*id))
+            .collect();
+        let names: Vec<&str> = given.iter().map(|(_, text)| *text).collect();
+        let removed = retrying(&names, || {
+            let stored = self.read_all(&given)?;
+            let mut in_flight = Vec::new();
+            let mut unnoticed = Vec::new();
+            for (item, (_, text)) in stored.iter().zip(&given) {
+                match self.flight(item, now)? {
+                    Flight::Ended => {}
+                    Flight::Going { run } => in_flight.push((*text, run)),
+                    Flight::Unnoticed(claim) => unnoticed.push(claim),
+                }
+            }
+            if !in_flight.is_empty() {
+                return Err(in_flight_refusal(&in_flight).into());
+            }
+            for item in &stored {
+                self.may(item, &ItemAction::Remove)?;
+            }
+            if !unnoticed.is_empty() {
+                for claim in &unnoticed {
+                    // Fenced by the claim read, so a newer one is left alone. Applied or not,
+                    // the next try reads the item again.
+                    match self
+                        .stores
+                        .queue
+                        .end_claim(claim, ClaimEnd::Succeeded, now)
+                    {
+                        Ok(_) | Err(QueueError::NotFound(_)) => {}
+                        Err(error) => return Err(OpError::failed(error)),
+                    }
+                }
+                return Ok(Try::Again);
+            }
+            let revisions: Vec<ItemRevision> = stored.iter().map(ItemRevision::of).collect();
+            match self
+                .stores
+                .queue
+                .remove_unchanged(&revisions, now)
+                .map_err(OpError::failed)?
+            {
+                RemoveOutcome::Removed => Ok(Try::Done(stored)),
+                RemoveOutcome::Blocked(_) => Ok(Try::Again),
+            }
+        })?;
+        let items = removed
+            .iter()
+            .map(|item| self.view_without_wait(item))
+            .collect::<Result<_, _>>()?;
+        Ok(Removed {
+            items,
+            runner_live: self.runner_live(now)?,
+        })
+    }
+
+    /// Retry the parked `item` with `option`, or with the park's recommended option when
+    /// `None`. The retry clears the park, the item's `after` hold and its attempts.
+    ///
+    /// Refusals: `invalid_item_id`; `item_not_found`; `item_not_parked`;
+    /// `option_not_offered`, whose message lists the options the park offers; the host's;
+    /// `changed_meanwhile`.
+    pub fn retry(
+        &self,
+        item: &str,
+        option: Option<RetryOption>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
+        let (stored, ()) = self.change_item(item, now, |stored| {
+            let park = parked(stored, item)?.clone();
+            let chosen = chosen_option(&park, option.as_ref(), item)?;
+            stored.retry(chosen.clone(), now).map_err(|error| match error {
+                QueueError::InvalidTransition { .. } => not_offered(Some(&park), &chosen, item),
+                other => OpError::failed(other),
+            })?;
+            Ok((ItemAction::Retry { option: chosen }, ()))
+        })?;
+        self.changed(&stored, now)
+    }
+
+    /// Hold `item` until `other` is done.
+    ///
+    /// An item that isn't parked then carries on where it is. A parked one is retried once
+    /// `other` is done, with `option` or the park's recommended one: its park and attempts
+    /// are cleared now, and the option applies at the release. `option` is only for a parked
+    /// item.
+    ///
+    /// `other` is read in the same try, but the write is fenced by `item` only: `other`
+    /// finishing meanwhile releases the hold at the runner's next poll.
+    ///
+    /// Refusals: `invalid_item_id`; `item_not_found`; `item_done`; `invalid_after` (the
+    /// item itself, a done item or one not in the queue, or a cycle); `item_not_parked` for
+    /// an option on an item that isn't parked; `option_not_offered`; the host's;
+    /// `changed_meanwhile`.
+    pub fn set_after(
+        &self,
+        item: &str,
+        other: &str,
+        option: Option<RetryOption>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
+        let other_id = parse_item_id(other)?;
+        let queue = &self.stores.queue;
+        let lookup = |id: &ItemId| -> Result<Option<AfterTarget>, QueueError> {
+            Ok(queue.get(id)?.map(|stored| AfterTarget::of(&stored)))
+        };
+        let (stored, ()) = self.change_item(item, now, |stored| {
+            if stored.is_done() {
+                return Err(done(item));
+            }
+            let then = match stored.park.clone() {
+                None => {
+                    if option.is_some() {
+                        return Err(Refusal::new(
+                            RefusalCode::ItemNotParked,
+                            format!("item {item} isn't parked, so it takes no retry option"),
+                        )
+                        .about(IdKind::Item, item)
+                        .into());
+                    }
+                    stored
+                        .set_after(other_id, lookup, now)
+                        .map_err(|error| after_refusal(error, item, other))?;
+                    None
+                }
+                Some(park) => {
+                    let chosen = chosen_option(&park, option.as_ref(), item)?;
+                    stored
+                        .retry_after(chosen.clone(), other_id, lookup, now)
+                        .map_err(|error| match error {
+                            QueueError::InvalidTransition { .. } => {
+                                not_offered(Some(&park), &chosen, item)
+                            }
+                            other_error => after_refusal(other_error, item, other),
+                        })?;
+                    Some(chosen)
+                }
+            };
+            let action = ItemAction::SetAfter {
+                other: other_id,
+                then,
+            };
+            Ok((action, ()))
+        })?;
+        self.changed(&stored, now)
+    }
+
+    /// Release `item` from its `after` hold now, as if the other item were done: the retry
+    /// option chosen with the hold, if any, applies.
+    ///
+    /// Refusals: `invalid_item_id`; `item_not_found`; `item_parked`; `item_done`;
+    /// `no_after_hold`; the host's; `changed_meanwhile`.
+    pub fn release_after(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
+        let (stored, ()) = self.change_item(item, now, |stored| {
+            if stored.is_parked() {
+                return Err(Refusal::new(
+                    RefusalCode::ItemParked,
+                    format!("item {item} is parked: retry it instead"),
+                )
+                .about(IdKind::Item, item)
+                .into());
+            }
+            if stored.is_done() {
+                return Err(done(item));
+            }
+            if stored.after.is_none() {
+                return Err(Refusal::new(
+                    RefusalCode::NoAfterHold,
+                    format!("item {item} waits for no other item"),
+                )
+                .about(IdKind::Item, item)
+                .into());
+            }
+            stored.release_after(now).map_err(OpError::failed)?;
+            Ok((ItemAction::ReleaseAfter, ()))
+        })?;
+        self.changed(&stored, now)
+    }
+
+    /// Mark the parked `item` as being fixed until `request.until`, by `by`, replacing an
+    /// earlier mark. While the mark counts, the items waiting for it keep waiting.
+    ///
+    /// `by` is who is fixing it. An HTTP layer passes the caller it authorized, never a name
+    /// from the request.
+    ///
+    /// Refusals: `invalid_item_id`; `item_not_found`; `item_not_parked`; `invalid_until`
+    /// for an `until` not after now; the host's; `changed_meanwhile`.
+    pub fn mark_being_fixed(
+        &self,
+        item: &str,
+        request: &MarkBeingFixed,
+        by: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
+        let (stored, ()) = self.change_item(item, now, |stored| {
+            parked(stored, item)?;
+            if request.until <= now {
+                return Err(Refusal::new(
+                    RefusalCode::InvalidUntil,
+                    format!("until {} is not after now ({now})", request.until),
+                )
+                .about(IdKind::Item, item)
+                .into());
+            }
+            stored
+                .mark_being_fixed(request.note.clone(), by.clone(), request.until, now)
+                .map_err(OpError::failed)?;
+            Ok((ItemAction::MarkBeingFixed, ()))
+        })?;
+        self.changed(&stored, now)
+    }
+
+    /// Clear the parked `item`'s being-fixed mark. With no mark, nothing is written, and
+    /// [`cleared`](BeingFixedCleared::cleared) is `false`.
+    ///
+    /// Refusals: `invalid_item_id`; `item_not_found`; `item_not_parked`; the host's;
+    /// `changed_meanwhile`.
+    pub fn clear_being_fixed(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Result<BeingFixedCleared<H::ItemDetail>, OpError> {
+        let (stored, cleared) = self.change_item(item, now, |stored| {
+            parked(stored, item)?;
+            Ok((ItemAction::ClearBeingFixed, stored.clear_being_fixed()))
+        })?;
+        let ItemChanged { item, runner_live } = self.changed(&stored, now)?;
+        Ok(BeingFixedCleared {
+            item,
+            cleared,
+            runner_live,
+        })
+    }
+
+    /// Pause the runner: it keeps the queue's books, but starts nothing new, except what
+    /// `request.allow` permits, until [`resume`](Self::resume) or `request.until`. Replaces
+    /// an earlier pause. It is stored apart from the runner, so it holds also for a runner
+    /// that starts later.
+    ///
+    /// Refusals: `invalid_pause`, for an empty reason or an `until` not after now.
+    pub fn pause(&self, request: &PauseRequest, now: DateTime<Utc>) -> Result<Paused, OpError> {
+        let mut pause = Pause::new(request.reason.clone(), now).allowing(request.allow);
+        if let Some(until) = request.until {
+            pause = pause.until(until);
+        }
+        self.stores
+            .runner
+            .set_paused(Some(pause.clone()), now)
+            .map_err(|error| match error {
+                QueueError::InvalidPause(why) => {
+                    Refusal::new(RefusalCode::InvalidPause, format!("invalid pause: {why}")).into()
+                }
+                other => OpError::failed(other),
+            })?;
+        // As the store keeps it.
+        pause.since = truncate(pause.since);
+        pause.until = pause.until.map(truncate);
+        Ok(Paused {
+            pause,
+            runner_live: self.runner_live(now)?,
+        })
+    }
+
+    /// Clear the pause. Never refused.
+    pub fn resume(&self, now: DateTime<Utc>) -> Result<Resumed, OpError> {
+        let before = self
+            .stores
+            .runner
+            .set_paused(None, now)
+            .map_err(OpError::failed)?;
+        Ok(Resumed {
+            cleared: before.filter(|pause| pause.is_active(now)),
+            runner_live: self.runner_live(now)?,
+        })
+    }
+
+    /// Ask the live runner to stop at its next poll. Runs go on. With no runner live,
+    /// nothing changes. Never refused.
+    pub fn stop_runner(&self, now: DateTime<Utc>) -> Result<StopAsked, OpError> {
+        let runner_live = self
+            .stores
+            .runner
+            .request_stop(now)
+            .map_err(OpError::failed)?;
+        Ok(StopAsked { runner_live })
+    }
+
+    /// Withdraw a stop asked for, before the runner was told of it.
+    ///
+    /// [`withdrawn`](StopCancelled::withdrawn) is `false`, and nothing changes, when no
+    /// runner is live or no stop was asked for.
+    ///
+    /// Refusals: `stop_already_delivered`, when the live runner was told already and is
+    /// stopping. Start another once it has.
+    pub fn cancel_stop(&self, now: DateTime<Utc>) -> Result<StopCancelled, OpError> {
+        let runner = &self.stores.runner;
+        let withdrawn = runner.cancel_stop(now).map_err(OpError::failed)?;
+        let record = runner.runner().map_err(OpError::failed)?;
+        let live = record.as_ref().filter(|record| record.is_live(now));
+        if !withdrawn && live.is_some_and(|record| record.stop_requested && record.stop_delivered)
+        {
+            return Err(Refusal::new(
+                RefusalCode::StopAlreadyDelivered,
+                "the runner was already told to stop, and is stopping",
+            )
+            .into());
+        }
+        Ok(StopCancelled {
+            withdrawn,
+            runner_live: live.is_some(),
+        })
+    }
+
+    /// Ask the live runner to drop the holds it keeps on pools for its admission check, and
+    /// ask the host again at its next poll. With no runner live, nothing changes. Never
+    /// refused.
+    pub fn drop_holds(&self, now: DateTime<Utc>) -> Result<HoldsDropped, OpError> {
+        let runner_live = self
+            .stores
+            .runner
+            .drop_holds(now)
+            .map_err(OpError::failed)?;
+        Ok(HoldsDropped { runner_live })
+    }
+
+    /// Whether a runner is live at `now`.
+    fn runner_live(&self, now: DateTime<Utc>) -> Result<bool, OpError> {
+        let record = self.stores.runner.runner().map_err(OpError::failed)?;
+        Ok(record.is_some_and(|record| record.is_live(now)))
+    }
+
+    /// The host's answer about `action` on `stored`.
+    fn may(&self, stored: &StoredItem, action: &ItemAction) -> Result<(), OpError> {
+        let item: QueueItem<P> = decode(stored)?;
+        self.host.may(&item, action).map_err(OpError::Refused)
+    }
+
+    /// Every item of `given`, read now, or `item_not_found` naming every one that isn't
+    /// stored.
+    fn read_all(&self, given: &[(ItemId, &str)]) -> Result<Vec<StoredItem>, OpError> {
+        let mut stored = Vec::with_capacity(given.len());
+        let mut missing = Vec::new();
+        for (id, text) in given {
+            match self.stores.queue.get(id).map_err(OpError::failed)? {
+                Some(item) => stored.push(item),
+                None => missing.push(*text),
+            }
+        }
+        if missing.is_empty() {
+            Ok(stored)
+        } else {
+            Err(not_found(&missing).into())
+        }
+    }
+
+    /// Read `item`, let `decide` check it and change a copy, ask the host, and write the copy
+    /// fenced by the revision read. A stale write starts the next try, which reads and checks
+    /// everything again. A copy that `decide` left as it was isn't written.
+    ///
+    /// Returns the item as stored after the write, and what `decide` returned with the action.
+    fn change_item<T>(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+        mut decide: impl FnMut(&mut StoredItem) -> Result<(ItemAction, T), OpError>,
+    ) -> Result<(StoredItem, T), OpError> {
+        let id = parse_item_id(item)?;
+        retrying(&[item], || {
+            let read = self.stored(&id, item)?;
+            let mut changed = read.clone();
+            let (action, value) = decide(&mut changed)?;
+            self.may(&read, &action)?;
+            if changed == read {
+                return Ok(Try::Done((read, value)));
+            }
+            match self.stores.queue.update(&changed, now) {
+                Ok(Fenced::Applied(stored)) => Ok(Try::Done((stored, value))),
+                Ok(Fenced::Stale) => Ok(Try::Again),
+                Err(QueueError::NotFound(_)) => Err(not_found(&[item]).into()),
+                Err(error) => Err(OpError::failed(error)),
+            }
+        })
+    }
+
+    /// The result of a change to `stored`: its view, with what it waits for now.
+    fn changed(
+        &self,
+        stored: &StoredItem,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
+        let mut views = self.views(std::slice::from_ref(stored), now)?;
+        // One item in, one view out.
+        let item = views
+            .pop()
+            .ok_or_else(|| OpError::failed("no view of the item"))?;
+        Ok(ItemChanged {
+            item,
+            runner_live: self.runner_live(now)?,
+        })
+    }
+
+    /// Whether `item`'s run has ended, for [`remove`](Self::remove).
+    fn flight(&self, item: &StoredItem, now: DateTime<Utc>) -> Result<Flight, OpError> {
+        let (phase_run, resume) = match &item.phase {
+            PhaseState::InPhase {
+                run_id, resume, ..
+            } => (run_id.clone(), resume.is_some()),
+            PhaseState::Pending | PhaseState::Done { .. } => (None, false),
+        };
+        let run_id = phase_run.or_else(|| {
+            let park = item.park.as_ref()?;
+            park.reason.run_id().map(str::to_string)
+        });
+        let run = match &run_id {
+            Some(id) => self.stores.runs.get_run(id).map_err(OpError::failed)?,
+            None => None,
+        };
+        // Whether or not its engine is alive: the runner resumes one that died.
+        if run.as_ref().is_some_and(|run| !run.status.is_terminal()) {
+            return Ok(Flight::Going { run: run_id });
+        }
+        // As the store compares, in whole microseconds.
+        let Some(claim) = item
+            .claim
+            .as_ref()
+            .filter(|_| item.has_live_claim(truncate(now)))
+        else {
+            return Ok(Flight::Ended);
+        };
+        let ended = run
+            .as_ref()
+            .filter(|_| !resume)
+            .and_then(|run| run.ended_at.as_deref())
+            .and_then(WorkflowRun::parse_stored_time);
+        match ended {
+            // The run ended under this claim, and the runner hasn't noticed yet.
+            Some(ended) if ended >= claim.since => Ok(Flight::Unnoticed(claim.clone())),
+            // Starting or resuming, or opening an ended run again.
+            _ => Ok(Flight::Going { run: run_id }),
+        }
+    }
+}
+
+/// Whether an item's run has ended.
+enum Flight {
+    /// It has, or the item has none, and nobody holds a claim on it.
+    Ended,
+    /// It hasn't, or the runner is starting or resuming it. `run` is the run, if it has one.
+    Going { run: Option<String> },
+    /// It has, under this claim, which the runner hasn't ended yet.
+    Unnoticed(Claim),
+}
+
+/// One try's outcome.
+enum Try<T> {
+    Done(T),
+    /// Someone wrote in between: try again.
+    Again,
+}
+
+/// Run `attempt` until it is done, at most [`MAX_TRIES`] times, then refuse with
+/// `changed_meanwhile` about `items`.
+fn retrying<T>(
+    items: &[&str],
+    mut attempt: impl FnMut() -> Result<Try<T>, OpError>,
+) -> Result<T, OpError> {
+    for _ in 0..MAX_TRIES {
+        if let Try::Done(value) = attempt()? {
+            return Ok(value);
+        }
+    }
+    let message = format!(
+        "{} changed each of the {MAX_TRIES} times this tried; read it again and decide again",
+        match items {
+            [one] => format!("item {one}"),
+            many => format!("the items {}", many.join(", ")),
+        }
+    );
+    let refusal = items.iter().fold(
+        Refusal::new(RefusalCode::ChangedMeanwhile, message),
+        |refusal, item| refusal.about(IdKind::Item, *item),
+    );
+    Err(refusal.into())
+}
+
+/// Every text of `items` as an [`ItemId`], each with its text, or `invalid_item_id` naming
+/// every one that isn't.
+fn parse_ids<S: AsRef<str>>(items: &[S]) -> Result<Vec<(ItemId, &str)>, OpError> {
+    let mut ids = Vec::with_capacity(items.len());
+    let mut bad = Vec::new();
+    for item in items {
+        let text = item.as_ref();
+        match ItemId::from_str(text) {
+            Ok(id) => ids.push((id, text)),
+            Err(_) => bad.push(text),
+        }
+    }
+    if bad.is_empty() {
+        return Ok(ids);
+    }
+    let listed: Vec<String> = bad.iter().map(|text| format!("{text:?}")).collect();
+    let message = format!(
+        "invalid item id {}: not the id of a queue item",
+        listed.join(", ")
+    );
+    let refusal = bad.iter().fold(
+        Refusal::new(RefusalCode::InvalidItemId, message),
+        |refusal, text| refusal.about(IdKind::Item, *text),
+    );
+    Err(refusal.into())
+}
+
+/// `item_in_flight`, naming each item and its run.
+fn in_flight_refusal(items: &[(&str, Option<String>)]) -> Refusal {
+    let described: Vec<String> = items
+        .iter()
+        .map(|(item, run)| match run {
+            Some(run) => format!("item {item} (run {run})"),
+            None => format!("item {item} (being started)"),
+        })
+        .collect();
+    let message = format!(
+        "the run hasn't ended, so nothing was removed: {}",
+        described.join(", ")
+    );
+    items.iter().fold(
+        Refusal::new(RefusalCode::ItemInFlight, message),
+        |refusal, (item, run)| {
+            let refusal = refusal.about(IdKind::Item, *item);
+            match run {
+                Some(run) => refusal.about(IdKind::Run, run.clone()),
+                None => refusal,
+            }
+        },
+    )
+}
+
+/// What a store's error from a placement is to the caller.
+fn placement_refusal(error: QueueError, place: &Placement) -> OpError {
+    match error {
+        QueueError::NotFound(id) if place.anchor() == Some(id) => Refusal::new(
+            RefusalCode::AnchorNotFound,
+            format!("no queue item has the id {id}, to place the items next to"),
+        )
+        .about(IdKind::Item, id.to_string())
+        .into(),
+        QueueError::NotFound(id) => not_found(&[&id.to_string()]).into(),
+        QueueError::InvalidPlacement(why) => {
+            Refusal::new(RefusalCode::InvalidPlacement, format!("invalid placement: {why}"))
+                .into()
+        }
+        other => OpError::failed(other),
+    }
+}
+
+/// What a store's error from setting an `after` hold is to the caller.
+fn after_refusal(error: QueueError, item: &str, other: &str) -> OpError {
+    match error {
+        QueueError::InvalidAfter(why) => {
+            Refusal::new(RefusalCode::InvalidAfter, format!("invalid after: {why}"))
+                .about(IdKind::Item, item)
+                .about(IdKind::Item, other)
+                .into()
+        }
+        other_error => OpError::failed(other_error),
+    }
+}
+
+/// `stored`'s park, or `item_not_parked`.
+fn parked<'a>(stored: &'a StoredItem, item: &str) -> Result<&'a Park, OpError> {
+    stored.park.as_ref().ok_or_else(|| {
+        let state = if stored.is_done() { "done" } else { "not parked" };
+        Refusal::new(
+            RefusalCode::ItemNotParked,
+            format!("item {item} is {state}, so it has nothing to retry or mark"),
+        )
+        .about(IdKind::Item, item)
+        .into()
+    })
+}
+
+/// `item_done`.
+fn done(item: &str) -> OpError {
+    Refusal::new(RefusalCode::ItemDone, format!("item {item} is done"))
+        .about(IdKind::Item, item)
+        .into()
+}
+
+/// The option to retry with: `option`, or the park's recommended one, which must be one it
+/// offers.
+fn chosen_option(
+    park: &Park,
+    option: Option<&RetryOption>,
+    item: &str,
+) -> Result<RetryOption, OpError> {
+    let chosen = match option {
+        Some(option) => option.clone(),
+        None => match park.options.first() {
+            Some(recommended) => recommended.clone(),
+            None => return Err(not_offered(Some(park), &RetryOption::StartOver, item)),
+        },
+    };
+    if park.options.iter().any(|offered| admits(offered, &chosen)) {
+        Ok(chosen)
+    } else {
+        Err(not_offered(Some(park), &chosen, item))
+    }
+}
+
+/// Whether choosing `chosen` takes the offered option: the same option, or for
+/// [`RetryOption::ResumeFrom`] the same run from any step. As `runkon-queue` decides.
+fn admits(offered: &RetryOption, chosen: &RetryOption) -> bool {
+    match (offered, chosen) {
+        (RetryOption::ResumeFrom { run_id: a, .. }, RetryOption::ResumeFrom { run_id: b, .. }) => {
+            a == b
+        }
+        _ => offered == chosen,
+    }
+}
+
+/// `option_not_offered`, listing the options `park` offers.
+fn not_offered(park: Option<&Park>, chosen: &RetryOption, item: &str) -> OpError {
+    let offered: Vec<String> = park
+        .map(|park| park.options.iter().map(option_text).collect())
+        .unwrap_or_default();
+    let offered = if offered.is_empty() {
+        "none".to_string()
+    } else {
+        offered.join(", ")
+    };
+    Refusal::new(
+        RefusalCode::OptionNotOffered,
+        format!(
+            "item {item} can't be retried with {}; its park offers: {offered}",
+            option_text(chosen)
+        ),
+    )
+    .about(IdKind::Item, item)
+    .into()
+}
+
+/// `option` in words, as its JSON names it.
+fn option_text(option: &RetryOption) -> String {
+    match option {
+        RetryOption::ResumeFrom { run_id, .. } => format!("resume_from (run {run_id})"),
+        RetryOption::RunPhaseAgain => "run_phase_again".to_string(),
+        RetryOption::StartOver => "start_over".to_string(),
+        RetryOption::CloseAsDone => "close_as_done".to_string(),
+    }
+}
+
+/// `t` in whole microseconds, as the stores keep times.
+fn truncate(t: DateTime<Utc>) -> DateTime<Utc> {
+    // Only fails near the limits of the representable times; keep the time as given then.
+    t.duration_trunc(TimeDelta::microseconds(1)).unwrap_or(t)
+}
+
+// ---------------------------------------------------------------------------------------
+// Requests
+
+/// The body of a move: the items, in the order they are to be in, and where they go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MoveItems {
+    /// The items' ids.
+    pub items: Vec<String>,
+    /// Where they go.
+    pub place: Placement,
+}
+
+/// The body of a removal: the items, all of which go, or none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RemoveItems {
+    /// The items' ids.
+    pub items: Vec<String>,
+}
+
+/// The body of a retry.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RetryItem {
+    /// One of the options the park offers, or `None` for the recommended one, the first.
+    #[serde(default)]
+    pub option: Option<RetryOption>,
+}
+
+/// The body of an `after` hold.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SetAfter {
+    /// The id of the item to wait for.
+    pub other: String,
+    /// For a parked item, the retry option applied once `other` is done, or `None` for the
+    /// recommended one. Not for an item that isn't parked.
+    #[serde(default)]
+    pub option: Option<RetryOption>,
+}
+
+/// What [`QueueOps::mark_being_fixed`] marks. Who is fixing it isn't part of it: that is the
+/// caller.
+///
+/// Unknown fields are refused when it is deserialized, so a request can't name someone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MarkBeingFixed {
+    /// What is being done.
+    pub note: String,
+    /// When the mark runs out.
+    pub until: DateTime<Utc>,
+}
+
+/// What [`QueueOps::pause`] sets.
+///
+/// Unknown fields are refused when it is deserialized: a misspelled `until` would otherwise
+/// pause until someone resumes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PauseRequest {
+    /// Why, for the people who see the queue.
+    pub reason: String,
+    /// When it lifts by itself, or `None` to hold until resumed.
+    #[serde(default)]
+    pub until: Option<DateTime<Utc>>,
+    /// What may still go on.
+    #[serde(default)]
+    pub allow: PauseAllow,
+}
+
+// ---------------------------------------------------------------------------------------
+// Results
+
+/// What [`QueueOps::add`] did. `D` is the host's [`ItemDetail`](OpsHost::ItemDetail).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Added<D> {
+    /// One per request, in the order given.
+    pub items: Vec<AddedItem<D>>,
+    /// Whether a runner is live to start them. With none, nothing starts until one runs.
+    pub runner_live: bool,
+}
+
+/// One request's item, from [`QueueOps::add`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct AddedItem<D> {
+    /// The item, as stored after the change.
+    pub item: ItemView<D>,
+    /// Whether it was in the queue already, with the same id or unique key, so nothing was
+    /// added for this request.
+    pub already_queued: bool,
+}
+
+/// What [`QueueOps::move_items`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[non_exhaustive]
+pub struct Moved {
+    /// Every item's id, done ones too, in the queue's new order.
+    pub order: Vec<ItemId>,
+    /// Whether a runner is live, which order matters to.
+    pub runner_live: bool,
+}
+
+/// What [`QueueOps::remove`] did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Removed<D> {
+    /// The items removed, as they were, each with no `wait`.
+    pub items: Vec<ItemView<D>>,
+    /// Whether a runner is live.
+    pub runner_live: bool,
+}
+
+/// What a change to one item did: [`QueueOps::retry`], [`set_after`](QueueOps::set_after),
+/// [`release_after`](QueueOps::release_after) and
+/// [`mark_being_fixed`](QueueOps::mark_being_fixed).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ItemChanged<D> {
+    /// The item, as stored after the change, with what it waits for now.
+    pub item: ItemView<D>,
+    /// Whether a runner is live to act on it. With none, nothing starts until one runs.
+    pub runner_live: bool,
+}
+
+/// What [`QueueOps::clear_being_fixed`] did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BeingFixedCleared<D> {
+    /// The item, as stored after the change.
+    pub item: ItemView<D>,
+    /// Whether it had a mark to clear.
+    pub cleared: bool,
+    /// Whether a runner is live.
+    pub runner_live: bool,
+}
+
+/// What [`QueueOps::pause`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[non_exhaustive]
+pub struct Paused {
+    /// The pause in force, as stored.
+    pub pause: Pause,
+    /// Whether a runner is live to hold back. A runner that starts later is paused too.
+    pub runner_live: bool,
+}
+
+/// What [`QueueOps::resume`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[non_exhaustive]
+pub struct Resumed {
+    /// The pause cleared, or `None` when none held.
+    pub cleared: Option<Pause>,
+    /// Whether a runner is live to start work again.
+    pub runner_live: bool,
+}
+
+/// What [`QueueOps::stop_runner`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[non_exhaustive]
+pub struct StopAsked {
+    /// Whether a runner was live to ask. With none, nothing changed.
+    pub runner_live: bool,
+}
+
+/// What [`QueueOps::cancel_stop`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[non_exhaustive]
+pub struct StopCancelled {
+    /// Whether a stop was withdrawn. `false` when none was asked for, or no runner is live.
+    pub withdrawn: bool,
+    /// Whether a runner is live.
+    pub runner_live: bool,
+}
+
+/// What [`QueueOps::drop_holds`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[non_exhaustive]
+pub struct HoldsDropped {
+    /// Whether a runner was live to ask. With none, nothing changed: a runner starts with no
+    /// holds.
+    pub runner_live: bool,
+}
+
+impl<D: Serialize> Added<D> {
+    fn into_json(self) -> Result<Added<serde_json::Value>, OpError> {
+        let items = self
+            .items
+            .into_iter()
+            .map(|added| {
+                Ok(AddedItem {
+                    item: as_json(added.item)?,
+                    already_queued: added.already_queued,
+                })
+            })
+            .collect::<Result<_, OpError>>()?;
+        Ok(Added {
+            items,
+            runner_live: self.runner_live,
+        })
+    }
+}
+
+impl<D: Serialize> Removed<D> {
+    fn into_json(self) -> Result<Removed<serde_json::Value>, OpError> {
+        Ok(Removed {
+            items: self
+                .items
+                .into_iter()
+                .map(as_json)
+                .collect::<Result<_, _>>()?,
+            runner_live: self.runner_live,
+        })
+    }
+}
+
+impl<D: Serialize> ItemChanged<D> {
+    fn into_json(self) -> Result<ItemChanged<serde_json::Value>, OpError> {
+        Ok(ItemChanged {
+            item: as_json(self.item)?,
+            runner_live: self.runner_live,
+        })
+    }
+}
+
+impl<D: Serialize> BeingFixedCleared<D> {
+    fn into_json(self) -> Result<BeingFixedCleared<serde_json::Value>, OpError> {
+        Ok(BeingFixedCleared {
+            item: as_json(self.item)?,
+            cleared: self.cleared,
+            runner_live: self.runner_live,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Without the host's types
+
+/// The changes of [`QueueOps`] with the host's add requests and detail as JSON, so a caller
+/// that isn't generic over the host can keep them, as an HTTP router does.
+///
+/// [`QueueOps`] implements it. Each method is [`QueueOps`]' own of the same name.
+pub trait QueueChanges: QueueReads {
+    /// As [`QueueOps::add`], with each request read as the host's
+    /// [`AddRequest`](OpsHost::AddRequest) first. Refusals: also `invalid_request` for one
+    /// that isn't, with its index in the message, and then nothing is added. Errors: also
+    /// [`OpError::Failed`] when a detail doesn't serialize.
+    fn add(
+        &self,
+        requests: Vec<serde_json::Value>,
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Added<serde_json::Value>, OpError>;
+
+    /// As [`QueueOps::move_items`].
+    fn move_items(
+        &self,
+        items: &[String],
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Moved, OpError>;
+
+    /// As [`QueueOps::remove`].
+    fn remove(
+        &self,
+        items: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Removed<serde_json::Value>, OpError>;
+
+    /// As [`QueueOps::retry`].
+    fn retry(
+        &self,
+        item: &str,
+        option: Option<RetryOption>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError>;
+
+    /// As [`QueueOps::set_after`].
+    fn set_after(
+        &self,
+        item: &str,
+        other: &str,
+        option: Option<RetryOption>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError>;
+
+    /// As [`QueueOps::release_after`].
+    fn release_after(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError>;
+
+    /// As [`QueueOps::mark_being_fixed`].
+    fn mark_being_fixed(
+        &self,
+        item: &str,
+        request: &MarkBeingFixed,
+        by: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError>;
+
+    /// As [`QueueOps::clear_being_fixed`].
+    fn clear_being_fixed(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Result<BeingFixedCleared<serde_json::Value>, OpError>;
+
+    /// As [`QueueOps::pause`].
+    fn pause(&self, request: &PauseRequest, now: DateTime<Utc>) -> Result<Paused, OpError>;
+
+    /// As [`QueueOps::resume`].
+    fn resume(&self, now: DateTime<Utc>) -> Result<Resumed, OpError>;
+
+    /// As [`QueueOps::stop_runner`].
+    fn stop_runner(&self, now: DateTime<Utc>) -> Result<StopAsked, OpError>;
+
+    /// As [`QueueOps::cancel_stop`].
+    fn cancel_stop(&self, now: DateTime<Utc>) -> Result<StopCancelled, OpError>;
+
+    /// As [`QueueOps::drop_holds`].
+    fn drop_holds(&self, now: DateTime<Utc>) -> Result<HoldsDropped, OpError>;
+}
+
+impl<P, H> QueueChanges for QueueOps<P, H>
+where
+    P: Serialize + DeserializeOwned,
+    H: OpsHost<P>,
+{
+    fn add(
+        &self,
+        requests: Vec<serde_json::Value>,
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Added<serde_json::Value>, OpError> {
+        let requests = requests
+            .into_iter()
+            .enumerate()
+            .map(|(at, request)| {
+                serde_json::from_value::<H::AddRequest>(request).map_err(|error| {
+                    let message = format!("item {at} isn't one this host adds: {error}");
+                    OpError::from(Refusal::new(RefusalCode::InvalidRequest, message))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        QueueOps::add(self, requests, place, now)?.into_json()
+    }
+
+    fn move_items(
+        &self,
+        items: &[String],
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Moved, OpError> {
+        QueueOps::move_items(self, items, place, now)
+    }
+
+    fn remove(
+        &self,
+        items: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Removed<serde_json::Value>, OpError> {
+        QueueOps::remove(self, items, now)?.into_json()
+    }
+
+    fn retry(
+        &self,
+        item: &str,
+        option: Option<RetryOption>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
+        QueueOps::retry(self, item, option, now)?.into_json()
+    }
+
+    fn set_after(
+        &self,
+        item: &str,
+        other: &str,
+        option: Option<RetryOption>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
+        QueueOps::set_after(self, item, other, option, now)?.into_json()
+    }
+
+    fn release_after(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
+        QueueOps::release_after(self, item, now)?.into_json()
+    }
+
+    fn mark_being_fixed(
+        &self,
+        item: &str,
+        request: &MarkBeingFixed,
+        by: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
+        QueueOps::mark_being_fixed(self, item, request, by, now)?.into_json()
+    }
+
+    fn clear_being_fixed(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Result<BeingFixedCleared<serde_json::Value>, OpError> {
+        QueueOps::clear_being_fixed(self, item, now)?.into_json()
+    }
+
+    fn pause(&self, request: &PauseRequest, now: DateTime<Utc>) -> Result<Paused, OpError> {
+        QueueOps::pause(self, request, now)
+    }
+
+    fn resume(&self, now: DateTime<Utc>) -> Result<Resumed, OpError> {
+        QueueOps::resume(self, now)
+    }
+
+    fn stop_runner(&self, now: DateTime<Utc>) -> Result<StopAsked, OpError> {
+        QueueOps::stop_runner(self, now)
+    }
+
+    fn cancel_stop(&self, now: DateTime<Utc>) -> Result<StopCancelled, OpError> {
+        QueueOps::cancel_stop(self, now)
+    }
+
+    fn drop_holds(&self, now: DateTime<Utc>) -> Result<HoldsDropped, OpError> {
+        QueueOps::drop_holds(self, now)
+    }
+}
+
+impl<T: QueueChanges + ?Sized> QueueChanges for Arc<T> {
+    fn add(
+        &self,
+        requests: Vec<serde_json::Value>,
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Added<serde_json::Value>, OpError> {
+        (**self).add(requests, place, now)
+    }
+
+    fn move_items(
+        &self,
+        items: &[String],
+        place: Placement,
+        now: DateTime<Utc>,
+    ) -> Result<Moved, OpError> {
+        (**self).move_items(items, place, now)
+    }
+
+    fn remove(
+        &self,
+        items: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Removed<serde_json::Value>, OpError> {
+        (**self).remove(items, now)
+    }
+
+    fn retry(
+        &self,
+        item: &str,
+        option: Option<RetryOption>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
+        (**self).retry(item, option, now)
+    }
+
+    fn set_after(
+        &self,
+        item: &str,
+        other: &str,
+        option: Option<RetryOption>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
+        (**self).set_after(item, other, option, now)
+    }
+
+    fn release_after(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
+        (**self).release_after(item, now)
+    }
+
+    fn mark_being_fixed(
+        &self,
+        item: &str,
+        request: &MarkBeingFixed,
+        by: Option<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
+        (**self).mark_being_fixed(item, request, by, now)
+    }
+
+    fn clear_being_fixed(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Result<BeingFixedCleared<serde_json::Value>, OpError> {
+        (**self).clear_being_fixed(item, now)
+    }
+
+    fn pause(&self, request: &PauseRequest, now: DateTime<Utc>) -> Result<Paused, OpError> {
+        (**self).pause(request, now)
+    }
+
+    fn resume(&self, now: DateTime<Utc>) -> Result<Resumed, OpError> {
+        (**self).resume(now)
+    }
+
+    fn stop_runner(&self, now: DateTime<Utc>) -> Result<StopAsked, OpError> {
+        (**self).stop_runner(now)
+    }
+
+    fn cancel_stop(&self, now: DateTime<Utc>) -> Result<StopCancelled, OpError> {
+        (**self).cancel_stop(now)
+    }
+
+    fn drop_holds(&self, now: DateTime<Utc>) -> Result<HoldsDropped, OpError> {
+        (**self).drop_holds(now)
+    }
+}
+
+/// The schemas of the results that carry the host's detail, written by hand as those of the
+/// views are: each is named without the detail's type.
+#[cfg(feature = "utoipa")]
+mod schema {
+    use std::borrow::Cow;
+
+    use utoipa::openapi::schema::Schema;
+    use utoipa::openapi::RefOr;
+    use utoipa::{PartialSchema, ToSchema};
+
+    use super::{Added, AddedItem, BeingFixedCleared, ItemChanged, Removed};
+    use crate::queue::schema::{array, collect, object, reference, Schemas};
+    use crate::queue::ItemView;
+
+    impl<D: ToSchema> PartialSchema for Added<D> {
+        fn schema() -> RefOr<Schema> {
+            let fields = [
+                ("items", array(reference::<AddedItem<D>>()), true),
+                ("runner_live", bool::schema(), true),
+            ];
+            object(
+                fields,
+                "What adding did: per request, in the order given, its item.",
+            )
+        }
+    }
+
+    impl<D: ToSchema> ToSchema for Added<D> {
+        fn name() -> Cow<'static, str> {
+            Cow::Borrowed("Added")
+        }
+
+        fn schemas(schemas: &mut Schemas) {
+            collect::<AddedItem<D>>(schemas);
+        }
+    }
+
+    impl<D: ToSchema> PartialSchema for AddedItem<D> {
+        fn schema() -> RefOr<Schema> {
+            let fields = [
+                ("item", reference::<ItemView<D>>(), true),
+                ("already_queued", bool::schema(), true),
+            ];
+            object(
+                fields,
+                "One request's item, and whether it was in the queue already.",
+            )
+        }
+    }
+
+    impl<D: ToSchema> ToSchema for AddedItem<D> {
+        fn name() -> Cow<'static, str> {
+            Cow::Borrowed("AddedItem")
+        }
+
+        fn schemas(schemas: &mut Schemas) {
+            collect::<ItemView<D>>(schemas);
+        }
+    }
+
+    impl<D: ToSchema> PartialSchema for Removed<D> {
+        fn schema() -> RefOr<Schema> {
+            let fields = [
+                ("items", array(reference::<ItemView<D>>()), true),
+                ("runner_live", bool::schema(), true),
+            ];
+            object(fields, "The items removed, as they were.")
+        }
+    }
+
+    impl<D: ToSchema> ToSchema for Removed<D> {
+        fn name() -> Cow<'static, str> {
+            Cow::Borrowed("Removed")
+        }
+
+        fn schemas(schemas: &mut Schemas) {
+            collect::<ItemView<D>>(schemas);
+        }
+    }
+
+    impl<D: ToSchema> PartialSchema for ItemChanged<D> {
+        fn schema() -> RefOr<Schema> {
+            let fields = [
+                ("item", reference::<ItemView<D>>(), true),
+                ("runner_live", bool::schema(), true),
+            ];
+            object(
+                fields,
+                "The item after the change, and whether a runner is live to act on it.",
+            )
+        }
+    }
+
+    impl<D: ToSchema> ToSchema for ItemChanged<D> {
+        fn name() -> Cow<'static, str> {
+            Cow::Borrowed("ItemChanged")
+        }
+
+        fn schemas(schemas: &mut Schemas) {
+            collect::<ItemView<D>>(schemas);
+        }
+    }
+
+    impl<D: ToSchema> PartialSchema for BeingFixedCleared<D> {
+        fn schema() -> RefOr<Schema> {
+            let fields = [
+                ("item", reference::<ItemView<D>>(), true),
+                ("cleared", bool::schema(), true),
+                ("runner_live", bool::schema(), true),
+            ];
+            object(
+                fields,
+                "The item after its being-fixed mark was cleared, and whether it had one.",
+            )
+        }
+    }
+
+    impl<D: ToSchema> ToSchema for BeingFixedCleared<D> {
+        fn name() -> Cow<'static, str> {
+            Cow::Borrowed("BeingFixedCleared")
+        }
+
+        fn schemas(schemas: &mut Schemas) {
+            collect::<ItemView<D>>(schemas);
+        }
+    }
+}

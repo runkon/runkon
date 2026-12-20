@@ -1,6 +1,6 @@
 # runkon-ops
 
-What people do with runkon from a CLI, a terminal UI or a web app, as functions with a typed request, result and refusal. So far it covers the pools (list them, set and reset their sizes) and the queue (list its items, each with what it waits for), and finds out when they changed.
+What people do with runkon from a CLI, a terminal UI or a web app, as functions with a typed request, result and refusal. So far it covers the pools (list them, set and reset their sizes) and the queue (list its items, each with what it waits for, and change it: add, move, remove, retry, hold, pause, stop), and finds out when they changed.
 
 [![crates.io](https://img.shields.io/crates/v/runkon-ops.svg)](https://crates.io/crates/runkon-ops)
 [![docs.rs](https://docs.rs/runkon-ops/badge.svg)](https://docs.rs/runkon-ops)
@@ -43,6 +43,33 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 - **No claim token** is shown, nor a lease's generation.
 - An item whose data isn't the host's type fails the whole call, as a store error does.
 
+### Changing the queue
+
+`QueueOps` also changes the queue, from any process. Each result has the changed item or items as an `ItemView`, and `runner_live`: with no runner live, the change is stored but nothing acts on it until one starts.
+
+| Operation | What it does | Refusals, apart from `invalid_item_id`, `item_not_found` and the host's |
+|---|---|---|
+| `add(requests, place, now)` | adds the host's items as one block at `place`; a request whose item is queued already returns that item, `already_queued` | `anchor_not_found`, `invalid_placement` |
+| `move_items(items, place, now)` | moves the items, as one block, to `place` | `anchor_not_found`, `invalid_placement` |
+| `remove(items, now)` | removes the items, all or none | `item_in_flight`, `changed_meanwhile` |
+| `retry(item, option, now)` | retries a parked item with one of its park's options, by default the first | `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
+| `set_after(item, other, option, now)` | holds the item until `other` is done; a parked item is retried with `option` then | `item_done`, `invalid_after`, `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
+| `release_after(item, now)` | ends the item's `after` hold | `item_parked`, `item_done`, `no_after_hold`, `changed_meanwhile` |
+| `mark_being_fixed(item, request, by, now)` | marks a parked item as being fixed by `by`, until a time | `item_not_parked`, `invalid_until`, `changed_meanwhile` |
+| `clear_being_fixed(item, now)` | clears the mark, and says whether there was one | `item_not_parked`, `changed_meanwhile` |
+| `pause(request, now)` | pauses the queue: no item starts, apart from what `allow` lets go on | `invalid_pause` |
+| `resume(now)` | lifts the pause, and returns it if one held | none |
+| `stop_runner(now)` | asks the live runner to stop after its current poll | none |
+| `cancel_stop(now)` | withdraws a stop the runner hasn't been told of yet | `stop_already_delivered` |
+| `drop_holds(now)` | drops the host's holds on starts, until the runner's next heartbeat sets them again | none |
+
+- **Adding is the host's.** `OpsHost::AddRequest` is what a caller sends, and `new_item` makes the item from it, with a unique key so the same work isn't queued twice. A host that adds nothing here writes `type AddRequest = NoAdd;`, which no request can be, and keeps the default `new_item`.
+- **The host may say no.** `OpsHost::may(item, action)` is asked before each change of an item, with the `ItemAction`, after runkon's own checks. It refuses with its own `Refusal`, such as `not_allowed`; by default it allows everything.
+- **Lost races.** A change of one item writes only if the item didn't change since it was read. When another process wrote first, it reads again and decides again, up to 5 times, then refuses `changed_meanwhile`. A refusal changes nothing.
+- **Remove only what is over.** An item whose run hasn't ended is refused as `item_in_flight`, naming the item and its run: a run still going, also one whose engine died (the runner resumes it), and an item the runner has claimed to start or to open a run again. A claim on a run that ended after it was granted is one the runner hasn't noticed: the operation ends that claim and removes the item. A runner that claims an item while it is being removed keeps it.
+- **Who is fixing an item** is the caller, given as `by`, never part of the request.
+- `QueueChanges` has the same changes with the detail and the add requests as JSON, for a caller that isn't generic over the host, such as `runkon-http`.
+
 ### Live updates
 
 `ChangeWatcher::poll(now)` reads the pools, and the queue when it was given one with `with_queue`, compares them with its last reading and returns the topics that differ: `pools` and `queue`. It sees changes by any process, and what no write announces, such as a size whose time limit ran out or a pause that ran out. A renewed lease or a runner's heartbeat is no change. The first poll only records, and a failed one keeps the last reading. It has no thread or timer, so call it in your own loop:
@@ -64,7 +91,7 @@ fn watch(pools: PoolOps) -> Result<(), OpError> {
 
 Labels are compared too. The hook runs for every row at every poll, and a label with a running time in it, such as "for 5 min", is reported each time it moves.
 
-The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. For a web or phone app, [`runkon-http`](../runkon-http/) has the routes. The plan for the queue's changes and the runs is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
+The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. For a web or phone app, [`runkon-http`](../runkon-http/) has the routes. The plan for the runs is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
 
 ## Install
 
@@ -75,7 +102,7 @@ runkon-ops = "0.21.0-alpha"
 
 Optional features:
 
-- `utoipa` — OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request, changes and refusals. `QueueView<D>` and `ItemView<D>` are named without `D`, and their `detail` refers to `D`'s own schema
+- `utoipa` — OpenAPI schemas (`utoipa::ToSchema`) for the views, results, requests, changes and refusals. `QueueView<D>`, `ItemView<D>` and the results with an item (`Added<D>`, `Removed<D>`, `ItemChanged<D>`, `BeingFixedCleared<D>`) are named without `D`, and their `detail` refers to `D`'s own schema. `NoAdd` has a schema no value matches
 
 ## Usage
 

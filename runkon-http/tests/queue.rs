@@ -1,15 +1,23 @@
-//! `GET /queue` and `GET /queue/{item}`.
+//! The queue's routes: `GET /queue` and `GET /queue/{item}`, and the changes.
 
 mod common;
 
-use chrono::Utc;
+use std::sync::Arc;
+
+use axum::Router;
+use chrono::{Duration, Utc};
 use common::{
-    disk_error, empty, queue_ops, request, send, working_ops, working_queue_ops, Fixed, DONE_ITEM,
-    NO_ITEM, OPEN_ITEM,
+    disk_error, empty, full_queue_ops, json_request, queue_ops, request, send, working_ops,
+    working_queue_ops, Fixed, Reply, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
 };
-use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation};
-use runkon_queue::{Pause, RunnerStore};
-use serde_json::json;
+use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation, Ops};
+use runkon_ops::{ItemText, NoAdd, OpsHost, PoolOps, QueueOps};
+use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
+use runkon_queue::{
+    InMemoryQueueStore, PhaseDef, Phases, Pause, QueueItem, QueueStore, RunnerStore, RunnerStores,
+};
+use serde_json::{json, Value};
 
 fn get(path: &str) -> axum::http::Request<axum::body::Body> {
     empty(request("GET", path))
@@ -161,4 +169,294 @@ async fn a_router_without_a_queue_has_no_queue_routes() {
         }
         assert_eq!(send(&router, get("/pools")).await.status, 200);
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// The changes
+
+/// A router with the changes, whose authorizer says yes to `ann`.
+fn changing(ops: Ops) -> Router {
+    with_changes(ops, HttpConfig::default(), Fixed::yes())
+}
+
+async fn post(router: &Router, path: &str, body: Value) -> Reply {
+    send(router, json_request("POST", path, &body)).await
+}
+
+async fn bare(router: &Router, method: &str, path: &str) -> Reply {
+    send(router, empty(request(method, path))).await
+}
+
+/// The ids of the open items, in queue order.
+async fn open_ids(router: &Router) -> Vec<String> {
+    let reply = send(router, get("/queue")).await;
+    reply.body["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_item_is_added_once_and_moved() {
+    let router = changing(full_queue_ops());
+    let add = json!({ "items": [{ "number": 9 }], "place": "first" });
+    let reply = post(&router, "/queue", add.clone()).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let added = &reply.body["items"][0];
+    assert_eq!(added["already_queued"], false);
+    assert_eq!(added["item"]["label"], "shop#9");
+    assert_eq!(reply.body["runner_live"], true);
+    let id = added["item"]["id"].as_str().unwrap().to_string();
+    assert_eq!(open_ids(&router).await[0], id);
+
+    // The host's unique key finds it.
+    let reply = post(&router, "/queue", add).await;
+    assert_eq!(reply.body["items"][0]["already_queued"], true);
+    assert_eq!(reply.body["items"][0]["item"]["id"], id.as_str());
+
+    let reply = post(
+        &router,
+        "/queue/move",
+        json!({ "items": [id], "place": "last" }),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let order = reply.body["order"].as_array().unwrap();
+    assert_eq!(order.last().unwrap(), &json!(id));
+    assert_eq!(open_ids(&router).await.last().unwrap(), &id);
+}
+
+#[tokio::test]
+async fn a_parked_item_is_marked_cleared_and_retried() {
+    let router = changing(full_queue_ops());
+    let until = Utc::now() + Duration::hours(1);
+    let path = format!("/queue/{PARKED_ITEM}/fixing");
+    let reply = post(&router, &path, json!({ "note": "on it", "until": until })).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let mark = &reply.body["item"]["park"]["being_fixed"];
+    assert_eq!(mark["note"], "on it");
+    assert_eq!(reply.body["item"]["wait"]["wait"], "being_fixed");
+
+    let reply = bare(&router, "DELETE", &path).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["cleared"], true);
+    assert_eq!(reply.body["item"]["park"]["being_fixed"], json!(null));
+
+    let reply = post(&router, &format!("/queue/{PARKED_ITEM}/retry"), json!({})).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["item"]["park"], json!(null));
+    assert_eq!(reply.body["runner_live"], true);
+}
+
+#[tokio::test]
+async fn whoever_is_fixing_an_item_is_the_caller() {
+    let router = changing(full_queue_ops());
+    let until = Utc::now() + Duration::hours(1);
+    let path = format!("/queue/{PARKED_ITEM}/fixing");
+    let reply = post(&router, &path, json!({ "note": "on it", "until": until })).await;
+    assert_eq!(reply.body["item"]["park"]["being_fixed"]["by"], "ann");
+
+    // A body can't name someone else.
+    let body = json!({ "note": "on it", "until": until, "by": "mallory" });
+    let reply = post(&router, &path, body).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.code(), "invalid_body");
+    let reply = send(&router, get(&format!("/queue/{PARKED_ITEM}"))).await;
+    assert_eq!(reply.body["park"]["being_fixed"]["by"], "ann");
+}
+
+#[tokio::test]
+async fn an_item_is_held_on_another_and_released() {
+    let router = changing(full_queue_ops());
+    let path = format!("/queue/{OPEN_ITEM}/after");
+    let reply = post(&router, &path, json!({ "other": PARKED_ITEM })).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["item"]["after"]["item"], PARKED_ITEM);
+
+    let reply = bare(&router, "DELETE", &path).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["item"]["after"], json!(null));
+
+    // Waiting for an item that waits for it closes a cycle.
+    let reply = post(&router, &path, json!({ "other": BUSY_ITEM })).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.code(), "invalid_after");
+}
+
+#[tokio::test]
+async fn the_queue_is_paused_and_resumed() {
+    let router = changing(working_queue_ops());
+    let body = json!({ "reason": "release", "allow": "finish_phases" });
+    let reply = send(&router, json_request("PUT", "/queue/pause", &body)).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["pause"]["reason"], "release");
+    assert_eq!(reply.body["pause"]["allow"], "finish_phases");
+    let listed = send(&router, get("/queue")).await;
+    assert_eq!(listed.body["pause"]["reason"], "release");
+
+    let reply = bare(&router, "DELETE", "/queue/pause").await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["cleared"]["reason"], "release");
+    let reply = bare(&router, "DELETE", "/queue/pause").await;
+    assert_eq!(reply.body["cleared"], json!(null));
+
+    let empty_reason = json!({ "reason": " " });
+    let reply = send(&router, json_request("PUT", "/queue/pause", &empty_reason)).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.code(), "invalid_pause");
+}
+
+#[tokio::test]
+async fn with_no_runner_every_change_says_so() {
+    let router = changing(working_queue_ops());
+    for path in [
+        "/queue/runner/stop",
+        "/queue/runner/cancel-stop",
+        "/queue/runner/drop-holds",
+    ] {
+        let reply = bare(&router, "POST", path).await;
+        assert_eq!(reply.status, 200, "{path}: {}", reply.body);
+        assert_eq!(reply.body["runner_live"], false, "{path}");
+    }
+    let reply = bare(&router, "POST", "/queue/runner/cancel-stop").await;
+    assert_eq!(reply.body["withdrawn"], false);
+
+    let reply = post(&router, "/queue", json!({ "items": [{ "number": 9 }] })).await;
+    assert_eq!(reply.body["runner_live"], false);
+    // Nothing would start it.
+    assert_eq!(
+        reply.body["items"][0]["item"]["wait"],
+        json!({ "wait": "runner_stopped" })
+    );
+    let reply = post(&router, "/queue/remove", json!({ "items": [OPEN_ITEM] })).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["runner_live"], false);
+}
+
+#[tokio::test]
+async fn a_live_runner_told_to_stop_is_stopping() {
+    let router = changing(full_queue_ops());
+    let reply = bare(&router, "POST", "/queue/runner/drop-holds").await;
+    assert_eq!(reply.body["runner_live"], true);
+    let reply = bare(&router, "POST", "/queue/runner/cancel-stop").await;
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.code(), "stop_already_delivered");
+}
+
+#[tokio::test]
+async fn a_refusal_has_the_status_of_its_kind_and_changes_nothing() {
+    let router = changing(full_queue_ops());
+    let before = open_ids(&router).await;
+
+    // An item being started is in flight, and nothing is removed.
+    let body = json!({ "items": [OPEN_ITEM, BUSY_ITEM] });
+    let reply = post(&router, "/queue/remove", body).await;
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.code(), "item_in_flight");
+    assert_eq!(reply.body["ids"], json!([{ "kind": "item", "id": BUSY_ITEM }]));
+
+    let reply = post(&router, &format!("/queue/{NO_ITEM}/retry"), json!({})).await;
+    assert_eq!(reply.status, 404);
+    assert_eq!(reply.code(), "item_not_found");
+
+    let body = json!({ "items": [OPEN_ITEM], "place": { "before": OPEN_ITEM } });
+    let reply = post(&router, "/queue/move", body).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.code(), "invalid_placement");
+
+    // The host's own refusal.
+    let body = json!({ "option": { "option": "close_as_done" } });
+    let reply = post(&router, &format!("/queue/{PARKED_ITEM}/retry"), body).await;
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.code(), "not_allowed");
+    let reply = post(&router, "/queue", json!({ "items": [{ "number": 0 }] })).await;
+    assert_eq!(reply.status, 409);
+    assert_eq!(reply.code(), "not_allowed");
+
+    assert_eq!(open_ids(&router).await, before);
+    let reply = send(&router, get(&format!("/queue/{PARKED_ITEM}"))).await;
+    assert_eq!(reply.body["park"]["reason"]["reason"], "held");
+}
+
+#[tokio::test]
+async fn an_item_the_host_cant_read_adds_nothing() {
+    let router = changing(working_queue_ops());
+    let before = open_ids(&router).await;
+    let body = json!({ "items": [{ "number": 9 }, { "title": "no number" }] });
+    let reply = post(&router, "/queue", body).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.code(), "invalid_request");
+    assert_eq!(open_ids(&router).await, before);
+}
+
+/// Shows an item by its JSON, and adds none.
+struct Plain;
+
+impl OpsHost<Value> for Plain {
+    type ItemDetail = String;
+    type AddRequest = NoAdd;
+
+    fn item(&self, item: &QueueItem<Value>) -> ItemText<String> {
+        ItemText::new(item.payload.to_string(), String::new())
+    }
+}
+
+#[tokio::test]
+async fn a_host_that_adds_nothing_adds_nothing() {
+    let pools = InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)]).unwrap();
+    let pools: Arc<dyn PoolStore> = Arc::new(pools);
+    let queue = Arc::new(InMemoryQueueStore::new());
+    let stores = RunnerStores {
+        queue: queue.clone(),
+        runner: queue.clone(),
+        pools: Arc::clone(&pools),
+        runs: Arc::new(InMemoryWorkflowPersistence::new()),
+    };
+    let phases = Phases::new(vec![PhaseDef::new("run", "build", "agent")]).unwrap();
+    let ops = Ops::from(PoolOps::new(pools)).with_queue(QueueOps::new(stores, phases, Plain));
+    let router = changing(ops);
+    for item in [json!({ "number": 1 }), json!({}), json!(null)] {
+        let reply = post(&router, "/queue", json!({ "items": [item] })).await;
+        assert_eq!(reply.status, 422, "{item}");
+        assert_eq!(reply.code(), "invalid_request", "{item}");
+    }
+    assert!(queue.list().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_authorizer_is_asked_about_each_change() {
+    let authorizer = Fixed::yes();
+    let router = with_changes(
+        working_queue_ops(),
+        HttpConfig::default(),
+        authorizer.clone(),
+    );
+    let body = json!({ "items": [OPEN_ITEM], "place": "first" });
+    assert_eq!(post(&router, "/queue/move", body).await.status, 200);
+    let path = format!("/queue/{OPEN_ITEM}/retry");
+    assert_eq!(post(&router, &path, json!({})).await.status, 409);
+    assert_eq!(bare(&router, "POST", "/queue/runner/stop").await.status, 200);
+    assert_eq!(
+        authorizer.take_asked(),
+        [
+            // The items to move are in the body, which the authorizer doesn't see.
+            Action::new(Operation::MoveItems),
+            Action::new(Operation::RetryItem).with_item(OPEN_ITEM),
+            Action::new(Operation::StopRunner),
+        ]
+    );
+    assert_eq!(Operation::RetryItem.as_str(), "queue.retry");
+    assert!(!Operation::RetryItem.is_read());
+}
+
+#[tokio::test]
+async fn read_only_has_no_changes_of_the_queue() {
+    let router = read_only(working_queue_ops(), HttpConfig::default());
+    let reply = post(&router, "/queue", json!({ "items": [{ "number": 9 }] })).await;
+    assert_eq!(reply.status, 405);
+    let reply = post(&router, "/queue/remove", json!({ "items": [OPEN_ITEM] })).await;
+    assert_eq!(reply.status, 405);
+    assert_eq!(open_ids(&router).await, [OPEN_ITEM]);
 }
