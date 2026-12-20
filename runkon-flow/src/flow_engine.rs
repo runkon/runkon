@@ -4384,15 +4384,13 @@ mod tests {
     // A cancel from another process reaches the engine only through the store.
     #[test]
     fn a_cancel_in_the_store_cancels_the_executor_in_flight() {
-        use crate::traits::persistence::prelude::*;
-
         let token = CancellationToken::new();
         assert_executors_are_cancelled(
             vec![call_node("alpha")],
             1,
             token.clone(),
             |_, run, persistence| {
-                persistence
+                let write = persistence
                     .update_run_status(
                         run,
                         WorkflowRunStatus::Cancelling,
@@ -4401,6 +4399,7 @@ mod tests {
                         chrono::Utc::now(),
                     )
                     .expect("mark the run as cancelling");
+                assert_eq!(write, crate::traits::persistence::RunStatusWrite::Applied);
             },
         );
         assert_eq!(
