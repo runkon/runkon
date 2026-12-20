@@ -15,6 +15,7 @@ use crate::wait::BlockerStatus;
 
 /// What an item is, in the host's words, for people.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct ItemLabel {
     /// A short title.
     pub title: String,
@@ -24,6 +25,7 @@ pub struct ItemLabel {
 
 /// The run a phase starts: the workflow and its inputs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PhaseLaunch {
     /// The workflow to run.
     pub workflow: String,
@@ -33,6 +35,7 @@ pub struct PhaseLaunch {
 
 /// The host's answer to an admission check.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "admission", rename_all = "snake_case")]
 pub enum Admission {
     /// The agent may claim the item.
@@ -49,6 +52,7 @@ pub enum Admission {
 /// The host's answer to [`QueueHost::may_start`]: whether the runner may start an item's
 /// phase now.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "gate", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum StartGate {
@@ -67,6 +71,7 @@ pub enum StartGate {
 /// The host's answer to [`QueueHost::run_ended`] and [`QueueHost::run_missing`]: what the
 /// runner does with an item whose phase's run ended or is missing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum RunVerdict {
@@ -158,6 +163,7 @@ fn is_true(value: &bool) -> bool {
 /// The host's answer to [`QueueHost::start_failed`]: what the runner does with an item whose
 /// phase's run could not be started.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum StartVerdict {
@@ -202,6 +208,7 @@ pub enum StartVerdict {
 /// execution state, call `start.apply(&mut state.exec_config)`, and run it with
 /// `FlowEngine::run` in a new process or thread.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RunStart {
     /// The workflow and inputs (the host's [`launch`](QueueHost::launch) with
     /// [`prepare`](QueueHost::prepare)'s inputs merged over them).
@@ -239,6 +246,7 @@ impl RunStart {
 
 /// Why the runner resumes a run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum ResumeReason {
     /// The run suspended on a full pool, and the runner granted it a place there; the run
@@ -263,6 +271,7 @@ pub enum ResumeReason {
 /// The runner always names the **root** of a run tree: resume it with
 /// `FlowEngine::resume`, which resumes the suspended or dead descendant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct RunResume {
     /// Why.
     pub reason: ResumeReason,

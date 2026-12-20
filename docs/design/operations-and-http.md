@@ -152,7 +152,7 @@ The proposal is a `PoolId` worked out from the key: letters, digits and `:`, `.`
 
 `remove` refuses an item whose run hasn't ended. An item whose run ended but that the runner hasn't noticed yet is removed: the operation ends the claim it read, and no newer one, and tries again.
 
-**One wait reason can't be read from another process today.** When `QueueHost::may_start` holds an item, the reason lives only in the runner's memory (`Runner::start_holds`). Pool holds are in the runner's record and these aren't. The runner will report them at the heartbeat as well, in `RunnerRecord`, so `list` can fill `WaitFacts` fully (decision 8). This adds a step to the queue's schema.
+**Why a host holds an item's start is in the runner's record.** When `QueueHost::may_start` holds an item, the runner reports the item, its phase and the reason at the heartbeat, next to its pool holds, and the store keeps them in `RunnerRecord::start_holds` (decision 8). `list` reads them with `start_holds_at(now)`, which counts them only while the runner is live, so it can fill `WaitFacts` fully. They may be one poll old, so `list` matches the phase as well as the item.
 
 ### Runs (`RunOps`)
 

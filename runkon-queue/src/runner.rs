@@ -3,9 +3,9 @@
 //! A runner polls. Each poll, in a fixed order:
 //!
 //! 0. **Heartbeat.** Renew the runner's lease in the [`RunnerStore`] (with its admission
-//!    holds). A lease another runner took over stops the runner with
-//!    [`QueueError::RunnerHeld`]; a stop asked for ([`RunnerStore::request_stop`] or
-//!    [`RunnerStop::stop`]) ends it.
+//!    holds, and the items whose start the host held at the last poll). A lease another runner
+//!    took over stops the runner with [`QueueError::RunnerHeld`]; a stop asked for
+//!    ([`RunnerStore::request_stop`] or [`RunnerStop::stop`]) ends it.
 //!
 //!    The lease is renewed again every third of [`runner_lease`](RunnerConfig::runner_lease)
 //!    until the poll ends, so a slow host call, such as a long
@@ -128,6 +128,7 @@ mod remember;
 mod renew;
 mod start;
 
+pub use crate::runner_store::StartHold;
 pub use busy::queue_busy;
 
 use std::collections::{HashMap, HashSet};
@@ -141,7 +142,6 @@ use runkon_flow::traits::persistence::WorkflowPersistence;
 use runkon_flow::types::{WaitingOn, WorkflowRun, NO_AGENT_POOL};
 use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 
 use crate::claim::{Claim, ClaimEnd, ClaimOutcome, Claimant};
 use crate::error::QueueError;
@@ -285,20 +285,6 @@ pub struct PollReport {
     /// Whether the runner stops: a stop was asked for, and nothing else ran, or
     /// [`Runner::shutdown`] was called during the poll, which then ended early.
     pub stop: bool,
-}
-
-/// One item whose start the host holds ([`QueueHost::may_start`], or a failed
-/// [`QueueHost::pool`] or [`QueueHost::fingerprint`]), as of the runner's last
-/// poll. See [`Runner::start_holds`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StartHold {
-    /// The item.
-    pub item: ItemId,
-    /// The phase it waits to start.
-    pub phase: PhaseName,
-    /// Why, in the host's words, or the text of the error: from `pool`, `may_start` or
-    /// `fingerprint`, or from the store when it couldn't read a remembered result.
-    pub reason: String,
 }
 
 /// What the runner remembers between polls. Nothing here is needed for correctness after
@@ -497,6 +483,11 @@ where
     /// The items whose start the host held ([`QueueHost::may_start`]), or couldn't answer
     /// about, at the last poll, by item id, with the reason it gave: the per-item
     /// counterpart of [`holds`](Self::holds).
+    ///
+    /// Another process reads them from the store, with
+    /// [`RunnerRecord::start_holds_at`](crate::RunnerRecord::start_holds_at). Every heartbeat
+    /// stores them, with each reason shortened to 500 characters; a poll's heartbeat comes
+    /// before its starts, so the stored list may be one poll old.
     pub fn start_holds(&self) -> Vec<StartHold> {
         let mut holds: Vec<StartHold> = self.memory().start_holds.values().cloned().collect();
         holds.sort_by_key(|hold| hold.item);

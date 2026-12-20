@@ -14,7 +14,7 @@ use crate::remember::RememberedResult;
 use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
     acquire_runner_on, GateDeath, Pause, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
-    RunnerLease, RunnerRecord, RunnerStore,
+    RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
 use crate::schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::store::QueueStore;
@@ -102,6 +102,7 @@ impl RunnerStore for InMemoryQueueStore {
         lease: &RunnerLease,
         ttl: Duration,
         holds: &[PoolHold],
+        start_holds: &[StartHold],
         now: DateTime<Utc>,
     ) -> Result<Fenced<RunnerBeat>, QueueError> {
         let now = truncate(now);
@@ -116,6 +117,7 @@ impl RunnerStore for InMemoryQueueStore {
             until,
             now,
             holds,
+            start_holds,
             pause.as_ref(),
         )))
     }

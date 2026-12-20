@@ -11,7 +11,7 @@ categories = ["development-tools", "asynchronous"]
 
 [features]
 test-utils = []
-utoipa = ["dep:utoipa"]
+utoipa = ["dep:utoipa", "runkon-pool/utoipa"]
 sqlite = ["dep:rusqlite"]
 # Per-run engine diagnostics: thread-local tracing subscriber + per-run log file
 # + panic capture. Off by default — libraries shouldn't ship subscriber stacks

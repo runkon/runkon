@@ -844,6 +844,7 @@ dependencies = [
  "runkon-test-support",
  "rusqlite",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "ulid",
@@ -865,6 +866,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "ulid",
+ "utoipa",
 ]
 
 [[package]]

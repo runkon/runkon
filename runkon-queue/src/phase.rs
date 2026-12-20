@@ -11,6 +11,7 @@ use crate::placement::Placement;
 
 /// The name of a phase, such as `check`, `run` or `finish`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(transparent)]
 pub struct PhaseName(String);
 
@@ -47,6 +48,7 @@ impl From<String> for PhaseName {
 /// One phase the host defines: the workflow an item runs in it and the pool its start
 /// needs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PhaseDef {
     /// The phase's name, unique among the host's phases.
     pub name: PhaseName,

@@ -20,6 +20,7 @@ use crate::state::PhaseState;
 
 /// An item's hold on another item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct After {
     /// The item it waits for.
     pub item: ItemId,
@@ -32,6 +33,7 @@ pub struct After {
 
 /// How a hold ended without the other item finishing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AfterEnd {
     /// The other item is parked because its run failed.
@@ -44,6 +46,7 @@ pub enum AfterEnd {
 
 /// Where a hold stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum AfterStatus {
     /// The other item is still on its way (waiting, running, gated, or parked with a

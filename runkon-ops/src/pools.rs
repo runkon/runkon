@@ -370,10 +370,6 @@ pub struct SetCapacity {
     pub capacity: u32,
     /// When the size ends and the default applies again, or `None` for no end.
     #[serde(default)]
-    #[cfg_attr(
-        feature = "utoipa",
-        schema(value_type = Option<String>, format = DateTime)
-    )]
     pub until: Option<DateTime<Utc>>,
 }
 
@@ -397,10 +393,6 @@ pub struct PoolView {
     /// The size set live on the key or pattern in `sized_by`, while it counts.
     pub override_capacity: Option<u32>,
     /// When the override ends, or `None` when it doesn't or there is none.
-    #[cfg_attr(
-        feature = "utoipa",
-        schema(value_type = Option<String>, format = DateTime)
-    )]
     pub override_until: Option<DateTime<Utc>>,
     /// The key or pattern the size comes from: the one to set or reset to change it for
     /// every pool it sizes. A pattern names itself. `None` when nothing sizes the pool.
@@ -441,7 +433,6 @@ pub struct HolderView {
     /// The host's name for it, else its kind and id.
     pub label: String,
     /// When it got its place, or when it began to wait. Renewing a place doesn't change it.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String, format = DateTime))]
     pub since: DateTime<Utc>,
 }
 

@@ -21,6 +21,7 @@ use crate::runner_store::PauseAllow;
 /// `event` field. Items' events are named `queue.*` (conductor's names); the
 /// [runner](crate::Runner)'s pool and run events are `pool.*` and `run.*`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "event")]
 #[non_exhaustive]
 pub enum QueueEvent {

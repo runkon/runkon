@@ -18,6 +18,7 @@ use crate::phase::PhaseName;
 /// block ahead of a claimed or running item changes nothing for that item, which keeps its
 /// claim, its run and any pool place it holds.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
     /// Directly before this item.

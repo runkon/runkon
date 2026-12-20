@@ -11,6 +11,8 @@ categories = ["concurrency", "data-structures"]
 
 [features]
 sqlite = ["dep:rusqlite"]
+# OpenAPI schemas (`utoipa::ToSchema`) for the serializable types.
+utoipa = ["dep:utoipa", "runkon-flow/utoipa", "runkon-pool/utoipa"]
 
 [dependencies]
 runkon-flow = { workspace = true }
@@ -24,6 +26,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # The same version as runkon-flow's and runkon-pool's, so the three stores share one
 # `Connection` type.
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
+utoipa = { version = "5", features = ["chrono"], optional = true }
 
 [dev-dependencies]
 # Path only, so `cargo publish` strips it (runkon-test-support is not published).
@@ -46,3 +49,7 @@ name = "runner"
 
 [[test]]
 name = "gate_places"
+
+[[test]]
+name = "openapi"
+required-features = ["utoipa"]

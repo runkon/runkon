@@ -14,6 +14,7 @@ use crate::state::{PhaseState, ResumeFrom};
 
 /// Why an item is parked and what a person may do about it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct Park {
     /// Why.
     pub reason: ParkReason,
@@ -28,6 +29,7 @@ pub struct Park {
 /// Why an item was parked. Neutral: a host's own reasons (a sign-off, "already fixed",
 /// "not ready") go in [`NeedsPerson`](Self::NeedsPerson) with the host's label as `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "reason", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ParkReason {
@@ -75,6 +77,8 @@ pub enum ParkReason {
             default,
             skip_serializing_if = "Option::is_none"
         )]
+        // Its own type: collecting the schemas would never end.
+        #[cfg_attr(feature = "utoipa", schema(no_recursion))]
         reason: Option<Box<ParkReason>>,
     },
     /// A person held the item.
@@ -156,6 +160,7 @@ impl ParkReason {
 
 /// What a person may do with a parked item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "option", rename_all = "snake_case")]
 pub enum RetryOption {
     /// Resume the phase's run, from `step` or from the step that stopped it.
@@ -230,6 +235,7 @@ pub(crate) fn options_without_resume(reason: &ParkReason, phase: &PhaseState) ->
 /// holding the items waiting for it with `after` instead of ending their holds. Once it
 /// runs out the item is a person request again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct BeingFixed {
     /// What is being done.
     pub note: String,
