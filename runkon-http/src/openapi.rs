@@ -241,7 +241,11 @@ fn describe(ops: &Ops, with_changes: bool) -> OpenApi {
             continue;
         };
         (success.collect)(&mut schemas);
-        let request = route.docs.request.as_ref().and_then(|body| body.schema(ops));
+        let request = route
+            .docs
+            .request
+            .as_ref()
+            .and_then(|body| body.schema(ops));
         if let Some(request) = request {
             (request.collect)(&mut schemas);
         }

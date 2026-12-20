@@ -161,10 +161,16 @@ fn the_change_results_have_schemas_with_the_hosts_detail() {
     let changed = schemas_of::<ItemChanged<TicketDetail>>();
     let cleared = schemas_of::<BeingFixedCleared<TicketDetail>>();
     for (schemas, names) in [
-        (&added, &["Added", "AddedItem", "ItemView", "TicketDetail"][..]),
+        (
+            &added,
+            &["Added", "AddedItem", "ItemView", "TicketDetail"][..],
+        ),
         (&removed, &["Removed", "ItemView", "TicketDetail"][..]),
         (&changed, &["ItemChanged", "ItemView", "TicketDetail"][..]),
-        (&cleared, &["BeingFixedCleared", "ItemView", "TicketDetail"][..]),
+        (
+            &cleared,
+            &["BeingFixedCleared", "ItemView", "TicketDetail"][..],
+        ),
     ] {
         for name in names {
             assert!(schemas[*name].is_object(), "{name} has no schema");
@@ -187,7 +193,10 @@ fn the_change_results_have_schemas_with_the_hosts_detail() {
         (&cleared, "BeingFixedCleared"),
     ] {
         let required = schemas[name]["required"].as_array().unwrap();
-        assert!(required.contains(&serde_json::json!("runner_live")), "{name}");
+        assert!(
+            required.contains(&serde_json::json!("runner_live")),
+            "{name}"
+        );
     }
 }
 

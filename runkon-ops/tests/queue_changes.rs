@@ -16,10 +16,10 @@ use runkon_ops::{
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
     AfterTarget, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed, Fenced, InMemoryQueueStore,
-    ItemId, ItemRevision, NewItem, ParkReason, Pause, PauseAllow, PhaseDef, PhaseName,
-    PhaseState, PhaseStep, Phases, Placement, QueueError, QueueItem, QueueStore,
-    RememberedResult, RemoveOutcome, RetryOption, RunnerClaim, RunnerInfo, RunnerRecord,
-    RunnerStore, RunnerStores, SqliteQueueStore, StoredItem,
+    ItemId, ItemRevision, NewItem, ParkReason, Pause, PauseAllow, PhaseDef, PhaseName, PhaseState,
+    PhaseStep, Phases, Placement, QueueError, QueueItem, QueueStore, RememberedResult,
+    RemoveOutcome, RetryOption, RunnerClaim, RunnerInfo, RunnerRecord, RunnerStore, RunnerStores,
+    SqliteQueueStore, StoredItem,
 };
 use runkon_test_support::FakeClock;
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,10 @@ impl OpsHost<Ticket> for Tickets {
 
     fn new_item(&self, request: AddTicket) -> Result<NewItem<Ticket>, Refusal> {
         if request.number == 0 {
-            return Err(Refusal::new(RefusalCode::NotAllowed, "there is no ticket 0"));
+            return Err(Refusal::new(
+                RefusalCode::NotAllowed,
+                "there is no ticket 0",
+            ));
         }
         let key = format!("ticket-{}", request.number);
         let ticket = Ticket {
@@ -468,7 +471,9 @@ impl QueueStore for Racing {
         match self.take() {
             Race::Once | Race::Always => self.bump(&items[0].id, now),
             Race::ClaimOnRemove => {
-                let claimed = self.inner.claim(&items[0].id, &runner(), Duration::hours(1), now);
+                let claimed = self
+                    .inner
+                    .claim(&items[0].id, &runner(), Duration::hours(1), now);
                 assert!(claimed.unwrap().granted().is_some());
             }
             Race::None | Race::ReclaimOnEnd => {}
@@ -572,9 +577,7 @@ fn retrying_cases() -> Vec<RetryingCase> {
             },
             change: |ops, item| {
                 // The other item is the first in the queue.
-                let other = ops.list(ItemFilter::Open, now())?.items[0]
-                    .id
-                    .to_string();
+                let other = ops.list(ItemFilter::Open, now())?.items[0].id.to_string();
                 ops.set_after(item, &other, None, now()).map(drop)
             },
         },
@@ -761,7 +764,11 @@ fn a_run_that_ended_unnoticed_is_removed(open: Open) {
     setup.claim(&item, claimed_at);
     let item = setup.running(&item, &run);
     // It ended after the claim was granted, and the runner hasn't seen it yet.
-    setup.end_run(&run, WorkflowRunStatus::Completed, now() - Duration::minutes(5));
+    setup.end_run(
+        &run,
+        WorkflowRunStatus::Completed,
+        now() - Duration::minutes(5),
+    );
 
     let (ops, racing) = setup.racing(Race::None);
     let removed = ops.remove(&[id(&item)], now()).expect("remove");
@@ -778,7 +785,11 @@ fn a_newer_claim_is_left_alone(open: Open) {
     let item = setup.ticket(1);
     let first = setup.claim(&item, claimed_at);
     let item = setup.running(&item, &run);
-    setup.end_run(&run, WorkflowRunStatus::Completed, now() - Duration::minutes(5));
+    setup.end_run(
+        &run,
+        WorkflowRunStatus::Completed,
+        now() - Duration::minutes(5),
+    );
 
     // The runner ends that claim first, and claims the item again to open the run anew.
     let (ops, racing) = setup.racing(Race::ReclaimOnEnd);
@@ -794,7 +805,11 @@ fn a_newer_claim_is_left_alone(open: Open) {
 fn a_claim_reopening_a_failed_run_is_in_flight(open: Open) {
     let setup = open();
     let run = setup.run(now() - Duration::hours(1));
-    setup.end_run(&run, WorkflowRunStatus::Failed, now() - Duration::minutes(30));
+    setup.end_run(
+        &run,
+        WorkflowRunStatus::Failed,
+        now() - Duration::minutes(30),
+    );
     let item = setup.ticket(1);
     let item = setup.running(&item, &run);
     // Granted after the run ended: the runner is opening it again.
@@ -855,7 +870,9 @@ fn each_refusal_leaves_the_store_unchanged(open: Open) {
     let pull_request_open = setup.ticket(13);
     let lease = setup.live_runner();
     assert!(setup.runner.request_stop(now()).expect("request_stop"));
-    let beat = setup.runner.heartbeat(&lease, Duration::hours(1), &[], &[], now());
+    let beat = setup
+        .runner
+        .heartbeat(&lease, Duration::hours(1), &[], &[], now());
     assert!(beat.expect("heartbeat").is_applied());
     let pause = PauseRequest {
         reason: "release".into(),
@@ -977,7 +994,8 @@ fn each_refusal_leaves_the_store_unchanged(open: Open) {
         (
             "move nothing",
             RefusalCode::InvalidPlacement,
-            ops.move_items::<&str>(&[], Placement::First, now()).map(drop),
+            ops.move_items::<&str>(&[], Placement::First, now())
+                .map(drop),
         ),
         (
             "move an item next to itself",
@@ -1134,14 +1152,19 @@ fn runner_live_of_each(setup: &Setup) -> Vec<(&'static str, bool)> {
     let again = setup.parked(3);
     live.push((
         "retry",
-        ops.retry(&id(&again), None, now()).expect("retry").runner_live,
+        ops.retry(&id(&again), None, now())
+            .expect("retry")
+            .runner_live,
     ));
     live.extend([
         (
             "remove",
             ops.remove(&[&added_id], now()).expect("remove").runner_live,
         ),
-        ("pause", ops.pause(&pause, now()).expect("pause").runner_live),
+        (
+            "pause",
+            ops.pause(&pause, now()).expect("pause").runner_live,
+        ),
         ("resume", ops.resume(now()).expect("resume").runner_live),
         (
             "drop_holds",
@@ -1198,7 +1221,9 @@ fn cancel_stop_withdraws_only_a_stop_not_delivered(open: Open) {
 
     // Once a heartbeat told the runner, it is stopping.
     ops.stop_runner(now()).expect("stop");
-    let beat = setup.runner.heartbeat(&lease, Duration::hours(1), &[], &[], now());
+    let beat = setup
+        .runner
+        .heartbeat(&lease, Duration::hours(1), &[], &[], now());
     assert!(beat.expect("heartbeat").is_applied());
     let refused = refusal(ops.cancel_stop(now()));
     assert_eq!(refused.code, RefusalCode::StopAlreadyDelivered);
@@ -1281,7 +1306,12 @@ fn a_host_that_adds_nothing_adds_nothing(open: Open) {
     let ops = QueueOps::new(stores, phases(), Viewer);
     // There is no request to give it, typed or as JSON.
     for request in [serde_json::json!({ "number": 1 }), serde_json::json!(null)] {
-        let refused = refusal(QueueChanges::add(&ops, vec![request], Placement::Last, now()));
+        let refused = refusal(QueueChanges::add(
+            &ops,
+            vec![request],
+            Placement::Last,
+            now(),
+        ));
         assert_eq!(refused.code, RefusalCode::InvalidRequest);
     }
     assert!(setup.queue.list().unwrap().is_empty());
@@ -1320,7 +1350,10 @@ fn the_changes_work_on_the_items(open: Open) {
     // Retried with the recommended option: start over.
     let retried = ops.retry(&p, None, now()).expect("retry");
     assert_eq!(retried.item.park, None);
-    assert_eq!(retried.item.next_phase.as_ref().map(PhaseName::as_str), Some("run"));
+    assert_eq!(
+        retried.item.next_phase.as_ref().map(PhaseName::as_str),
+        Some("run")
+    );
 
     // Held on the other item, then released.
     let held = ops.set_after(&p, &o, None, now()).expect("set_after");

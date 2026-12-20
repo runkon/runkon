@@ -10,8 +10,8 @@ use axum::http::Request;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use common::{
-    disk_error, empty, full_queue_ops_with, json_request, request, send, working_queue_ops,
-    Events, Fixed, Reply, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
+    disk_error, empty, full_queue_ops_with, json_request, request, send, working_queue_ops, Events,
+    Fixed, Reply, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
 };
 use runkon_http::{openapi, read_only, with_changes, Actor, Denied, HttpConfig, Ops};
 use serde_json::{json, Value};
@@ -132,7 +132,14 @@ fn requests(method: &str, path: &str) -> Vec<Request<Body>> {
             .map(at)
             .to_vec()
     } else if path.contains("{item}") {
-        let items = [OPEN_ITEM, DONE_ITEM, NO_ITEM, PARKED_ITEM, BUSY_ITEM, "not-an-id"];
+        let items = [
+            OPEN_ITEM,
+            DONE_ITEM,
+            NO_ITEM,
+            PARKED_ITEM,
+            BUSY_ITEM,
+            "not-an-id",
+        ];
         items.map(at).to_vec()
     } else {
         vec![path.to_string()]
@@ -360,9 +367,13 @@ fn check_answers(seen: &BTreeSet<Answer>, described: &BTreeSet<Answer>) {
     let unseen: Vec<&Answer> = described
         .difference(seen)
         .filter(|(id, status, code)| {
-            !UNSEEN.iter().any(|(unseen_id, unseen_status, unseen_code)| {
-                id == unseen_id && status == unseen_status && code.as_deref() == Some(*unseen_code)
-            })
+            !UNSEEN
+                .iter()
+                .any(|(unseen_id, unseen_status, unseen_code)| {
+                    id == unseen_id
+                        && status == unseen_status
+                        && code.as_deref() == Some(*unseen_code)
+                })
         })
         .collect();
     assert!(unseen.is_empty(), "described, never seen: {unseen:?}");
@@ -385,9 +396,7 @@ async fn the_description_with_changes_is_what_the_router_does() {
     let [_, api] = descriptions();
     let config = HttpConfig::default;
     let answering = |answer: Result<Actor, Denied>| -> Make {
-        Box::new(move || {
-            with_changes(working_queue_ops(), config(), Fixed::new(answer.clone()))
-        })
+        Box::new(move || with_changes(working_queue_ops(), config(), Fixed::new(answer.clone())))
     };
     let routers: [Make; 5] = [
         answering(Ok(Actor::new("ann"))),

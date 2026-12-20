@@ -15,7 +15,7 @@ use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation, Ops};
 use runkon_ops::{ItemText, NoAdd, OpsHost, PoolOps, QueueOps};
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
 use runkon_queue::{
-    InMemoryQueueStore, PhaseDef, Phases, Pause, QueueItem, QueueStore, RunnerStore, RunnerStores,
+    InMemoryQueueStore, Pause, PhaseDef, Phases, QueueItem, QueueStore, RunnerStore, RunnerStores,
 };
 use serde_json::{json, Value};
 
@@ -355,7 +355,10 @@ async fn a_refusal_has_the_status_of_its_kind_and_changes_nothing() {
     let reply = post(&router, "/queue/remove", body).await;
     assert_eq!(reply.status, 409);
     assert_eq!(reply.code(), "item_in_flight");
-    assert_eq!(reply.body["ids"], json!([{ "kind": "item", "id": BUSY_ITEM }]));
+    assert_eq!(
+        reply.body["ids"],
+        json!([{ "kind": "item", "id": BUSY_ITEM }])
+    );
 
     let reply = post(&router, &format!("/queue/{NO_ITEM}/retry"), json!({})).await;
     assert_eq!(reply.status, 404);
@@ -437,7 +440,10 @@ async fn the_authorizer_is_asked_about_each_change() {
     assert_eq!(post(&router, "/queue/move", body).await.status, 200);
     let path = format!("/queue/{OPEN_ITEM}/retry");
     assert_eq!(post(&router, &path, json!({})).await.status, 409);
-    assert_eq!(bare(&router, "POST", "/queue/runner/stop").await.status, 200);
+    assert_eq!(
+        bare(&router, "POST", "/queue/runner/stop").await.status,
+        200
+    );
     assert_eq!(
         authorizer.take_asked(),
         [

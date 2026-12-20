@@ -165,11 +165,7 @@ where
                 for claim in &unnoticed {
                     // Fenced by the claim read, so a newer one is left alone. Applied or not,
                     // the next try reads the item again.
-                    match self
-                        .stores
-                        .queue
-                        .end_claim(claim, ClaimEnd::Succeeded, now)
-                    {
+                    match self.stores.queue.end_claim(claim, ClaimEnd::Succeeded, now) {
                         Ok(_) | Err(QueueError::NotFound(_)) => {}
                         Err(error) => return Err(OpError::failed(error)),
                     }
@@ -212,10 +208,12 @@ where
         let (stored, ()) = self.change_item(item, now, |stored| {
             let park = parked(stored, item)?.clone();
             let chosen = chosen_option(&park, option.as_ref(), item)?;
-            stored.retry(chosen.clone(), now).map_err(|error| match error {
-                QueueError::InvalidTransition { .. } => not_offered(Some(&park), &chosen, item),
-                other => OpError::failed(other),
-            })?;
+            stored
+                .retry(chosen.clone(), now)
+                .map_err(|error| match error {
+                    QueueError::InvalidTransition { .. } => not_offered(Some(&park), &chosen, item),
+                    other => OpError::failed(other),
+                })?;
             Ok((ItemAction::Retry { option: chosen }, ()))
         })?;
         self.changed(&stored, now)
@@ -444,8 +442,7 @@ where
         let withdrawn = runner.cancel_stop(now).map_err(OpError::failed)?;
         let record = runner.runner().map_err(OpError::failed)?;
         let live = record.as_ref().filter(|record| record.is_live(now));
-        if !withdrawn && live.is_some_and(|record| record.stop_requested && record.stop_delivered)
-        {
+        if !withdrawn && live.is_some_and(|record| record.stop_requested && record.stop_delivered) {
             return Err(Refusal::new(
                 RefusalCode::StopAlreadyDelivered,
                 "the runner was already told to stop, and is stopping",
@@ -549,9 +546,7 @@ where
     /// Whether `item`'s run has ended, for [`remove`](Self::remove).
     fn flight(&self, item: &StoredItem, now: DateTime<Utc>) -> Result<Flight, OpError> {
         let (phase_run, resume) = match &item.phase {
-            PhaseState::InPhase {
-                run_id, resume, ..
-            } => (run_id.clone(), resume.is_some()),
+            PhaseState::InPhase { run_id, resume, .. } => (run_id.clone(), resume.is_some()),
             PhaseState::Pending | PhaseState::Done { .. } => (None, false),
         };
         let run_id = phase_run.or_else(|| {
@@ -692,10 +687,11 @@ fn placement_refusal(error: QueueError, place: &Placement) -> OpError {
         .about(IdKind::Item, id.to_string())
         .into(),
         QueueError::NotFound(id) => not_found(&[&id.to_string()]).into(),
-        QueueError::InvalidPlacement(why) => {
-            Refusal::new(RefusalCode::InvalidPlacement, format!("invalid placement: {why}"))
-                .into()
-        }
+        QueueError::InvalidPlacement(why) => Refusal::new(
+            RefusalCode::InvalidPlacement,
+            format!("invalid placement: {why}"),
+        )
+        .into(),
         other => OpError::failed(other),
     }
 }
@@ -716,7 +712,11 @@ fn after_refusal(error: QueueError, item: &str, other: &str) -> OpError {
 /// `stored`'s park, or `item_not_parked`.
 fn parked<'a>(stored: &'a StoredItem, item: &str) -> Result<&'a Park, OpError> {
     stored.park.as_ref().ok_or_else(|| {
-        let state = if stored.is_done() { "done" } else { "not parked" };
+        let state = if stored.is_done() {
+            "done"
+        } else {
+            "not parked"
+        };
         Refusal::new(
             RefusalCode::ItemNotParked,
             format!("item {item} is {state}, so it has nothing to retry or mark"),

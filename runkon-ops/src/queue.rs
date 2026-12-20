@@ -155,7 +155,9 @@ where
         let stored = self.stored(&id, item)?;
         let mut views = self.views(std::slice::from_ref(&stored), now)?;
         // One item in, one view out.
-        views.pop().ok_or_else(|| OpError::failed("no view of the item"))
+        views
+            .pop()
+            .ok_or_else(|| OpError::failed("no view of the item"))
     }
 
     /// The item with `id`, or `item_not_found` naming it as `given`.
@@ -611,7 +613,9 @@ impl<T: QueueReads + ?Sized> QueueReads for Arc<T> {
 }
 
 /// `view` with its detail as JSON.
-pub(crate) fn as_json<D: Serialize>(view: ItemView<D>) -> Result<ItemView<serde_json::Value>, OpError> {
+pub(crate) fn as_json<D: Serialize>(
+    view: ItemView<D>,
+) -> Result<ItemView<serde_json::Value>, OpError> {
     view.map_detail(|detail| serde_json::to_value(detail).map_err(OpError::failed))
 }
 
