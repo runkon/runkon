@@ -512,7 +512,8 @@ pub struct WorkflowExecConfig {
     /// it can't be resumed. To resume a run at its gate after a restart, don't set the flag
     /// for that run. A script step that runs doesn't see the flag.
     ///
-    /// The engine sets the flag too, when it cancels a run or loses its lease.
+    /// The engine only reads the flag, so runs may share it. To stop an executor when a run
+    /// is cancelled or loses its lease, the engine calls `ActionExecutor::cancel`.
     pub shutdown: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Event sinks that receive observability events after each state transition.
     /// Defaults to empty (no sinks). Use `..WorkflowExecConfig::default()` spread

@@ -3036,7 +3036,7 @@ fn a_run_whose_shutdown_flag_is_set_before_it_starts_does_not_wait() {
 }
 
 #[test]
-fn cancel_run_during_a_wait_keeps_its_reason_over_the_shutdown_flag_it_sets() {
+fn cancel_run_during_a_wait_keeps_its_reason_and_leaves_the_shutdown_flag_unset() {
     let store = pool_store(&[("agent", 1), ("x", 1)]);
     occupy(&store, "x", "other-run");
     let mut h = Harness::new(memory(), &store, &[]);
@@ -3049,7 +3049,7 @@ fn cancel_run_during_a_wait_keeps_its_reason_over_the_shutdown_flag_it_sets() {
         .cancel_run(&run_id, reason.clone())
         .expect("the run is active");
     let result = ends_within(Duration::from_secs(1), engine);
-    assert!(flag.load(Ordering::SeqCst), "cancel_run sets the flag too");
+    assert!(!flag.load(Ordering::SeqCst));
     assert_eq!(cancel_reason(&result), Some(reason));
     assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Cancelled);
     assert!(waiters(&store, "x").is_empty());
@@ -3120,4 +3120,70 @@ fn a_cancel_written_to_the_store_alone_ends_a_wait() {
     assert_eq!(h.run(&run.id).status, WorkflowRunStatus::Cancelled);
     assert!(waiters(&store, "x").is_empty());
     assert!(h.probe.seen("a").is_empty());
+}
+
+#[test]
+fn cancelling_one_run_leaves_another_with_the_same_shutdown_flag_waiting() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    let place = occupy(&store, "x", "other-run");
+    let mut h = Harness::new(memory(), &store, &[]);
+    let flag = with_shutdown_flag(&mut h);
+    h.exec.poll_interval = Duration::from_millis(20);
+    let (first, first_engine) = h.start_on_thread(&always_on_x());
+    let (second, second_engine) = h.start_on_thread(&always_on_x());
+    eventually("both runs are in the pool's line", || {
+        (waiters(&store, "x").len() == 2).then_some(())
+    });
+
+    h.engine
+        .cancel_run(&first, CancellationReason::UserRequested(None))
+        .expect("the run is active");
+    ends_within(Duration::from_secs(1), first_engine);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(!second_engine.is_finished());
+    assert_eq!(waiters(&store, "x").len(), 1);
+
+    store.release(&place).expect("release");
+    let result = ends_within(Duration::from_secs(5), second_engine);
+    assert_eq!(cancel_reason(&result), None);
+    assert_eq!(h.run(&second).status, WorkflowRunStatus::Completed);
+}
+
+#[test]
+fn a_foreach_child_that_loses_its_lease_leaves_its_sibling_waiting() {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    let place = occupy(&store, "x", "other-run");
+    let child = make_def("child", vec![call("a", Some("x"))]);
+    let def = make_def_with_always(
+        "wf",
+        vec![script("s", "true", None)],
+        vec![foreach("child", 2, None)],
+    );
+    let mut h =
+        Harness::new(memory(), &store, &[child]).with_items(vec![("i1", "one"), ("i2", "two")]);
+    let flag = with_shutdown_flag(&mut h);
+    h.exec.poll_interval = Duration::from_millis(20);
+    let (run_id, engine) = h.start_on_thread(&def);
+    eventually("both children are in the pool's line", || {
+        (waiters(&store, "x").len() == 2).then_some(())
+    });
+
+    let child_id = h.child_inputs.lock().unwrap().keys().next().cloned();
+    h.engine
+        .cancel_run(&child_id.expect("a child"), CancellationReason::LeaseLost)
+        .expect("the child is active");
+    eventually("the child left the line", || {
+        (waiters(&store, "x").len() == 1).then_some(())
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!flag.load(Ordering::SeqCst));
+    assert!(!engine.is_finished());
+    assert_eq!(waiters(&store, "x").len(), 1);
+
+    store.release(&place).expect("release");
+    let result = ends_within(Duration::from_secs(5), engine);
+    assert_eq!(cancel_reason(&result), None);
+    assert_eq!(h.probe.seen("a").len(), 1, "the sibling ran its step");
+    assert_ne!(h.run(&run_id).status, WorkflowRunStatus::Cancelled);
 }

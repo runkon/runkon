@@ -647,8 +647,7 @@ impl ExecutionState {
     ///   Nobody else is known to own the run, and mapping it to `LeaseLost` would skip
     ///   the terminal-status write and leave the run `Running`.
     ///
-    /// Unlike the refresh thread's `signal_lease_abort`, this does not set the shutdown
-    /// flag or cancel registry steps: it runs on the engine thread itself, inside the
+    /// Unlike the refresh thread's abort, this does not cancel registry steps: it runs on the engine thread itself, inside the
     /// only in-flight step (the gate), and the returned `Err` unwinds that step directly.
     ///
     /// Lets a long wait (a gate) check ownership right before it acts on a decision,
@@ -690,11 +689,11 @@ impl ExecutionState {
     /// ([`WorkflowExecConfig::shutdown`]). The flag alone cancels the token with
     /// `EngineShutdown`, so the rest of the engine agrees.
     ///
-    /// The flag is read before the token. The engine sets the flag itself when it cancels a
-    /// run, always after it cancelled the token, so when the flag is seen here the real
-    /// reason is already on the token. Read the other way round, a cancel between the two
-    /// reads would be reported as a shutdown, and on a child's token that would hide the
-    /// parent's reason, because a token's own reason comes first.
+    /// The flag is read before the token. A host may cancel the token and then set the
+    /// flag, so when the flag is seen here the real reason is already on the token. Read the
+    /// other way round, a cancel between the two reads would be reported as a shutdown, and
+    /// on a child's token that would hide the parent's reason, because a token's own reason
+    /// comes first. The engine only reads the flag.
     pub(crate) fn error_if_cancelled_or_shut_down(&self) -> Result<()> {
         use crate::cancellation_reason::CancellationReason;
 

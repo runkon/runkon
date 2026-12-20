@@ -138,6 +138,16 @@ fn unmet_condition<'n>(
     (!has_marker).then_some((step.as_str(), marker.as_str()))
 }
 
+/// Cancel the executors of the branches still running.
+fn cancel_branches(
+    registry: &Arc<crate::traits::action_executor::ActionRegistry>,
+    in_flight: &std::collections::HashMap<String, String>,
+) {
+    for (step_id, agent_name) in in_flight {
+        super::cancel_step_executor(registry, agent_name.clone(), step_id.clone());
+    }
+}
+
 pub fn execute_parallel(
     state: &mut ExecutionState,
     node: &ParallelNode,
@@ -361,6 +371,12 @@ pub fn execute_parallel(
         Option<String>,
     )>();
 
+    // The branches still running, as `step_id` to agent name, to cancel their executors.
+    let mut in_flight: std::collections::HashMap<String, String> = dispatch_queue
+        .iter()
+        .map(|d| (d.step_id.clone(), d.agent_name.clone()))
+        .collect();
+
     for dispatch_input in dispatch_queue {
         let tx = completion_tx.clone();
         let registry = Arc::clone(&state.action_registry);
@@ -496,7 +512,12 @@ pub fn execute_parallel(
     let mut failures = 0u32;
     let mut results_count = 0u32;
     let mut cancelled_branches = 0u32;
+    let mut cancel_sent = false;
     loop {
+        if !cancel_sent && state.cancellation.is_cancelled() {
+            cancel_branches(&state.action_registry, &in_flight);
+            cancel_sent = true;
+        }
         match completion_rx.recv_timeout(std::time::Duration::from_millis(500)) {
             Ok((
                 step_id,
@@ -508,6 +529,7 @@ pub fn execute_parallel(
                 cancelled_text,
             )) => {
                 results_count += 1;
+                in_flight.remove(&step_id);
                 let pr = ParallelCallResult {
                     agent_name,
                     step_id,
@@ -550,6 +572,13 @@ pub fn execute_parallel(
                         _ => CancellationReason::EngineShutdown,
                     };
                     scope_token.cancel(reason);
+                    let lease_lost = matches!(
+                        e,
+                        EngineError::Cancelled(CancellationReason::LeaseLost)
+                    );
+                    if !cancel_sent && (lease_lost || state.cancellation.is_cancelled()) {
+                        cancel_branches(&state.action_registry, &in_flight);
+                    }
                     super::emit_step_lifecycle(
                         state,
                         &block_name,

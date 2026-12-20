@@ -480,6 +480,22 @@ fn insert_step_inner(
         })
 }
 
+/// Ask the executor that runs `step_id` to stop, on a thread of its own so that a slow
+/// [`ActionExecutor::cancel`](crate::traits::action_executor::ActionExecutor::cancel) holds
+/// nothing up. A failure is logged.
+pub(crate) fn cancel_step_executor(
+    registry: &std::sync::Arc<crate::traits::action_executor::ActionRegistry>,
+    executor_label: String,
+    step_id: String,
+) {
+    let registry = std::sync::Arc::clone(registry);
+    std::thread::spawn(move || {
+        if let Err(e) = registry.cancel(&executor_label, &step_id) {
+            tracing::warn!("cancel of '{executor_label}' step '{step_id}' failed: {e}");
+        }
+    });
+}
+
 /// Everything needed to insert a step and immediately apply a non-Running status.
 pub(super) struct StepSpec<'a> {
     pub step_name: &'a str,
