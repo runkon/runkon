@@ -157,7 +157,7 @@ where
         // One item in, one view out.
         views
             .pop()
-            .ok_or_else(|| OpError::failed("no view of the item"))
+            .ok_or_else(|| OpError::failed(format!("no view of item {item}")))
     }
 
     /// The item with `id`, or `item_not_found` naming it as `given`.
@@ -355,13 +355,17 @@ pub(crate) fn decode<P: DeserializeOwned>(stored: &StoredItem) -> Result<QueueIt
 /// `item` as an [`ItemId`], or `invalid_item_id`.
 pub(crate) fn parse_item_id(item: &str) -> Result<ItemId, OpError> {
     ItemId::from_str(item).map_err(|_| {
-        Refusal::new(
+        item_refusal(
             RefusalCode::InvalidItemId,
             format!("invalid item id {item:?}: it isn't the id of a queue item"),
+            item,
         )
-        .about(IdKind::Item, item)
-        .into()
     })
+}
+
+/// A refusal with `code` about the one queue item `item`.
+pub(crate) fn item_refusal(code: RefusalCode, message: impl Into<String>, item: &str) -> OpError {
+    Refusal::new(code, message).about(IdKind::Item, item).into()
 }
 
 /// `item_not_found`, naming each of `given` as the caller gave it.
@@ -370,10 +374,7 @@ pub(crate) fn not_found(given: &[&str]) -> Refusal {
         [one] => format!("no queue item has the id {one}"),
         many => format!("no queue item has the ids {}", many.join(", ")),
     };
-    given.iter().fold(
-        Refusal::new(RefusalCode::ItemNotFound, message),
-        |refusal, id| refusal.about(IdKind::Item, *id),
-    )
+    Refusal::new(RefusalCode::ItemNotFound, message).about_all(IdKind::Item, given.iter().copied())
 }
 
 /// The pool where the runner put `item` for `phase`, as a holder or a waiter.

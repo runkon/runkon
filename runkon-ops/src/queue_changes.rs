@@ -4,7 +4,6 @@
 
 use std::collections::HashSet;
 use std::str::FromStr;
-use std::sync::Arc;
 
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use runkon_flow::types::WorkflowRun;
@@ -17,7 +16,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{IdKind, OpError, Refusal, RefusalCode};
 use crate::host::{ItemAction, OpsHost};
-use crate::queue::{as_json, decode, not_found, parse_item_id, ItemView, QueueOps, QueueReads};
+use crate::queue::{
+    as_json, decode, item_refusal, not_found, parse_item_id, ItemView, QueueOps, QueueReads,
+};
 
 /// How often an operation reads, decides and writes before it gives up with
 /// `changed_meanwhile`.
@@ -47,7 +48,10 @@ where
         let mut new = Vec::with_capacity(requests.len());
         for request in requests {
             let item = self.host.new_item(request)?;
-            new.push(item.encode().map_err(OpError::failed)?);
+            new.push(
+                item.encode()
+                    .map_err(|e| OpError::failed(format!("add: encoding the new item: {e}")))?,
+            );
         }
         let made: Vec<ItemId> = new.iter().map(|item| item.id).collect();
         let stored = self
@@ -97,9 +101,7 @@ where
     ) -> Result<Moved, OpError> {
         let given = parse_ids(items)?;
         let stored = self.read_all(&given)?;
-        for item in &stored {
-            self.may(item, &ItemAction::Move)?;
-        }
+        self.may_all(&stored, &ItemAction::Move)?;
         let ids: Vec<ItemId> = given.iter().map(|(id, _)| *id).collect();
         let order = self
             .stores
@@ -158,16 +160,19 @@ where
             if !in_flight.is_empty() {
                 return Err(in_flight_refusal(&in_flight).into());
             }
-            for item in &stored {
-                self.may(item, &ItemAction::Remove)?;
-            }
+            self.may_all(&stored, &ItemAction::Remove)?;
             if !unnoticed.is_empty() {
                 for claim in &unnoticed {
                     // Fenced by the claim read, so a newer one is left alone. Applied or not,
                     // the next try reads the item again.
                     match self.stores.queue.end_claim(claim, ClaimEnd::Succeeded, now) {
                         Ok(_) | Err(QueueError::NotFound(_)) => {}
-                        Err(error) => return Err(OpError::failed(error)),
+                        Err(error) => {
+                            return Err(OpError::failed(format!(
+                                "remove: ending the claim on item {}: {error}",
+                                claim.item
+                            )))
+                        }
                     }
                 }
                 return Ok(Try::Again);
@@ -177,7 +182,7 @@ where
                 .stores
                 .queue
                 .remove_unchanged(&revisions, now)
-                .map_err(OpError::failed)?
+                .map_err(|e| OpError::failed(format!("remove: removing the items: {e}")))?
             {
                 RemoveOutcome::Removed => Ok(Try::Done(stored)),
                 RemoveOutcome::Blocked(_) => Ok(Try::Again),
@@ -210,10 +215,7 @@ where
             let chosen = chosen_option(&park, option.as_ref(), item)?;
             stored
                 .retry(chosen.clone(), now)
-                .map_err(|error| match error {
-                    QueueError::InvalidTransition { .. } => not_offered(Some(&park), &chosen, item),
-                    other => OpError::failed(other),
-                })?;
+                .map_err(|error| retry_refusal(error, &park, &chosen, item))?;
             Ok((ItemAction::Retry { option: chosen }, ()))
         })?;
         self.changed(&stored, now)
@@ -252,12 +254,11 @@ where
             let then = match stored.park.clone() {
                 None => {
                     if option.is_some() {
-                        return Err(Refusal::new(
+                        return Err(item_refusal(
                             RefusalCode::ItemNotParked,
                             format!("item {item} isn't parked, so it takes no retry option"),
-                        )
-                        .about(IdKind::Item, item)
-                        .into());
+                            item,
+                        ));
                     }
                     stored
                         .set_after(other_id, lookup, now)
@@ -270,7 +271,7 @@ where
                         .retry_after(chosen.clone(), other_id, lookup, now)
                         .map_err(|error| match error {
                             QueueError::InvalidTransition { .. } => {
-                                not_offered(Some(&park), &chosen, item)
+                                retry_refusal(error, &park, &chosen, item)
                             }
                             other_error => after_refusal(other_error, item, other),
                         })?;
@@ -298,23 +299,21 @@ where
     ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
         let (stored, ()) = self.change_item(item, now, |stored| {
             if stored.is_parked() {
-                return Err(Refusal::new(
+                return Err(item_refusal(
                     RefusalCode::ItemParked,
                     format!("item {item} is parked: retry it instead"),
-                )
-                .about(IdKind::Item, item)
-                .into());
+                    item,
+                ));
             }
             if stored.is_done() {
                 return Err(done(item));
             }
             if stored.after.is_none() {
-                return Err(Refusal::new(
+                return Err(item_refusal(
                     RefusalCode::NoAfterHold,
                     format!("item {item} waits for no other item"),
-                )
-                .about(IdKind::Item, item)
-                .into());
+                    item,
+                ));
             }
             stored.release_after(now).map_err(OpError::failed)?;
             Ok((ItemAction::ReleaseAfter, ()))
@@ -340,12 +339,11 @@ where
         let (stored, ()) = self.change_item(item, now, |stored| {
             parked(stored, item)?;
             if request.until <= now {
-                return Err(Refusal::new(
+                return Err(item_refusal(
                     RefusalCode::InvalidUntil,
                     format!("until {} is not after now ({now})", request.until),
-                )
-                .about(IdKind::Item, item)
-                .into());
+                    item,
+                ));
             }
             stored
                 .mark_being_fixed(request.note.clone(), by.clone(), request.until, now)
@@ -479,13 +477,23 @@ where
         self.host.may(&item, action).map_err(OpError::Refused)
     }
 
+    /// The host's answer about `action` on each of `stored`; the first refusal ends it.
+    fn may_all(&self, stored: &[StoredItem], action: &ItemAction) -> Result<(), OpError> {
+        stored.iter().try_for_each(|item| self.may(item, action))
+    }
+
     /// Every item of `given`, read now, or `item_not_found` naming every one that isn't
     /// stored.
     fn read_all(&self, given: &[(ItemId, &str)]) -> Result<Vec<StoredItem>, OpError> {
         let mut stored = Vec::with_capacity(given.len());
         let mut missing = Vec::new();
         for (id, text) in given {
-            match self.stores.queue.get(id).map_err(OpError::failed)? {
+            match self
+                .stores
+                .queue
+                .get(id)
+                .map_err(|e| OpError::failed(format!("reading item {text}: {e}")))?
+            {
                 Some(item) => stored.push(item),
                 None => missing.push(*text),
             }
@@ -534,9 +542,9 @@ where
     ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
         let mut views = self.views(std::slice::from_ref(stored), now)?;
         // One item in, one view out.
-        let item = views
-            .pop()
-            .ok_or_else(|| OpError::failed("no view of the item"))?;
+        let item = views.pop().ok_or_else(|| {
+            OpError::failed(format!("no view of item {} after its change", stored.id))
+        })?;
         Ok(ItemChanged {
             item,
             runner_live: self.runner_live(now)?,
@@ -554,7 +562,9 @@ where
             park.reason.run_id().map(str::to_string)
         });
         let run = match &run_id {
-            Some(id) => self.stores.runs.get_run(id).map_err(OpError::failed)?,
+            Some(id) => self.stores.runs.get_run(id).map_err(|e| {
+                OpError::failed(format!("reading run {id} of item {}: {e}", item.id))
+            })?,
             None => None,
         };
         // Whether or not its engine is alive: the runner resumes one that died.
@@ -618,10 +628,8 @@ fn retrying<T>(
             many => format!("the items {}", many.join(", ")),
         }
     );
-    let refusal = items.iter().fold(
-        Refusal::new(RefusalCode::ChangedMeanwhile, message),
-        |refusal, item| refusal.about(IdKind::Item, *item),
-    );
+    let refusal = Refusal::new(RefusalCode::ChangedMeanwhile, message)
+        .about_all(IdKind::Item, items.iter().copied());
     Err(refusal.into())
 }
 
@@ -645,10 +653,8 @@ fn parse_ids<S: AsRef<str>>(items: &[S]) -> Result<Vec<(ItemId, &str)>, OpError>
         "invalid item id {}: not the id of a queue item",
         listed.join(", ")
     );
-    let refusal = bad.iter().fold(
-        Refusal::new(RefusalCode::InvalidItemId, message),
-        |refusal, text| refusal.about(IdKind::Item, *text),
-    );
+    let refusal = Refusal::new(RefusalCode::InvalidItemId, message)
+        .about_all(IdKind::Item, bad.iter().copied());
     Err(refusal.into())
 }
 
@@ -665,16 +671,18 @@ fn in_flight_refusal(items: &[(&str, Option<String>)]) -> Refusal {
         "the run hasn't ended, so nothing was removed: {}",
         described.join(", ")
     );
-    items.iter().fold(
-        Refusal::new(RefusalCode::ItemInFlight, message),
-        |refusal, (item, run)| {
-            let refusal = refusal.about(IdKind::Item, *item);
-            match run {
-                Some(run) => refusal.about(IdKind::Run, run.clone()),
-                None => refusal,
-            }
-        },
-    )
+    let refusal = Refusal::new(RefusalCode::ItemInFlight, message)
+        .about_all(IdKind::Item, items.iter().map(|(item, _)| *item));
+    refusal.about_all(IdKind::Run, items.iter().filter_map(|(_, run)| run.clone()))
+}
+
+/// What a store's error from retrying `park` with `chosen` is to the caller:
+/// `option_not_offered` for a transition the store refuses.
+fn retry_refusal(error: QueueError, park: &Park, chosen: &RetryOption, item: &str) -> OpError {
+    match error {
+        QueueError::InvalidTransition { .. } => not_offered(Some(park), chosen, item),
+        other => OpError::failed(other),
+    }
 }
 
 /// What a store's error from a placement is to the caller.
@@ -717,20 +725,17 @@ fn parked<'a>(stored: &'a StoredItem, item: &str) -> Result<&'a Park, OpError> {
         } else {
             "not parked"
         };
-        Refusal::new(
+        item_refusal(
             RefusalCode::ItemNotParked,
             format!("item {item} is {state}, so it has nothing to retry or mark"),
+            item,
         )
-        .about(IdKind::Item, item)
-        .into()
     })
 }
 
 /// `item_done`.
 fn done(item: &str) -> OpError {
-    Refusal::new(RefusalCode::ItemDone, format!("item {item} is done"))
-        .about(IdKind::Item, item)
-        .into()
+    item_refusal(RefusalCode::ItemDone, format!("item {item} is done"), item)
 }
 
 /// The option to retry with: `option`, or the park's recommended one, which must be one it
@@ -775,15 +780,14 @@ fn not_offered(park: Option<&Park>, chosen: &RetryOption, item: &str) -> OpError
     } else {
         offered.join(", ")
     };
-    Refusal::new(
+    item_refusal(
         RefusalCode::OptionNotOffered,
         format!(
             "item {item} can't be retried with {}; its park offers: {offered}",
             option_text(chosen)
         ),
+        item,
     )
-    .about(IdKind::Item, item)
-    .into()
 }
 
 /// `option` in words, as its JSON names it.
@@ -1246,99 +1250,6 @@ where
 
     fn drop_holds(&self, now: DateTime<Utc>) -> Result<HoldsDropped, OpError> {
         QueueOps::drop_holds(self, now)
-    }
-}
-
-impl<T: QueueChanges + ?Sized> QueueChanges for Arc<T> {
-    fn add(
-        &self,
-        requests: Vec<serde_json::Value>,
-        place: Placement,
-        now: DateTime<Utc>,
-    ) -> Result<Added<serde_json::Value>, OpError> {
-        (**self).add(requests, place, now)
-    }
-
-    fn move_items(
-        &self,
-        items: &[String],
-        place: Placement,
-        now: DateTime<Utc>,
-    ) -> Result<Moved, OpError> {
-        (**self).move_items(items, place, now)
-    }
-
-    fn remove(
-        &self,
-        items: &[String],
-        now: DateTime<Utc>,
-    ) -> Result<Removed<serde_json::Value>, OpError> {
-        (**self).remove(items, now)
-    }
-
-    fn retry(
-        &self,
-        item: &str,
-        option: Option<RetryOption>,
-        now: DateTime<Utc>,
-    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
-        (**self).retry(item, option, now)
-    }
-
-    fn set_after(
-        &self,
-        item: &str,
-        other: &str,
-        option: Option<RetryOption>,
-        now: DateTime<Utc>,
-    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
-        (**self).set_after(item, other, option, now)
-    }
-
-    fn release_after(
-        &self,
-        item: &str,
-        now: DateTime<Utc>,
-    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
-        (**self).release_after(item, now)
-    }
-
-    fn mark_being_fixed(
-        &self,
-        item: &str,
-        request: &MarkBeingFixed,
-        by: Option<String>,
-        now: DateTime<Utc>,
-    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
-        (**self).mark_being_fixed(item, request, by, now)
-    }
-
-    fn clear_being_fixed(
-        &self,
-        item: &str,
-        now: DateTime<Utc>,
-    ) -> Result<BeingFixedCleared<serde_json::Value>, OpError> {
-        (**self).clear_being_fixed(item, now)
-    }
-
-    fn pause(&self, request: &PauseRequest, now: DateTime<Utc>) -> Result<Paused, OpError> {
-        (**self).pause(request, now)
-    }
-
-    fn resume(&self, now: DateTime<Utc>) -> Result<Resumed, OpError> {
-        (**self).resume(now)
-    }
-
-    fn stop_runner(&self, now: DateTime<Utc>) -> Result<StopAsked, OpError> {
-        (**self).stop_runner(now)
-    }
-
-    fn cancel_stop(&self, now: DateTime<Utc>) -> Result<StopCancelled, OpError> {
-        (**self).cancel_stop(now)
-    }
-
-    fn drop_holds(&self, now: DateTime<Utc>) -> Result<HoldsDropped, OpError> {
-        (**self).drop_holds(now)
     }
 }
 

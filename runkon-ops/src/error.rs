@@ -79,6 +79,17 @@ impl Refusal {
         });
         self
     }
+
+    /// The refusal with each of `ids` as one more id it is about.
+    #[must_use]
+    pub fn about_all<I: Into<String>>(
+        self,
+        kind: IdKind,
+        ids: impl IntoIterator<Item = I>,
+    ) -> Self {
+        ids.into_iter()
+            .fold(self, |refusal, id| refusal.about(kind, id))
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -343,5 +354,21 @@ mod tests {
         assert_eq!(error.to_string(), "the operation failed: the disk is full");
         assert_eq!(error.source().unwrap().to_string(), "the disk is full");
         assert_eq!(error.refusal(), None);
+    }
+
+    #[test]
+    fn about_all_names_each_id_in_order() {
+        let refusal = Refusal::new(RefusalCode::ItemNotFound, "x")
+            .about(IdKind::Run, "r")
+            .about_all(IdKind::Item, ["a", "b"]);
+        let ids: Vec<(IdKind, &str)> = refusal
+            .ids
+            .iter()
+            .map(|id| (id.kind, id.id.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [(IdKind::Run, "r"), (IdKind::Item, "a"), (IdKind::Item, "b")]
+        );
     }
 }
