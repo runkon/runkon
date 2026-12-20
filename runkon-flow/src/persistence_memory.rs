@@ -506,7 +506,6 @@ impl RunStore for InMemoryWorkflowPersistence {
         Ok(runs
             .into_iter()
             .take(limit)
-            .cloned()
             .map(RunSummary::from)
             .collect())
     }

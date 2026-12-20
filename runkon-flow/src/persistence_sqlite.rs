@@ -68,49 +68,69 @@ static RUN_SUMMARY_COLUMNS: std::sync::LazyLock<String> = std::sync::LazyLock::n
 /// The `SELECT` [`RunStore::list_runs`] runs, with its bound values in order. `after` is
 /// the cursor already checked and in canonical form. Shared with the test that checks
 /// the query's plan, so the test checks the query the method runs.
+///
+/// Several statuses run one `status = ?` branch each, joined by `UNION ALL`: a single
+/// `status IN (...)` would read and sort every matching run to find the newest ids.
+/// Each branch stops at `limit`, so the outer sort sees at most `limit` rows per status.
 fn list_runs_query(
     filter: &RunFilter,
     after: Option<&str>,
     limit: usize,
 ) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
-    let mut conditions: Vec<String> = Vec::new();
-    let mut params: Vec<Value> = Vec::new();
-    if !filter.include_dismissed {
-        conditions.push("dismissed = 0".into());
-    }
-    if !filter.statuses.is_empty() {
-        let placeholders = vec!["?"; filter.statuses.len()].join(", ");
-        conditions.push(format!("status IN ({placeholders})"));
-        params.extend(filter.statuses.iter().map(|s| Value::Text(s.to_string())));
-    }
-    if let Some(name) = &filter.workflow_name {
-        conditions.push("workflow_name = ?".into());
-        params.push(Value::Text(name.clone()));
-    }
-    match &filter.parent {
-        RunParent::Any => {}
-        RunParent::RootsOnly => conditions.push("parent_workflow_run_id IS NULL".into()),
-        RunParent::ChildrenOf(parent) => {
-            conditions.push("parent_workflow_run_id = ?".into());
-            params.push(Value::Text(parent.clone()));
-        }
-    }
-    if let Some(after) = after {
-        conditions.push("id < ?".into());
-        params.push(Value::Text(after.to_string()));
-    }
-    let where_clause = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", conditions.join(" AND "))
-    };
     // `limit` is at most LIST_RUNS_LIMIT, checked by the caller, so it fits an i64.
-    params.push(Value::Integer(limit as i64));
-    let sql = format!(
-        "SELECT {} FROM workflow_runs{where_clause} ORDER BY id DESC LIMIT ?",
-        *RUN_SUMMARY_COLUMNS
-    );
+    let limit = Value::Integer(limit as i64);
+    let mut params: Vec<Value> = Vec::new();
+    let mut select = |status: Option<&str>| {
+        let mut conditions: Vec<&str> = Vec::new();
+        if !filter.include_dismissed {
+            conditions.push("dismissed = 0");
+        }
+        if let Some(status) = status {
+            conditions.push("status = ?");
+            params.push(Value::Text(status.to_string()));
+        }
+        if let Some(name) = &filter.workflow_name {
+            conditions.push("workflow_name = ?");
+            params.push(Value::Text(name.clone()));
+        }
+        match &filter.parent {
+            RunParent::Any => {}
+            RunParent::RootsOnly => conditions.push("parent_workflow_run_id IS NULL"),
+            RunParent::ChildrenOf(parent) => {
+                conditions.push("parent_workflow_run_id = ?");
+                params.push(Value::Text(parent.clone()));
+            }
+        }
+        if let Some(after) = after {
+            conditions.push("id < ?");
+            params.push(Value::Text(after.to_string()));
+        }
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        params.push(limit.clone());
+        format!(
+            "SELECT {} FROM workflow_runs{where_clause} ORDER BY id DESC LIMIT ?",
+            *RUN_SUMMARY_COLUMNS
+        )
+    };
+    // A status named twice would list its runs twice.
+    let mut statuses: Vec<String> = filter.statuses.iter().map(|s| s.to_string()).collect();
+    statuses.sort();
+    statuses.dedup();
+    let sql = if statuses.len() <= 1 {
+        select(statuses.first().map(String::as_str))
+    } else {
+        let branches: Vec<String> = statuses
+            .iter()
+            .map(|status| format!("SELECT * FROM ({})", select(Some(status))))
+            .collect();
+        params.push(limit.clone());
+        format!("{} ORDER BY id DESC LIMIT ?", branches.join(" UNION ALL "))
+    };
     (sql, params)
 }
 
@@ -4288,20 +4308,32 @@ mod tests {
         );
     }
 
-    /// The plan SQLite picks for the query `list_runs` runs, one line per step.
+    /// The plan SQLite picks for the query `list_runs` runs: each step's parent step
+    /// and its description.
     fn list_runs_plan(
         conn: &rusqlite::Connection,
         filter: &crate::traits::persistence::RunFilter,
         after: Option<&str>,
-    ) -> Vec<String> {
+    ) -> Vec<(i64, String)> {
         let (sql, params) = super::list_runs_query(filter, after, 50);
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         stmt.query_map(rusqlite::params_from_iter(params), |r| {
-            r.get::<_, String>(3)
+            Ok((r.get::<_, i64>(1)?, r.get::<_, String>(3)?))
         })
         .unwrap()
         .collect::<rusqlite::Result<_>>()
         .unwrap()
+    }
+
+    /// Whether the plan sorts rows straight from `workflow_runs`, which reads every
+    /// match before `LIMIT` applies: a sort step beside the step that reads the table.
+    fn sorts_all_matches(plan: &[(i64, String)]) -> bool {
+        plan.iter().any(|(parent, line)| {
+            line.starts_with("SEARCH workflow_runs")
+                && plan
+                    .iter()
+                    .any(|(p, l)| p == parent && l.contains("TEMP B-TREE FOR ORDER BY"))
+        })
     }
 
     /// Whether a plan line reads every row of `workflow_runs` with no index.
@@ -4348,13 +4380,13 @@ mod tests {
         for filter in [RunFilter::new(), RunFilter::new().include_dismissed(true)] {
             let plan = list_runs_plan(&conn, &filter, None);
             assert!(
-                !plan.iter().any(|l| is_full_scan(l)),
+                !plan.iter().any(|(_, l)| is_full_scan(l)),
                 "{filter:?}: {plan:?}"
             );
             let plan = list_runs_plan(&conn, &filter, Some(&cursor));
             assert!(
                 plan.iter()
-                    .any(|l| l.starts_with("SEARCH workflow_runs") && l.contains("id<?")),
+                    .any(|(_, l)| l.starts_with("SEARCH workflow_runs") && l.contains("id<?")),
                 "{filter:?} with a cursor: {plan:?}"
             );
         }
@@ -4378,17 +4410,32 @@ mod tests {
             ),
         ];
         for (filter, search) in selective {
+            // One search per status, each on the index that keeps its ids in order.
+            let by_status = !filter.statuses.is_empty();
             for after in [None, Some(cursor.as_str())] {
                 let plan = list_runs_plan(&conn, &filter, after);
                 assert!(
-                    !plan.iter().any(|l| is_full_scan(l)),
+                    !plan.iter().any(|(_, l)| is_full_scan(l)),
                     "{filter:?}: {plan:?}"
                 );
+                let searches: Vec<&str> = plan
+                    .iter()
+                    .map(|(_, l)| l.as_str())
+                    .filter(|l| l.starts_with("SEARCH workflow_runs"))
+                    .collect();
+                assert_eq!(
+                    searches.len(),
+                    filter.statuses.len().max(1),
+                    "{filter:?}, cursor {after:?}: {plan:?}"
+                );
                 assert!(
-                    plan.iter()
-                        .any(|l| l.starts_with("SEARCH workflow_runs USING INDEX")
-                            && l.contains(search)),
+                    searches.iter().all(|l| l.contains(search)
+                        && (!by_status || l.contains("idx_workflow_runs_status_id "))),
                     "{filter:?}, cursor {after:?}: expected a search on {search}: {plan:?}"
+                );
+                assert!(
+                    !sorts_all_matches(&plan),
+                    "{filter:?}, cursor {after:?}: {plan:?}"
                 );
             }
         }

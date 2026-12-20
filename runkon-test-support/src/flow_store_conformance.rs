@@ -79,19 +79,7 @@ macro_rules! flow_store_conformance {
             const TTL: i64 = 60;
 
             fn new_run(p: &dyn WorkflowPersistence, parent: Option<&str>, now: Time) -> String {
-                p.create_run(
-                    NewRun {
-                        workflow_name: "wf".to_string(),
-                        parent_run_id: String::new(),
-                        dry_run: false,
-                        trigger: "conformance".to_string(),
-                        definition_snapshot: None,
-                        parent_workflow_run_id: parent.map(String::from),
-                    },
-                    now,
-                )
-                .expect("create_run")
-                .id
+                listed_run(p, "wf", parent, None, now)
             }
 
             /// A run leased by `token` and written `running`; returns (id, generation).
@@ -871,7 +859,16 @@ macro_rules! flow_store_conformance {
 
             /// Every id `filter` lists, one page at a time of `limit`.
             fn every_page(p: &dyn WorkflowPersistence, filter: &RunFilter, limit: usize) -> Vec<String> {
-                let mut all: Vec<String> = Vec::new();
+                remaining_pages(p, filter, Vec::new(), limit)
+            }
+
+            /// `seen`, followed by every page after its last id.
+            fn remaining_pages(
+                p: &dyn WorkflowPersistence,
+                filter: &RunFilter,
+                mut all: Vec<String>,
+                limit: usize,
+            ) -> Vec<String> {
                 loop {
                     let ids = page(p, filter, all.last().map(String::as_str), limit);
                     let last = ids.len() < limit;
@@ -920,6 +917,20 @@ macro_rules! flow_store_conformance {
                     ),
                     newest_first(&[&completed, &failed])
                 );
+                let repeated = RunFilter::new().statuses([
+                    WorkflowRunStatus::Completed,
+                    WorkflowRunStatus::Failed,
+                    WorkflowRunStatus::Pending,
+                    WorkflowRunStatus::Failed,
+                ]);
+                let expected = newest_first(&[&pending, &completed, &failed]);
+                assert_eq!(
+                    page(p, &repeated, None, 10),
+                    expected,
+                    "a status named twice lists its runs once"
+                );
+                assert_eq!(page(p, &repeated, None, 2), expected[..2]);
+                assert_eq!(every_page(p, &repeated, 1), expected);
                 let listed = p
                     .list_runs(&RunFilter::new().statuses([WorkflowRunStatus::Running]), None, 10)
                     .expect("list_runs");
@@ -1031,20 +1042,13 @@ macro_rules! flow_store_conformance {
                 assert_eq!(every_page(p, &filter, 3), all);
 
                 // Read page 1, add runs, then read the rest with the cursor.
-                let mut seen = page(p, &filter, None, 3);
+                let seen = page(p, &filter, None, 3);
                 assert_eq!(seen, all[..3]);
                 let mut added: Vec<String> = Vec::new();
                 for _ in 0..3 {
                     added.push(new_run(p, None, clock.advance(1)));
                 }
-                loop {
-                    let next = page(p, &filter, seen.last().map(String::as_str), 3);
-                    let last = next.len() < 3;
-                    seen.extend(next);
-                    if last {
-                        break;
-                    }
-                }
+                let seen = remaining_pages(p, &filter, seen, 3);
                 for id in &earlier {
                     assert_eq!(
                         seen.iter().filter(|s| *s == id).count(),

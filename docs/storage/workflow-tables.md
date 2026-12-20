@@ -61,7 +61,7 @@ Indexes:
 - `parent_workflow_run_id`: walking to a run's children for the ancestor-wait recompute, and finding a child run.
 - `(workflow_name, id)`: `list_runs` with a workflow name, in id order.
 - `(parent_workflow_run_id, id)`: `list_runs` for roots only (an empty parent) or for the children of one run, in id order.
-- `(status, id)`: `list_runs` with statuses, in id order for a single status.
+- `(status, id)`: `list_runs` with statuses, in id order. Several statuses are read one at a time, each up to the limit, and merged, so a page doesn't read every matching run.
 
 The primary key on `id` serves `list_runs` with no other filter: it reads the newest ids first and stops at the limit, and with a cursor it starts at the cursor.
 
