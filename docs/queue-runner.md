@@ -426,7 +426,8 @@ during the run no longer matches the stored fingerprint, so it is checked again.
 
 An advance's `note` is text for people, such as a summary of what the check looked at or
 what it assumed. The queue never acts on it. Read it with `QueueStore::remembered(subject,
-phase)` to show it.
+phase)` to show it, or with `remembered_many` for
+[a whole list](#importing-and-forgetting-results).
 
 Answer `RunVerdict::advance_unremembered()` when a run completed but gave no answer worth
 keeping, such as a check that ended without a verdict. The item goes on, and the same input
@@ -479,6 +480,13 @@ own retry.
 them along, with `run_id: None` when there is no run to name. `QueueStore::forget(subject)`
 removes every phase's result for a subject that was deleted, and `remembered(subject,
 phase)` reads one.
+
+To list a queue with each item's stored answer, call `remembered_many(subjects, phase)`
+once instead of `remembered` per item. It returns a map by subject. A subject with nothing
+stored has no entry, and one given twice has one entry. A stored result that can't be read
+is an `Err` in its own subject's entry, so show that item without its answer and use the
+rest; the call itself fails only when the whole read does. A store that keeps the trait's
+default method reads once per subject and reports every error in the entries.
 
 ## Phases and places
 
