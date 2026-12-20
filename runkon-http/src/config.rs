@@ -139,7 +139,9 @@ pub enum ConfigError {
     InvalidHost(String),
 
     /// Not a scheme and a host with an optional port.
-    #[error("invalid origin {0:?}: give a scheme and a host with no path, as in https://a.example")]
+    #[error(
+        "invalid origin {0:?}: give a scheme and a host with no path, as in https://a.example"
+    )]
     InvalidOrigin(String),
 }
 
