@@ -53,6 +53,7 @@ pub(crate) fn router(
     let permits = config.max_blocking().min(Semaphore::MAX_PERMITS);
     let with_changes = authorizer.is_some();
     let has_queue = ops.queue.is_some();
+    let has_runs = ops.runs.is_some();
     let live = match config.live_updates() {
         Some(live) => live.clone(),
         None => LiveUpdates::new(ops.watcher()),
@@ -63,7 +64,7 @@ pub(crate) fn router(
         permits: Arc::new(Semaphore::new(permits)),
         live,
     });
-    mounted(with_changes, has_queue)
+    mounted(with_changes, has_queue, has_runs)
         .fold(Router::new(), |router, route| {
             let shared = Arc::clone(&shared);
             let handler = move |request: Request| dispatch(route, shared, request);
@@ -99,6 +100,12 @@ async fn handle(
         if let Some(item) = ids.remove("item") {
             action = action.with_item(item);
         }
+        if let Some(run) = ids.remove("run") {
+            action = action.with_run(run);
+        }
+        if let Some(step) = ids.remove("step") {
+            action = action.with_step(step);
+        }
     }
     let actor = match &shared.authorizer {
         Some(authorizer) => Some(authorizer.authorize(&parts, &action)?),
@@ -118,6 +125,10 @@ fn unreadable_path(route: &Route, rejection: PathRejection) -> ApiError {
         PathRejection::FailedToDeserializePathParams(_) => {
             let code = if route.path.contains("{item}") {
                 RefusalCode::InvalidItemId
+            } else if route.path.contains("{step}") {
+                RefusalCode::GateNotFound
+            } else if route.path.contains("{run}") {
+                RefusalCode::RunNotFound
             } else {
                 RefusalCode::InvalidPoolId
             };
@@ -150,6 +161,18 @@ impl Call {
     /// no item's id.
     pub(crate) fn item(&self) -> String {
         self.action.item().unwrap_or_default().to_string()
+    }
+
+    /// The workflow run's id from the path. A route without one gets the empty text, which
+    /// is no run's id.
+    pub(crate) fn run_id(&self) -> String {
+        self.action.run().unwrap_or_default().to_string()
+    }
+
+    /// The step's id from the path. A route without one gets the empty text, which the
+    /// operation refuses as `step_id_missing`.
+    pub(crate) fn step(&self) -> String {
+        self.action.step().unwrap_or_default().to_string()
     }
 
     /// The name of the caller the authorizer said yes to, or `None` without an authorizer.
@@ -241,18 +264,20 @@ fn finish<T>(
     let operation = action.operation();
     let pool = action.pool();
     let item = action.item();
+    let run = action.run();
+    let step = action.step();
     let actor = actor.map(Actor::name);
     match result {
         Ok(value) => {
             if !action.is_read() {
-                tracing::info!(actor, %operation, pool, item, "changed");
+                tracing::info!(actor, %operation, pool, item, run, step, "changed");
             }
             Ok(value)
         }
         Err(OpError::Refused(refusal)) => Err(refusal.into()),
         Err(failed) => {
             let error = cause(&failed);
-            tracing::error!(error, actor, %operation, pool, item, "an operation failed");
+            tracing::error!(error, actor, %operation, pool, item, run, step, "an operation failed");
             Err(ApiError::new(ApiCode::Failed))
         }
     }

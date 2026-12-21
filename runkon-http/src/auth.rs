@@ -60,6 +60,8 @@ pub struct Action {
     operation: Operation,
     pool: Option<String>,
     item: Option<String>,
+    run: Option<String>,
+    step: Option<String>,
 }
 
 impl Action {
@@ -70,6 +72,8 @@ impl Action {
             operation,
             pool: None,
             item: None,
+            run: None,
+            step: None,
         }
     }
 
@@ -84,6 +88,20 @@ impl Action {
     #[must_use]
     pub fn with_item(mut self, id: impl Into<String>) -> Self {
         self.item = Some(id.into());
+        self
+    }
+
+    /// The action on the workflow run with this id.
+    #[must_use]
+    pub fn with_run(mut self, id: impl Into<String>) -> Self {
+        self.run = Some(id.into());
+        self
+    }
+
+    /// The action on the step with this id, of the run [`run`](Self::run) names.
+    #[must_use]
+    pub fn with_step(mut self, id: impl Into<String>) -> Self {
+        self.step = Some(id.into());
         self
     }
 
@@ -111,6 +129,18 @@ impl Action {
     /// [`OpsHost::may`](runkon_ops::OpsHost::may).
     pub fn item(&self) -> Option<&str> {
         self.item.as_deref()
+    }
+
+    /// The workflow run's id from the path, if the route has one. It is the caller's text,
+    /// so it may be no run's id: the operation checks that later.
+    pub fn run(&self) -> Option<&str> {
+        self.run.as_deref()
+    }
+
+    /// The step's id from the path, for a gate's routes. It is the caller's text: the
+    /// operation checks that it is a gate of [`run`](Self::run).
+    pub fn step(&self) -> Option<&str> {
+        self.step.as_deref()
     }
 
     /// Whether the operation only reads.
@@ -164,6 +194,20 @@ pub enum Operation {
     CancelStop,
     /// `POST /queue/runner/drop-holds`.
     DropHolds,
+    /// `GET /runs`.
+    ListRuns,
+    /// `GET /runs/{run}`.
+    GetRun,
+    /// `POST /runs/{run}/cancel`.
+    CancelRun,
+    /// `POST /runs/{run}/resume`.
+    ResumeRun,
+    /// `GET /runs/{run}/gates/{step}`.
+    GetGate,
+    /// `POST /runs/{run}/gates/{step}`.
+    AnswerGate,
+    /// `GET /needs-person`.
+    NeedsPerson,
 }
 
 impl Operation {
@@ -191,6 +235,13 @@ impl Operation {
             Self::StopRunner => "queue.stop_runner",
             Self::CancelStop => "queue.cancel_stop",
             Self::DropHolds => "queue.drop_holds",
+            Self::ListRuns => "runs.list",
+            Self::GetRun => "runs.get",
+            Self::CancelRun => "runs.cancel",
+            Self::ResumeRun => "runs.resume",
+            Self::GetGate => "runs.gate",
+            Self::AnswerGate => "runs.answer_gate",
+            Self::NeedsPerson => "runs.needs_person",
         }
     }
 
@@ -201,7 +252,11 @@ impl Operation {
             | Self::GetPool
             | Self::WatchEvents
             | Self::ListQueue
-            | Self::GetItem => true,
+            | Self::GetItem
+            | Self::ListRuns
+            | Self::GetRun
+            | Self::GetGate
+            | Self::NeedsPerson => true,
             Self::SetPoolCapacity
             | Self::ResetPoolCapacity
             | Self::AddItems
@@ -216,7 +271,10 @@ impl Operation {
             | Self::ResumeQueue
             | Self::StopRunner
             | Self::CancelStop
-            | Self::DropHolds => false,
+            | Self::DropHolds
+            | Self::CancelRun
+            | Self::ResumeRun
+            | Self::AnswerGate => false,
         }
     }
 }
@@ -229,7 +287,7 @@ impl fmt::Display for Operation {
 
 /// Who is calling, as the [`Authorizer`] knows them. A change is recorded under this name; a
 /// request's body can't give another. `POST /queue/{item}/fixing` records it as who is
-/// fixing the item.
+/// fixing the item, and `POST /runs/{run}/gates/{step}` as who answered the gate.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Actor {
     name: String,

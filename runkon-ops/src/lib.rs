@@ -2,10 +2,11 @@
 //! typed refusals. A CLI, a terminal UI, a web app and an MCP server call the same ones, so
 //! none of them writes the checks and the wording again.
 //!
-//! So far the crate covers pools ([`PoolOps`]): list them with who holds and who waits, and
-//! set or reset a size; and the queue ([`QueueOps`]): list its items, each with what it waits
-//! for, and [change](#changing-the-queue) it. [`ChangeWatcher`] tells a screen when to read
-//! them again.
+//! The crate covers pools ([`PoolOps`]): list them with who holds and who waits, and set or
+//! reset a size; the queue ([`QueueOps`]): list its items, each with what it waits for, and
+//! [change](#changing-the-queue) it; and [runs](#runs) ([`RunOps`]): list and read them,
+//! cancel and resume them, answer their gates, and list what needs a person.
+//! [`ChangeWatcher`] tells a screen when to read them again.
 //!
 //! - **Any process.** Operations work on the store, so no runner has to be live.
 //! - **Time is passed in** as `now`, as in the stores.
@@ -232,10 +233,113 @@
 //! [`QueueChanges`] has the same changes with the add requests and the detail as JSON, for a
 //! caller that isn't generic over the host, such as `runkon-http`.
 //!
+//! # Runs
+//!
+//! [`RunOps`] works on the workflow store and the pool store the engines use, from any
+//! process: [`list`](RunOps::list) a page of runs, [`get`](RunOps::get) one with its steps
+//! and child runs, [`cancel`](RunOps::cancel) and [`resume`](RunOps::resume) one, read a
+//! [`gate`](RunOps::gate) and [answer](RunOps::answer_gate) it, and list what
+//! [needs a person](RunOps::needs_person).
+//!
+//! - **A view never has the lease token.** [`RunView`] is a chosen set of a run's fields;
+//!   its inputs and definition snapshot are separate reads.
+//! - **An answer names its run and step,** and the store checks that the step is a waiting
+//!   gate of that run in the same write. So of two answers the first is kept, and the second
+//!   is refused as `gate_not_waiting` with the gate's [`status`](Refusal::status).
+//! - **Who answers** is the caller's `by`, recorded as the gate's `approved_by`; a request
+//!   can't name it.
+//! - **`cancel` writes `cancelling`,** which an engine in any process and the queue runner act
+//!   on. With no runner live and no engine holding the run, it ends the run and the runs
+//!   under it itself.
+//! - **`resume` is for queued runs,** given with [`with_queue`](RunOps::with_queue): a retry
+//!   with `ResumeFrom`. Other runs are refused as `run_not_queued`.
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use chrono::Utc;
+//! use runkon_flow::dsl::GateKind;
+//! use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+//! use runkon_flow::status::WorkflowStepStatus;
+//! use runkon_flow::traits::persistence::{
+//!     GateStepInfo, NewRun, NewStep, RunStore, StepStore, StepUpdate,
+//! };
+//! use runkon_ops::{AnswerGate, NextWait, OpError, RefusalCode, RunOps};
+//! use runkon_pool::InMemoryPoolStore;
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let store = Arc::new(InMemoryWorkflowPersistence::new());
+//! let now = Utc::now();
+//! // A run waiting at a gate for a person, with no engine left: as a host leaves it.
+//! let run = store.create_run(
+//!     NewRun {
+//!         workflow_name: "release".into(),
+//!         parent_run_id: String::new(),
+//!         dry_run: false,
+//!         trigger: "manual".into(),
+//!         definition_snapshot: None,
+//!         parent_workflow_run_id: None,
+//!     },
+//!     now,
+//! )?;
+//! let gate = NewStep {
+//!     generation: run.generation,
+//!     workflow_run_id: run.id.clone(),
+//!     step_name: "sign_off".into(),
+//!     role: "gate".into(),
+//!     can_commit: false,
+//!     position: 0,
+//!     iteration: 0,
+//!     retry_count: None,
+//!     gate: Some(GateStepInfo {
+//!         gate_type: GateKind::HumanApproval,
+//!         prompt: Some("Ship it?".into()),
+//!         timeout_secs: None,
+//!         options: vec![],
+//!     }),
+//!     script: None,
+//! };
+//! let step = store.insert_step(gate, now)?;
+//! let waiting = StepUpdate {
+//!     generation: run.generation,
+//!     status: WorkflowStepStatus::Waiting,
+//!     child_run_id: None,
+//!     result_text: None,
+//!     context_out: None,
+//!     markers_out: None,
+//!     retry_count: None,
+//!     structured_output: None,
+//!     step_error: None,
+//!     output_file: None,
+//! };
+//! store.update_step(&step, waiting, now)?;
+//!
+//! let runs = RunOps::new(store, Arc::new(InMemoryPoolStore::new(vec![])?));
+//! assert_eq!(runs.gate(&run.id, &step)?.prompt.as_deref(), Some("Ship it?"));
+//!
+//! let answer = AnswerGate::approve().with_feedback("looks good");
+//! let answered = runs.answer_gate(&run.id, &step, &answer, "ann", now)?;
+//! assert_eq!(answered.gate.answer.unwrap().by.as_deref(), Some("ann"));
+//! // No engine holds the run and it isn't queued: its host resumes it.
+//! assert_eq!(answered.next, NextWait::Host);
+//!
+//! // A second answer is refused, with the gate's status.
+//! match runs.answer_gate(&run.id, &step, &AnswerGate::reject(), "bob", now) {
+//!     Err(OpError::Refused(refusal)) => {
+//!         assert_eq!(refusal.code, RefusalCode::GateNotWaiting);
+//!         assert_eq!(refusal.status.as_deref(), Some("completed"));
+//!     }
+//!     other => panic!("expected a refusal, got {other:?}"),
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! # Live updates
 //!
 //! [`ChangeWatcher::poll`] reads the pools, and the queue when it has one
-//! ([`with_queue`](ChangeWatcher::with_queue)), compares them with its last reading and returns
+//! ([`with_queue`](ChangeWatcher::with_queue)), and the runs that haven't ended when it has
+//! them ([`with_runs`](ChangeWatcher::with_runs)), compares them with its last reading and returns
 //! the [`Topic`]s that differ. Heartbeats and renewed leases are no change. It sees changes
 //! by any process, and it has no thread of its own, so a terminal UI calls it in its loop:
 //!
@@ -257,7 +361,7 @@
 //! # Features
 //!
 //! - `utoipa`: OpenAPI schemas (`utoipa::ToSchema`) for the views, results, requests,
-//!   changes and refusals, and for [`NoAdd`].
+//!   changes and refusals, the runs' among them, and for [`NoAdd`].
 
 pub mod changes;
 pub mod error;
@@ -265,6 +369,7 @@ pub mod host;
 pub mod pools;
 pub mod queue;
 pub mod queue_changes;
+pub mod runs;
 
 pub use changes::{ChangeWatcher, Changes, Topic};
 pub use error::{IdKind, OpError, Refusal, RefusalCode, RefusalKind, RefusedId};
@@ -275,4 +380,9 @@ pub use queue_changes::{
     Added, AddedItem, BeingFixedCleared, HoldsDropped, ItemChanged, MarkBeingFixed, MoveItems,
     Moved, PauseRequest, Paused, QueueChanges, RemoveItems, Removed, Resumed, RetryItem, SetAfter,
     StopAsked, StopCancelled,
+};
+pub use runs::{
+    AnswerGate, CancelRun, Cancelled, FanOutView, GateAnswerView, GateAnswered, GateChoice,
+    GateDecision, GateView, NeedsPerson, NextWait, PersonTask, ResumeRun, RunDetail, RunOps,
+    RunPage, RunQuery, RunView, StepGate, StepView, DEFAULT_RUN_PAGE,
 };

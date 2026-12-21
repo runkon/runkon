@@ -8,7 +8,7 @@ use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::{WorkflowPersistence, ACTIVE_RUNS_LIMIT};
 use runkon_flow::types::WorkflowRun;
 
-use super::{flow_err, lease_ran_out, phase_run};
+use super::{flow_err, lease_ran_out};
 use crate::error::QueueError;
 use crate::item::StoredItem;
 use crate::store::QueueStore;
@@ -46,7 +46,7 @@ pub fn queue_busy_in(
     runs: &dyn WorkflowPersistence,
     now: DateTime<Utc>,
 ) -> Result<bool, QueueError> {
-    let run_ids: Vec<&str> = items.iter().filter_map(phase_run).collect();
+    let run_ids: Vec<&str> = items.iter().filter_map(StoredItem::phase_run).collect();
     if run_ids.is_empty() {
         return Ok(false);
     }

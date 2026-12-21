@@ -331,6 +331,7 @@ impl GateDecisionStore for CountingPersistence {
     }
     fn approve_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         approved_by: &str,
         feedback: Option<&str>,
@@ -344,10 +345,11 @@ impl GateDecisionStore for CountingPersistence {
             ));
         }
         self.inner
-            .approve_gate(step_id, approved_by, feedback, selections, now)
+            .approve_gate(run_id, step_id, approved_by, feedback, selections, now)
     }
     fn reject_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
@@ -359,7 +361,8 @@ impl GateDecisionStore for CountingPersistence {
                 "injected gate write failure".to_string(),
             ));
         }
-        self.inner.reject_gate(step_id, rejected_by, feedback, now)
+        self.inner
+            .reject_gate(run_id, step_id, rejected_by, feedback, now)
     }
 }
 
@@ -688,6 +691,10 @@ macro_rules! run_status_contract_tests {
             #[test]
             fn answering_a_gate_that_is_not_waiting_changes_nothing() {
                 c::answering_a_gate_that_is_not_waiting_changes_nothing(&$fresh);
+            }
+            #[test]
+            fn a_gate_answer_must_name_a_waiting_gate_of_its_run() {
+                c::a_gate_answer_must_name_a_waiting_gate_of_its_run(&$fresh);
             }
             #[test]
             fn run_waiting_writes_are_fenced() {
@@ -1189,7 +1196,7 @@ pub(crate) mod run_status_contract {
         // Already approved.
         let gate = waiting_gate(p, &id, gen);
         assert_eq!(
-            p.approve_gate(&gate, "alice", Some("ok"), None, chrono::Utc::now())
+            p.approve_gate(&id, &gate, "alice", Some("ok"), None, chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -1198,12 +1205,12 @@ pub(crate) mod run_status_contract {
             status: WorkflowStepStatus::Completed,
         };
         assert_eq!(
-            p.approve_gate(&gate, "bob", Some("again"), None, chrono::Utc::now())
+            p.approve_gate(&id, &gate, "bob", Some("again"), None, chrono::Utc::now())
                 .unwrap(),
             not_waiting
         );
         assert_eq!(
-            p.reject_gate(&gate, "bob", Some("no"), chrono::Utc::now())
+            p.reject_gate(&id, &gate, "bob", Some("no"), chrono::Utc::now())
                 .unwrap(),
             not_waiting
         );
@@ -1216,12 +1223,12 @@ pub(crate) mod run_status_contract {
         // Already rejected.
         let gate = waiting_gate(p, &id, gen);
         assert_eq!(
-            p.reject_gate(&gate, "carol", Some("no"), chrono::Utc::now())
+            p.reject_gate(&id, &gate, "carol", Some("no"), chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
         assert_eq!(
-            p.approve_gate(&gate, "bob", None, None, chrono::Utc::now())
+            p.approve_gate(&id, &gate, "bob", None, None, chrono::Utc::now())
                 .unwrap(),
             GateAnswer::NotWaiting {
                 status: WorkflowStepStatus::Failed
@@ -1244,7 +1251,7 @@ pub(crate) mod run_status_contract {
         )
         .unwrap();
         assert_eq!(
-            p.approve_gate(&gate, "bob", None, None, chrono::Utc::now())
+            p.approve_gate(&id, &gate, "bob", None, None, chrono::Utc::now())
                 .unwrap(),
             GateAnswer::NotWaiting {
                 status: WorkflowStepStatus::TimedOut
@@ -1259,12 +1266,12 @@ pub(crate) mod run_status_contract {
             status: WorkflowStepStatus::Failed,
         };
         assert_eq!(
-            p.approve_gate(&gate, "bob", None, None, chrono::Utc::now())
+            p.approve_gate(&id, &gate, "bob", None, None, chrono::Utc::now())
                 .unwrap(),
             cancelled
         );
         assert_eq!(
-            p.reject_gate(&gate, "bob", None, chrono::Utc::now())
+            p.reject_gate(&id, &gate, "bob", None, chrono::Utc::now())
                 .unwrap(),
             cancelled
         );
@@ -1272,14 +1279,118 @@ pub(crate) mod run_status_contract {
         assert_eq!(row.step_error.as_deref(), Some("cancelled"));
         assert!(row.gate_approved_by.is_none());
         assert!(row.gate_feedback.is_none());
+    }
 
-        // A missing step is an error.
-        assert!(p
-            .approve_gate("missing", "bob", None, None, chrono::Utc::now())
-            .is_err());
-        assert!(p
-            .reject_gate("missing", "bob", None, chrono::Utc::now())
-            .is_err());
+    pub(crate) fn a_gate_answer_must_name_a_waiting_gate_of_its_run(p: &dyn WorkflowPersistence) {
+        let (id, gen) = leased_run(p, "tok");
+        let (other, other_gen) = leased_run(p, "tok2");
+
+        // A waiting gate of another run.
+        let gate = waiting_gate(p, &other, other_gen);
+        assert_eq!(
+            p.approve_gate(&id, &gate, "bob", Some("x"), None, chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::OtherRun
+        );
+        assert_eq!(
+            p.reject_gate(&id, &gate, "bob", Some("x"), chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::OtherRun
+        );
+        let row = step(p, &other, &gate);
+        assert_eq!(row.status, WorkflowStepStatus::Waiting);
+        assert!(row.gate_approved_by.is_none());
+        assert!(row.gate_feedback.is_none());
+
+        // A waiting step that isn't a gate, such as one suspended for a pool place.
+        let plain = p
+            .insert_step(
+                NewStep {
+                    generation: gen,
+                    workflow_run_id: id.clone(),
+                    step_name: "build".to_string(),
+                    role: "actor".to_string(),
+                    can_commit: false,
+                    position: 1,
+                    iteration: 0,
+                    retry_count: None,
+                    gate: None,
+                    script: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        p.update_step(
+            &plain,
+            status_only(gen, WorkflowStepStatus::Waiting),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(
+            p.approve_gate(&id, &plain, "bob", None, None, chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::NoGate
+        );
+        assert_eq!(
+            p.reject_gate(&id, &plain, "bob", None, chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::NoGate
+        );
+        let row = step(p, &id, &plain);
+        assert_eq!(row.status, WorkflowStepStatus::Waiting);
+        assert!(row.gate_approved_by.is_none());
+
+        // A missing step changes nothing and is not an error.
+        assert_eq!(
+            p.approve_gate(&id, "missing", "bob", None, None, chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::NoGate
+        );
+        assert_eq!(
+            p.reject_gate(&id, "missing", "bob", None, chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::NoGate
+        );
+
+        // With selections, an unanswerable step gets the same answers, not a
+        // validation error, and nothing is written.
+        let chosen = ["a".to_string()];
+        let approve = |run_id: &str, step_id: &str| {
+            p.approve_gate(
+                run_id,
+                step_id,
+                "bob",
+                None,
+                Some(&chosen[..]),
+                chrono::Utc::now(),
+            )
+            .unwrap()
+        };
+        assert_eq!(approve(&id, &gate), GateAnswer::OtherRun);
+        assert_eq!(approve(&id, &plain), GateAnswer::NoGate);
+        assert_eq!(approve(&id, "missing"), GateAnswer::NoGate);
+        for (run_id, step_id) in [(&other, &gate), (&id, &plain)] {
+            let row = step(p, run_id, step_id);
+            assert_eq!(row.status, WorkflowStepStatus::Waiting);
+            assert!(row.gate_approved_by.is_none());
+            assert!(row.gate_selections.is_none());
+        }
+
+        // The gate of its own run is still answerable.
+        assert_eq!(
+            p.approve_gate(&other, &gate, "carol", None, None, chrono::Utc::now())
+                .unwrap(),
+            GateAnswer::Recorded
+        );
+        assert_eq!(
+            approve(&other, &gate),
+            GateAnswer::NotWaiting {
+                status: WorkflowStepStatus::Completed
+            }
+        );
+        let row = step(p, &other, &gate);
+        assert_eq!(row.gate_approved_by.as_deref(), Some("carol"));
+        assert!(row.gate_selections.is_none());
     }
 
     pub(crate) fn run_waiting_writes_are_fenced(p: &dyn WorkflowPersistence) {
@@ -1582,17 +1693,19 @@ pub(crate) mod run_status_contract {
 
         let now = chrono::Utc::now();
         assert_eq!(
-            p.approve_gate(&approved, "alice", None, None, now).unwrap(),
+            p.approve_gate(&id, &approved, "alice", None, None, now)
+                .unwrap(),
             GateAnswer::Recorded
         );
         assert_eq!(count(), 1, "an approval raises");
         assert!(matches!(
-            p.approve_gate(&approved, "alice", None, None, now).unwrap(),
+            p.approve_gate(&id, &approved, "alice", None, None, now)
+                .unwrap(),
             GateAnswer::NotWaiting { .. }
         ));
         assert_eq!(count(), 1, "an answer to a gate not waiting doesn't raise");
         assert_eq!(
-            p.reject_gate(&rejected, "bob", None, now).unwrap(),
+            p.reject_gate(&id, &rejected, "bob", None, now).unwrap(),
             GateAnswer::Recorded
         );
         assert_eq!(count(), 2, "a rejection raises");

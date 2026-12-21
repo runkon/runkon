@@ -805,12 +805,19 @@ fn assert_cancelled_at_gate(b: &Backend, run_id: &str, gate_id: &str, count: &At
         status: WorkflowStepStatus::Failed,
     };
     assert_eq!(
-        b.p.approve_gate(gate_id, "late", Some("ok"), None, chrono::Utc::now())
-            .unwrap(),
+        b.p.approve_gate(
+            run_id,
+            gate_id,
+            "late",
+            Some("ok"),
+            None,
+            chrono::Utc::now(),
+        )
+        .unwrap(),
         not_waiting
     );
     assert_eq!(
-        b.p.reject_gate(gate_id, "late", Some("no"), chrono::Utc::now())
+        b.p.reject_gate(run_id, gate_id, "late", Some("no"), chrono::Utc::now())
             .unwrap(),
         not_waiting
     );
@@ -893,7 +900,7 @@ fn a_takeover_at_a_gate_leaves_one_gate_row(b: Backend) {
     );
 
     assert_eq!(
-        b.p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+        b.p.approve_gate(&run_id, &gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -921,8 +928,15 @@ fn answering_a_decided_or_timed_out_gate_changes_nothing(b: Backend) {
     // Approved, then answered again.
     let (_engine, run_id, gate_id, handle, _count) = run_to_gate(&b);
     assert_eq!(
-        b.p.approve_gate(&gate_id, "alice", Some("ship it"), None, chrono::Utc::now())
-            .unwrap(),
+        b.p.approve_gate(
+            &run_id,
+            &gate_id,
+            "alice",
+            Some("ship it"),
+            None,
+            chrono::Utc::now(),
+        )
+        .unwrap(),
         GateAnswer::Recorded
     );
     assert!(handle.join().unwrap().unwrap().all_succeeded);
@@ -931,13 +945,20 @@ fn answering_a_decided_or_timed_out_gate_changes_nothing(b: Backend) {
         status: WorkflowStepStatus::Completed,
     };
     assert_eq!(
-        b.p.reject_gate(&gate_id, "bob", Some("no"), chrono::Utc::now())
+        b.p.reject_gate(&run_id, &gate_id, "bob", Some("no"), chrono::Utc::now())
             .unwrap(),
         completed
     );
     assert_eq!(
-        b.p.approve_gate(&gate_id, "bob", Some("again"), None, chrono::Utc::now())
-            .unwrap(),
+        b.p.approve_gate(
+            &run_id,
+            &gate_id,
+            "bob",
+            Some("again"),
+            None,
+            chrono::Utc::now(),
+        )
+        .unwrap(),
         completed
     );
     let after = rows(&b, &run_id, "approval").remove(0);
@@ -958,7 +979,7 @@ fn answering_a_decided_or_timed_out_gate_changes_nothing(b: Backend) {
     assert!(engine().run(&def, &mut state).unwrap().all_succeeded);
     let gate_id = rows(&b, &run_id, "approval").remove(0).id;
     assert_eq!(
-        b.p.approve_gate(&gate_id, "late", None, None, chrono::Utc::now())
+        b.p.approve_gate(&run_id, &gate_id, "late", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::NotWaiting {
             status: WorkflowStepStatus::TimedOut

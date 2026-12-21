@@ -36,9 +36,11 @@
 //!    suspended and pending runs under such a root are ended too once no engine holds any run
 //!    of the tree, also when none of them is dead; a pending run then only once it is older
 //!    than [`start_grace`](RunnerConfig::start_grace). A
-//!    `cancelling` run that no engine holds is finished as `cancelled`, with the runs under it
-//!    that no engine holds, and its item goes on as for any cancelled run; one with a live
-//!    engine is left to finish by itself.
+//!    `cancelling` run that no engine holds is finished as `cancelled`, with the runs under
+//!    it that no engine holds, and its item goes on as for any cancelled run; one with a
+//!    live engine is left to finish by itself. The runner does this through
+//!    [`RunEnder::finish_cancelled`](crate::cancel::RunEnder::finish_cancelled), which a
+//!    host's own cancel calls too.
 //! 2. **Grant:** put items parked on a remembered answer whose
 //!    [`fingerprint`](QueueHost::fingerprint) changed back in their phase, then put ready
 //!    items in the line ([`PoolStore::join`]) of the pool the host chooses for them
@@ -164,6 +166,7 @@ use runkon_pool::{
 };
 use serde::de::DeserializeOwned;
 
+use crate::cancel::{flow_err, lease_ran_out, parent_of, pool_err, RunEnder};
 use crate::claim::{Claim, ClaimEnd, ClaimOutcome, Claimant};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
@@ -1075,6 +1078,16 @@ where
         Ok(None)
     }
 
+    /// Call `f` with a [`RunEnder`] over the runner's stores that knows the runs it just
+    /// started.
+    fn with_ender<T>(&self, f: impl FnOnce(&RunEnder<'_>) -> T) -> T {
+        let recently_started =
+            |run_id: &str, now: DateTime<Utc>| self.recently_started(run_id, now);
+        let ender = RunEnder::new(&*self.stores.runs, &*self.stores.pools)
+            .with_recently_started(&recently_started);
+        f(&ender)
+    }
+
     fn get_run(&self, run_id: &str) -> Result<Option<WorkflowRun>, QueueError> {
         self.stores.runs.get_run(run_id).map_err(flow_err)
     }
@@ -1261,16 +1274,9 @@ where
     }
 }
 
-/// The run `run` is nested in, if any.
-fn parent_of(run: &WorkflowRun) -> Option<&str> {
-    run.parent_workflow_run_id
-        .as_deref()
-        .filter(|parent| !parent.is_empty() && *parent != run.id)
-}
-
 /// The item whose current phase run is `root`, if any.
 fn item_of_root<'a>(items: &'a [StoredItem], root: &str) -> Option<&'a StoredItem> {
-    items.iter().find(|item| phase_run(item) == Some(root))
+    items.iter().find(|item| item.phase_run() == Some(root))
 }
 
 /// Whether `holder` waits in `pool`, from a `status()` read.
@@ -1280,17 +1286,6 @@ fn is_waiting(statuses: &[PoolStatus], pool: &PoolKey, holder: &Holder) -> bool 
         .filter(|s| &s.pool == pool)
         .flat_map(|s| s.waiters.iter())
         .any(|w| w.holder.same_as(holder))
-}
-
-/// The run of the item's current phase, if it has started one.
-fn phase_run(item: &StoredItem) -> Option<&str> {
-    match &item.phase {
-        PhaseState::InPhase {
-            run_id: Some(run_id),
-            ..
-        } => Some(run_id),
-        _ => None,
-    }
 }
 
 /// The phase `item` is in, its step and its run, when the item is live: neither done nor
@@ -1346,16 +1341,6 @@ fn item_place(statuses: &[PoolStatus], pool: &PoolKey, item: &ItemId) -> Option<
         .cloned()
 }
 
-/// A workflow store error as a queue error.
-fn flow_err(e: runkon_flow::engine_error::EngineError) -> QueueError {
-    QueueError::backend(format!("workflow store: {e}"))
-}
-
-/// A pool store error as a queue error.
-fn pool_err(e: runkon_pool::PoolError) -> QueueError {
-    QueueError::backend_source("pool store", e)
-}
-
 /// `error`'s text followed by that of each error under it: a host's error keeps its cause
 /// in [`source`](std::error::Error::source), which `Display` leaves out.
 fn with_causes(error: &QueueError) -> String {
@@ -1366,19 +1351,6 @@ fn with_causes(error: &QueueError) -> String {
         cause = under.source();
     }
     text
-}
-
-/// Whether `run`'s lease ran out before `now`. A run with no lease counts as expired; one
-/// whose lease can't be read does not, so a live run is never taken for dead.
-fn lease_ran_out(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
-    run.lease_expired(now).unwrap_or_else(|| {
-        tracing::warn!(
-            "runner: can't read run {}'s lease {:?}; treating it as live",
-            run.id,
-            run.lease_until
-        );
-        false
-    })
 }
 
 #[cfg(test)]

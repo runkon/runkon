@@ -3,12 +3,11 @@
 
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::traits::persistence::RunStatusWrite;
 use runkon_flow::types::WorkflowRun;
 use runkon_pool::Place;
 use serde::de::DeserializeOwned;
 
-use super::{flow_err, with_causes, Runner};
+use super::{with_causes, Runner};
 use crate::claim::ClaimEnd;
 use crate::error::QueueError;
 use crate::host::{QueueHost, StartVerdict};
@@ -16,9 +15,6 @@ use crate::item::StoredItem;
 use crate::park::ParkReason;
 use crate::phase::PhaseDef;
 use crate::state::{PhaseState, StartOutcome};
-
-/// The lease the runner takes on a run while it ends it, in seconds.
-const END_LEASE_SECS: i64 = 30;
 
 /// A start of a phase's run that failed.
 #[derive(Clone, Copy)]
@@ -277,8 +273,7 @@ where
     }
 
     /// End `run_id` with `status` and the error `why` if no engine holds it and `may_end`
-    /// still says so, and return whether it was. The runner takes the run's lease to do so:
-    /// of the runner and an engine about to take the run, or still renewing it, only one can.
+    /// still says so, and return whether it was, through [`RunEnder`](crate::cancel::RunEnder).
     pub(super) fn end_unheld(
         &self,
         run_id: &str,
@@ -287,29 +282,7 @@ where
         may_end: impl Fn(&WorkflowRun) -> bool,
         now: DateTime<Utc>,
     ) -> Result<bool, QueueError> {
-        let runs = &self.stores.runs;
-        let token = ulid::Ulid::new().to_string();
-        let Some(generation) = runs
-            .acquire_lease(run_id, &token, END_LEASE_SECS, now)
-            .map_err(flow_err)?
-        else {
-            return Ok(false);
-        };
-        // Read under the lease: an engine may have run it and let go before.
-        let ended = self.get_run(run_id).and_then(|run| {
-            if !run.is_some_and(|run| may_end(&run)) {
-                return Ok(false);
-            }
-            let written = runs
-                .update_run_status_fenced(run_id, &token, generation, status, None, Some(why), now)
-                .map_err(flow_err)?;
-            Ok(written == RunStatusWrite::Applied)
-        });
-        // On an error too: a lease left to run out would make the run look like a dead one.
-        if let Err(e) = runs.release_lease(run_id, &token, generation) {
-            tracing::warn!("runner: could not release the lease of run {run_id}: {e}");
-        }
-        ended
+        self.with_ender(|ender| ender.end_unheld(run_id, status, why, may_end, now))
     }
 }
 

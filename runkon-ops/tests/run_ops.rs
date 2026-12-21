@@ -1,0 +1,957 @@
+//! The runs' operations, on every store: gate answers that name their run and step, a
+//! cancel in each state a run can be in, a resume through the queue, what needs a person,
+//! paging, and no lease token in any result.
+
+use std::sync::Arc;
+
+use chrono::{DateTime, Duration, Utc};
+use runkon_flow::dsl::GateKind;
+use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
+use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
+use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
+use runkon_flow::types::{GateWait, WaitingOn, WorkflowRunStep};
+use runkon_ops::{
+    AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, QueueOps, Refusal,
+    RefusalCode, RunOps, RunQuery,
+};
+use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
+use runkon_queue::{
+    Fenced, InMemoryQueueStore, NewItem, ParkReason, PhaseDef, PhaseName, PhaseState, PhaseStep,
+    Phases, QueueItem, QueueStore, RetryOption, RunnerClaim, RunnerInfo, RunnerStore, RunnerStores,
+    SqliteQueueStore, StoredItem,
+};
+use runkon_test_support::FakeClock;
+use serde::{Deserialize, Serialize};
+
+runkon_test_support::run_fixtures!();
+use run_fixtures::{person_gate, TOKEN};
+
+// ---------------------------------------------------------------------------------------
+// The host and the stores
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct Ticket {
+    number: u32,
+}
+
+struct Tickets;
+
+impl OpsHost<Ticket> for Tickets {
+    type ItemDetail = u32;
+    type AddRequest = NoAdd;
+
+    fn item(&self, item: &QueueItem<Ticket>) -> ItemText<u32> {
+        let number = item.payload.number;
+        ItemText::new(format!("#{number}"), number)
+    }
+}
+
+struct Setup {
+    runs: Arc<dyn WorkflowPersistence>,
+    pools: Arc<dyn PoolStore>,
+    queue: Arc<dyn QueueStore>,
+    runner: Arc<dyn RunnerStore>,
+    _dir: Option<tempfile::TempDir>,
+}
+
+type Open = fn() -> Setup;
+
+fn specs() -> Vec<PoolSpec> {
+    vec![PoolSpec::new("agent", 1), PoolSpec::new("merge", 1)]
+}
+
+fn in_memory() -> Setup {
+    let queue = Arc::new(InMemoryQueueStore::new());
+    Setup {
+        runs: Arc::new(InMemoryWorkflowPersistence::new()),
+        pools: Arc::new(InMemoryPoolStore::new(specs()).expect("valid specs")),
+        queue: queue.clone(),
+        runner: queue,
+        _dir: None,
+    }
+}
+
+fn sqlite() -> Setup {
+    use runkon_flow::traits::persistence::prelude::SchemaStore as _;
+    use runkon_pool::SchemaStore as _;
+    use runkon_queue::SchemaStore as _;
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let runs = SqliteWorkflowPersistence::open(&dir.path().join("flow.db")).expect("open");
+    runs.migrate().expect("migrate");
+    let pools = SqlitePoolStore::open(&dir.path().join("pools.db"), specs()).expect("open");
+    pools.migrate().expect("migrate");
+    let queue = SqliteQueueStore::open(&dir.path().join("queue.db")).expect("open");
+    queue.migrate().expect("migrate");
+    let queue = Arc::new(queue);
+    Setup {
+        runs: Arc::new(runs),
+        pools: Arc::new(pools),
+        queue: queue.clone(),
+        runner: queue,
+        _dir: Some(dir),
+    }
+}
+
+fn now() -> DateTime<Utc> {
+    FakeClock::new().now()
+}
+
+fn phases() -> Phases {
+    Phases::new(vec![PhaseDef::new("run", "ticket-to-pr", "agent")]).expect("valid phases")
+}
+
+fn plan() -> Vec<PhaseName> {
+    phases().plan(&[]).expect("a plan")
+}
+
+impl Setup {
+    fn ops(&self) -> RunOps {
+        RunOps::new(Arc::clone(&self.runs), Arc::clone(&self.pools))
+    }
+
+    fn queue_ops(&self) -> QueueOps<Ticket, Tickets> {
+        let stores = RunnerStores {
+            queue: Arc::clone(&self.queue),
+            runner: Arc::clone(&self.runner),
+            pools: Arc::clone(&self.pools),
+            runs: Arc::clone(&self.runs),
+        };
+        QueueOps::new(stores, phases(), Tickets)
+    }
+
+    fn ops_with_queue(&self) -> RunOps {
+        self.ops().with_queue(self.queue_ops())
+    }
+
+    /// A pending run, under `parent` when given.
+    fn run_under(&self, parent: Option<&str>) -> String {
+        run_fixtures::create_run(self.runs.as_ref(), "ticket-to-pr", parent, now())
+    }
+
+    fn run(&self) -> String {
+        self.run_under(None)
+    }
+
+    fn set_status(&self, run: &str, status: WorkflowRunStatus) {
+        run_fixtures::set_status(self.runs.as_ref(), run, status, now());
+    }
+
+    /// A step of `run` named `name`, made `waiting`; a gate when `gate` is given.
+    fn waiting_step(&self, run: &str, name: &str, gate: Option<GateStepInfo>) -> String {
+        run_fixtures::waiting_step(self.runs.as_ref(), run, name, gate, now())
+    }
+
+    /// A waiting gate for a person of `run`.
+    fn gate(&self, run: &str) -> String {
+        self.waiting_step(run, "sign_off", Some(person_gate(vec![])))
+    }
+
+    fn step(&self, run: &str, step: &str) -> WorkflowRunStep {
+        self.runs
+            .get_steps(run)
+            .expect("get_steps")
+            .into_iter()
+            .find(|s| s.id == step)
+            .expect("the step")
+    }
+
+    fn status(&self, run: &str) -> WorkflowRunStatus {
+        self.runs
+            .get_run(run)
+            .expect("get_run")
+            .expect("run")
+            .status
+    }
+
+    /// `run` leased by an engine until `until`, with the lease token [`TOKEN`].
+    fn lease(&self, run: &str, at: DateTime<Utc>, ttl_seconds: i64) -> i64 {
+        self.runs
+            .acquire_lease(run, TOKEN, ttl_seconds, at)
+            .expect("acquire_lease")
+            .expect("leased")
+    }
+
+    fn live_runner(&self) {
+        match self
+            .runner
+            .acquire_runner(&RunnerInfo::new("host-1"), Duration::hours(1), now())
+            .expect("acquire_runner")
+        {
+            RunnerClaim::Granted(_) => {}
+            RunnerClaim::Held(_) => panic!("held"),
+        }
+    }
+
+    /// A ticket in its phase, running `run`.
+    fn item_running(&self, number: u32, run: &str) -> StoredItem {
+        let new = NewItem::new(Ticket { number }, plan());
+        let item = self
+            .queue
+            .enqueue(new.encode().expect("encode"), now())
+            .expect("enqueue");
+        self.change(&item, |it| {
+            let mut phase = PhaseState::in_phase("run", PhaseStep::Running);
+            if let PhaseState::InPhase { run_id, .. } = &mut phase {
+                *run_id = Some(run.to_string());
+            }
+            it.phase = phase;
+        })
+    }
+
+    /// `item` parked because its run failed at `at`.
+    fn park_failed(&self, item: &StoredItem, run: &str, at: DateTime<Utc>) -> StoredItem {
+        self.change(item, |it| {
+            let reason = ParkReason::Failed {
+                phase: Some(PhaseName::new("run")),
+                run_id: Some(run.to_string()),
+                error: "the build broke".into(),
+            };
+            it.park(reason, at).expect("park");
+        })
+    }
+
+    fn change(&self, item: &StoredItem, change: impl FnOnce(&mut StoredItem)) -> StoredItem {
+        let mut stored = self.queue.get(&item.id).expect("get").expect("stored");
+        change(&mut stored);
+        match self.queue.update(&stored, now()).expect("update") {
+            Fenced::Applied(stored) => stored,
+            Fenced::Stale => panic!("stale"),
+        }
+    }
+}
+
+/// The refusal of `result`, which must be one.
+#[track_caller]
+fn refusal<T: std::fmt::Debug>(result: Result<T, OpError>) -> Refusal {
+    match result {
+        Err(OpError::Refused(refusal)) => refusal,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Runs each case on every store.
+macro_rules! on_every_store {
+    ($($case:ident),* $(,)?) => {
+        mod in_memory {
+            $(#[test] fn $case() { super::$case(super::in_memory); })*
+        }
+        mod sqlite {
+            $(#[test] fn $case() { super::$case(super::sqlite); })*
+        }
+    };
+}
+
+on_every_store!(
+    of_two_answers_the_first_is_kept,
+    an_answer_for_a_step_of_another_run_changes_nothing,
+    an_answer_for_an_earlier_gate_changes_nothing,
+    a_step_waiting_for_a_pool_place_is_no_gate,
+    selections_must_be_the_gates_options,
+    an_answer_needs_a_step_and_a_run,
+    a_gate_a_resolver_decides_is_not_answered,
+    a_listed_run_is_held_while_its_lease_lasts,
+    a_gate_is_read_while_it_waits,
+    the_answer_says_what_the_run_waits_for_next,
+    a_run_nothing_will_continue_waits_for_its_host,
+    a_cancel_leaves_a_run_a_live_engine_holds,
+    a_cancel_ends_a_run_whose_engine_died,
+    a_cancel_ends_a_run_waiting_at_a_gate_with_no_engine,
+    a_cancel_ends_a_suspended_run_and_frees_its_places,
+    a_live_runner_is_left_to_finish_a_cancel,
+    a_cancel_of_an_ended_run_is_refused,
+    resume_outside_the_queue_is_refused,
+    resume_of_a_parked_item_retries_it_from_the_run,
+    resume_of_an_item_that_is_not_parked_is_refused,
+    a_gate_in_a_child_run_is_listed_once,
+    runs_are_listed_page_by_page,
+    get_has_the_steps_and_the_child_runs,
+    no_result_has_the_lease_token,
+);
+
+// ---------------------------------------------------------------------------------------
+// Gates
+
+fn of_two_answers_the_first_is_kept(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    let gate = s.gate(&run);
+
+    let first = AnswerGate::approve().with_feedback("good");
+    let answered = ops
+        .answer_gate(&run, &gate, &first, "ann", now())
+        .expect("first");
+    assert_eq!(answered.gate.status, WorkflowStepStatus::Completed);
+    let answer = answered.gate.answer.expect("an answer");
+    assert_eq!(answer.decision, GateDecision::Approve);
+    assert_eq!(answer.by.as_deref(), Some("ann"));
+
+    let second = AnswerGate::reject().with_feedback("no");
+    let refused = refusal(ops.answer_gate(&run, &gate, &second, "bob", now()));
+    assert_eq!(refused.code, RefusalCode::GateNotWaiting);
+    assert_eq!(refused.status.as_deref(), Some("completed"));
+
+    let row = s.step(&run, &gate);
+    assert_eq!(row.status, WorkflowStepStatus::Completed);
+    assert_eq!(row.gate_approved_by.as_deref(), Some("ann"));
+    assert_eq!(row.gate_feedback.as_deref(), Some("good"));
+}
+
+fn an_answer_for_a_step_of_another_run_changes_nothing(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let mine = s.run();
+    let mine_gate = s.gate(&mine);
+    let other = s.run();
+    let other_gate = s.gate(&other);
+
+    let refused =
+        refusal(ops.answer_gate(&mine, &other_gate, &AnswerGate::approve(), "ann", now()));
+    assert_eq!(refused.code, RefusalCode::GateOfOtherRun);
+
+    for (run, gate) in [(&mine, &mine_gate), (&other, &other_gate)] {
+        let row = s.step(run, gate);
+        assert_eq!(row.status, WorkflowStepStatus::Waiting);
+        assert!(row.gate_approved_by.is_none());
+    }
+}
+
+fn an_answer_for_an_earlier_gate_changes_nothing(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    let earlier = s.gate(&run);
+    ops.answer_gate(
+        &run,
+        &earlier,
+        &AnswerGate::reject().with_feedback("again"),
+        "ann",
+        now(),
+    )
+    .expect("the first round");
+    let later = s.gate(&run);
+
+    let refused = refusal(ops.answer_gate(&run, &earlier, &AnswerGate::approve(), "bob", now()));
+    assert_eq!(refused.code, RefusalCode::GateNotWaiting);
+    assert_eq!(refused.status.as_deref(), Some("failed"));
+
+    let row = s.step(&run, &later);
+    assert_eq!(row.status, WorkflowStepStatus::Waiting);
+    assert!(row.gate_approved_by.is_none());
+
+    // The later round shows the earlier answer as feedback so far.
+    let view = ops.gate(&run, &later).expect("the later gate");
+    assert_eq!(view.earlier.len(), 1);
+    assert_eq!(view.earlier[0].decision, GateDecision::Reject);
+    assert_eq!(view.earlier[0].by.as_deref(), Some("ann"));
+    assert_eq!(view.earlier[0].feedback.as_deref(), Some("again"));
+}
+
+fn a_step_waiting_for_a_pool_place_is_no_gate(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    let step = s.waiting_step(&run, "build", None);
+
+    let refused = refusal(ops.answer_gate(&run, &step, &AnswerGate::approve(), "ann", now()));
+    assert_eq!(refused.code, RefusalCode::GateNotFound);
+    let row = s.step(&run, &step);
+    assert_eq!(row.status, WorkflowStepStatus::Waiting);
+    assert!(row.gate_approved_by.is_none());
+    assert_eq!(
+        refusal(ops.gate(&run, &step)).code,
+        RefusalCode::GateNotFound
+    );
+}
+
+fn selections_must_be_the_gates_options(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    let gate = s.waiting_step(&run, "pick", Some(person_gate(vec!["a", "b"])));
+
+    let unknown = AnswerGate::approve().with_selections(["c".to_string()]);
+    let refused = refusal(ops.answer_gate(&run, &gate, &unknown, "ann", now()));
+    assert_eq!(refused.code, RefusalCode::UnknownSelection);
+    let rejected = AnswerGate::reject().with_selections(["a".to_string()]);
+    let refused = refusal(ops.answer_gate(&run, &gate, &rejected, "ann", now()));
+    assert_eq!(refused.code, RefusalCode::UnknownSelection);
+    assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Waiting);
+
+    let plain = s.gate(&run);
+    let refused = refusal(ops.answer_gate(
+        &run,
+        &plain,
+        &AnswerGate::approve().with_selections(["a".to_string()]),
+        "ann",
+        now(),
+    ));
+    assert_eq!(refused.code, RefusalCode::UnknownSelection);
+
+    let chosen = AnswerGate::approve().with_selections(["b".to_string()]);
+    let answered = ops
+        .answer_gate(&run, &gate, &chosen, "ann", now())
+        .expect("answered");
+    assert_eq!(answered.gate.answer.expect("an answer").selections, ["b"]);
+}
+
+fn an_answer_needs_a_step_and_a_run(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    let refused = refusal(ops.answer_gate(&run, " ", &AnswerGate::approve(), "ann", now()));
+    assert_eq!(refused.code, RefusalCode::StepIdMissing);
+    let refused = refusal(ops.answer_gate(
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "s",
+        &AnswerGate::approve(),
+        "ann",
+        now(),
+    ));
+    assert_eq!(refused.code, RefusalCode::RunNotFound);
+    let refused = refusal(ops.answer_gate(&run, "missing", &AnswerGate::approve(), "ann", now()));
+    assert_eq!(refused.code, RefusalCode::GateNotFound);
+}
+
+fn a_gate_a_resolver_decides_is_not_answered(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    for kind in [GateKind::PrChecks, GateKind::PrApproval] {
+        let info = GateStepInfo {
+            gate_type: kind,
+            ..person_gate(vec![])
+        };
+        let gate = s.waiting_step(&run, "checks", Some(info));
+        for answer in [AnswerGate::approve(), AnswerGate::reject()] {
+            let refused = refusal(ops.answer_gate(&run, &gate, &answer, "ann", now()));
+            assert_eq!(refused.code, RefusalCode::GateNotForPerson);
+        }
+        let row = s.step(&run, &gate);
+        assert_eq!(row.status, WorkflowStepStatus::Waiting);
+        assert!(row.gate_approved_by.is_none());
+    }
+}
+
+fn a_listed_run_is_held_while_its_lease_lasts(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let parent = s.run();
+    let held = s.run_under(Some(&parent));
+    s.lease(&held, now(), 3600);
+    let lapsed = s.run_under(Some(&parent));
+    s.lease(&lapsed, now() - Duration::hours(2), 60);
+
+    let listed = ops.list(&RunQuery::new(), now()).expect("list").runs;
+    let children = ops.get(&parent, now()).expect("get").children;
+    for views in [listed, children] {
+        let is_held = |id: &str| views.iter().find(|r| r.id == id).expect("listed").held;
+        assert!(is_held(&held));
+        assert!(!is_held(&lapsed));
+    }
+}
+
+fn a_gate_is_read_while_it_waits(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    let gate = s.waiting_step(&run, "pick", Some(person_gate(vec!["a"])));
+
+    let view = ops.gate(&run, &gate).expect("the gate");
+    assert_eq!(view.run_id, run);
+    assert_eq!(view.prompt.as_deref(), Some("Ship it?"));
+    assert_eq!(view.options[0].value, "a");
+    assert_eq!(view.options[0].label, "A");
+    assert!(view.answer.is_none());
+
+    ops.answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now())
+        .expect("answered");
+    let refused = refusal(ops.gate(&run, &gate));
+    assert_eq!(refused.code, RefusalCode::GateNotWaiting);
+    assert_eq!(refused.status.as_deref(), Some("completed"));
+}
+
+fn the_answer_says_what_the_run_waits_for_next(open: Open) {
+    let s = open();
+    let ops = s.ops_with_queue();
+    let run = s.run();
+    let child = s.run_under(Some(&run));
+    s.set_status(&child, WorkflowRunStatus::Waiting);
+    let first = s.gate(&run);
+    let second = s.gate(&child);
+
+    // Another gate of the tree still waits.
+    let answered = ops
+        .answer_gate(&run, &first, &AnswerGate::approve(), "ann", now())
+        .expect("answered");
+    assert_eq!(
+        answered.next,
+        NextWait::Gate {
+            run_id: child.clone(),
+            step_id: second.clone(),
+        }
+    );
+
+    // The tree's item, with no runner live.
+    s.item_running(1, &run);
+    let answered = ops
+        .answer_gate(&child, &second, &AnswerGate::approve(), "ann", now())
+        .expect("answered");
+    assert_eq!(answered.next, NextWait::RunnerStopped);
+
+    // Queued and not held, with a runner live.
+    s.live_runner();
+    let queued = s.run();
+    let gate = s.gate(&queued);
+    s.item_running(2, &queued);
+    let answered = ops
+        .answer_gate(&queued, &gate, &AnswerGate::approve(), "ann", now())
+        .expect("answered");
+    assert_eq!(answered.next, NextWait::Runner);
+
+    // An engine holds it.
+    let held = s.run();
+    let gate = s.gate(&held);
+    s.lease(&held, now(), 3600);
+    let answered = ops
+        .answer_gate(&held, &gate, &AnswerGate::approve(), "ann", now())
+        .expect("answered");
+    assert_eq!(answered.next, NextWait::Engine);
+}
+
+fn a_run_nothing_will_continue_waits_for_its_host(open: Open) {
+    let s = open();
+    // A runner is live, but has no item for either run.
+    s.live_runner();
+    for ops in [s.ops(), s.ops_with_queue()] {
+        let run = s.run();
+        let gate = s.gate(&run);
+        let answered = ops
+            .answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now())
+            .expect("answered");
+        assert_eq!(answered.next, NextWait::Host);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Cancel
+
+fn a_cancel_leaves_a_run_a_live_engine_holds(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Running);
+    let generation = s.lease(&run, now(), 3600);
+
+    let cancelled = ops.cancel(&run, "not needed", now()).expect("cancel");
+    // Its engine ends it at its next step boundary or gate poll.
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelling);
+    assert!(cancelled.run.held);
+    assert!(!cancelled.runner_live);
+    let stored = s.runs.get_run(&run).expect("get_run").expect("run");
+    assert_eq!(stored.error.as_deref(), Some("not needed"));
+    assert_eq!(stored.owner_token.as_deref(), Some(TOKEN));
+    assert_eq!(stored.generation, generation);
+    assert!(s.runs.is_run_cancelled(&run).expect("is_run_cancelled"));
+}
+
+fn a_cancel_ends_a_run_whose_engine_died(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Running);
+    s.lease(&run, now() - Duration::hours(2), 60);
+    let child = s.run_under(Some(&run));
+    s.set_status(&child, WorkflowRunStatus::Running);
+    s.lease(&child, now() - Duration::hours(2), 60);
+
+    let cancelled = ops.cancel(&run, "stuck", now()).expect("cancel");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(cancelled.run.error.as_deref(), Some("stuck"));
+    assert_eq!(s.status(&child), WorkflowRunStatus::Cancelled);
+}
+
+fn a_cancel_ends_a_run_waiting_at_a_gate_with_no_engine(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Waiting);
+    let gate = s.gate(&run);
+    let child = s.run_under(Some(&run));
+    s.set_status(&child, WorkflowRunStatus::Waiting);
+    let child_gate = s.gate(&child);
+
+    let cancelled = ops.cancel(&run, "dropped", now()).expect("cancel");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Failed);
+    assert_eq!(s.status(&child), WorkflowRunStatus::Cancelled);
+    assert_eq!(
+        s.step(&child, &child_gate).status,
+        WorkflowStepStatus::Failed
+    );
+    // Nothing is left to answer.
+    let refused = refusal(ops.answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now()));
+    assert_eq!(refused.code, RefusalCode::GateNotWaiting);
+}
+
+fn a_cancel_ends_a_suspended_run_and_frees_its_places(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Waiting);
+    let child = s.run_under(Some(&run));
+    s.set_status(&child, WorkflowRunStatus::Waiting);
+    // The run holds the agent place; its child waits in the merge pool's line behind
+    // another run.
+    let agent = PoolKey::new("agent");
+    let merge = PoolKey::new("merge");
+    s.pools
+        .acquire(
+            &agent,
+            &Holder::run(&run, "build"),
+            0,
+            Duration::hours(1),
+            now(),
+        )
+        .expect("acquire")
+        .expect("granted");
+    s.pools
+        .acquire(
+            &merge,
+            &Holder::run("someone-else", "merge"),
+            0,
+            Duration::hours(1),
+            now(),
+        )
+        .expect("acquire")
+        .expect("granted");
+    s.pools
+        .join(&merge, &Holder::run(&child, "merge"), 0, now())
+        .expect("join");
+
+    let cancelled = ops.cancel(&run, "no longer wanted", now()).expect("cancel");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(s.status(&child), WorkflowRunStatus::Cancelled);
+
+    let statuses = s.pools.status(now()).expect("status");
+    let ours = |holder: &Holder| holder.id() == run || holder.id() == child;
+    for pool in &statuses {
+        assert!(!pool.places.iter().any(|p| ours(&p.holder)), "{pool:?}");
+        assert!(!pool.waiters.iter().any(|w| ours(&w.holder)), "{pool:?}");
+    }
+    let merge_status = statuses.iter().find(|p| p.pool == merge).expect("merge");
+    assert_eq!(
+        merge_status.places.len(),
+        1,
+        "the other run keeps its place"
+    );
+}
+
+fn a_live_runner_is_left_to_finish_a_cancel(open: Open) {
+    let s = open();
+    let ops = s.ops_with_queue();
+    s.live_runner();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Waiting);
+
+    let cancelled = ops.cancel(&run, "dropped", now()).expect("cancel");
+    assert!(cancelled.runner_live);
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelling);
+}
+
+fn a_cancel_of_an_ended_run_is_refused(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Completed);
+
+    let refused = refusal(ops.cancel(&run, "late", now()));
+    assert_eq!(refused.code, RefusalCode::RunEnded);
+    assert_eq!(refused.status.as_deref(), Some("completed"));
+    assert_eq!(s.status(&run), WorkflowRunStatus::Completed);
+    let refused = refusal(ops.cancel("01ARZ3NDEKTSV4RRFFQ69G5FAV", "x", now()));
+    assert_eq!(refused.code, RefusalCode::RunNotFound);
+}
+
+// ---------------------------------------------------------------------------------------
+// Resume
+
+fn resume_outside_the_queue_is_refused(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Failed);
+    let refused = refusal(s.ops().resume(&run, None, now()));
+    assert_eq!(refused.code, RefusalCode::RunNotQueued);
+    // With a queue, but no item runs it.
+    let refused = refusal(s.ops_with_queue().resume(&run, None, now()));
+    assert_eq!(refused.code, RefusalCode::RunNotQueued);
+}
+
+fn resume_of_a_parked_item_retries_it_from_the_run(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Failed);
+    let child = s.run_under(Some(&run));
+    s.set_status(&child, WorkflowRunStatus::Failed);
+    let item = s.item_running(1, &run);
+    s.park_failed(&item, &run, now());
+
+    // Through the child: the tree resumes through its root, the item's run.
+    let changed = s
+        .ops_with_queue()
+        .resume(&child, Some("build".into()), now())
+        .expect("resume");
+    assert!(changed.item.park.is_none());
+    match &changed.item.phase {
+        PhaseState::InPhase {
+            resume: Some(from), ..
+        } => {
+            assert_eq!(from.run_id, run);
+            assert_eq!(from.step.as_deref(), Some("build"));
+        }
+        other => panic!("expected a resume, got {other:?}"),
+    }
+}
+
+fn resume_of_an_item_that_is_not_parked_is_refused(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Running);
+    let item = s.item_running(1, &run);
+    let refused = refusal(s.ops_with_queue().resume(&run, None, now()));
+    assert_eq!(refused.code, RefusalCode::RunNotResumable);
+    assert!(refused.ids.iter().any(|id| id.id == item.id.to_string()));
+    // A park that offers no resume of the run.
+    s.change(&item, |it| {
+        let options = vec![RetryOption::RunPhaseAgain];
+        it.park_with_options(ParkReason::Held { note: "x".into() }, options, now())
+            .expect("park");
+    });
+    let refused = refusal(s.ops_with_queue().resume(&run, None, now()));
+    assert_eq!(refused.code, RefusalCode::RunNotResumable);
+}
+
+// ---------------------------------------------------------------------------------------
+// What needs a person
+
+fn a_gate_in_a_child_run_is_listed_once(open: Open) {
+    let s = open();
+    let ops = s.ops_with_queue();
+    let parent = s.run();
+    s.set_status(&parent, WorkflowRunStatus::Running);
+    let child = s.run_under(Some(&parent));
+    s.set_status(&child, WorkflowRunStatus::Running);
+    let gate = s.gate(&child);
+    // The child's engine waits at the gate, and the parent shows the child's wait.
+    let generation = s.lease(&child, now(), 3600);
+    let wait = WaitingOn::Person(GateWait {
+        run_id: child.clone(),
+        step_id: Some(gate.clone()),
+        gate_name: "sign_off".into(),
+        kind: GateKind::HumanApproval,
+        prompt: None,
+        options: vec![],
+        approvals_needed: None,
+        since: now().to_rfc3339(),
+    });
+    assert!(s
+        .runs
+        .set_run_waiting(&child, TOKEN, generation, &wait)
+        .expect("set_run_waiting"));
+    let shown = s.runs.get_run(&parent).expect("get_run").expect("parent");
+    assert_eq!(shown.status, WorkflowRunStatus::Waiting);
+    assert_eq!(
+        shown.waiting_on.as_ref().map(|w| w.run_id()),
+        Some(child.as_str())
+    );
+
+    // A parked item, older than the gate, and one being fixed.
+    let other_run = s.run();
+    let parked = s.item_running(1, &other_run);
+    let parked = s.park_failed(&parked, &other_run, now() - Duration::hours(1));
+    let fixing_run = s.run();
+    let fixing = s.item_running(2, &fixing_run);
+    s.park_failed(&fixing, &fixing_run, now() - Duration::hours(2));
+    s.change(&fixing, |it| {
+        it.mark_being_fixed(
+            "on it",
+            Some("ann".into()),
+            now() + Duration::hours(1),
+            now(),
+        )
+        .expect("mark");
+    });
+
+    let tasks = ops.needs_person(now()).expect("needs_person").tasks;
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    let item = tasks[0].item.as_ref().expect("the parked item first");
+    assert_eq!(item.id, parked.id);
+    let listed = tasks[1].gate.as_ref().expect("then the gate");
+    assert_eq!(listed.run_id, child);
+    assert_eq!(listed.step_id, gate);
+}
+
+// ---------------------------------------------------------------------------------------
+// Reads
+
+fn runs_are_listed_page_by_page(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let made = [s.run(), s.run(), s.run()];
+
+    let first = ops
+        .list(&RunQuery::new().limit(2), now())
+        .expect("first page");
+    assert_eq!(first.runs.len(), 2);
+    let next = first.next.clone().expect("a cursor");
+    let second = ops
+        .list(&RunQuery::new().limit(2).after(next), now())
+        .expect("second page");
+    assert_eq!(second.runs.len(), 1);
+    assert_eq!(second.next, None);
+    let mut seen: Vec<String> = first
+        .runs
+        .iter()
+        .chain(&second.runs)
+        .map(|r| r.id.clone())
+        .collect();
+    seen.sort();
+    let mut made = made.to_vec();
+    made.sort();
+    assert_eq!(seen, made);
+
+    let refused = refusal(ops.list(&RunQuery::new().after("not-a-run"), now()));
+    assert_eq!(refused.code, RefusalCode::InvalidCursor);
+    let refused = refusal(ops.list(&RunQuery::new().limit(0), now()));
+    assert_eq!(refused.code, RefusalCode::InvalidLimit);
+    let refused = refusal(ops.list(&RunQuery::new().limit(501), now()));
+    assert_eq!(refused.code, RefusalCode::InvalidLimit);
+}
+
+fn get_has_the_steps_and_the_child_runs(open: Open) {
+    let s = open();
+    let ops = s
+        .ops()
+        .with_labels(|run| Some(format!("Ticket for {}", run.workflow_name)));
+    let run = s.run();
+    let gate = s.gate(&run);
+    let child = s.run_under(Some(&run));
+
+    let detail = ops.get(&run, now()).expect("get");
+    assert_eq!(detail.run.id, run);
+    assert_eq!(detail.run.label, "Ticket for ticket-to-pr");
+    assert_eq!(detail.steps.len(), 1);
+    assert_eq!(detail.steps[0].id, gate);
+    assert!(detail.steps[0].gate.is_some());
+    assert_eq!(detail.children.len(), 1);
+    assert_eq!(detail.children[0].id, child);
+    assert_eq!(
+        detail.children[0].parent_run_id.as_deref(),
+        Some(run.as_str())
+    );
+    assert!(ops.inputs(&run).expect("inputs").is_empty());
+    assert_eq!(ops.definition(&run).expect("definition"), None);
+    assert_eq!(
+        refusal(ops.get("01ARZ3NDEKTSV4RRFFQ69G5FAV", now())).code,
+        RefusalCode::RunNotFound
+    );
+}
+
+fn no_result_has_the_lease_token(open: Open) {
+    let s = open();
+    let ops = s.ops_with_queue();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Waiting);
+    let gate = s.gate(&run);
+    s.lease(&run, now(), 3600);
+    let other = s.run();
+    s.set_status(&other, WorkflowRunStatus::Waiting);
+    let other_gate = s.gate(&other);
+    s.lease(&other, now(), 3600);
+
+    let mut bodies = vec![
+        serde_json::to_string(&ops.get(&run, now()).expect("get")).expect("json"),
+        serde_json::to_string(&ops.list(&RunQuery::new(), now()).expect("list")).expect("json"),
+        serde_json::to_string(&ops.gate(&run, &gate).expect("gate")).expect("json"),
+        serde_json::to_string(&ops.needs_person(now()).expect("needs_person")).expect("json"),
+    ];
+    let answered = ops
+        .answer_gate(&other, &other_gate, &AnswerGate::approve(), "ann", now())
+        .expect("answer");
+    bodies.push(serde_json::to_string(&answered).expect("json"));
+    bodies
+        .push(serde_json::to_string(&ops.cancel(&run, "x", now()).expect("cancel")).expect("json"));
+    for body in bodies {
+        assert!(!body.contains(TOKEN), "{body}");
+        assert!(!body.contains("owner_token"), "{body}");
+        assert!(!body.contains("lease_until"), "{body}");
+        assert!(!body.contains("generation"), "{body}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A store that is damaged or fails, on SQLite, whose file a test can change
+
+/// The setup's workflow database, or its queue's, opened again.
+fn database(s: &Setup, file: &str) -> rusqlite::Connection {
+    let dir = s._dir.as_ref().expect("a SQLite setup");
+    rusqlite::Connection::open(dir.path().join(file)).expect("open")
+}
+
+#[test]
+fn a_failure_after_an_answer_says_the_answer_was_recorded() {
+    let s = sqlite();
+    let ops = s.ops_with_queue();
+    let run = s.run();
+    let gate = s.gate(&run);
+    database(&s, "queue.db")
+        .execute_batch("ALTER TABLE runkon_queue_items RENAME TO gone")
+        .expect("rename");
+
+    let error = ops
+        .answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now())
+        .expect_err("the queue can't be read");
+    assert_eq!(error.refusal(), None);
+    let message = error.to_string();
+    assert!(message.contains("was recorded"), "{message}");
+    assert!(message.contains(&gate), "{message}");
+    assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Completed);
+}
+
+#[test]
+fn gate_json_that_cant_be_read_is_left_out() {
+    let s = sqlite();
+    let ops = s.ops();
+    let run = s.run();
+    let gate = s.waiting_step(&run, "pick", Some(person_gate(vec!["a"])));
+    let flow = database(&s, "flow.db");
+    let set = |column: &str, json: &str| {
+        flow.execute(
+            &format!("UPDATE workflow_run_steps SET {column} = ?1 WHERE id = ?2"),
+            [json, gate.as_str()],
+        )
+        .expect("update");
+    };
+
+    set("gate_options", "not json");
+    assert!(ops.gate(&run, &gate).expect("gate").options.is_empty());
+    set("gate_options", r#"[{"label":"no value"},{"value":"b"}]"#);
+    let options = ops.gate(&run, &gate).expect("gate").options;
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].value, "b");
+
+    let answered = ops
+        .answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now())
+        .expect("answered");
+    assert!(answered
+        .gate
+        .answer
+        .expect("an answer")
+        .selections
+        .is_empty());
+    set("gate_selections", "not json");
+    let detail = ops.get(&run, now()).expect("get");
+    assert_eq!(detail.steps.len(), 1);
+}

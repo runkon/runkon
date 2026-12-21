@@ -165,7 +165,7 @@ As built, every change's result also has `runner_live`, so a screen can say that
 | `cancel` | run id, reason | the status it has now | `run_not_found`, `run_ended` |
 | `resume` | run id, step | the item that will resume it | `run_not_found`, `run_not_resumable`, `run_not_queued` |
 | `gate` | run id, step id | the gate: prompt, options, feedback so far | `gate_not_waiting` |
-| `answer_gate` | run id, step id, approve or reject, feedback, selections | recorded, and what the run waits for next | `step_id_missing`, `gate_not_waiting` (with its status), `gate_of_other_run`, `unknown_selection` |
+| `answer_gate` | run id, step id, approve or reject, feedback, selections | recorded, and what the run waits for next | `step_id_missing`, `gate_not_waiting` (with its status), `gate_of_other_run`, `gate_not_for_person`, `unknown_selection` |
 | `needs_person` | none | open gates and parked items a person must act on, oldest first | none |
 
 - **`list` needs a new read in `runkon-flow`.** `RunStore` can list active runs only. Add `list_runs(filter, after, limit)`, newest first by id: run ids are ULIDs, so the id is the cursor.
@@ -173,6 +173,8 @@ As built, every change's result also has `runner_live`, so a screen can say that
 - **`resume` is for runs of the queue,** where the runner does it: the operation is a `retry` with `ResumeFrom`. Resuming a run outside the queue means starting a process, which is the host's.
 - **An answer names its step,** so it can't land on a later gate of the same run. The check that the step belongs to the run and the write are one step.
 - **`RunView` is a chosen set of fields.** A `WorkflowRun` also has the definition snapshot, inputs, host extensions and lease token. Inputs and the snapshot are separate reads; the lease token is never returned.
+
+As built (#375): `list` also refuses `invalid_limit` (1 to 500, 50 by default); `get` returns `RunDetail` (the `RunView`, its `StepView`s and child runs); `gate` refuses `run_not_found`, `gate_not_found` and `gate_not_waiting`; `answer_gate` also refuses `run_not_found` and `gate_not_found`, and returns `GateAnswered` with `next`, a `NextWait`: another `gate` of the run's tree, the `engine` that holds the run, the `runner`, `runner_stopped` when the run is queued but no runner is live, or the `host`. `resume` refuses `run_not_queued` also when `RunOps` has no queue, and resumes a child through the root of its tree. `answer_gate` answers only a gate that waits for a person: a `pr_approval`, `pr_checks` or `quality` gate is its resolver's to decide, and is refused as `gate_not_for_person`. Every refusal may carry `status`, the status of what it is about. The guarded write is a breaking change of `GateApprovalStore`: `approve_gate` and `reject_gate` take the run id, and return `GateAnswer::OtherRun` or `GateAnswer::NoGate` instead of writing, also for a step that doesn't exist. The cancel code the runner used is `runkon_queue::cancel::RunEnder`, which the runner and `RunOps::cancel` both call. The runs topic of the live updates carries the ids of the runs that changed.
 
 ## HTTP
 

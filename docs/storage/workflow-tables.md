@@ -100,7 +100,7 @@ One row per step attempt of a run.
 | `gate_type` | text | yes | | The gate's kind, for gate steps only. |
 | `gate_prompt` | text | yes | | |
 | `gate_timeout` | text | yes | | `"{seconds}s"`, or `NULL` on a gate step with no time limit (`timeout = none`). |
-| `gate_approved_by` | text | yes | | Who approved or rejected the gate. |
+| `gate_approved_by` | text | yes | | Who approved or rejected the gate. `approve_gate` and `reject_gate` write it only to a row of the named run with a `gate_type` whose status is `waiting`, in the same statement. |
 | `gate_approved_at` | timestamp | yes | | Set from `now` by `approve_gate` only; a gate is approved exactly when this is set. |
 | `gate_feedback` | text | yes | | |
 | `structured_output` | text | yes | | |

@@ -6,21 +6,21 @@ use std::pin::Pin;
 
 use axum::response::Response;
 use axum::routing::MethodFilter;
+use runkon_ops::{
+    AnswerGate, CancelRun, ItemFilter, MarkBeingFixed, MoveItems, PauseRequest, PoolView,
+    RemoveItems, ResumeRun, RetryItem, RunQuery, SetAfter, SetCapacity,
+};
 #[cfg(feature = "utoipa")]
 use runkon_ops::{
-    CapacityReset, CapacitySet, Changes, HoldsDropped, Moved, Paused, RefusalCode, Resumed,
-    StopAsked, StopCancelled,
-};
-use runkon_ops::{
-    ItemFilter, MarkBeingFixed, MoveItems, PauseRequest, PoolView, RemoveItems, RetryItem,
-    SetAfter, SetCapacity,
+    Cancelled, CapacityReset, CapacitySet, Changes, GateAnswered, GateView, HoldsDropped, Moved,
+    Paused, RefusalCode, Resumed, RunDetail, RunPage, StopAsked, StopCancelled,
 };
 use runkon_queue::Placement;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::Operation;
 use crate::dispatch::Call;
-use crate::error::ApiError;
+use crate::error::{ApiCode, ApiError};
 #[cfg(feature = "utoipa")]
 use crate::openapi::{Body, Docs, QueryDocs, SchemaOf, Success};
 
@@ -29,13 +29,24 @@ pub(crate) struct Route {
     pub(crate) method: Verb,
     pub(crate) path: &'static str,
     pub(crate) handler: fn(Call) -> Handling,
-    /// Whether it is mounted only when the operations have a queue.
-    pub(crate) needs_queue: bool,
+    /// What the operations must have for it to be mounted.
+    pub(crate) requires: Requires,
     #[cfg(feature = "utoipa")]
     pub(crate) docs: Docs,
 }
 
 pub(crate) type Handling = Pin<Box<dyn Future<Output = Result<Response, ApiError>> + Send>>;
+
+/// What the operations must have for a route to be mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Requires {
+    /// Nothing more than they all have.
+    Nothing,
+    /// A queue.
+    Queue,
+    /// Runs.
+    Runs,
+}
 
 /// The methods routes use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,7 +74,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/pools",
         handler: list_pools,
-        needs_queue: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Every pool in use, and every configured key and pattern",
@@ -78,7 +89,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/pools/{pool}",
         handler: get_pool,
-        needs_queue: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "One pool or pattern",
@@ -93,7 +104,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Put,
         path: "/pools/{pool}/capacity",
         handler: set_pool_capacity,
-        needs_queue: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Set the size of a pool or pattern, for good or until a time",
@@ -113,7 +124,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Delete,
         path: "/pools/{pool}/capacity",
         handler: reset_pool_capacity,
-        needs_queue: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Clear the size set on a pool or pattern, so its default applies again",
@@ -128,7 +139,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/events",
         handler: watch_events,
-        needs_queue: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Live updates: what changed, as it changes",
@@ -143,7 +154,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/queue",
         handler: list_queue,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "The runner, and the queue's items with what each waits for",
@@ -163,7 +174,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/queue/{item}",
         handler: get_item,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "One queue item, open or done, with what it waits for",
@@ -178,7 +189,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue",
         handler: add_items,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Add items, made by the host from its own requests, as one block",
@@ -198,7 +209,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/move",
         handler: move_items,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Move items as one block, in the order given",
@@ -219,7 +230,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/remove",
         handler: remove_items,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Remove items, all or none; not one whose run hasn't ended",
@@ -240,7 +251,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/{item}/retry",
         handler: retry_item,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Retry a parked item, with an option its park offers or the recommended one",
@@ -262,7 +273,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/{item}/after",
         handler: set_after,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Hold an item until another is done; a parked one is retried then",
@@ -286,7 +297,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Delete,
         path: "/queue/{item}/after",
         handler: release_after,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Release an item from its hold on another now",
@@ -309,7 +320,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/{item}/fixing",
         handler: mark_being_fixed,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Mark a parked item as being fixed by the caller, until a time",
@@ -331,7 +342,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Delete,
         path: "/queue/{item}/fixing",
         handler: clear_being_fixed,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Clear a parked item's being-fixed mark",
@@ -352,7 +363,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Put,
         path: "/queue/pause",
         handler: pause_queue,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Pause the runner: nothing new starts but what the pause allows",
@@ -367,7 +378,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Delete,
         path: "/queue/pause",
         handler: resume_queue,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Clear the pause",
@@ -382,7 +393,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/runner/stop",
         handler: stop_runner,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Ask the live runner to stop at its next poll; runs go on",
@@ -397,7 +408,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/runner/cancel-stop",
         handler: cancel_stop,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Withdraw a stop the runner wasn't told of yet",
@@ -412,7 +423,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/runner/drop-holds",
         handler: drop_holds,
-        needs_queue: true,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Ask the live runner to drop its holds on pools and ask the host again",
@@ -422,15 +433,181 @@ static ROUTES: &[Route] = &[
             query: &[],
         },
     },
+    Route {
+        operation: Operation::ListRuns,
+        method: Verb::Get,
+        path: "/runs",
+        handler: list_runs,
+        requires: Requires::Runs,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "A page of workflow runs, newest first",
+            request: None,
+            success: Success::Json(SchemaOf::of::<RunPage>()),
+            refusals: &[RefusalCode::InvalidCursor, RefusalCode::InvalidLimit],
+            query: &[
+                QueryDocs {
+                    name: "status",
+                    description: "Only runs with one of these statuses, repeated or \
+                        comma-separated: `pending`, `running`, `waiting`, `needs_resume`, \
+                        `cancelling`, `completed`, `failed`, `cancelled`, `stopped`. Any \
+                        status by default",
+                    values: &[],
+                    default: "",
+                },
+                QueryDocs {
+                    name: "workflow",
+                    description: "Only runs of the workflow with this name",
+                    values: &[],
+                    default: "",
+                },
+                QueryDocs {
+                    name: "roots",
+                    description: "`true` for only the runs no other run started",
+                    values: &["true", "false"],
+                    default: "false",
+                },
+                QueryDocs {
+                    name: "after",
+                    description: "The cursor: `next` of the page before",
+                    values: &[],
+                    default: "",
+                },
+                QueryDocs {
+                    name: "limit",
+                    description: "How many runs at most, between 1 and 500",
+                    values: &[],
+                    default: "50",
+                },
+            ],
+        },
+    },
+    Route {
+        operation: Operation::GetRun,
+        method: Verb::Get,
+        path: "/runs/{run}",
+        handler: get_run,
+        requires: Requires::Runs,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "One run, with its steps and the runs it started",
+            request: None,
+            success: Success::Json(SchemaOf::of::<RunDetail>()),
+            refusals: &[RefusalCode::RunNotFound],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::CancelRun,
+        method: Verb::Post,
+        path: "/runs/{run}/cancel",
+        handler: cancel_run,
+        requires: Requires::Runs,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Cancel a run, and the runs under it",
+            request: Some(Body::Json(SchemaOf::of::<CancelRun>())),
+            success: Success::Json(SchemaOf::of::<Cancelled>()),
+            refusals: &[RefusalCode::RunNotFound, RefusalCode::RunEnded],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::ResumeRun,
+        method: Verb::Post,
+        path: "/runs/{run}/resume",
+        handler: resume_run,
+        requires: Requires::Runs,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Resume a queued run, through a retry of its parked item",
+            request: Some(Body::Json(SchemaOf::of::<ResumeRun>())),
+            success: Success::ItemChanged,
+            refusals: &[
+                RefusalCode::RunNotQueued,
+                RefusalCode::RunNotFound,
+                RefusalCode::RunNotResumable,
+                RefusalCode::ChangedMeanwhile,
+                RefusalCode::NotAllowed,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::GetGate,
+        method: Verb::Get,
+        path: "/runs/{run}/gates/{step}",
+        handler: get_gate,
+        requires: Requires::Runs,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "A gate that waits: its prompt, options and earlier answers",
+            request: None,
+            success: Success::Json(SchemaOf::of::<GateView>()),
+            refusals: &[
+                RefusalCode::StepIdMissing,
+                RefusalCode::RunNotFound,
+                RefusalCode::GateNotFound,
+                RefusalCode::GateNotWaiting,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::AnswerGate,
+        method: Verb::Post,
+        path: "/runs/{run}/gates/{step}",
+        handler: answer_gate,
+        requires: Requires::Runs,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Approve or reject a gate, as the caller",
+            request: Some(Body::Json(SchemaOf::of::<AnswerGate>())),
+            success: Success::Json(SchemaOf::of::<GateAnswered>()),
+            refusals: &[
+                RefusalCode::StepIdMissing,
+                RefusalCode::RunNotFound,
+                RefusalCode::UnknownSelection,
+                RefusalCode::GateOfOtherRun,
+                RefusalCode::GateNotForPerson,
+                RefusalCode::GateNotFound,
+                RefusalCode::GateNotWaiting,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::NeedsPerson,
+        method: Verb::Get,
+        path: "/needs-person",
+        handler: needs_person,
+        requires: Requires::Runs,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "The gates and parked items a person must act on, oldest first",
+            request: None,
+            success: Success::NeedsPerson,
+            refusals: &[],
+            query: &[],
+        },
+    },
 ];
 
-/// The routes of a router: all of them, or only the reads; and those of the queue only when
-/// there is one.
-pub(crate) fn mounted(with_changes: bool, has_queue: bool) -> impl Iterator<Item = &'static Route> {
+/// The routes of a router: all of them, or only the reads; and those of the queue and of the
+/// runs only when there are some.
+pub(crate) fn mounted(
+    with_changes: bool,
+    has_queue: bool,
+    has_runs: bool,
+) -> impl Iterator<Item = &'static Route> {
     ROUTES
         .iter()
         .filter(move |route| with_changes || route.operation.is_read())
-        .filter(move |route| has_queue || !route.needs_queue)
+        .filter(move |route| match route.requires {
+            Requires::Nothing => true,
+            Requires::Queue => has_queue,
+            Requires::Runs => has_runs,
+        })
 }
 
 /// The body of `GET /pools`.
@@ -599,6 +776,102 @@ fn drop_holds(call: Call) -> Handling {
     Box::pin(call.run(|ops, now| ops.queue()?.drop_holds(now)))
 }
 
+/// `GET /runs`'s query as [`RunQuery`]: `status` repeated or comma-separated, `workflow`,
+/// `roots`, `after` and `limit`. A name it doesn't know is ignored.
+fn run_query(pairs: Vec<(String, String)>) -> Result<RunQuery, ApiError> {
+    let mut statuses = Vec::new();
+    let mut fields = serde_json::Map::new();
+    for (name, value) in pairs {
+        match name.as_str() {
+            "status" => statuses.extend(
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|status| !status.is_empty())
+                    .map(|status| serde_json::Value::String(status.to_string())),
+            ),
+            "workflow" | "after" => {
+                fields.insert(name, serde_json::Value::String(value));
+            }
+            "roots" => {
+                let roots = match value.as_str() {
+                    "true" => true,
+                    "false" => false,
+                    _ => return Err(ApiError::invalid_query("`roots` is `true` or `false`")),
+                };
+                fields.insert("roots_only".into(), roots.into());
+            }
+            "limit" => {
+                let limit: u64 = value
+                    .parse()
+                    .map_err(|_| ApiError::invalid_query("`limit` is a whole number"))?;
+                fields.insert(name, limit.into());
+            }
+            _ => {}
+        }
+    }
+    fields.insert("statuses".into(), statuses.into());
+    serde_json::from_value(fields.into())
+        .map_err(|error| ApiError::invalid_query(format!("the query has a wrong value: {error}")))
+}
+
+fn list_runs(call: Call) -> Handling {
+    Box::pin(async move {
+        let query = run_query(call.query()?)?;
+        call.run(move |ops, now| ops.runs()?.list(&query, now))
+            .await
+    })
+}
+
+fn get_run(call: Call) -> Handling {
+    let run = call.run_id();
+    Box::pin(call.run(move |ops, now| ops.runs()?.get(&run, now)))
+}
+
+fn cancel_run(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let CancelRun { reason } = call.json().await?;
+        let run = call.run_id();
+        call.run(move |ops, now| ops.runs()?.cancel(&run, &reason, now))
+            .await
+    })
+}
+
+fn resume_run(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let ResumeRun { step } = call.json().await?;
+        let run = call.run_id();
+        call.run(move |ops, now| ops.runs()?.resume(&run, step, now))
+            .await
+    })
+}
+
+fn get_gate(call: Call) -> Handling {
+    let run = call.run_id();
+    let step = call.step();
+    Box::pin(call.run(move |ops, _| ops.runs()?.gate(&run, &step)))
+}
+
+fn answer_gate(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let answer: AnswerGate = call.json().await?;
+        let run = call.run_id();
+        let step = call.step();
+        // Who answers is the caller the authorizer named, never a name in the body. Only
+        // `with_changes` mounts this route, and it always has an authorizer.
+        let Some(by) = call.actor() else {
+            tracing::error!("runkon-http: a gate answer came without an actor");
+            return Err(ApiError::new(ApiCode::Failed));
+        };
+        call.run(move |ops, now| ops.runs()?.answer_gate(&run, &step, &answer, &by, now))
+            .await
+    })
+}
+
+fn needs_person(call: Call) -> Handling {
+    Box::pin(call.run(|ops, now| ops.runs()?.needs_person(now)))
+}
+
 /// These walk the table, so a new route is covered as it is added.
 #[cfg(test)]
 mod tests {
@@ -609,7 +882,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use axum::Router;
     use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-    use runkon_ops::{ItemText, NoAdd, OpsHost, PoolOps, QueueOps};
+    use runkon_ops::{ItemText, NoAdd, OpsHost, PoolOps, QueueOps, RunOps};
     use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
     use runkon_queue::{InMemoryQueueStore, PhaseDef, Phases, QueueItem, RunnerStores};
     use serde_json::Value;
@@ -641,7 +914,7 @@ mod tests {
         }
     }
 
-    /// The pools and a queue, so every route is mounted.
+    /// The pools, a queue and runs, so every route is mounted.
     fn ops() -> Ops {
         let store = InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)]).unwrap();
         let pools: Arc<dyn PoolStore> = Arc::new(store);
@@ -653,7 +926,10 @@ mod tests {
             runs: Arc::new(InMemoryWorkflowPersistence::new()),
         };
         let phases = Phases::new(vec![PhaseDef::new("run", "build", "agent")]).unwrap();
-        Ops::from(PoolOps::new(pools)).with_queue(QueueOps::new(stores, phases, Host))
+        let runs = RunOps::new(Arc::clone(&stores.runs), Arc::clone(&pools));
+        Ops::from(PoolOps::new(pools))
+            .with_queue(QueueOps::new(stores, phases, Host))
+            .with_runs(runs)
     }
 
     /// A request for `route`, with every `{…}` of its path filled in.
@@ -689,15 +965,28 @@ mod tests {
         for route in ROUTES {
             for part in route.path.split('/') {
                 if let Some(name) = part.strip_prefix('{') {
-                    assert!(["pool}", "item}"].contains(&name), "{}", route.path);
+                    let known = ["pool}", "item}", "run}", "step}"];
+                    assert!(known.contains(&name), "{}", route.path);
                 }
             }
-            assert_eq!(
-                route.path.starts_with("/queue"),
-                route.needs_queue,
-                "{}",
-                route.path
-            );
+        }
+    }
+
+    #[test]
+    fn a_route_is_mounted_only_with_what_it_requires() {
+        for (has_queue, has_runs) in [(false, false), (true, false), (false, true), (true, true)] {
+            let found: Vec<Operation> = mounted(true, has_queue, has_runs)
+                .map(|route| route.operation)
+                .collect();
+            for route in ROUTES {
+                let expected = match route.requires {
+                    Requires::Nothing => true,
+                    Requires::Queue => has_queue,
+                    Requires::Runs => has_runs,
+                };
+                let name = route.operation;
+                assert_eq!(found.contains(&name), expected, "{name}");
+            }
         }
     }
 
@@ -770,6 +1059,12 @@ mod tests {
             }
             if route.path.contains("{item}") {
                 expected = expected.with_item("agent");
+            }
+            if route.path.contains("{run}") {
+                expected = expected.with_run("agent");
+            }
+            if route.path.contains("{step}") {
+                expected = expected.with_step("agent");
             }
             let asked = std::mem::take(&mut *asked.0.lock().unwrap());
             assert_eq!(asked, [expected], "{name}");

@@ -76,6 +76,13 @@
 //! | `POST /queue/runner/stop` | [`QueueOps::stop_runner`] | [`StopAsked`] |
 //! | `POST /queue/runner/cancel-stop` | [`QueueOps::cancel_stop`] | [`StopCancelled`] |
 //! | `POST /queue/runner/drop-holds` | [`QueueOps::drop_holds`] | [`HoldsDropped`] |
+//! | `GET /runs` | [`RunOps::list`], with `?status=`, `?workflow=`, `?roots=true`, `?after=` and `?limit=` | [`RunPage`] |
+//! | `GET /runs/{run}` | [`RunOps::get`] | [`RunDetail`] |
+//! | `POST /runs/{run}/cancel` | [`RunOps::cancel`] with a [`CancelRun`] | [`Cancelled`] |
+//! | `POST /runs/{run}/resume` | [`RunOps::resume`] with a [`ResumeRun`] | [`ItemChanged`] |
+//! | `GET /runs/{run}/gates/{step}` | [`RunOps::gate`] | [`GateView`] |
+//! | `POST /runs/{run}/gates/{step}` | [`RunOps::answer_gate`] with an [`AnswerGate`], by the [`Actor`] | [`GateAnswered`] |
+//! | `GET /needs-person` | [`RunOps::needs_person`] | [`NeedsPerson`] |
 //! | `GET /events` | [live updates](#live-updates) | a stream of [`Changes`] |
 //!
 //! `{pool}` is the pool's id, which every view has as `id`, and not its key:
@@ -129,6 +136,21 @@
 //! # }
 //! ```
 //!
+//! The runs' routes are there only when the [`Ops`] have runs, given with [`Ops::with_runs`].
+//! `{run}` is a run's id, and `{step}` the id of a gate's step row, `id` in its view.
+//!
+//! - **No response has a run's lease token.** A run is shown as a [`RunView`], a chosen set
+//!   of its fields; its inputs and definition snapshot aren't in any route.
+//! - **Who answers a gate** is the [`Actor`] the authorizer named, recorded as the gate's
+//!   `approved_by`. The body has no field for it, so a gate is answered only through
+//!   [`with_changes`].
+//! - **A second answer** to a gate gets 409 `gate_not_waiting`, with the gate's `status` in
+//!   the [`ErrorBody`]. An answer naming a step of another run gets 422
+//!   `gate_of_other_run`, and changes nothing. So does an answer to a gate a resolver
+//!   decides, such as `pr_checks`, with 422 `gate_not_for_person`.
+//! - **`GET /runs?status=`** takes the statuses repeated (`?status=running&status=waiting`)
+//!   or comma-separated.
+//!
 //! Changing the queue:
 //!
 //! - **The changes** are in [`with_changes`] only. Each result has `runner_live`, whether a
@@ -146,12 +168,16 @@
 //! # Live updates
 //!
 //! `GET /events` is a stream of server-sent events with one kind of message, which names the
-//! [`Topic`]s that changed (`pools`, and `queue` when there is a queue), so a screen knows when
-//! to fetch them again:
+//! [`Topic`]s that changed (`pools`, `queue` when there is a queue, and `runs` when there are
+//! runs), so a screen knows when to fetch them again. With `runs` it has the ids of the runs
+//! that changed; without ids, any run may have:
 //!
 //! ```text
 //! event: changed
 //! data: {"topics":["pools"]}
+//!
+//! event: changed
+//! data: {"topics":["runs"],"runs":["01J…"]}
 //! ```
 //!
 //! - **The first message names every topic.** It comes once the store was read, so a client that
@@ -187,8 +213,9 @@
 //! 3. **The [`Authorizer`]**, under [`with_changes`]. The body isn't read before its yes.
 //!
 //! The checks cover this router only, not the host's other routes. [`read_only`] shows the
-//! pools, with their holders' labels, and the queue, with its items' labels and details, to
-//! anyone who can reach the server under an allowed name. The crate sends no CORS headers: a host whose pages are on another origin adds that
+//! pools, with their holders' labels, the queue, with its items' labels and details, and the
+//! runs, with their steps, errors and gates, to anyone who can reach the server under an
+//! allowed name. The crate sends no CORS headers: a host whose pages are on another origin adds that
 //! layer itself.
 //!
 //! # Errors
@@ -209,7 +236,8 @@
 //! | 500 | `failed` |
 //!
 //! A 500 says nothing about the cause. That goes to the log, through `tracing`. So does each
-//! change, at `info`, with the [`Actor`], the operation, and the pool or item from the path.
+//! change, at `info`, with the [`Actor`], the operation, and the pool, item, run or step from
+//! the path.
 //!
 //! # Blocking
 //!
@@ -267,6 +295,23 @@
 //! [`StopAsked`]: runkon_ops::StopAsked
 //! [`StopCancelled`]: runkon_ops::StopCancelled
 //! [`HoldsDropped`]: runkon_ops::HoldsDropped
+//! [`RunOps::list`]: runkon_ops::RunOps::list
+//! [`RunOps::get`]: runkon_ops::RunOps::get
+//! [`RunOps::cancel`]: runkon_ops::RunOps::cancel
+//! [`RunOps::resume`]: runkon_ops::RunOps::resume
+//! [`RunOps::gate`]: runkon_ops::RunOps::gate
+//! [`RunOps::answer_gate`]: runkon_ops::RunOps::answer_gate
+//! [`RunOps::needs_person`]: runkon_ops::RunOps::needs_person
+//! [`RunPage`]: runkon_ops::RunPage
+//! [`RunDetail`]: runkon_ops::RunDetail
+//! [`RunView`]: runkon_ops::RunView
+//! [`CancelRun`]: runkon_ops::CancelRun
+//! [`Cancelled`]: runkon_ops::Cancelled
+//! [`ResumeRun`]: runkon_ops::ResumeRun
+//! [`GateView`]: runkon_ops::GateView
+//! [`AnswerGate`]: runkon_ops::AnswerGate
+//! [`GateAnswered`]: runkon_ops::GateAnswered
+//! [`NeedsPerson`]: runkon_ops::NeedsPerson
 
 mod auth;
 mod config;
@@ -282,7 +327,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::Router;
-use runkon_ops::{ChangeWatcher, OpError, OpsHost, PoolOps, QueueChanges, QueueOps};
+use runkon_ops::{ChangeWatcher, OpError, OpsHost, PoolOps, QueueChanges, QueueOps, RunOps};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -293,16 +338,21 @@ pub use live::{LiveUpdates, Subscription};
 pub use routes::{AddItems, PoolList};
 
 /// The operations behind the routes. Made from a [`PoolOps`], with the queue's added by
-/// [`with_queue`](Self::with_queue).
+/// [`with_queue`](Self::with_queue) and the runs' by [`with_runs`](Self::with_runs).
 #[derive(Debug, Clone)]
 pub struct Ops {
     pub(crate) pools: PoolOps,
     pub(crate) queue: Option<QueueRoutes>,
+    pub(crate) runs: Option<RunOps>,
 }
 
 impl From<PoolOps> for Ops {
     fn from(pools: PoolOps) -> Self {
-        Self { pools, queue: None }
+        Self {
+            pools,
+            queue: None,
+            runs: None,
+        }
     }
 }
 
@@ -331,15 +381,37 @@ impl Ops {
         self
     }
 
-    /// A watcher of everything these operations show: the pools, and the queue when there
-    /// is one. The routers make one when [`HttpConfig::with_live_updates`] gives none. A host
-    /// that makes its own [`LiveUpdates`] makes it from this.
+    /// The operations, with the runs': `GET /runs`, `GET /runs/{run}`, the cancel, the
+    /// resume, the gates and `GET /needs-person` (see [Routes](crate#routes)), and the `runs`
+    /// topic of the live updates. Without this there are no run routes.
+    ///
+    /// Give `runs` the queue too ([`RunOps::with_queue`]) for the resume and for parked items
+    /// in `GET /needs-person`.
+    #[must_use]
+    pub fn with_runs(mut self, runs: RunOps) -> Self {
+        self.runs = Some(runs);
+        self
+    }
+
+    /// A watcher of everything these operations show: the pools, and the queue and the runs
+    /// when there are some. The routers make one when [`HttpConfig::with_live_updates`] gives
+    /// none. A host that makes its own [`LiveUpdates`] makes it from this.
     pub fn watcher(&self) -> ChangeWatcher {
-        let watcher = ChangeWatcher::new(self.pools.clone());
-        match &self.queue {
-            Some(queue) => watcher.with_queue(Arc::clone(&queue.ops)),
-            None => watcher,
+        let mut watcher = ChangeWatcher::new(self.pools.clone());
+        if let Some(queue) = &self.queue {
+            watcher = watcher.with_queue(Arc::clone(&queue.ops));
         }
+        if let Some(runs) = &self.runs {
+            watcher = watcher.with_runs(runs.clone());
+        }
+        watcher
+    }
+
+    /// The runs' operations. The run routes are mounted only when there are some.
+    pub(crate) fn runs(&self) -> Result<&RunOps, OpError> {
+        self.runs
+            .as_ref()
+            .ok_or_else(|| OpError::failed("these operations have no runs"))
     }
 
     /// The queue's reads and changes. The queue routes are mounted only when there are some.

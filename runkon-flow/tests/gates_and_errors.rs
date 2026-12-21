@@ -890,7 +890,7 @@ fn spawn_approver_when_waiting(
                 // waiting and the answer is NotWaiting, which the tests check through
                 // the row's gate_approved_by.
                 let _answer = p
-                    .approve_gate(&g.id, actor, None, None, chrono::Utc::now())
+                    .approve_gate(&rid, &g.id, actor, None, None, chrono::Utc::now())
                     .unwrap();
                 return;
             }

@@ -25,6 +25,10 @@ pub struct ErrorBody {
     /// The ids the error is about, as the caller gave them. Empty for an error that isn't an
     /// operation's refusal.
     pub ids: Vec<RefusedId>,
+    /// The status of what a refusal is about, when that is its reason: a gate's status for
+    /// `gate_not_waiting`, a run's for `run_ended`. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 /// The errors that aren't an operation's refusal.
@@ -100,7 +104,8 @@ pub(crate) fn refusal_status(kind: RefusalKind) -> StatusCode {
 #[derive(Debug)]
 pub(crate) struct ApiError {
     status: StatusCode,
-    body: ErrorBody,
+    /// Boxed to keep the `Err` of a handler's `Result` small.
+    body: Box<ErrorBody>,
     challenge: Option<HeaderValue>,
 }
 
@@ -109,14 +114,20 @@ impl ApiError {
         Self::with_message(code, code.message())
     }
 
+    /// `invalid_query`, saying what is wrong.
+    pub(crate) fn invalid_query(message: impl Into<String>) -> Self {
+        Self::with_message(ApiCode::InvalidQuery, message)
+    }
+
     fn with_message(code: ApiCode, message: impl Into<String>) -> Self {
         Self {
             status: code.status(),
-            body: ErrorBody {
+            body: Box::new(ErrorBody {
                 code: code.as_str().to_string(),
                 message: message.into(),
                 ids: Vec::new(),
-            },
+                status: None,
+            }),
             challenge: None,
         }
     }
@@ -126,11 +137,12 @@ impl From<Refusal> for ApiError {
     fn from(refusal: Refusal) -> Self {
         Self {
             status: refusal_status(refusal.code.kind()),
-            body: ErrorBody {
+            body: Box::new(ErrorBody {
                 code: refusal.code.as_str().to_string(),
                 message: refusal.message,
                 ids: refusal.ids,
-            },
+                status: refusal.status,
+            }),
             challenge: None,
         }
     }
@@ -174,7 +186,7 @@ impl From<QueryRejection> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut response = (self.status, Json(self.body)).into_response();
+        let mut response = (self.status, Json(*self.body)).into_response();
         if let Some(challenge) = self.challenge {
             response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
         }
@@ -191,6 +203,21 @@ mod tests {
         assert_eq!(refusal_status(RefusalKind::NotFound), 404);
         assert_eq!(refusal_status(RefusalKind::Conflict), 409);
         assert_eq!(refusal_status(RefusalKind::Invalid), 422);
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_status() {
+        let refusal = Refusal::new(runkon_ops::RefusalCode::GateNotWaiting, "answered")
+            .with_status("completed");
+        let error = ApiError::from(refusal);
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.body.status.as_deref(), Some("completed"));
+        let json = serde_json::to_value(&error.body).unwrap();
+        assert_eq!(json["status"], "completed");
+
+        let plain = ApiError::new(ApiCode::Forbidden);
+        let json = serde_json::to_value(&plain.body).unwrap();
+        assert!(json.get("status").is_none(), "{json}");
     }
 
     #[test]

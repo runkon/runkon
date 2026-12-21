@@ -937,7 +937,8 @@ as `cancelled`, after the runs under it that no engine holds. Their places and w
 Its item then goes on as for any cancelled run: the host's `run_ended` is asked, and by default it
 is a failed attempt. This holds for runs outside the queue as well. A `cancelling` run whose engine
 is alive is left to finish by itself. Before it ends a run, the runner takes the run's lease, so it
-never ends one an engine holds.
+never ends one an engine holds. This code is `runkon_queue::cancel::RunEnder`, which
+`runkon_ops::RunOps::cancel` also calls to end a run when no runner is live.
 
 A host that ran its own watchdog for dead runs, or resumed `NeedsResume` runs itself at
 startup, drops that code: two of them would resume a run twice.
