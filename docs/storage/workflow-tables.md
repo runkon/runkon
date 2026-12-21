@@ -114,6 +114,8 @@ One row per step attempt of a run.
 | `step_error` | text | yes | | |
 | `progress` | json | yes | | A script step's newest progress, `{"doing", "done"?, "total"?}` (`StepProgress`). Written by `set_step_progress` while the step runs; cleared by an update to `running` or `waiting`, kept by a terminal update. A value that doesn't parse reads as none. Added in schema version 4. |
 | `last_output_at` | timestamp | yes | | When a script step last printed anything, RFC 3339. Written and cleared with `progress`. Added in schema version 4. |
+| `script_file` | text | yes | | The file a script step's attempt ran: the canonical path of a file found through the lookup, or the worktree path of a `run` found in the worktree as written. `NULL` for other steps and for a shell command. Written at insert from `NewStep::script`. Added in schema version 6. |
+| `script_layer` | text | yes | | The layer `script_file` was found in: `worktree`, `repo`, `fallback:<i>` (the index of the fallback root) or `skills`. Written with `script_file`. Added in schema version 6. |
 
 `set_step_progress` writes `output_file`, `progress` and `last_output_at` together, replacing all three (a `NULL` clears a column), fenced by the run's generation, and only on a row whose `status` is `running`; on any other row it writes nothing and succeeds. See [`../script-steps.md`](../script-steps.md).
 
@@ -163,5 +165,6 @@ Versions so far:
 | 3 | Admit `stopped` in both status columns and `loop` in `workflow_run_steps.role`. |
 | 4 | Add the nullable `workflow_run_steps.progress` and `last_output_at` columns. Only columns the table lacks are added; no existing column or row changes. A host that runs its own migrations on these tables adds the two columns itself (`progress TEXT NULL`, `last_output_at TEXT NULL`) before running this build: the SQLite store reads them with every step and writes them while a script step runs. |
 | 5 | Add the `workflow_runs` indexes `list_runs` reads by: `(workflow_name, id)`, `(parent_workflow_run_id, id)` and `(status, id)`. Only indexes the table lacks are created (`IF NOT EXISTS`); no column or row changes. |
+| 6 | Add the nullable `workflow_run_steps.script_file` and `script_layer` columns. Only columns the table lacks are added; no existing column or row changes. A host that runs its own migrations on these tables adds the two columns itself (`script_file TEXT NULL`, `script_layer TEXT NULL`) before running this build: the SQLite store reads them with every step and writes them when a script step's attempt starts. |
 
 The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.

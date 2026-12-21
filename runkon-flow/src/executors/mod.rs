@@ -443,11 +443,35 @@ pub(super) fn insert_step_record(
     iteration: u32,
     retry_count: Option<i64>,
 ) -> crate::engine_error::Result<String> {
-    let step_id = insert_step_inner(state, step_name, role, pos, iteration, retry_count, None)?;
+    insert_step_record_with_script(state, step_name, role, pos, iteration, retry_count, None)
+}
+
+/// [`insert_step_record`] for a script step's attempt, recording the file it runs and
+/// its layer on the row.
+fn insert_step_record_with_script(
+    state: &crate::engine::ExecutionState,
+    step_name: &str,
+    role: &str,
+    pos: i64,
+    iteration: u32,
+    retry_count: Option<i64>,
+    script: Option<crate::traits::persistence::ScriptSource>,
+) -> crate::engine_error::Result<String> {
+    let step_id = insert_step_inner(
+        state,
+        step_name,
+        role,
+        pos,
+        iteration,
+        retry_count,
+        None,
+        script,
+    )?;
     emit_step_started(state, step_name);
     Ok(step_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn insert_step_inner(
     state: &crate::engine::ExecutionState,
     step_name: &str,
@@ -456,6 +480,7 @@ fn insert_step_inner(
     iteration: u32,
     retry_count: Option<i64>,
     gate: Option<crate::traits::persistence::GateStepInfo>,
+    script: Option<crate::traits::persistence::ScriptSource>,
 ) -> crate::engine_error::Result<String> {
     use crate::traits::persistence::NewStep;
     state
@@ -471,6 +496,7 @@ fn insert_step_inner(
                 iteration: iteration as i64,
                 retry_count,
                 gate,
+                script,
             },
             chrono::Utc::now(),
         )
@@ -535,7 +561,16 @@ pub(super) fn insert_step_with_status(
         gate,
     } = spec;
     use crate::traits::persistence::StepUpdate;
-    let step_id = insert_step_inner(state, step_name, role, pos, iteration, retry_count, gate)?;
+    let step_id = insert_step_inner(
+        state,
+        step_name,
+        role,
+        pos,
+        iteration,
+        retry_count,
+        gate,
+        None,
+    )?;
     let generation = state.expect_lease_generation();
     state.persistence.update_step(
         &step_id,
@@ -666,6 +701,20 @@ pub(super) fn begin_retry_attempt(
     iteration: u32,
     attempt: u32,
 ) -> crate::engine_error::Result<String> {
+    begin_retry_attempt_with_script(state, step_name, role, pos, iteration, attempt, None)
+}
+
+/// [`begin_retry_attempt`] for a script step, recording the file the attempt runs and
+/// its layer on the attempt's row.
+pub(super) fn begin_retry_attempt_with_script(
+    state: &mut crate::engine::ExecutionState,
+    step_name: &str,
+    role: &str,
+    pos: i64,
+    iteration: u32,
+    attempt: u32,
+    script: Option<crate::traits::persistence::ScriptSource>,
+) -> crate::engine_error::Result<String> {
     use crate::engine::emit_event;
     use crate::events::EngineEvent;
     if attempt > 0 {
@@ -677,7 +726,15 @@ pub(super) fn begin_retry_attempt(
             },
         );
     }
-    insert_step_record(state, step_name, role, pos, iteration, Some(attempt as i64))
+    insert_step_record_with_script(
+        state,
+        step_name,
+        role,
+        pos,
+        iteration,
+        Some(attempt as i64),
+        script,
+    )
 }
 
 /// Build the inputs map (`Arc<HashMap<String, String>>`) from the current execution state.

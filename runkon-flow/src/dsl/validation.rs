@@ -674,6 +674,12 @@ fn validate_conditional_branch<F>(
 // Script step validation
 // ---------------------------------------------------------------------------
 
+/// Check that each script step's `run` resolves through `path_resolver`, and on unix
+/// that the file is executable. Templated `run` values are skipped.
+///
+/// A host that wants the file and layer each step will run, and a clearer message for a
+/// name that matches two files, calls [`check_script_steps`] with
+/// [`make_layered_script_lookup`](crate::dsl::make_layered_script_lookup) instead.
 pub fn validate_script_steps<F>(def: &WorkflowDef, path_resolver: &F) -> Vec<ValidationError>
 where
     F: Fn(&str) -> Result<std::path::PathBuf, String>,
@@ -715,6 +721,93 @@ where
     }
 
     errors
+}
+
+/// The file a script step will run, as [`check_script_steps`] found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptStepTarget {
+    /// The step's name.
+    pub step: String,
+    /// The step's `run` as written.
+    pub run: String,
+    /// The canonical path of the file the step will run.
+    pub file: std::path::PathBuf,
+    /// The layer the file was found in.
+    pub layer: crate::dsl::ScriptLayer,
+}
+
+/// What [`check_script_steps`] found: the errors, and the file each step will run.
+#[derive(Debug, Clone, Default)]
+pub struct ScriptStepReport {
+    /// A `run` with no match, with two matches in one folder, or naming a file that
+    /// isn't executable (unix).
+    pub errors: Vec<ValidationError>,
+    /// One entry per script step whose `run` names a file that was found, in step order.
+    pub targets: Vec<ScriptStepTarget>,
+}
+
+impl ScriptStepReport {
+    /// Whether no step has an error.
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Look up each script step's `run` with `lookup` (built by
+/// [`make_layered_script_lookup`](crate::dsl::make_layered_script_lookup) for the run's
+/// layers), and report the file and layer each step will run, a `run` with no match or
+/// with two matches in one folder, and on unix a file that isn't executable. Templated
+/// `run` values are skipped, as they are only known at run time.
+pub fn check_script_steps<F>(def: &WorkflowDef, lookup: &F) -> ScriptStepReport
+where
+    F: Fn(&str) -> Result<crate::dsl::ResolvedScript, crate::dsl::ScriptLookupError>,
+{
+    use crate::dsl::ScriptLookupError;
+    let mut report = ScriptStepReport::default();
+    let nodes: Vec<&ScriptNode> = collect_script_nodes(&def.body)
+        .into_iter()
+        .chain(collect_script_nodes(&def.always))
+        .collect();
+
+    for node in nodes {
+        let run = &node.run;
+        if run.contains("{{") {
+            continue;
+        }
+        match lookup(run) {
+            Err(ScriptLookupError::NotFound { searched, .. }) => {
+                let searched: Vec<String> =
+                    searched.iter().map(|p| p.display().to_string()).collect();
+                report.errors.push(ValidationError {
+                    message: format!(
+                        "Script step '{}': '{}' not found. Searched: {}",
+                        node.name,
+                        run,
+                        searched.join(", ")
+                    ),
+                    hint: None,
+                });
+            }
+            Err(e) => report.errors.push(ValidationError {
+                message: format!("Script step '{}': {e}", node.name),
+                hint: None,
+            }),
+            Ok(resolved) => {
+                #[cfg(unix)]
+                if let Some(err) = check_script_unix_permissions(&node.name, &resolved.path) {
+                    report.errors.push(err);
+                }
+                report.targets.push(ScriptStepTarget {
+                    step: node.name.clone(),
+                    run: run.clone(),
+                    file: resolved.path,
+                    layer: resolved.layer,
+                });
+            }
+        }
+    }
+
+    report
 }
 
 #[cfg(unix)]
@@ -1122,6 +1215,121 @@ workflow wf {
             "each unresolvable script should generate one error; got: {:?}",
             errors
         );
+    }
+
+    // ---- check_script_steps ----
+
+    fn script_wf(run: &str) -> crate::dsl::WorkflowDef {
+        let src = format!(
+            r#"
+workflow wf {{
+    script verify {{
+        run = "{run}"
+    }}
+}}
+"#
+        );
+        parse_workflow_str(&src, "test.wf").unwrap()
+    }
+
+    fn write_script(root: &std::path::Path, rel: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn check_script_steps_reports_the_file_and_layer_a_step_runs() {
+        use crate::dsl::{make_layered_script_lookup, ScriptLayer};
+        let repo = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        write_script(base.path(), ".conductor/scripts/verify.py");
+        let fb = crate::lookup::FallbackRoots::new([base.path()]).unwrap();
+        let lookup = make_layered_script_lookup(
+            repo.path(),
+            repo.path(),
+            &fb,
+            std::path::Path::new(".conductor"),
+            None,
+        );
+        let report = super::check_script_steps(&script_wf(".conductor/scripts/verify"), &lookup);
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert_eq!(report.targets.len(), 1);
+        let target = &report.targets[0];
+        assert_eq!(target.step, "verify");
+        assert_eq!(target.run, ".conductor/scripts/verify");
+        assert_eq!(target.layer, ScriptLayer::Fallback(0));
+        assert_eq!(
+            target.file,
+            base.path()
+                .join(".conductor/scripts/verify.py")
+                .canonicalize()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn check_script_steps_reports_two_matches_naming_both() {
+        use crate::dsl::make_layered_script_lookup;
+        let repo = tempfile::tempdir().unwrap();
+        write_script(repo.path(), "scripts/verify.sh");
+        write_script(repo.path(), "scripts/verify.py");
+        let fb = crate::lookup::FallbackRoots::default();
+        let lookup = make_layered_script_lookup(
+            repo.path(),
+            repo.path(),
+            &fb,
+            std::path::Path::new(".conductor"),
+            None,
+        );
+        let report = super::check_script_steps(&script_wf("scripts/verify"), &lookup);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        let msg = &report.errors[0].message;
+        assert!(msg.contains("Script step 'verify'"), "{msg}");
+        assert!(
+            msg.contains("verify.sh") && msg.contains("verify.py"),
+            "{msg}"
+        );
+        assert!(report.targets.is_empty());
+    }
+
+    #[test]
+    fn check_script_steps_keeps_the_not_found_text() {
+        use crate::dsl::make_layered_script_lookup;
+        let repo = tempfile::tempdir().unwrap();
+        let fb = crate::lookup::FallbackRoots::default();
+        let lookup = make_layered_script_lookup(
+            repo.path(),
+            repo.path(),
+            &fb,
+            std::path::Path::new(".conductor"),
+            None,
+        );
+        let report = super::check_script_steps(&script_wf("scripts/verify"), &lookup);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        let msg = &report.errors[0].message;
+        assert!(
+            msg.starts_with("Script step 'verify': 'scripts/verify' not found. Searched: "),
+            "{msg}"
+        );
+        assert!(msg.contains("scripts/verify"), "{msg}");
+    }
+
+    #[test]
+    fn check_script_steps_skips_templated_runs() {
+        let report =
+            super::check_script_steps(&script_wf("{{scripts_dir}}/check"), &|run: &str| {
+                Err(crate::dsl::ScriptLookupError::NotFound {
+                    run: run.to_string(),
+                    searched: vec![],
+                })
+            });
+        assert!(report.is_ok() && report.targets.is_empty());
     }
 
     // ---- foreach validation ----

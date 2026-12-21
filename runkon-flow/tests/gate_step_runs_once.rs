@@ -231,6 +231,7 @@ fn approval_then_resume_runs_next_step_once() {
                     timeout_secs: Some(60),
                     options: vec![],
                 }),
+                script: None,
             },
             chrono::Utc::now(),
         )
@@ -435,6 +436,7 @@ fn seed_expired_gate(
                     timeout_secs: Some(60),
                     options: vec![],
                 }),
+                script: None,
             },
             began,
         )

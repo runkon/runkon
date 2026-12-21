@@ -611,6 +611,7 @@ pub fn seed_step_with(
                 iteration,
                 retry_count: Some(0),
                 gate: None,
+                script: None,
             },
             chrono::Utc::now(),
         )
@@ -901,6 +902,7 @@ pub(crate) mod run_status_contract {
                         timeout_secs: Some(60),
                         options: vec![],
                     }),
+                    script: None,
                 },
                 chrono::Utc::now(),
             )
@@ -1644,6 +1646,7 @@ pub(crate) mod step_progress_contract {
                     iteration: 0,
                     retry_count: Some(0),
                     gate: None,
+                    script: None,
                 },
                 chrono::Utc::now(),
             )
