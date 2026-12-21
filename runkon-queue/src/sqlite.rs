@@ -2235,6 +2235,10 @@ mod tests {
         }
         {
             let conn = conn.lock().unwrap();
+            if version < 9 {
+                // Not a `runkon_queue_` table, so `expected` doesn't count it.
+                conn.execute_batch("DROP TABLE runkon_wake").unwrap();
+            }
             if version < 7 {
                 // Before its column: SQLite refuses to drop an indexed one.
                 conn.execute_batch(&format!("DROP INDEX {UNIQUE_KEY_INDEX}"))
@@ -2584,6 +2588,25 @@ mod tests {
         let held = [start_hold("a merge is going on")];
         beat(&store, &lease, &holds, &held);
         assert_eq!(store.runner().unwrap().unwrap().start_holds, held);
+    }
+
+    /// What 0.21.0-alpha leaves: every table but the wake counter.
+    #[test]
+    fn migrate_upgrades_a_version_8_database_and_creates_the_wake_counter() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        store.enqueue(new_item(), t0()).unwrap();
+        let lease = acquired(&store);
+        beat(&store, &lease, &[], &[]);
+        let items = store.list_open().unwrap();
+        let runner = store.runner().unwrap();
+        roll_back(&conn, &store, 8);
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        assert_eq!(count(&conn, "runkon_wake WHERE id = 1 AND count = 0"), 1);
+        assert_eq!(store.list_open().unwrap(), items);
+        assert_eq!(store.runner().unwrap(), runner);
     }
 
     #[test]

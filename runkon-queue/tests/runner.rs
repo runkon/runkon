@@ -2400,17 +2400,19 @@ fn polls_and_queue_busy_read_only_the_open_items() {
     assert_eq!(queue.lists.load(Ordering::SeqCst), 0);
 }
 
-/// The world's pools, counting the calls that write the line.
-struct CountingPools {
-    inner: Arc<InMemoryPoolStore>,
-    line_writes: AtomicUsize,
-    /// Whether `status` fails.
-    unreadable: AtomicBool,
-    /// Whether `reinstate` fails.
-    reinstate_fails: AtomicBool,
+/// What a [`HookedPools`] does before each call, given the method's name; an error fails
+/// the call.
+trait PoolHook: Send + Sync {
+    fn before(&self, method: &'static str) -> Result<(), PoolError>;
 }
 
-impl PoolStore for CountingPools {
+/// The world's pools, with a hook before each call.
+struct HookedPools<H> {
+    inner: Arc<InMemoryPoolStore>,
+    hook: H,
+}
+
+impl<H: PoolHook> PoolStore for HookedPools<H> {
     fn acquire(
         &self,
         pool: &PoolKey,
@@ -2419,6 +2421,7 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Place>, PoolError> {
+        self.hook.before("acquire")?;
         self.inner.acquire(pool, holder, priority, lease, now)
     }
     fn reacquire(
@@ -2429,6 +2432,7 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Place>, PoolError> {
+        self.hook.before("reacquire")?;
         self.inner.reacquire(pool, holder, priority, lease, now)
     }
     fn reinstate(
@@ -2438,12 +2442,7 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Place, PoolError> {
-        if self.reinstate_fails.load(Ordering::SeqCst) {
-            return Err(PoolError::Backend {
-                message: "reinstate refused".into(),
-                source: None,
-            });
-        }
+        self.hook.before("reinstate")?;
         self.inner.reinstate(pool, holder, lease, now)
     }
     fn renew(
@@ -2452,9 +2451,11 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Fenced<Place>, PoolError> {
+        self.hook.before("renew")?;
         self.inner.renew(place, lease, now)
     }
     fn release(&self, place: &Place) -> Result<Fenced<()>, PoolError> {
+        self.hook.before("release")?;
         self.inner.release(place)
     }
     fn join(
@@ -2464,7 +2465,7 @@ impl PoolStore for CountingPools {
         priority: i64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, PoolError> {
-        self.line_writes.fetch_add(1, Ordering::SeqCst);
+        self.hook.before("join")?;
         self.inner.join(pool, holder, priority, now)
     }
     fn transfer(
@@ -2474,10 +2475,11 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Fenced<Place>, PoolError> {
+        self.hook.before("transfer")?;
         self.inner.transfer(place, to, lease, now)
     }
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
-        self.line_writes.fetch_add(1, Ordering::SeqCst);
+        self.hook.before("cancel_wait")?;
         self.inner.cancel_wait(pool, holder)
     }
     fn set_priority(
@@ -2487,7 +2489,7 @@ impl PoolStore for CountingPools {
         priority: i64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, PoolError> {
-        self.line_writes.fetch_add(1, Ordering::SeqCst);
+        self.hook.before("set_priority")?;
         self.inner.set_priority(pool, holder, priority, now)
     }
     fn grantable(
@@ -2495,21 +2497,19 @@ impl PoolStore for CountingPools {
         pool: &PoolKey,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<Holder>, PoolError> {
+        self.hook.before("grantable")?;
         self.inner.grantable(pool, now)
     }
     fn reap_expired(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<Place>, PoolError> {
+        self.hook.before("reap_expired")?;
         self.inner.reap_expired(now)
     }
     fn status(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<PoolStatus>, PoolError> {
-        if self.unreadable.load(Ordering::SeqCst) {
-            return Err(PoolError::Backend {
-                message: "status refused".into(),
-                source: None,
-            });
-        }
+        self.hook.before("status")?;
         self.inner.status(now)
     }
     fn sizes(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<PoolSize>, PoolError> {
+        self.hook.before("sizes")?;
         self.inner.sizes(now)
     }
     fn set_capacity(
@@ -2519,6 +2519,7 @@ impl PoolStore for CountingPools {
         until: Option<chrono::DateTime<chrono::Utc>>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), PoolError> {
+        self.hook.before("set_capacity")?;
         self.inner.set_capacity(key, capacity, until, now)
     }
     fn reset_capacity(
@@ -2526,8 +2527,48 @@ impl PoolStore for CountingPools {
         key: &PoolKey,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, PoolError> {
+        self.hook.before("reset_capacity")?;
         self.inner.reset_capacity(key, now)
     }
+}
+
+/// Counts the calls that write the line, and fails the calls it is told to.
+#[derive(Default)]
+struct LineCounter {
+    line_writes: AtomicUsize,
+    /// Whether `status` fails.
+    unreadable: AtomicBool,
+    /// Whether `reinstate` fails.
+    reinstate_fails: AtomicBool,
+}
+
+impl PoolHook for LineCounter {
+    fn before(&self, method: &'static str) -> Result<(), PoolError> {
+        let refused = match method {
+            "join" | "cancel_wait" | "set_priority" => {
+                self.line_writes.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+            "status" => self.unreadable.load(Ordering::SeqCst),
+            "reinstate" => self.reinstate_fails.load(Ordering::SeqCst),
+            _ => false,
+        };
+        if refused {
+            return Err(PoolError::Backend {
+                message: format!("{method} refused"),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The world's pools, counting the calls that write the line.
+fn counting_pools(inner: &Arc<InMemoryPoolStore>) -> Arc<HookedPools<LineCounter>> {
+    Arc::new(HookedPools {
+        inner: Arc::clone(inner),
+        hook: LineCounter::default(),
+    })
 }
 
 #[test]
@@ -2538,12 +2579,7 @@ fn polls_that_change_nothing_do_not_write_the_line() {
     w.enqueue_item(
         NewItem::new(Value::Null, plan(&["run"])).depending_on(vec![ItemRef::external("pr", "1")]),
     );
-    let pools = Arc::new(CountingPools {
-        inner: Arc::clone(&w.pools),
-        line_writes: AtomicUsize::new(0),
-        unreadable: AtomicBool::new(false),
-        reinstate_fails: AtomicBool::new(false),
-    });
+    let pools = counting_pools(&w.pools);
     let runner = Runner::start(
         RunnerStores {
             pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
@@ -2558,7 +2594,7 @@ fn polls_that_change_nothing_do_not_write_the_line() {
     for _ in 0..3 {
         w.poll(&runner);
     }
-    assert_eq!(pools.line_writes.load(Ordering::SeqCst), 1, "one join");
+    assert_eq!(pools.hook.line_writes.load(Ordering::SeqCst), 1, "one join");
 }
 
 #[test]
@@ -4519,12 +4555,7 @@ fn polls_do_not_write_the_line_for_an_item_the_host_holds() {
     let w = world(1);
     let a = w.enqueue(&["run"]);
     w.gate(a, &[not_yet()]);
-    let pools = Arc::new(CountingPools {
-        inner: Arc::clone(&w.pools),
-        line_writes: AtomicUsize::new(0),
-        unreadable: AtomicBool::new(false),
-        reinstate_fails: AtomicBool::new(false),
-    });
+    let pools = counting_pools(&w.pools);
     let runner = Runner::start(
         RunnerStores {
             pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
@@ -4539,7 +4570,7 @@ fn polls_do_not_write_the_line_for_an_item_the_host_holds() {
     for _ in 0..3 {
         w.poll(&runner);
     }
-    assert_eq!(pools.line_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(pools.hook.line_writes.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -7567,12 +7598,7 @@ fn nothing_is_reaped_while_the_pools_cannot_be_read() {
     let w = world(1);
     let a = w.enqueue(&["finish"]);
     let b = w.enqueue(&["finish"]);
-    let pools = Arc::new(CountingPools {
-        inner: Arc::clone(&w.pools),
-        line_writes: AtomicUsize::new(0),
-        unreadable: AtomicBool::new(false),
-        reinstate_fails: AtomicBool::new(false),
-    });
+    let pools = counting_pools(&w.pools);
     let runner = Runner::start(
         RunnerStores {
             pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
@@ -7589,11 +7615,11 @@ fn nothing_is_reaped_while_the_pools_cannot_be_read() {
 
     w.clock.advance(GAP);
     w.renew_lease(&run, &engine);
-    pools.unreadable.store(true, Ordering::SeqCst);
+    pools.hook.unreadable.store(true, Ordering::SeqCst);
     assert_eq!(w.poll(&runner), PollReport::default());
     assert_eq!(w.held_by(a), held, "neither reaped nor renewed");
 
-    pools.unreadable.store(false, Ordering::SeqCst);
+    pools.hook.unreadable.store(false, Ordering::SeqCst);
     assert_eq!(w.poll(&runner), PollReport::default());
     w.assert_kept(a, &held);
     assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
@@ -7613,12 +7639,7 @@ fn what_a_store_failed_to_renew_is_not_reaped() {
             renew_fails: AtomicBool::new(false),
             renew_rejects: AtomicBool::new(false),
         });
-        let pools = Arc::new(CountingPools {
-            inner: Arc::clone(&w.pools),
-            line_writes: AtomicUsize::new(0),
-            unreadable: AtomicBool::new(false),
-            reinstate_fails: AtomicBool::new(false),
-        });
+        let pools = counting_pools(&w.pools);
         let runner = Runner::start(
             RunnerStores {
                 queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
@@ -7637,7 +7658,10 @@ fn what_a_store_failed_to_renew_is_not_reaped() {
         w.clock.advance(GAP);
         w.renew_lease(&run, &engine);
         queue.renew_fails.store(claim_fails, Ordering::SeqCst);
-        pools.reinstate_fails.store(!claim_fails, Ordering::SeqCst);
+        pools
+            .hook
+            .reinstate_fails
+            .store(!claim_fails, Ordering::SeqCst);
         assert_eq!(w.poll(&runner), PollReport::default());
         assert!(w.item(a).attempts.is_empty());
         let (claim, place) = w.held_by(a);
@@ -7649,7 +7673,7 @@ fn what_a_store_failed_to_renew_is_not_reaped() {
         assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
 
         queue.renew_fails.store(false, Ordering::SeqCst);
-        pools.reinstate_fails.store(false, Ordering::SeqCst);
+        pools.hook.reinstate_fails.store(false, Ordering::SeqCst);
         assert_eq!(w.poll(&runner), PollReport::default());
         w.assert_kept(a, &held);
     }
@@ -9175,131 +9199,25 @@ fn a_waiting_item_starts_soon_after_its_pool_is_made_larger() {
     });
 }
 
-/// The world's pools, raising the wake counter once when an armed method is called, as an
-/// event in another process during that step of a poll.
-struct RaisingPools {
-    inner: Arc<InMemoryPoolStore>,
+/// Raises the wake counter once when an armed method is called, as an event in another
+/// process during that step of a poll.
+struct Raiser {
     wake: Arc<WakeCounter>,
     armed: Mutex<HashSet<&'static str>>,
 }
 
-impl RaisingPools {
-    fn hit(&self, method: &'static str) {
-        if self.armed.lock().unwrap().remove(method) {
+impl PoolHook for Raiser {
+    fn before(&self, method: &'static str) -> Result<(), PoolError> {
+        // A renewal that finds its place gone reinstates it: the same step of a poll.
+        let step = if method == "reinstate" {
+            "renew"
+        } else {
+            method
+        };
+        if self.armed.lock().unwrap().remove(step) {
             self.wake.raise();
         }
-    }
-}
-
-impl PoolStore for RaisingPools {
-    fn acquire(
-        &self,
-        pool: &PoolKey,
-        holder: &Holder,
-        priority: i64,
-        lease: Duration,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Option<Place>, PoolError> {
-        self.hit("acquire");
-        self.inner.acquire(pool, holder, priority, lease, now)
-    }
-    fn reacquire(
-        &self,
-        pool: &PoolKey,
-        holder: &Holder,
-        priority: i64,
-        lease: Duration,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Option<Place>, PoolError> {
-        self.inner.reacquire(pool, holder, priority, lease, now)
-    }
-    fn reinstate(
-        &self,
-        pool: &PoolKey,
-        holder: &Holder,
-        lease: Duration,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Place, PoolError> {
-        self.hit("renew");
-        self.inner.reinstate(pool, holder, lease, now)
-    }
-    fn renew(
-        &self,
-        place: &Place,
-        lease: Duration,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Fenced<Place>, PoolError> {
-        self.hit("renew");
-        self.inner.renew(place, lease, now)
-    }
-    fn release(&self, place: &Place) -> Result<Fenced<()>, PoolError> {
-        self.hit("release");
-        self.inner.release(place)
-    }
-    fn join(
-        &self,
-        pool: &PoolKey,
-        holder: &Holder,
-        priority: i64,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool, PoolError> {
-        self.hit("join");
-        self.inner.join(pool, holder, priority, now)
-    }
-    fn transfer(
-        &self,
-        place: &Place,
-        to: &Holder,
-        lease: Duration,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Fenced<Place>, PoolError> {
-        self.inner.transfer(place, to, lease, now)
-    }
-    fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
-        self.inner.cancel_wait(pool, holder)
-    }
-    fn set_priority(
-        &self,
-        pool: &PoolKey,
-        holder: &Holder,
-        priority: i64,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool, PoolError> {
-        self.inner.set_priority(pool, holder, priority, now)
-    }
-    fn grantable(
-        &self,
-        pool: &PoolKey,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<Holder>, PoolError> {
-        self.hit("grantable");
-        self.inner.grantable(pool, now)
-    }
-    fn reap_expired(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<Place>, PoolError> {
-        self.hit("reap_expired");
-        self.inner.reap_expired(now)
-    }
-    fn status(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<PoolStatus>, PoolError> {
-        self.inner.status(now)
-    }
-    fn sizes(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<PoolSize>, PoolError> {
-        self.inner.sizes(now)
-    }
-    fn set_capacity(
-        &self,
-        key: &PoolKey,
-        capacity: u32,
-        until: Option<chrono::DateTime<chrono::Utc>>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<(), PoolError> {
-        self.inner.set_capacity(key, capacity, until, now)
-    }
-    fn reset_capacity(
-        &self,
-        key: &PoolKey,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<bool, PoolError> {
-        self.inner.reset_capacity(key, now)
+        Ok(())
     }
 }
 
@@ -9338,10 +9256,12 @@ fn a_signal_raised_at_any_step_of_a_poll_is_not_lost() {
         AfterPoll,
     ] {
         let w = world(1);
-        let pools = Arc::new(RaisingPools {
+        let pools = Arc::new(HookedPools {
             inner: Arc::clone(&w.pools),
-            wake: Arc::clone(&w.wake),
-            armed: Mutex::default(),
+            hook: Raiser {
+                wake: Arc::clone(&w.wake),
+                armed: Mutex::default(),
+            },
         });
         let runner = Runner::start(
             RunnerStores {
@@ -9376,13 +9296,13 @@ fn a_signal_raised_at_any_step_of_a_poll_is_not_lost() {
         match at {
             BeforeHeartbeat => w.wake.raise(),
             Renew => {
-                pools.armed.lock().unwrap().insert("renew");
+                pools.hook.armed.lock().unwrap().insert("renew");
             }
             Reap => {
-                pools.armed.lock().unwrap().insert("reap_expired");
+                pools.hook.armed.lock().unwrap().insert("reap_expired");
             }
             GrantLine => {
-                pools.armed.lock().unwrap().insert("join");
+                pools.hook.armed.lock().unwrap().insert("join");
             }
             GrantAdmit => {
                 let wake = Arc::clone(&w.wake);
@@ -9397,7 +9317,7 @@ fn a_signal_raised_at_any_step_of_a_poll_is_not_lost() {
                 *w.host.on_start_run.lock().unwrap() = Some(Box::new(move || wake.raise()));
             }
             Advance => {
-                pools.armed.lock().unwrap().insert("release");
+                pools.hook.armed.lock().unwrap().insert("release");
             }
             AfterPoll => {}
         }
@@ -9406,7 +9326,7 @@ fn a_signal_raised_at_any_step_of_a_poll_is_not_lost() {
             w.wake.raise();
         }
         assert!(
-            pools.armed.lock().unwrap().is_empty(),
+            pools.hook.armed.lock().unwrap().is_empty(),
             "{at:?}: the step ran"
         );
         assert!(!runner.wait_for_next_poll(&mark, started), "{at:?}");

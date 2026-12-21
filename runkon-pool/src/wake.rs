@@ -75,8 +75,12 @@ impl WakeSignal for WakeCounter {
     }
 }
 
-/// Raise `counter` when there is one.
-pub(crate) fn raise(counter: Option<&Arc<WakeCounter>>) {
+/// The shortest time between two reads of the signals in a [`WakeWatch::wait`], so a zero
+/// `check_every` doesn't become a busy loop.
+const MIN_CHECK_EVERY: Duration = Duration::from_millis(10);
+
+/// Raise `counter` when there is one, for a store whose counter is optional.
+pub fn raise(counter: Option<&Arc<WakeCounter>>) {
     if let Some(counter) = counter {
         counter.raise();
     }
@@ -137,8 +141,8 @@ impl WakeWatch {
         self.signals.is_empty()
     }
 
-    /// The signals' counts now. A read that fails is `None` in the mark; the error is
-    /// returned again by the next [`changed_since`](Self::changed_since) that reads it.
+    /// The signals' counts now. A read that fails is `None` in the mark, so the first
+    /// successful read of that signal afterwards counts as a change.
     pub fn mark(&self) -> WakeMark {
         WakeMark {
             counts: self.signals.iter().map(|s| s.wake_count().ok()).collect(),
@@ -146,15 +150,15 @@ impl WakeWatch {
     }
 
     /// Whether a signal's count differs from `since`. A signal whose count `since` lacks
-    /// (its read failed then) counts as unchanged. When no signal changed and a read
-    /// failed, the first failure is returned.
+    /// (its read failed then) counts as changed once it can be read, since an event may
+    /// have come in between. When no signal changed and a read failed, the first failure
+    /// is returned.
     pub fn changed_since(&self, since: &WakeMark) -> Result<bool, PoolError> {
         let mut failed = None;
         for (i, signal) in self.signals.iter().enumerate() {
             match signal.wake_count() {
                 Ok(count) => {
-                    let before = since.counts.get(i).copied().flatten();
-                    if before.is_some_and(|before| before != count) {
+                    if since.counts.get(i).copied().flatten() != Some(count) {
                         return Ok(true);
                     }
                 }
@@ -171,7 +175,8 @@ impl WakeWatch {
 
     /// Wait until a signal's count differs from `since`, `deadline` passes or `stop`
     /// answers `true`, whichever comes first. The signals are read at once and then every
-    /// `check_every`; `stop` is asked at least every 50 ms. A failed read is passed to
+    /// `check_every` (at least every 10 ms apart, however small it is); `stop` is asked at
+    /// least every 50 ms. A failed read is passed to
     /// `on_error` and counts as no change, so the wait goes on to its deadline.
     pub fn wait(
         &self,
@@ -181,6 +186,7 @@ impl WakeWatch {
         stop: impl Fn() -> bool,
         mut on_error: impl FnMut(PoolError),
     ) -> Woke {
+        let check_every = check_every.max(MIN_CHECK_EVERY);
         let mut next_check = Instant::now();
         loop {
             if stop() {
@@ -218,6 +224,48 @@ mod tests {
         fn wake_count(&self) -> Result<u64, PoolError> {
             Err(PoolError::backend("no database"))
         }
+    }
+
+    /// Fails its first read, then answers 0; counts its reads.
+    #[derive(Default)]
+    struct FailsOnce(AtomicU64);
+
+    impl WakeSignal for FailsOnce {
+        fn wake_count(&self) -> Result<u64, PoolError> {
+            match self.0.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(PoolError::backend("busy")),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_that_failed_at_the_mark_counts_as_changed_once_it_works() {
+        let watch = watch_of(vec![Arc::new(FailsOnce::default()) as Arc<dyn WakeSignal>]);
+        let mark = watch.mark();
+        assert_eq!(mark.counts(), &[None]);
+        assert!(watch.changed_since(&mark).unwrap());
+        assert!(!watch.changed_since(&watch.mark()).unwrap());
+    }
+
+    #[test]
+    fn a_zero_check_interval_does_not_busy_loop() {
+        let signal = Arc::new(FailsOnce::default());
+        let watch = watch_of(vec![signal.clone() as Arc<dyn WakeSignal>]);
+        let mark = WakeMark {
+            counts: vec![Some(0)],
+        };
+        let started = Instant::now();
+        let woke = watch.wait(
+            &mark,
+            started + Duration::from_millis(100),
+            Duration::ZERO,
+            || false,
+            |_| {},
+        );
+        assert_eq!(woke, Woke::Deadline);
+        let most = started.elapsed().as_millis() / MIN_CHECK_EVERY.as_millis() + 1;
+        assert!(u128::from(signal.0.load(Ordering::SeqCst)) <= most);
     }
 
     fn watch_of(signals: Vec<Arc<dyn WakeSignal>>) -> WakeWatch {

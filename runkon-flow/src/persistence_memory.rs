@@ -20,7 +20,7 @@ use crate::traits::persistence::{
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{FanOutItemRow, GateWait, RunSummary, WaitingOn, WorkflowRun, WorkflowRunStep};
-use runkon_pool::WakeCounter;
+use runkon_pool::{wake, WakeCounter};
 
 struct InMemoryStore {
     runs: HashMap<String, WorkflowRun>,
@@ -78,18 +78,10 @@ impl InMemoryWorkflowPersistence {
         self
     }
 
-    /// Raise the wake counter, if any. The caller holds the store lock, so a reader that
-    /// sees the new count sees the change.
-    fn raise_wake(&self) {
-        if let Some(counter) = &self.wake {
-            counter.raise();
-        }
-    }
-
     /// Raise the wake counter after a status write applied a terminal status.
     fn raise_on_end(&self, write: &RunStatusWrite, status_was_terminal: bool) {
         if status_was_terminal && *write == RunStatusWrite::Applied {
-            self.raise_wake();
+            wake::raise(self.wake.as_ref());
         }
     }
 }
@@ -419,7 +411,7 @@ impl GateDecisionStore for InMemoryWorkflowPersistence {
         }
         step.status = WorkflowStepStatus::Completed;
         step.ended_at = Some(now);
-        self.raise_wake();
+        wake::raise(self.wake.as_ref());
         Ok(GateAnswer::Recorded)
     }
 
@@ -440,7 +432,7 @@ impl GateDecisionStore for InMemoryWorkflowPersistence {
         step.gate_feedback = feedback.map(String::from);
         step.status = WorkflowStepStatus::Failed;
         step.ended_at = Some(now);
-        self.raise_wake();
+        wake::raise(self.wake.as_ref());
         Ok(GateAnswer::Recorded)
     }
 }
@@ -618,7 +610,7 @@ impl RunStore for InMemoryWorkflowPersistence {
                 run.status = WorkflowRunStatus::Waiting;
                 run.waiting_on = Some(waiting_on.clone());
                 recompute_ancestor_waits(&mut *store, run_id)?;
-                self.raise_wake();
+                wake::raise(self.wake.as_ref());
                 Ok(true)
             }
             _ => Ok(false),

@@ -83,7 +83,7 @@ transaction, after a write that changed a row: `runkon_pool::raise_wake(&conn)` 
 which does nothing on a database with no `runkon_wake`, or `WakeCounter::raise` in memory.
 A store that raises nothing still works: the runner learns of its events at the next interval.
 `runkon_pool::create_wake_table` creates the table for a host that runs its own migrations;
-the pool (version 4), queue (version 9) and workflow (version 5) migrations create it too.
+the pool (version 4), queue (version 9) and workflow (version 6) migrations create it too.
 
 **A loop of the host's own.** Take `runner.wake_mark()` right before each `poll_once`, then
 call `runner.wait_for_next_poll(&mark, poll_started)`, which returns `true` when a stop was
@@ -91,13 +91,16 @@ asked for. It is the wait `run` uses.
 
 **Settings** (`RunnerConfig`):
 
-- `wake_check` (250 ms): how often the signals are read while the runner waits.
+- `wake_check` (250 ms): how often the signals are read while the runner waits, never more
+  than once every 10 ms.
 - `min_poll_gap` (1 s): the shortest time from the start of one poll to the start of the next
   when a signal ends the wait. The interval wins when it is shorter.
 - `max_rounds` (10): the most rounds of grant and advance in one poll. After advance moved an
   item (its phase ended, it parked, or it left a run that never started), the poll grants
   again, so the place the run gave back and the item's next phase are granted in the same
-  poll. 1 gives one round, as before.
+  poll. 1 gives one round, as before. Each round reads the open items and pool
+  statuses again and goes over every item, so a busy poll can cost up to `max_rounds` times
+  a quiet one.
 
 **The rules.**
 

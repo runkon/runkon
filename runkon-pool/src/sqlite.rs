@@ -23,7 +23,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{
-    params, Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior,
+    params, Connection, OpenFlags, OptionalExtension, Params, Row, Transaction,
+    TransactionBehavior,
 };
 
 use crate::error::PoolError;
@@ -131,6 +132,11 @@ pub fn raise_wake(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// [`raise_wake`] for this store's writes, with its error.
+fn raise_wake_in(conn: &Connection, op: &str) -> Result<(), PoolError> {
+    raise_wake(conn).map_err(db_err(op, "raise the wake counter"))
+}
+
 /// The wake counter of a SQLite database, read in a deferred transaction, so a read never
 /// takes the write lock. A database with no counter (not yet migrated) reads as 0.
 ///
@@ -148,10 +154,13 @@ impl std::fmt::Debug for SqliteWakeSignal {
 
 impl SqliteWakeSignal {
     /// Open the database at `path` on a connection of its own, with WAL journal mode and a
-    /// 5-second busy timeout. It creates no table.
+    /// 5-second busy timeout. It creates neither the database nor a table: a missing file
+    /// is an error, so a wrong path doesn't pass as a signal that never goes up.
     pub fn open(path: &std::path::Path) -> Result<Self, PoolError> {
         let op = format!("open the wake signal of {}", path.display());
-        let conn = Connection::open(path).map_err(db_err(&op, "open the database"))?;
+        let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(db_err(&op, "open the database"))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(db_err(&op, "set journal_mode"))?;
         conn.pragma_update(None, "busy_timeout", 5000)
@@ -1013,7 +1022,7 @@ impl PoolStore for SqlitePoolStore {
             )
             .map_err(db_err(&op, "delete the place"))?;
         if changed > 0 {
-            raise_wake(&tx).map_err(db_err(&op, "raise the wake counter"))?;
+            raise_wake_in(&tx, &op)?;
         }
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(if changed == 0 {
@@ -1184,7 +1193,7 @@ impl PoolStore for SqlitePoolStore {
             )
             .map_err(db_err(op, "delete expired places"))?;
         if deleted > 0 {
-            raise_wake(&tx).map_err(db_err(op, "raise the wake counter"))?;
+            raise_wake_in(&tx, op)?;
         }
         tx.commit().map_err(db_err(op, "commit"))?;
         Ok(reaped)
@@ -1233,7 +1242,7 @@ impl PoolStore for SqlitePoolStore {
         )
         .map_err(db_err(&op, "write the override"))?;
         // Any new size may let a waiter in, or costs one idle poll when it is smaller.
-        raise_wake(&tx).map_err(db_err(&op, "raise the wake counter"))?;
+        raise_wake_in(&tx, &op)?;
         tx.commit().map_err(db_err(&op, "commit"))
     }
 
@@ -1259,7 +1268,7 @@ impl PoolStore for SqlitePoolStore {
         )
         .map_err(db_err(&op, "clear the override"))?;
         if had {
-            raise_wake(&tx).map_err(db_err(&op, "raise the wake counter"))?;
+            raise_wake_in(&tx, &op)?;
         }
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(had)
@@ -1460,6 +1469,7 @@ mod tests {
         assert_eq!(sizes[0].default_capacity, Some(1));
 
         store.migrate().unwrap();
+        assert_eq!(wake_counts(&conn), vec![0]);
         assert_eq!(store.sizes(t0()).unwrap(), sizes);
         assert_eq!(table_count(&conn), 4);
         assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
@@ -1567,6 +1577,7 @@ mod tests {
 
         store.migrate().unwrap();
         store.migrate().unwrap();
+        assert_eq!(wake_counts(&conn), vec![0]);
         assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
         assert!(store.schema_version().unwrap().is_current());
         assert_eq!(store.status(t0()).unwrap(), before, "everything is kept");
@@ -1591,6 +1602,49 @@ mod tests {
         store.set_capacity(&agent, 2, until, t0()).unwrap();
         assert_eq!(store.status(t0()).unwrap()[0].override_until, until);
         assert_eq!(store.status(years_on).unwrap()[0].capacity, 3);
+    }
+
+    /// The wake counter's rows.
+    fn wake_counts(conn: &Arc<Mutex<Connection>>) -> Vec<i64> {
+        query_all(
+            &conn.lock().unwrap(),
+            "test",
+            "read the wake counter",
+            "SELECT count FROM runkon_wake",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn migrate_upgrades_a_version_3_database_and_creates_the_wake_counter() {
+        let conn = shared();
+        let store = held_and_waited(&conn);
+        conn.lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE runkon_wake;
+                 DELETE FROM runkon_pool_schema_versions WHERE version > 3;",
+            )
+            .unwrap();
+        assert_eq!(store.schema_version().unwrap().stored, Some(3));
+        let before = store.status(t0()).unwrap();
+
+        store.migrate().unwrap();
+        assert_eq!(wake_counts(&conn), vec![0]);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
+        assert!(store.schema_version().unwrap().is_current());
+        assert_eq!(store.status(t0()).unwrap(), before, "everything is kept");
+    }
+
+    #[test]
+    fn a_wake_signal_on_a_missing_file_fails_and_creates_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.db");
+        let msg = SqliteWakeSignal::open(&path).unwrap_err().to_string();
+        assert!(msg.contains("missing.db"), "{msg}");
+        assert!(!path.exists());
     }
 
     #[test]

@@ -96,6 +96,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_token_is_not_seen_cancelled_before_its_reason_is_stored() {
+        let tok = CancellationToken::new();
+        let slot = tok.0.reason.lock().unwrap();
+        let canceller = {
+            let tok = tok.clone();
+            std::thread::spawn(move || tok.cancel(CancellationReason::Timeout))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!tok.is_cancelled());
+        drop(slot);
+        canceller.join().unwrap();
+        assert!(tok.is_cancelled());
+        assert!(matches!(tok.reason(), Some(CancellationReason::Timeout)));
+    }
+
+    #[test]
     fn new_token_is_not_cancelled() {
         let tok = CancellationToken::new();
         assert!(!tok.is_cancelled());

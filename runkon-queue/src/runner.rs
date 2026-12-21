@@ -194,7 +194,8 @@ pub struct RunnerConfig {
     pub poll_interval: std::time::Duration,
     /// How often [`Runner::run`] reads its wake signals while it waits for the next poll.
     /// Each read is one small read transaction per database, which takes no write lock.
-    /// Default 250 milliseconds.
+    /// Default 250 milliseconds; anything under 10 milliseconds, zero included, reads
+    /// every 10 milliseconds.
     pub wake_check: std::time::Duration,
     /// The shortest time from the start of one poll to the start of the next when a wake
     /// signal ends the wait, so a stream of events costs a poll per gap at most. The
@@ -203,6 +204,11 @@ pub struct RunnerConfig {
     /// The most rounds of grant and advance in one poll. A poll grants again after advance
     /// moved an item, so an item whose run ended starts its next phase in the same poll.
     /// 1 gives one round, as before this setting; 0 counts as 1. Default 10.
+    ///
+    /// Each round costs as much as a whole poll's grant and advance: both read the open
+    /// items and pool statuses again and go over every item. A poll in which items keep
+    /// moving can therefore cost up to `max_rounds` times one that moves nothing, which
+    /// matters for a long queue or a slow store.
     pub max_rounds: u32,
     /// The runner's own lease, renewed at the start of every poll and every third of it
     /// while the poll goes on, so a host call may take longer than this. A runner that stops

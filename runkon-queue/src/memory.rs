@@ -19,7 +19,7 @@ use crate::runner_store::{
 use crate::schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::store::QueueStore;
 use crate::Fenced;
-use runkon_pool::WakeCounter;
+use runkon_pool::{wake, WakeCounter};
 
 /// A [`QueueStore`] and [`RunnerStore`] that keeps everything in memory behind a mutex
 /// each, so each call is atomic. Its [`SchemaStore`] always reports the current version;
@@ -62,13 +62,6 @@ impl InMemoryQueueStore {
     pub fn with_wake(mut self, counter: Arc<WakeCounter>) -> Self {
         self.wake = Some(counter);
         self
-    }
-
-    /// Raise the wake counter, if any. The caller holds the lock of what it changed.
-    fn raise_wake(&self) {
-        if let Some(counter) = &self.wake {
-            counter.raise();
-        }
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<ItemId, StoredItem>>, QueueError> {
@@ -170,7 +163,7 @@ impl RunnerStore for InMemoryQueueStore {
             .as_mut()
             .is_some_and(|(record, _)| record.ask_drop_holds(now));
         if asked {
-            self.raise_wake();
+            wake::raise(self.wake.as_ref());
         }
         Ok(asked)
     }
@@ -206,7 +199,7 @@ impl RunnerStore for InMemoryQueueStore {
         let changes = paused.is_some() || tables.pause.is_some();
         let previous = std::mem::replace(&mut tables.pause, paused);
         if changes {
-            self.raise_wake();
+            wake::raise(self.wake.as_ref());
         }
         Ok(previous)
     }
@@ -362,7 +355,7 @@ impl QueueStore for InMemoryQueueStore {
         };
         let stored = item.into_item(position, now);
         items.insert(stored.id, stored.clone());
-        self.raise_wake();
+        wake::raise(self.wake.as_ref());
         Ok(stored)
     }
 
@@ -385,7 +378,7 @@ impl QueueStore for InMemoryQueueStore {
         )?;
         move_items(&mut stored, &plan.moved, now);
         if !plan.moved.is_empty() || !plan.new.is_empty() {
-            self.raise_wake();
+            wake::raise(self.wake.as_ref());
         }
         stored.extend(plan.new.into_iter().map(|item| (item.id, item)));
         plan.ids
@@ -406,7 +399,7 @@ impl QueueStore for InMemoryQueueStore {
         })?;
         move_items(&mut stored, &moves, now);
         if !moves.is_empty() {
-            self.raise_wake();
+            wake::raise(self.wake.as_ref());
         }
         Ok(in_list_order(stored.values()))
     }
@@ -450,7 +443,7 @@ impl QueueStore for InMemoryQueueStore {
             .get_mut(&item.id)
             .ok_or(QueueError::NotFound(item.id))?;
         if wakes(&*stored, item) {
-            self.raise_wake();
+            wake::raise(self.wake.as_ref());
         }
         let mut next = item.clone();
         next.claim = stored.claim.take();
@@ -467,7 +460,7 @@ impl QueueStore for InMemoryQueueStore {
         let removed = items.remove(id).is_some();
         if removed {
             // An item holding on this one with `after` may start now.
-            self.raise_wake();
+            wake::raise(self.wake.as_ref());
         }
         Ok(removed)
     }
@@ -490,7 +483,7 @@ impl QueueStore for InMemoryQueueStore {
             removed |= stored.remove(&given.id).is_some();
         }
         if removed {
-            self.raise_wake();
+            wake::raise(self.wake.as_ref());
         }
         Ok(RemoveOutcome::Removed)
     }
