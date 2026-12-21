@@ -620,8 +620,12 @@ mod tests {
 
     #[test]
     fn progress_lines_leave_the_tail_and_the_log() {
-        let input = b"a\n<<<PROGRESS>>> {\"doing\":\"x\",\"done\":1}\nb\n<<<PROGRESS>>> {\"doing\":\"y\"}\n";
-        let (tail, log, progress_seen) = run(StreamKind::Stderr, &[input]);
+        let first: &[u8] = b"a\n<<<PROGRESS>>> {\"doing\":\"x\",\"done\":1}\n";
+        let second: &[u8] = b"b\n<<<PROGRESS>>> {\"doing\":\"y\"}\n";
+        // Within one chunk only the newest progress is reported.
+        let (_, _, newest) = run(StreamKind::Stderr, &[&[first, second].concat()]);
+        assert_eq!(newest, vec![progress("y", None, None)]);
+        let (tail, log, progress_seen) = run(StreamKind::Stderr, &[first, second]);
         assert_eq!(tail, b"a\nb\n");
         assert_eq!(log, b"a\nb\n");
         assert_eq!(

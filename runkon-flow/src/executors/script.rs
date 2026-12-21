@@ -2389,14 +2389,19 @@ mod tests {
         let largest_seen = Arc::clone(&largest);
         let poller = Poller::spawn(move || {
             for e in std::fs::read_dir(&log_dir).into_iter().flatten().flatten() {
-                if let Ok(m) = e.metadata() {
-                    largest_seen.fetch_max(m.len(), std::sync::atomic::Ordering::Relaxed);
+                // The final log replaces the live one at the same path and may pass the
+                // cap by its header and note; only the live log is measured here.
+                if let Ok(bytes) = std::fs::read(e.path()) {
+                    if !bytes.starts_with(b"--- stdout (outside FLOW_OUTPUT) ---") {
+                        largest_seen
+                            .fetch_max(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
             false
         });
         let script =
-            "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c 6000000; echo; echo LAST_LINE";
+            "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c 6000000; echo; echo LAST_LINE; sleep 1";
         execute_script(&mut state, &make_node("endless", script), 0).unwrap();
         poller.stop();
 
