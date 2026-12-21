@@ -1,13 +1,13 @@
 //! An in-memory queue store, for tests and hosts that need no persistence.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 
 use crate::claim::{self, holds_claim, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed};
 use crate::error::QueueError;
-use crate::item::{truncate, ItemId, NewItem, StoredItem};
+use crate::item::{truncate, wakes, ItemId, NewItem, StoredItem};
 use crate::phase::PhaseName;
 use crate::placement::{first_unstarted, reposition_moves, EnqueueBatch, Placement};
 use crate::remember::RememberedResult;
@@ -19,15 +19,20 @@ use crate::runner_store::{
 use crate::schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::store::QueueStore;
 use crate::Fenced;
+use runkon_pool::{wake, WakeCounter};
 
 /// A [`QueueStore`] and [`RunnerStore`] that keeps everything in memory behind a mutex
 /// each, so each call is atomic. Its [`SchemaStore`] always reports the current version;
 /// `migrate` does nothing.
+///
+/// With [`with_wake`](Self::with_wake) it raises a [`WakeCounter`] on the writes that can
+/// let an item start, as the SQLite store raises `runkon_wake`.
 #[derive(Debug, Default)]
 pub struct InMemoryQueueStore {
     items: Mutex<BTreeMap<ItemId, StoredItem>>,
     runner: Mutex<RunnerTables>,
     results: Mutex<Results>,
+    wake: Option<Arc<WakeCounter>>,
 }
 
 /// The remembered results, by subject and phase.
@@ -47,6 +52,16 @@ impl InMemoryQueueStore {
     /// An empty store.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The store, raising `counter` on each write that can let an item start: an item
+    /// added, moved, removed, retried or released from a hold (see
+    /// [`QueueStore::update`]), a pause set or ended, and the runner asked to drop its
+    /// holds. Give the same counter to the other in-memory stores and to the runner's
+    /// `watch`.
+    pub fn with_wake(mut self, counter: Arc<WakeCounter>) -> Self {
+        self.wake = Some(counter);
+        self
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, BTreeMap<ItemId, StoredItem>>, QueueError> {
@@ -143,10 +158,14 @@ impl RunnerStore for InMemoryQueueStore {
     fn drop_holds(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
         let now = truncate(now);
         let mut tables = self.lock_runner()?;
-        Ok(tables
+        let asked = tables
             .record
             .as_mut()
-            .is_some_and(|(record, _)| record.ask_drop_holds(now)))
+            .is_some_and(|(record, _)| record.ask_drop_holds(now));
+        if asked {
+            wake::raise(self.wake.as_ref());
+        }
+        Ok(asked)
     }
 
     fn release_runner(
@@ -177,7 +196,12 @@ impl RunnerStore for InMemoryQueueStore {
     ) -> Result<Option<Pause>, QueueError> {
         let paused = Pause::prepare(paused, now)?;
         let mut tables = self.lock_runner()?;
-        Ok(std::mem::replace(&mut tables.pause, paused))
+        let changes = paused.is_some() || tables.pause.is_some();
+        let previous = std::mem::replace(&mut tables.pause, paused);
+        if changes {
+            wake::raise(self.wake.as_ref());
+        }
+        Ok(previous)
     }
 
     fn pause(&self) -> Result<Option<Pause>, QueueError> {
@@ -331,6 +355,7 @@ impl QueueStore for InMemoryQueueStore {
         };
         let stored = item.into_item(position, now);
         items.insert(stored.id, stored.clone());
+        wake::raise(self.wake.as_ref());
         Ok(stored)
     }
 
@@ -352,6 +377,9 @@ impl QueueStore for InMemoryQueueStore {
             |preparatory| Ok(find_first_unstarted(&stored, preparatory, now)),
         )?;
         move_items(&mut stored, &plan.moved, now);
+        if !plan.moved.is_empty() || !plan.new.is_empty() {
+            wake::raise(self.wake.as_ref());
+        }
         stored.extend(plan.new.into_iter().map(|item| (item.id, item)));
         plan.ids
             .iter()
@@ -370,6 +398,9 @@ impl QueueStore for InMemoryQueueStore {
             Ok(find_first_unstarted(&stored, preparatory, now))
         })?;
         move_items(&mut stored, &moves, now);
+        if !moves.is_empty() {
+            wake::raise(self.wake.as_ref());
+        }
         Ok(in_list_order(stored.values()))
     }
 
@@ -411,6 +442,9 @@ impl QueueStore for InMemoryQueueStore {
         let stored = items
             .get_mut(&item.id)
             .ok_or(QueueError::NotFound(item.id))?;
+        if wakes(&*stored, item) {
+            wake::raise(self.wake.as_ref());
+        }
         let mut next = item.clone();
         next.claim = stored.claim.take();
         next.claim_generation = stored.claim_generation;
@@ -422,7 +456,13 @@ impl QueueStore for InMemoryQueueStore {
     }
 
     fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
-        Ok(self.lock()?.remove(id).is_some())
+        let mut items = self.lock()?;
+        let removed = items.remove(id).is_some();
+        if removed {
+            // An item holding on this one with `after` may start now.
+            wake::raise(self.wake.as_ref());
+        }
+        Ok(removed)
     }
 
     fn remove_unchanged(
@@ -438,8 +478,12 @@ impl QueueStore for InMemoryQueueStore {
         if !blocks.is_empty() {
             return Ok(RemoveOutcome::Blocked(blocks));
         }
+        let mut removed = false;
         for given in items {
-            stored.remove(&given.id);
+            removed |= stored.remove(&given.id).is_some();
+        }
+        if removed {
+            wake::raise(self.wake.as_ref());
         }
         Ok(RemoveOutcome::Removed)
     }

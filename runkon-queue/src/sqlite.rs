@@ -30,7 +30,7 @@ use crate::claim::{
     Claimed,
 };
 use crate::error::QueueError;
-use crate::item::{truncate, ItemId, NewItem, StoredItem};
+use crate::item::{truncate, wakes, ItemId, NewItem, StoredItem};
 use crate::park::Park;
 use crate::phase::PhaseName;
 use crate::placement::{first_unstarted, reposition_moves, EnqueueBatch, Placement};
@@ -187,7 +187,7 @@ CREATE TABLE IF NOT EXISTS runkon_queue_gate_deaths (
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
 /// adds only the tables and indexes of the later versions. Columns a later version added to
 /// a table are in [`ADDED_COLUMNS`], and are added first: an index may need one.
-const MIGRATIONS: [(i64, &str); 8] = [
+const MIGRATIONS: [(i64, &str); 9] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
@@ -199,6 +199,7 @@ const MIGRATIONS: [(i64, &str); 8] = [
     ),
     (7, "unique keys"),
     (8, "start holds"),
+    (9, "the wake counter"),
 ];
 
 /// The columns added to a table after the version that created it: the version that added
@@ -255,6 +256,12 @@ fn db_err<'a>(op: &'a str, step: &'a str) -> impl FnOnce(rusqlite::Error) -> Que
 }
 
 /// A time as stored: fixed-width UTC text with microseconds, which sorts in time order.
+/// Raise the wake counter (`runkon_wake`) inside the write's transaction, after a change
+/// that can let an item start. On a database with no counter it does nothing.
+fn raise_wake(conn: &Connection, op: &str) -> Result<(), QueueError> {
+    runkon_pool::raise_wake(conn).map_err(db_err(op, "raise the wake counter"))
+}
+
 fn sqlite_time(t: DateTime<Utc>) -> String {
     t.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()
 }
@@ -1269,6 +1276,7 @@ impl QueueStore for SqliteQueueStore {
             };
             let stored = item.into_item(position, now);
             save_item(conn, &op, &stored)?;
+            raise_wake(conn, &op)?;
             Ok(stored)
         })
     }
@@ -1292,6 +1300,9 @@ impl QueueStore for SqliteQueueStore {
             move_items(conn, &op, &plan.moved, now)?;
             for item in &plan.new {
                 save_item(conn, &op, item)?;
+            }
+            if !plan.moved.is_empty() || !plan.new.is_empty() {
+                raise_wake(conn, &op)?;
             }
             let by_id: HashMap<ItemId, StoredItem> = load_items(conn, &op, Select::All)?
                 .into_iter()
@@ -1317,6 +1328,9 @@ impl QueueStore for SqliteQueueStore {
                 find_first_unstarted(conn, &op, preparatory, now)
             })?;
             move_items(conn, &op, &moves, now)?;
+            if !moves.is_empty() {
+                raise_wake(conn, &op)?;
+            }
             list_items(conn, &op, Select::All)
         })
     }
@@ -1356,6 +1370,7 @@ impl QueueStore for SqliteQueueStore {
                     });
                 }
             }
+            let wake = wakes(&stored, item);
             let mut next = item.clone();
             next.claim = stored.claim;
             next.claim_generation = stored.claim_generation;
@@ -1363,13 +1378,23 @@ impl QueueStore for SqliteQueueStore {
             next.revision = stored.revision + 1;
             next.updated_at = truncate(now);
             save_item(conn, &op, &next)?;
+            if wake {
+                raise_wake(conn, &op)?;
+            }
             Ok(Fenced::Applied(next))
         })
     }
 
     fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
         let op = format!("remove item {id}");
-        self.write(&op, |conn| delete_item(conn, &op, id))
+        self.write(&op, |conn| {
+            // An item holding on this one with `after` may start now.
+            let removed = delete_item(conn, &op, id)?;
+            if removed {
+                raise_wake(conn, &op)?;
+            }
+            Ok(removed)
+        })
     }
 
     fn remove_unchanged(
@@ -1391,8 +1416,12 @@ impl QueueStore for SqliteQueueStore {
             if !blocks.is_empty() {
                 return Ok(RemoveOutcome::Blocked(blocks));
             }
+            let mut removed = false;
             for given in items {
-                delete_item(conn, &op, &given.id)?;
+                removed |= delete_item(conn, &op, &given.id)?;
+            }
+            if removed {
+                raise_wake(conn, &op)?;
             }
             Ok(RemoveOutcome::Removed)
         })
@@ -1859,12 +1888,14 @@ impl SqliteQueueStore {
     }
 
     /// Apply `ask` to the runner record at `now`, in a write transaction, and write the
-    /// record back when it returns `true`. `false`, writing nothing, with no record.
+    /// record back when it returns `true`, raising the wake counter too when `wake`.
+    /// `false`, writing nothing, with no record.
     fn ask_runner(
         &self,
         op: &str,
         now: DateTime<Utc>,
         ask: impl FnOnce(&mut RunnerRecord, DateTime<Utc>) -> bool,
+        wake: bool,
     ) -> Result<bool, QueueError> {
         let now = truncate(now);
         self.write(op, |conn| {
@@ -1876,6 +1907,9 @@ impl SqliteQueueStore {
                 return Ok(false);
             }
             update_runner(conn, op, &record, &stored)?;
+            if wake {
+                raise_wake(conn, op)?;
+            }
             Ok(true)
         })
     }
@@ -1922,15 +1956,16 @@ impl RunnerStore for SqliteQueueStore {
     }
 
     fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
-        self.ask_runner("request_stop", now, RunnerRecord::ask_stop)
+        self.ask_runner("request_stop", now, RunnerRecord::ask_stop, false)
     }
 
     fn cancel_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
-        self.ask_runner("cancel_stop", now, RunnerRecord::cancel_stop)
+        self.ask_runner("cancel_stop", now, RunnerRecord::cancel_stop, false)
     }
 
     fn drop_holds(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
-        self.ask_runner("drop_holds", now, RunnerRecord::ask_drop_holds)
+        // The runner drops its admission holds at its next poll: wake it for that.
+        self.ask_runner("drop_holds", now, RunnerRecord::ask_drop_holds, true)
     }
 
     fn release_runner(
@@ -1960,7 +1995,7 @@ impl RunnerStore for SqliteQueueStore {
         let paused = Pause::prepare(paused, now)?;
         self.write(op, |conn| {
             let previous = pause_row(conn, op)?;
-            match &paused {
+            let changed = match &paused {
                 Some(pause) => {
                     let (allow, started_runs) = allow_columns(pause.allow);
                     conn.execute(
@@ -1984,6 +2019,10 @@ impl RunnerStore for SqliteQueueStore {
                     )
                     .map_err(db_err(op, "clear the pause"))?,
             };
+            // A pause ended or changed may let items start; a new one costs one idle poll.
+            if changed > 0 {
+                raise_wake(conn, op)?;
+            }
             Ok(previous)
         })
     }
@@ -2099,7 +2138,8 @@ impl SchemaStore for SqliteQueueStore {
     /// the missing tables and indexes, and record versions 1 (the queue tables), 2 (the
     /// runner tables), 3 (the runner pause), 4 (the remembered results), 5 (the gate
     /// deaths), 6 (the columns for started runs under a pause, a delivered stop and dropped
-    /// holds), 7 (the items' unique key) and 8 (the runner's start holds), in one transaction.
+    /// holds), 7 (the items' unique key), 8 (the runner's start holds) and 9 (the wake
+    /// counter, `runkon_wake`), in one transaction.
     /// Upgrades a database of any earlier version and keeps its rows. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
@@ -2109,6 +2149,7 @@ impl SchemaStore for SqliteQueueStore {
             add_missing_columns(conn, op)?;
             conn.execute_batch(QUEUE_SCHEMA_DDL)
                 .map_err(db_err(op, "create the tables"))?;
+            runkon_pool::create_wake_table(conn).map_err(db_err(op, "create the wake counter"))?;
             for (version, description) in MIGRATIONS {
                 conn.execute(
                     "INSERT OR IGNORE INTO runkon_queue_schema_versions \
@@ -2194,6 +2235,10 @@ mod tests {
         }
         {
             let conn = conn.lock().unwrap();
+            if version < 9 {
+                // Not a `runkon_queue_` table, so `expected` doesn't count it.
+                conn.execute_batch("DROP TABLE runkon_wake").unwrap();
+            }
             if version < 7 {
                 // Before its column: SQLite refuses to drop an indexed one.
                 conn.execute_batch(&format!("DROP INDEX {UNIQUE_KEY_INDEX}"))
@@ -2257,6 +2302,7 @@ mod tests {
             )
             .unwrap();
         assert!(has_index);
+        assert_eq!(count(conn, "runkon_wake"), 1, "the wake counter's one row");
         let all: Vec<i64> = (1..=QUEUE_SCHEMA_VERSION).collect();
         assert_eq!(version_rows(conn), all);
         assert!(store.schema_version().unwrap().is_current());
@@ -2542,6 +2588,25 @@ mod tests {
         let held = [start_hold("a merge is going on")];
         beat(&store, &lease, &holds, &held);
         assert_eq!(store.runner().unwrap().unwrap().start_holds, held);
+    }
+
+    /// What 0.21.0-alpha leaves: every table but the wake counter.
+    #[test]
+    fn migrate_upgrades_a_version_8_database_and_creates_the_wake_counter() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        store.enqueue(new_item(), t0()).unwrap();
+        let lease = acquired(&store);
+        beat(&store, &lease, &[], &[]);
+        let items = store.list_open().unwrap();
+        let runner = store.runner().unwrap();
+        roll_back(&conn, &store, 8);
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        assert_eq!(count(&conn, "runkon_wake WHERE id = 1 AND count = 0"), 1);
+        assert_eq!(store.list_open().unwrap(), items);
+        assert_eq!(store.runner().unwrap(), runner);
     }
 
     #[test]
@@ -2837,8 +2902,9 @@ mod tests {
         let order = store
             .reposition(&[moving.id], Placement::Before(last.id), now)
             .unwrap();
-        // The block fits in the gap: one items row written, no child rows.
-        assert_eq!(changes() - start, 1);
+        // The block fits in the gap: one items row and the wake counter written, no child
+        // rows.
+        assert_eq!(changes() - start, 2);
         let ids: Vec<ItemId> = order.iter().map(|i| i.id).collect();
         assert_eq!(
             ids.len(),

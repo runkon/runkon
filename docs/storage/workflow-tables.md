@@ -146,6 +146,10 @@ Uniqueness: `(step_run_id, item_type, item_id)`. Inserting an item that already 
 
 Index: `(step_run_id, status)`, for a step's items, optionally by status (`get_fan_out_items`).
 
+## The wake counter
+
+The workflow store raises the database's wake counter, `runkon_wake` (described in `storage/pool-tables.md`), in the same transaction as each write that can let something start, and only when the write changed a row: a terminal status written to a run (it ended), `set_run_waiting` (it suspended), and a recorded `approve_gate` or `reject_gate`. A host that owns these tables (`from_shared_connection`) or writes run state itself creates the table (`runkon_pool::create_wake_table`) and calls `runkon_pool::raise_wake` in the same transaction as those writes; without it, the queue runner learns of them at its next interval.
+
 ## `runkon_flow_schema_versions`
 
 One row per schema migration applied to the store.
@@ -166,5 +170,6 @@ Versions so far:
 | 4 | Add the nullable `workflow_run_steps.progress` and `last_output_at` columns. Only columns the table lacks are added; no existing column or row changes. A host that runs its own migrations on these tables adds the two columns itself (`progress TEXT NULL`, `last_output_at TEXT NULL`) before running this build: the SQLite store reads them with every step and writes them while a script step runs. |
 | 5 | Add the `workflow_runs` indexes `list_runs` reads by: `(workflow_name, id)`, `(parent_workflow_run_id, id)` and `(status, id)`. Only indexes the table lacks are created (`IF NOT EXISTS`); no column or row changes. |
 | 6 | Add the nullable `workflow_run_steps.script_file` and `script_layer` columns. Only columns the table lacks are added; no existing column or row changes. A host that runs its own migrations on these tables adds the two columns itself (`script_file TEXT NULL`, `script_layer TEXT NULL`) before running this build: the SQLite store reads them with every step and writes them when a script step's attempt starts. |
+| 7 | Create `runkon_wake`, the wake counter, with its one row at 0, unless the pool or queue migration created it already. |
 
 The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.

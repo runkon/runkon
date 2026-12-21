@@ -48,7 +48,9 @@
 //!   queue's books but starts nothing new, except what its [`PauseAllow`] permits;
 //!   [`queue_busy`] says when a paused queue is idle. Its record also says which items'
 //!   start the host holds, and why, for any process to read
-//!   ([`RunnerRecord::start_holds_at`]).
+//!   ([`RunnerRecord::start_holds_at`]). It polls on an interval, and at once when a
+//!   [watched](Runner::watch) [`WakeSignal`] goes up: the stores raise one when something
+//!   can start (an item added or retried, a place given back, a run ended).
 //!   `docs/queue-runner.md` is the guide for a host adopting it.
 //!
 //! # Storage boundary
@@ -144,7 +146,7 @@ pub use phase::{PhaseDef, PhaseName, Phases};
 pub use placement::Placement;
 pub use remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries};
 pub use remove::{ItemRevision, RemoveBlock, RemoveBlocked, RemoveOutcome};
-pub use runkon_pool::{Fenced, PoolKey};
+pub use runkon_pool::{Fenced, PoolKey, WakeCounter, WakeMark, WakeSignal};
 pub use runner::{
     queue_busy, queue_busy_in, PollReport, Runner, RunnerConfig, RunnerStop, RunnerStores,
     RUNNER_CLAIMANT,
