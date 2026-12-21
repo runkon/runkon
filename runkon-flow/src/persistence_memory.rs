@@ -16,7 +16,7 @@ use crate::traits::persistence::{
     fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
     run_not_found, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemStatus,
     FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite, RunStore,
-    StepStore, StepUpdate,
+    StepProgressUpdate, StepStore, StepUpdate,
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{FanOutItemRow, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
@@ -614,6 +614,8 @@ impl StepStore for InMemoryWorkflowPersistence {
             structured_output: None,
             output_file: None,
             step_error: None,
+            progress: None,
+            last_output_at: None,
         };
         // Check the generation and insert under one lock so a takeover cannot slip between.
         let mut store = self.lock()?;
@@ -666,6 +668,9 @@ impl StepStore for InMemoryWorkflowPersistence {
         }
         if is_starting {
             step.started_at = Some(now);
+            // A resumed step starts without the progress of its earlier attempt.
+            step.progress = None;
+            step.last_output_at = None;
         } else if is_terminal {
             step.ended_at = Some(now);
             step.result_text = update.result_text;
@@ -697,6 +702,36 @@ impl StepStore for InMemoryWorkflowPersistence {
             .collect();
         steps.sort_by_key(|s| s.position);
         Ok(steps)
+    }
+
+    fn set_step_progress(
+        &self,
+        step_id: &str,
+        update: StepProgressUpdate,
+    ) -> Result<(), EngineError> {
+        let mut store = self.lock()?;
+        let run_id = store
+            .steps
+            .get(step_id)
+            .ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?
+            .workflow_run_id
+            .clone();
+        let run_generation = store.runs.get(&run_id).map(|r| r.generation).unwrap_or(0);
+        if run_generation != update.generation {
+            return Err(lease_lost());
+        }
+        let Some(step) = store.steps.get_mut(step_id) else {
+            return Err(EngineError::Persistence(format!(
+                "step {step_id} not found"
+            )));
+        };
+        if step.status != WorkflowStepStatus::Running {
+            return Ok(());
+        }
+        step.output_file = update.output_file;
+        step.progress = update.progress;
+        step.last_output_at = update.last_output_at.map(|t| t.to_rfc3339());
+        Ok(())
     }
 }
 
@@ -1789,4 +1824,6 @@ mod tests {
         InMemoryWorkflowPersistence::new(),
         |p: &InMemoryWorkflowPersistence, id: &str| p.clear_lease_owner(id, 0)
     );
+
+    crate::test_helpers::step_progress_contract_tests!(InMemoryWorkflowPersistence::new());
 }
