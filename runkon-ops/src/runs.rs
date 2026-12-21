@@ -273,7 +273,10 @@ impl RunOps {
             .items
             .list_open()
             .map_err(OpError::during("reading the queue"))?;
-        let Some(item) = items.iter().find(|item| phase_run(item) == Some(root.as_str())) else {
+        let Some(item) = items
+            .iter()
+            .find(|item| phase_run(item) == Some(root.as_str()))
+        else {
             return Err(not_queued(run));
         };
         let offered = item.park.as_ref().is_some_and(|park| {
@@ -293,10 +296,7 @@ impl RunOps {
             .about(IdKind::Item, item.id.to_string())
             .into());
         }
-        let option = RetryOption::ResumeFrom {
-            run_id: root,
-            step,
-        };
+        let option = RetryOption::ResumeFrom { run_id: root, step };
         queue.changes.retry(&item.id.to_string(), Some(option), now)
     }
 
@@ -361,7 +361,9 @@ impl RunOps {
             }
             GateDecision::Reject => self.runs.reject_gate(run, step, by, feedback, now),
         }
-        .map_err(OpError::during(format!("answering gate {step} of run {run}")))?;
+        .map_err(OpError::during(format!(
+            "answering gate {step} of run {run}"
+        )))?;
         match written {
             GateAnswer::Recorded => {}
             GateAnswer::NotWaiting { status } => return Err(gate_not_waiting(run, step, &status)),
@@ -437,7 +439,11 @@ impl RunOps {
                 let Some(park) = &item.park else {
                     continue;
                 };
-                if park.being_fixed.as_ref().is_some_and(|mark| mark.counts_at(now)) {
+                if park
+                    .being_fixed
+                    .as_ref()
+                    .is_some_and(|mark| mark.counts_at(now))
+                {
                     continue;
                 }
                 tasks.push(PersonTask {
@@ -486,7 +492,10 @@ impl RunOps {
         let root = root_of(self.runs.as_ref(), run).map_err(OpError::failed)?;
         let tree = self.tree(&root)?;
         let mut gates: Vec<(String, GateView)> = Vec::new();
-        for member in tree.iter().filter(|r| r.status == WorkflowRunStatus::Waiting) {
+        for member in tree
+            .iter()
+            .filter(|r| r.status == WorkflowRunStatus::Waiting)
+        {
             let steps = self.steps(&member.id)?;
             for row in steps
                 .iter()
@@ -514,7 +523,10 @@ impl RunOps {
             .items
             .list_open()
             .map_err(OpError::during("reading the queue"))?;
-        if !items.iter().any(|item| phase_run(item) == Some(root.as_str())) {
+        if !items
+            .iter()
+            .any(|item| phase_run(item) == Some(root.as_str()))
+        {
             return Ok(NextWait::Host);
         }
         if self.runner_live(now)? {
@@ -667,7 +679,10 @@ fn check_selections(
         return Err(refuse("a rejection takes no selections".to_string()));
     }
     if gate.options.is_empty() {
-        return Err(refuse(format!("gate {} has no options to select", gate.step_name)));
+        return Err(refuse(format!(
+            "gate {} has no options to select",
+            gate.step_name
+        )));
     }
     for selection in &answer.selections {
         if !gate.options.iter().any(|option| option.value == *selection) {
@@ -1177,7 +1192,10 @@ impl GateAnswerView {
         Some(Self {
             decision,
             by: row.gate_approved_by.clone(),
-            at: row.gate_approved_at.clone().or_else(|| row.ended_at.clone()),
+            at: row
+                .gate_approved_at
+                .clone()
+                .or_else(|| row.ended_at.clone()),
             feedback: row.gate_feedback.clone(),
             selections,
         })

@@ -1450,8 +1450,15 @@ mod tests {
         // The resolver's poll lets "alice" approve, then reports Rejected.
         let (polls, _seen) = install_resolver(&mut state, move |_, params| {
             assert_eq!(
-                cp2.approve_gate(&rid, &params.step_id, "alice", None, None, chrono::Utc::now())
-                    .unwrap(),
+                cp2.approve_gate(
+                    &rid,
+                    &params.step_id,
+                    "alice",
+                    None,
+                    None,
+                    chrono::Utc::now()
+                )
+                .unwrap(),
                 GateAnswer::Recorded
             );
             GatePoll::Rejected("checks failed".into())
@@ -1696,8 +1703,15 @@ mod tests {
                 advance_gate_clock(HOUR);
                 if n == 25 {
                     assert_eq!(
-                        cp2.approve_gate(&rid, &params.step_id, "alice", None, None, chrono::Utc::now())
-                            .unwrap(),
+                        cp2.approve_gate(
+                            &rid,
+                            &params.step_id,
+                            "alice",
+                            None,
+                            None,
+                            chrono::Utc::now()
+                        )
+                        .unwrap(),
                         GateAnswer::Recorded
                     );
                 }

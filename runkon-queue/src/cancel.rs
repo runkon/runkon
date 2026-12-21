@@ -128,7 +128,10 @@ impl<'a> RunEnder<'a> {
         run: &WorkflowRun,
         now: DateTime<Utc>,
     ) -> Result<CancelFinished, QueueError> {
-        let runs = self.runs.list_active_runs(&LIVE_STATUSES).map_err(flow_err)?;
+        let runs = self
+            .runs
+            .list_active_runs(&LIVE_STATUSES)
+            .map_err(flow_err)?;
         let listed: HashMap<&str, &WorkflowRun> = runs.iter().map(|r| (r.id.as_str(), r)).collect();
         let statuses = self.pools.status(now).map_err(pool_err)?;
         let why = format!("its parent run {} was cancelled", run.id);

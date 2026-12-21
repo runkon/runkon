@@ -20,8 +20,8 @@ use runkon_ops::{
 use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
     Fenced, InMemoryQueueStore, NewItem, ParkReason, PhaseDef, PhaseName, PhaseState, PhaseStep,
-    Phases, QueueItem, QueueStore, RetryOption, RunnerClaim, RunnerInfo, RunnerStore,
-    RunnerStores, SqliteQueueStore, StoredItem,
+    Phases, QueueItem, QueueStore, RetryOption, RunnerClaim, RunnerInfo, RunnerStore, RunnerStores,
+    SqliteQueueStore, StoredItem,
 };
 use runkon_test_support::FakeClock;
 use serde::{Deserialize, Serialize};
@@ -206,7 +206,11 @@ impl Setup {
     }
 
     fn status(&self, run: &str) -> WorkflowRunStatus {
-        self.runs.get_run(run).expect("get_run").expect("run").status
+        self.runs
+            .get_run(run)
+            .expect("get_run")
+            .expect("run")
+            .status
     }
 
     /// `run` leased by an engine until `until`, with the lease token [`TOKEN`].
@@ -336,7 +340,9 @@ fn of_two_answers_the_first_is_kept(open: Open) {
     let gate = s.gate(&run);
 
     let first = AnswerGate::approve().with_feedback("good");
-    let answered = ops.answer_gate(&run, &gate, &first, "ann", now()).expect("first");
+    let answered = ops
+        .answer_gate(&run, &gate, &first, "ann", now())
+        .expect("first");
     assert_eq!(answered.gate.status, WorkflowStepStatus::Completed);
     let answer = answered.gate.answer.expect("an answer");
     assert_eq!(answer.decision, GateDecision::Approve);
@@ -361,7 +367,8 @@ fn an_answer_for_a_step_of_another_run_changes_nothing(open: Open) {
     let other = s.run();
     let other_gate = s.gate(&other);
 
-    let refused = refusal(ops.answer_gate(&mine, &other_gate, &AnswerGate::approve(), "ann", now()));
+    let refused =
+        refusal(ops.answer_gate(&mine, &other_gate, &AnswerGate::approve(), "ann", now()));
     assert_eq!(refused.code, RefusalCode::GateOfOtherRun);
 
     for (run, gate) in [(&mine, &mine_gate), (&other, &other_gate)] {
@@ -376,8 +383,14 @@ fn an_answer_for_an_earlier_gate_changes_nothing(open: Open) {
     let ops = s.ops();
     let run = s.run();
     let earlier = s.gate(&run);
-    ops.answer_gate(&run, &earlier, &AnswerGate::reject().with_feedback("again"), "ann", now())
-        .expect("the first round");
+    ops.answer_gate(
+        &run,
+        &earlier,
+        &AnswerGate::reject().with_feedback("again"),
+        "ann",
+        now(),
+    )
+    .expect("the first round");
     let later = s.gate(&run);
 
     let refused = refusal(ops.answer_gate(&run, &earlier, &AnswerGate::approve(), "bob", now()));
@@ -405,7 +418,10 @@ fn a_step_waiting_for_a_pool_place_is_no_gate(open: Open) {
     let row = s.step(&run, &step);
     assert_eq!(row.status, WorkflowStepStatus::Waiting);
     assert!(row.gate_approved_by.is_none());
-    assert_eq!(refusal(ops.gate(&run, &step)).code, RefusalCode::GateNotFound);
+    assert_eq!(
+        refusal(ops.gate(&run, &step)).code,
+        RefusalCode::GateNotFound
+    );
 }
 
 fn selections_must_be_the_gates_options(open: Open) {
@@ -433,7 +449,9 @@ fn selections_must_be_the_gates_options(open: Open) {
     assert_eq!(refused.code, RefusalCode::UnknownSelection);
 
     let chosen = AnswerGate::approve().with_selections(["b".to_string()]);
-    let answered = ops.answer_gate(&run, &gate, &chosen, "ann", now()).expect("answered");
+    let answered = ops
+        .answer_gate(&run, &gate, &chosen, "ann", now())
+        .expect("answered");
     assert_eq!(answered.gate.answer.expect("an answer").selections, ["b"]);
 }
 
@@ -443,7 +461,13 @@ fn an_answer_needs_a_step_and_a_run(open: Open) {
     let run = s.run();
     let refused = refusal(ops.answer_gate(&run, " ", &AnswerGate::approve(), "ann", now()));
     assert_eq!(refused.code, RefusalCode::StepIdMissing);
-    let refused = refusal(ops.answer_gate("01ARZ3NDEKTSV4RRFFQ69G5FAV", "s", &AnswerGate::approve(), "ann", now()));
+    let refused = refusal(ops.answer_gate(
+        "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "s",
+        &AnswerGate::approve(),
+        "ann",
+        now(),
+    ));
     assert_eq!(refused.code, RefusalCode::RunNotFound);
     let refused = refusal(ops.answer_gate(&run, "missing", &AnswerGate::approve(), "ann", now()));
     assert_eq!(refused.code, RefusalCode::GateNotFound);
@@ -559,7 +583,10 @@ fn a_cancel_ends_a_run_waiting_at_a_gate_with_no_engine(open: Open) {
     assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
     assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Failed);
     assert_eq!(s.status(&child), WorkflowRunStatus::Cancelled);
-    assert_eq!(s.step(&child, &child_gate).status, WorkflowStepStatus::Failed);
+    assert_eq!(
+        s.step(&child, &child_gate).status,
+        WorkflowStepStatus::Failed
+    );
     // Nothing is left to answer.
     let refused = refusal(ops.answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now()));
     assert_eq!(refused.code, RefusalCode::GateNotWaiting);
@@ -577,11 +604,23 @@ fn a_cancel_ends_a_suspended_run_and_frees_its_places(open: Open) {
     let agent = PoolKey::new("agent");
     let merge = PoolKey::new("merge");
     s.pools
-        .acquire(&agent, &Holder::run(&run, "build"), 0, Duration::hours(1), now())
+        .acquire(
+            &agent,
+            &Holder::run(&run, "build"),
+            0,
+            Duration::hours(1),
+            now(),
+        )
         .expect("acquire")
         .expect("granted");
     s.pools
-        .acquire(&merge, &Holder::run("someone-else", "merge"), 0, Duration::hours(1), now())
+        .acquire(
+            &merge,
+            &Holder::run("someone-else", "merge"),
+            0,
+            Duration::hours(1),
+            now(),
+        )
         .expect("acquire")
         .expect("granted");
     s.pools
@@ -599,7 +638,11 @@ fn a_cancel_ends_a_suspended_run_and_frees_its_places(open: Open) {
         assert!(!pool.waiters.iter().any(|w| ours(&w.holder)), "{pool:?}");
     }
     let merge_status = statuses.iter().find(|p| p.pool == merge).expect("merge");
-    assert_eq!(merge_status.places.len(), 1, "the other run keeps its place");
+    assert_eq!(
+        merge_status.places.len(),
+        1,
+        "the other run keeps its place"
+    );
 }
 
 fn a_live_runner_is_left_to_finish_a_cancel(open: Open) {
@@ -715,7 +758,10 @@ fn a_gate_in_a_child_run_is_listed_once(open: Open) {
         .expect("set_run_waiting"));
     let shown = s.runs.get_run(&parent).expect("get_run").expect("parent");
     assert_eq!(shown.status, WorkflowRunStatus::Waiting);
-    assert_eq!(shown.waiting_on.as_ref().map(|w| w.run_id()), Some(child.as_str()));
+    assert_eq!(
+        shown.waiting_on.as_ref().map(|w| w.run_id()),
+        Some(child.as_str())
+    );
 
     // A parked item, older than the gate, and one being fixed.
     let other_run = s.run();
@@ -725,8 +771,13 @@ fn a_gate_in_a_child_run_is_listed_once(open: Open) {
     let fixing = s.item_running(2, &fixing_run);
     s.park_failed(&fixing, &fixing_run, now() - Duration::hours(2));
     s.change(&fixing, |it| {
-        it.mark_being_fixed("on it", Some("ann".into()), now() + Duration::hours(1), now())
-            .expect("mark");
+        it.mark_being_fixed(
+            "on it",
+            Some("ann".into()),
+            now() + Duration::hours(1),
+            now(),
+        )
+        .expect("mark");
     });
 
     let tasks = ops.needs_person(now()).expect("needs_person").tasks;
@@ -746,7 +797,9 @@ fn runs_are_listed_page_by_page(open: Open) {
     let ops = s.ops();
     let made = [s.run(), s.run(), s.run()];
 
-    let first = ops.list(&RunQuery::new().limit(2), now()).expect("first page");
+    let first = ops
+        .list(&RunQuery::new().limit(2), now())
+        .expect("first page");
     assert_eq!(first.runs.len(), 2);
     let next = first.next.clone().expect("a cursor");
     let second = ops
@@ -790,10 +843,16 @@ fn get_has_the_steps_and_the_child_runs(open: Open) {
     assert!(detail.steps[0].gate.is_some());
     assert_eq!(detail.children.len(), 1);
     assert_eq!(detail.children[0].id, child);
-    assert_eq!(detail.children[0].parent_run_id.as_deref(), Some(run.as_str()));
+    assert_eq!(
+        detail.children[0].parent_run_id.as_deref(),
+        Some(run.as_str())
+    );
     assert!(ops.inputs(&run).expect("inputs").is_empty());
     assert_eq!(ops.definition(&run).expect("definition"), None);
-    assert_eq!(refusal(ops.get("01ARZ3NDEKTSV4RRFFQ69G5FAV", now())).code, RefusalCode::RunNotFound);
+    assert_eq!(
+        refusal(ops.get("01ARZ3NDEKTSV4RRFFQ69G5FAV", now())).code,
+        RefusalCode::RunNotFound
+    );
 }
 
 fn no_result_has_the_lease_token(open: Open) {
@@ -818,7 +877,8 @@ fn no_result_has_the_lease_token(open: Open) {
         .answer_gate(&other, &other_gate, &AnswerGate::approve(), "ann", now())
         .expect("answer");
     bodies.push(serde_json::to_string(&answered).expect("json"));
-    bodies.push(serde_json::to_string(&ops.cancel(&run, "x", now()).expect("cancel")).expect("json"));
+    bodies
+        .push(serde_json::to_string(&ops.cancel(&run, "x", now()).expect("cancel")).expect("json"));
     for body in bodies {
         assert!(!body.contains(TOKEN), "{body}");
         assert!(!body.contains("owner_token"), "{body}");

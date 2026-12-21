@@ -64,7 +64,10 @@ impl Runs {
             definition_snapshot: None,
             parent_workflow_run_id: parent.map(str::to_string),
         };
-        self.runs.create_run(new, Utc::now()).expect("create_run").id
+        self.runs
+            .create_run(new, Utc::now())
+            .expect("create_run")
+            .id
     }
 
     fn set_status(&self, run: &str, status: WorkflowRunStatus) {
@@ -291,7 +294,11 @@ async fn a_gate_is_answered_as_the_caller_and_a_second_answer_is_a_conflict() {
         .with_step(gate.clone());
     assert_eq!(asked, [expected]);
 
-    let reply = send(&router, json_request("POST", &path, &json!({ "decision": "reject" }))).await;
+    let reply = send(
+        &router,
+        json_request("POST", &path, &json!({ "decision": "reject" })),
+    )
+    .await;
     assert_eq!((reply.status, reply.code()), (409, "gate_not_waiting"));
     assert_eq!(reply.body["status"], "completed");
 }
@@ -303,7 +310,11 @@ async fn a_gate_of_another_run_is_refused() {
     let other = runs.run("ticket-to-pr", None);
     let router = runs.changes(Fixed::yes());
     let path = format!("/runs/{other}/gates/{gate}");
-    let reply = send(&router, json_request("POST", &path, &json!({ "decision": "approve" }))).await;
+    let reply = send(
+        &router,
+        json_request("POST", &path, &json!({ "decision": "approve" })),
+    )
+    .await;
     assert_eq!((reply.status, reply.code()), (422, "gate_of_other_run"));
 }
 
@@ -328,7 +339,11 @@ async fn a_cancel_ends_a_run_no_engine_holds() {
     let router = runs.changes(Fixed::yes());
     let path = format!("/runs/{run}/cancel");
 
-    let reply = send(&router, json_request("POST", &path, &json!({ "reason": "wrong" }))).await;
+    let reply = send(
+        &router,
+        json_request("POST", &path, &json!({ "reason": "wrong" })),
+    )
+    .await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(reply.body["run"]["status"], "cancelled");
     assert_eq!(reply.body["runner_live"], false);

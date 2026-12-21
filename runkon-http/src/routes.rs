@@ -6,14 +6,14 @@ use std::pin::Pin;
 
 use axum::response::Response;
 use axum::routing::MethodFilter;
-#[cfg(feature = "utoipa")]
-use runkon_ops::{
-    CapacityReset, CapacitySet, Cancelled, Changes, GateAnswered, GateView, HoldsDropped, Moved,
-    Paused, RefusalCode, Resumed, RunDetail, RunPage, StopAsked, StopCancelled,
-};
 use runkon_ops::{
     AnswerGate, CancelRun, ItemFilter, MarkBeingFixed, MoveItems, PauseRequest, PoolView,
     RemoveItems, ResumeRun, RetryItem, RunQuery, SetAfter, SetCapacity,
+};
+#[cfg(feature = "utoipa")]
+use runkon_ops::{
+    Cancelled, CapacityReset, CapacitySet, Changes, GateAnswered, GateView, HoldsDropped, Moved,
+    Paused, RefusalCode, Resumed, RunDetail, RunPage, StopAsked, StopCancelled,
 };
 use runkon_queue::Placement;
 use serde::{Deserialize, Serialize};

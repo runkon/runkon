@@ -425,7 +425,10 @@ fn a_renewed_or_lapsed_lease_is_no_change_of_a_run() {
     assert_eq!(renewed, Some(generation));
     assert!(watcher.poll(later).expect("poll").is_empty());
     // The lease runs out: the run is no longer held, which is no change of the run.
-    assert!(watcher.poll(later + Duration::hours(1)).expect("poll").is_empty());
+    assert!(watcher
+        .poll(later + Duration::hours(1))
+        .expect("poll")
+        .is_empty());
 }
 
 #[test]

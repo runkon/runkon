@@ -322,8 +322,16 @@ fn the_views_never_describe_a_token() {
 fn the_runs_have_schemas_without_the_lease_token() {
     let api = serde_json::to_value(Api::openapi()).unwrap();
     let schemas = &api["components"]["schemas"];
-    let run = schemas["RunView"]["properties"].as_object().expect("properties");
-    for hidden in ["owner_token", "lease_until", "generation", "inputs", "definition_snapshot"] {
+    let run = schemas["RunView"]["properties"]
+        .as_object()
+        .expect("properties");
+    for hidden in [
+        "owner_token",
+        "lease_until",
+        "generation",
+        "inputs",
+        "definition_snapshot",
+    ] {
         assert!(!run.contains_key(hidden), "RunView shows {hidden}");
     }
     assert!(run.contains_key("held"));
@@ -339,7 +347,13 @@ fn the_runs_have_schemas_without_the_lease_token() {
 #[test]
 fn what_needs_a_person_has_a_schema_with_the_hosts_detail() {
     let schemas = schemas_of::<NeedsPerson<TicketDetail>>();
-    for name in ["NeedsPerson", "PersonTask", "GateView", "ItemView", "TicketDetail"] {
+    for name in [
+        "NeedsPerson",
+        "PersonTask",
+        "GateView",
+        "ItemView",
+        "TicketDetail",
+    ] {
         assert!(schemas[name].is_object(), "{name} has no schema");
     }
     let mut found = Vec::new();

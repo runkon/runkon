@@ -11,8 +11,7 @@ use std::collections::BTreeMap;
 use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::StatusCode;
 use runkon_ops::{
-    Added, BeingFixedCleared, ItemChanged, ItemView, NeedsPerson, QueueView, RefusalCode,
-    Removed,
+    Added, BeingFixedCleared, ItemChanged, ItemView, NeedsPerson, QueueView, RefusalCode, Removed,
 };
 use runkon_queue::Placement;
 use serde_json::json;
@@ -117,13 +116,13 @@ impl Success {
             Self::ItemView => queue.map(|schemas| &schemas.item),
             Self::Added => queue.map(|schemas| &schemas.added),
             Self::Removed => queue.map(|schemas| &schemas.removed),
-            Self::ItemChanged => Some(
-                queue.map_or(&ITEM_CHANGED_WITHOUT_QUEUE, |schemas| &schemas.item_changed),
-            ),
+            Self::ItemChanged => {
+                Some(queue.map_or(&ITEM_CHANGED_WITHOUT_QUEUE, |schemas| &schemas.item_changed))
+            }
             Self::BeingFixedCleared => queue.map(|schemas| &schemas.being_fixed_cleared),
-            Self::NeedsPerson => Some(
-                queue.map_or(&NEEDS_PERSON_WITHOUT_QUEUE, |schemas| &schemas.needs_person),
-            ),
+            Self::NeedsPerson => {
+                Some(queue.map_or(&NEEDS_PERSON_WITHOUT_QUEUE, |schemas| &schemas.needs_person))
+            }
         }
     }
 

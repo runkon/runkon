@@ -1277,7 +1277,6 @@ pub(crate) mod run_status_contract {
         assert_eq!(row.step_error.as_deref(), Some("cancelled"));
         assert!(row.gate_approved_by.is_none());
         assert!(row.gate_feedback.is_none());
-
     }
 
     pub(crate) fn a_gate_answer_must_name_a_waiting_gate_of_its_run(p: &dyn WorkflowPersistence) {

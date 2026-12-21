@@ -1238,12 +1238,14 @@ fn gate_answer(
     if changed > 0 {
         return Ok(GateAnswer::Recorded);
     }
-    Ok(gate_unanswerable(conn, run_id, step_id)?.unwrap_or(GateAnswer::NotWaiting {
-        // The guarded write changed nothing although the step reads as a waiting gate
-        // of the run: only another connection's write in between does that, and it
-        // has since put the step back to waiting. Report it as still waiting.
-        status: WorkflowStepStatus::Waiting,
-    }))
+    Ok(
+        gate_unanswerable(conn, run_id, step_id)?.unwrap_or(GateAnswer::NotWaiting {
+            // The guarded write changed nothing although the step reads as a waiting gate
+            // of the run: only another connection's write in between does that, and it
+            // has since put the step back to waiting. Report it as still waiting.
+            status: WorkflowStepStatus::Waiting,
+        }),
+    )
 }
 
 /// Why an answer to step `step_id` of run `run_id` would change nothing, or `None`
@@ -3667,8 +3669,14 @@ mod tests {
         // A person's rejection through reject_gate, then the engine continuing past it.
         let (p, run_id, step_id) = make_gate_step_db();
         assert_eq!(
-            p.reject_gate(&run_id, &step_id, "alice", Some("another round"), chrono::Utc::now())
-                .unwrap(),
+            p.reject_gate(
+                &run_id,
+                &step_id,
+                "alice",
+                Some("another round"),
+                chrono::Utc::now()
+            )
+            .unwrap(),
             GateAnswer::Recorded
         );
         p.update_step(&step_id, completed_rejected(), chrono::Utc::now())

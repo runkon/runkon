@@ -943,7 +943,8 @@ where
     /// Call `f` with a [`RunEnder`] over the runner's stores that knows the runs it just
     /// started.
     fn with_ender<T>(&self, f: impl FnOnce(&RunEnder<'_>) -> T) -> T {
-        let recently_started = |run_id: &str, now: DateTime<Utc>| self.recently_started(run_id, now);
+        let recently_started =
+            |run_id: &str, now: DateTime<Utc>| self.recently_started(run_id, now);
         let ender = RunEnder::new(&*self.stores.runs, &*self.stores.pools)
             .with_recently_started(&recently_started);
         f(&ender)
@@ -1135,7 +1136,6 @@ where
     }
 }
 
-
 /// The item whose current phase run is `root`, if any.
 fn item_of_root<'a>(items: &'a [StoredItem], root: &str) -> Option<&'a StoredItem> {
     items.iter().find(|item| phase_run(item) == Some(root))
@@ -1225,7 +1225,6 @@ fn with_causes(error: &QueueError) -> String {
     }
     text
 }
-
 
 #[cfg(test)]
 mod tests {

@@ -16,8 +16,7 @@ use serde::de::DeserializeOwned;
 
 use super::renew::Reapable;
 use super::{
-    flow_err, is_waiting, item_of_root, own_resource_wait, parent_of, pool_err, PollReport,
-    Runner,
+    flow_err, is_waiting, item_of_root, own_resource_wait, parent_of, pool_err, PollReport, Runner,
 };
 use crate::cancel::LIVE_STATUSES;
 use crate::claim::ClaimEnd;

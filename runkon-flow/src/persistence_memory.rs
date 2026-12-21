@@ -1577,8 +1577,15 @@ mod tests {
 
         let selections = vec!["option-a".to_string(), "option-b".to_string()];
         assert_eq!(
-            p.approve_gate(&run.id, &step_id, "bob", None, Some(&selections), chrono::Utc::now())
-                .unwrap(),
+            p.approve_gate(
+                &run.id,
+                &step_id,
+                "bob",
+                None,
+                Some(&selections),
+                chrono::Utc::now()
+            )
+            .unwrap(),
             GateAnswer::Recorded
         );
 
@@ -1603,8 +1610,14 @@ mod tests {
         let step_id = waiting_gate(&p, &run.id, 0);
 
         assert_eq!(
-            p.reject_gate(&run.id, &step_id, "carol", Some("not ready"), chrono::Utc::now())
-                .unwrap(),
+            p.reject_gate(
+                &run.id,
+                &step_id,
+                "carol",
+                Some("not ready"),
+                chrono::Utc::now()
+            )
+            .unwrap(),
             GateAnswer::Recorded
         );
 
