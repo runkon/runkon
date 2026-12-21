@@ -1291,7 +1291,7 @@ pub struct PersonTask<D = serde_json::Value> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate: Option<GateView>,
     /// A parked item nobody is fixing, with the host's detail.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub item: Option<ItemView<D>>,
 }
 
