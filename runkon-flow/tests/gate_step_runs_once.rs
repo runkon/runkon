@@ -194,7 +194,7 @@ fn approval_while_polling_runs_next_step_once() {
     let gate_id = wait_for_waiting_gate(&persistence, &run_id);
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .approve_gate(&run_id, &gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -255,7 +255,7 @@ fn approval_then_resume_runs_next_step_once() {
         .unwrap();
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .approve_gate(&run_id, &gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -301,7 +301,7 @@ fn resume_while_another_engine_polls_is_refused() {
 
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .approve_gate(&run_id, &gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -323,7 +323,7 @@ fn resume_after_lease_owner_cleared_runs_next_step_once() {
 
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .approve_gate(&run_id, &gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -375,7 +375,7 @@ fn lease_verification_error_fails_the_run_and_skips_next_step() {
     persistence.set_fail_acquire_lease(true);
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .approve_gate(&run_id, &gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -488,10 +488,16 @@ fn resume_run(
         .all_succeeded
 }
 
-fn reject(persistence: &InMemoryWorkflowPersistence, gate_id: &str) {
+fn reject(persistence: &InMemoryWorkflowPersistence, run_id: &str, gate_id: &str) {
     assert_eq!(
         persistence
-            .reject_gate(gate_id, "tester", Some("not yet"), chrono::Utc::now())
+            .reject_gate(
+                run_id,
+                gate_id,
+                "tester",
+                Some("not yet"),
+                chrono::Utc::now(),
+            )
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -510,7 +516,7 @@ fn an_expired_gate_approved_with_no_engine_running_goes_on() {
     let (run_id, gate_id) = seed_expired_gate(&persistence, &count);
     assert_eq!(
         persistence
-            .approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+            .approve_gate(&run_id, &gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );
@@ -525,7 +531,7 @@ fn an_expired_gate_rejected_with_no_engine_running_fails_the_run() {
     let persistence = make_persistence();
     let count = Arc::new(AtomicUsize::new(0));
     let (run_id, gate_id) = seed_expired_gate(&persistence, &count);
-    reject(&persistence, &gate_id);
+    reject(&persistence, &run_id, &gate_id);
 
     assert!(!resume_run(&persistence, &count, &run_id, &def()));
     assert_eq!(count.load(Ordering::SeqCst), 0, "next step must not run");
@@ -543,7 +549,7 @@ fn an_expired_gate_rejected_with_no_engine_running_continues_when_told_to() {
     let persistence = make_persistence();
     let count = Arc::new(AtomicUsize::new(0));
     let (run_id, gate_id) = seed_expired_gate(&persistence, &count);
-    reject(&persistence, &gate_id);
+    reject(&persistence, &run_id, &gate_id);
 
     let def = def_with(|g| g.on_reject = OnReject::Continue);
     assert!(resume_run(&persistence, &count, &run_id, &def));
@@ -559,7 +565,7 @@ fn a_run_that_already_failed_on_its_rejection_asks_again() {
     let persistence = make_persistence();
     let count = Arc::new(AtomicUsize::new(0));
     let (run_id, gate_id) = seed_expired_gate(&persistence, &count);
-    reject(&persistence, &gate_id);
+    reject(&persistence, &run_id, &gate_id);
     assert!(!resume_run(&persistence, &count, &run_id, &def()));
     // Only a suspended run releases its lease, so free the failed run for another engine.
     persistence.clear_lease_owner(&run_id, 0);

@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::StatusCode;
 use runkon_ops::{
-    Added, BeingFixedCleared, ItemChanged, ItemView, QueueView, RefusalCode, Removed,
+    Added, BeingFixedCleared, ItemChanged, ItemView, NeedsPerson, QueueView, RefusalCode,
+    Removed,
 };
 use runkon_queue::Placement;
 use serde_json::json;
@@ -54,7 +55,8 @@ pub(crate) struct Docs {
     pub(crate) query: &'static [QueryDocs],
 }
 
-/// A parameter of a query string, whose value is one of `values`.
+/// A parameter of a query string, whose value is one of `values`, or any text when there
+/// are none. An empty `default` is none.
 pub(crate) struct QueryDocs {
     pub(crate) name: &'static str,
     pub(crate) description: &'static str,
@@ -96,7 +98,14 @@ pub(crate) enum Success {
     ItemChanged,
     /// An item whose being-fixed mark was cleared, with the host's detail.
     BeingFixedCleared,
+    /// What needs a person, whose parked items have the host's detail.
+    NeedsPerson,
 }
+
+/// Results with an item, for operations mounted without a queue: the run routes'. Their
+/// items have no detail of a host's then, as there are none.
+static ITEM_CHANGED_WITHOUT_QUEUE: SchemaOf = SchemaOf::of::<ItemChanged<serde_json::Value>>();
+static NEEDS_PERSON_WITHOUT_QUEUE: SchemaOf = SchemaOf::of::<NeedsPerson<serde_json::Value>>();
 
 impl Success {
     /// The schema, which for the queue's views comes from `ops`.
@@ -108,8 +117,13 @@ impl Success {
             Self::ItemView => queue.map(|schemas| &schemas.item),
             Self::Added => queue.map(|schemas| &schemas.added),
             Self::Removed => queue.map(|schemas| &schemas.removed),
-            Self::ItemChanged => queue.map(|schemas| &schemas.item_changed),
+            Self::ItemChanged => Some(
+                queue.map_or(&ITEM_CHANGED_WITHOUT_QUEUE, |schemas| &schemas.item_changed),
+            ),
             Self::BeingFixedCleared => queue.map(|schemas| &schemas.being_fixed_cleared),
+            Self::NeedsPerson => Some(
+                queue.map_or(&NEEDS_PERSON_WITHOUT_QUEUE, |schemas| &schemas.needs_person),
+            ),
         }
     }
 
@@ -122,7 +136,8 @@ impl Success {
             | Self::Added
             | Self::Removed
             | Self::ItemChanged
-            | Self::BeingFixedCleared => ("Done", "application/json"),
+            | Self::BeingFixedCleared
+            | Self::NeedsPerson => ("Done", "application/json"),
         };
         let content = ContentBuilder::new()
             .schema(Some(schema.reference()))
@@ -179,6 +194,7 @@ pub(crate) struct QueueSchemas {
     removed: SchemaOf,
     item_changed: SchemaOf,
     being_fixed_cleared: SchemaOf,
+    needs_person: SchemaOf,
     add_items: SchemaOf,
 }
 
@@ -192,6 +208,7 @@ impl QueueSchemas {
             removed: SchemaOf::of::<Removed<D>>(),
             item_changed: SchemaOf::of::<ItemChanged<D>>(),
             being_fixed_cleared: SchemaOf::of::<BeingFixedCleared<D>>(),
+            needs_person: SchemaOf::of::<NeedsPerson<D>>(),
             add_items: SchemaOf::of::<AddItemsOf<R>>(),
         }
     }
@@ -235,7 +252,7 @@ fn describe(ops: &Ops, with_changes: bool) -> OpenApi {
     let mut schemas = Schemas::new();
     (error.collect)(&mut schemas);
     let mut paths = Paths::new();
-    for route in mounted(with_changes, ops.queue.is_some()) {
+    for route in mounted(with_changes, ops.queue.is_some(), ops.runs.is_some()) {
         // Every route mounted has its schema: the queue's are mounted with a queue only.
         let Some(success) = route.docs.success.schema(ops) else {
             continue;
@@ -263,7 +280,7 @@ fn describe(ops: &Ops, with_changes: bool) -> OpenApi {
             InfoBuilder::new()
                 .title("runkon")
                 .description(Some(
-                    "See and control runkon's pools and queue, with live updates.",
+                    "See and control runkon's pools, queue and runs, with live updates.",
                 ))
                 .version(env!("CARGO_PKG_VERSION")),
         )
@@ -294,16 +311,21 @@ fn operation(
                 .description(match name {
                     "pool" => Some("The id of a pool or pattern, as `id` in a pool gives it"),
                     "item" => Some("The id of a queue item, as `id` in an item gives it"),
+                    "run" => Some("The id of a workflow run, as `id` in a run gives it"),
+                    "step" => Some("The id of a gate's step row, as `step_id` in a gate gives it"),
                     _ => None,
                 })
                 .schema(Some(Object::with_type(Type::String))),
         );
     }
     for query in docs.query {
-        let values = ObjectBuilder::new()
-            .schema_type(Type::String)
-            .enum_values(Some(query.values.iter().copied()))
-            .default(Some(json!(query.default)));
+        let mut values = ObjectBuilder::new().schema_type(Type::String);
+        if !query.values.is_empty() {
+            values = values.enum_values(Some(query.values.iter().copied()));
+        }
+        if !query.default.is_empty() {
+            values = values.default(Some(json!(query.default)));
+        }
         operation = operation.parameter(
             ParameterBuilder::new()
                 .name(query.name)

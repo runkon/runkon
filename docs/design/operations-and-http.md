@@ -174,6 +174,8 @@ As built, every change's result also has `runner_live`, so a screen can say that
 - **An answer names its step,** so it can't land on a later gate of the same run. The check that the step belongs to the run and the write are one step.
 - **`RunView` is a chosen set of fields.** A `WorkflowRun` also has the definition snapshot, inputs, host extensions and lease token. Inputs and the snapshot are separate reads; the lease token is never returned.
 
+As built (#375): `list` also refuses `invalid_limit` (1 to 500, 50 by default); `get` returns `RunDetail` (the `RunView`, its `StepView`s and child runs); `gate` refuses `run_not_found`, `gate_not_found` and `gate_not_waiting`; `answer_gate` also refuses `run_not_found` and `gate_not_found`, and returns `GateAnswered` with `next`, a `NextWait`: another `gate` of the run's tree, the `engine` that holds the run, the `runner`, `runner_stopped` when the run is queued but no runner is live, or the `host`. `resume` refuses `run_not_queued` also when `RunOps` has no queue, and resumes a child through the root of its tree. Every refusal may carry `status`, the status of what it is about. The guarded write is a breaking change of `GateApprovalStore`: `approve_gate` and `reject_gate` take the run id, and return `GateAnswer::OtherRun` or `GateAnswer::NoGate` instead of writing, also for a step that doesn't exist. The cancel code the runner used is `runkon_queue::cancel::RunEnder`, which the runner and `RunOps::cancel` both call. The runs topic of the live updates carries the ids of the runs that changed.
+
 ## HTTP
 
 ```rust

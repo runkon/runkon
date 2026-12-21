@@ -29,6 +29,8 @@ runkon-test-support = { path = "../runkon-test-support" }
 # The SQLite store, for the tests that run on every store and for the example.
 runkon-pool = { workspace = true, features = ["sqlite"] }
 runkon-queue = { workspace = true, features = ["sqlite"] }
+# The SQLite workflow store, for the runs' tests on every store.
+runkon-flow = { workspace = true, features = ["sqlite"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 tempfile = "3"
 
@@ -43,6 +45,9 @@ name = "queue_changes"
 
 [[test]]
 name = "change_watcher"
+
+[[test]]
+name = "run_ops"
 
 [[test]]
 name = "openapi"

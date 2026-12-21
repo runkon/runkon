@@ -327,20 +327,28 @@ impl InMemoryStore {
         Ok(run_holds_fence(run, token, generation).then_some(run))
     }
 
-    /// The gate step, when it is still waiting; otherwise its status. A missing step is
-    /// an error.
+    /// The gate step `step_id` of run `run_id`, when it is still waiting; otherwise why
+    /// an answer to it changes nothing.
     fn waiting_gate_step(
         &mut self,
+        run_id: &str,
         step_id: &str,
-    ) -> Result<std::result::Result<&mut WorkflowRunStep, WorkflowStepStatus>, EngineError> {
-        let step = self
-            .steps
-            .get_mut(step_id)
-            .ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?;
-        if step.status != WorkflowStepStatus::Waiting {
-            return Ok(Err(step.status.clone()));
+    ) -> std::result::Result<&mut WorkflowRunStep, GateAnswer> {
+        let Some(step) = self.steps.get_mut(step_id) else {
+            return Err(GateAnswer::NoGate);
+        };
+        if step.workflow_run_id != run_id {
+            return Err(GateAnswer::OtherRun);
         }
-        Ok(Ok(step))
+        if step.gate_type.is_none() {
+            return Err(GateAnswer::NoGate);
+        }
+        if step.status != WorkflowStepStatus::Waiting {
+            return Err(GateAnswer::NotWaiting {
+                status: step.status.clone(),
+            });
+        }
+        Ok(step)
     }
 }
 
@@ -370,6 +378,7 @@ impl GateDecisionStore for InMemoryWorkflowPersistence {
 
     fn approve_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         approved_by: &str,
         feedback: Option<&str>,
@@ -378,9 +387,9 @@ impl GateDecisionStore for InMemoryWorkflowPersistence {
     ) -> Result<GateAnswer, EngineError> {
         let mut store = self.lock()?;
         let now = now.to_rfc3339();
-        let step = match store.waiting_gate_step(step_id)? {
+        let step = match store.waiting_gate_step(run_id, step_id) {
             Ok(step) => step,
-            Err(status) => return Ok(GateAnswer::NotWaiting { status }),
+            Err(answer) => return Ok(answer),
         };
         step.gate_approved_at = Some(now.clone());
         step.gate_approved_by = Some(approved_by.to_string());
@@ -397,6 +406,7 @@ impl GateDecisionStore for InMemoryWorkflowPersistence {
 
     fn reject_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
@@ -404,9 +414,9 @@ impl GateDecisionStore for InMemoryWorkflowPersistence {
     ) -> Result<GateAnswer, EngineError> {
         let mut store = self.lock()?;
         let now = now.to_rfc3339();
-        let step = match store.waiting_gate_step(step_id)? {
+        let step = match store.waiting_gate_step(run_id, step_id) {
             Ok(step) => step,
-            Err(status) => return Ok(GateAnswer::NotWaiting { status }),
+            Err(answer) => return Ok(answer),
         };
         step.gate_approved_by = Some(rejected_by.to_string());
         step.gate_feedback = feedback.map(String::from);
@@ -1537,6 +1547,7 @@ mod tests {
 
         assert_eq!(
             p.approve_gate(
+                &run.id,
                 &step_id,
                 "alice",
                 Some("looks good"),
@@ -1566,7 +1577,7 @@ mod tests {
 
         let selections = vec!["option-a".to_string(), "option-b".to_string()];
         assert_eq!(
-            p.approve_gate(&step_id, "bob", None, Some(&selections), chrono::Utc::now())
+            p.approve_gate(&run.id, &step_id, "bob", None, Some(&selections), chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -1592,7 +1603,7 @@ mod tests {
         let step_id = waiting_gate(&p, &run.id, 0);
 
         assert_eq!(
-            p.reject_gate(&step_id, "carol", Some("not ready"), chrono::Utc::now())
+            p.reject_gate(&run.id, &step_id, "carol", Some("not ready"), chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );

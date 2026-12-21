@@ -5,7 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-use runkon_ops::{ChangeWatcher, Changes, ItemText, NoAdd, OpsHost, PoolOps, QueueOps, Topic};
+use runkon_flow::status::WorkflowRunStatus;
+use runkon_flow::traits::persistence::{LeaseStore, NewRun, RunStore};
+use runkon_ops::{
+    ChangeWatcher, Changes, ItemText, NoAdd, OpsHost, PoolOps, QueueOps, RunOps, Topic,
+};
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore, SchemaStore,
     SqlitePoolStore,
@@ -346,4 +350,89 @@ fn a_heartbeat_or_a_claims_renewal_alone_is_no_change() {
     // A runner whose lease ran out is a change.
     let gone = later + Duration::minutes(6);
     assert_eq!(poll(&mut watcher, gone), [Topic::Queue]);
+}
+
+// ---------------------------------------------------------------------------------------
+// The runs
+
+/// A watcher of pools and runs in memory, with the run store.
+fn watched_runs() -> (ChangeWatcher, Arc<InMemoryWorkflowPersistence>) {
+    let runs = Arc::new(InMemoryWorkflowPersistence::new());
+    let pools: Arc<dyn PoolStore> = Arc::new(InMemoryPoolStore::new(specs()).expect("specs"));
+    let ops = RunOps::new(runs.clone(), Arc::clone(&pools));
+    let watcher = ChangeWatcher::new(PoolOps::new(pools)).with_runs(ops);
+    (watcher, runs)
+}
+
+fn new_run(runs: &InMemoryWorkflowPersistence) -> String {
+    let new = NewRun {
+        workflow_name: "build".into(),
+        parent_run_id: String::new(),
+        dry_run: false,
+        trigger: "manual".into(),
+        definition_snapshot: None,
+        parent_workflow_run_id: None,
+    };
+    runs.create_run(new, now()).expect("create_run").id
+}
+
+#[test]
+fn every_topic_names_the_runs_when_they_are_watched() {
+    let (watcher, _) = watched_runs();
+    let every = watcher.every_topic();
+    assert_eq!(every.topics, [Topic::Pools, Topic::Runs]);
+    assert!(every.runs.is_empty(), "no ids: every run");
+}
+
+#[test]
+fn a_new_changed_or_ended_run_is_reported_with_its_id() {
+    let (mut watcher, runs) = watched_runs();
+    assert!(watcher.poll(now()).expect("poll").is_empty());
+
+    let run = new_run(&runs);
+    let changes = watcher.poll(now()).expect("poll");
+    assert_eq!(changes.topics, [Topic::Runs]);
+    assert_eq!(changes.runs, [run.clone()]);
+    assert!(watcher.poll(now()).expect("poll").is_empty());
+
+    let _ = runs
+        .update_run_status(&run, WorkflowRunStatus::Running, None, None, now())
+        .expect("running");
+    assert_eq!(watcher.poll(now()).expect("poll").runs, [run.clone()]);
+
+    let _ = runs
+        .update_run_status(&run, WorkflowRunStatus::Completed, None, None, now())
+        .expect("completed");
+    assert_eq!(watcher.poll(now()).expect("poll").runs, [run.clone()]);
+    assert!(watcher.poll(now()).expect("poll").is_empty());
+}
+
+#[test]
+fn a_renewed_or_lapsed_lease_is_no_change_of_a_run() {
+    let (mut watcher, runs) = watched_runs();
+    let run = new_run(&runs);
+    let generation = runs
+        .acquire_lease(&run, "tok", 60, now())
+        .expect("acquire_lease")
+        .expect("leased");
+    assert!(watcher.poll(now()).expect("poll").is_empty());
+
+    // The holder takes its lease again, as a renewal: the generation stays.
+    let later = now() + Duration::seconds(30);
+    let renewed = runs
+        .acquire_lease(&run, "tok", 60, later)
+        .expect("acquire_lease");
+    assert_eq!(renewed, Some(generation));
+    assert!(watcher.poll(later).expect("poll").is_empty());
+    // The lease runs out: the run is no longer held, which is no change of the run.
+    assert!(watcher.poll(later + Duration::hours(1)).expect("poll").is_empty());
+}
+
+#[test]
+fn the_json_has_the_run_ids_only_when_there_are_some() {
+    let json = serde_json::json!({ "topics": ["runs"], "runs": ["r1"] });
+    let changes: Changes = serde_json::from_value(json.clone()).expect("changes");
+    assert_eq!(changes.runs, ["r1"]);
+    assert_eq!(serde_json::to_value(&changes).unwrap(), json);
+    assert_eq!(Topic::Runs.to_string(), "runs");
 }

@@ -549,3 +549,68 @@ fn the_descriptions_have_the_crates_version_and_every_schema() {
         }
     }
 }
+
+/// The operations of [`working_queue_ops`], with the runs of its queue.
+fn ops_with_runs() -> Ops {
+    use std::sync::Arc;
+
+    use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+    use runkon_ops::RunOps;
+    use runkon_pool::{InMemoryPoolStore, PoolSpec};
+
+    let pools = Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)]).unwrap());
+    let runs = RunOps::new(Arc::new(InMemoryWorkflowPersistence::new()), pools);
+    working_queue_ops().with_runs(runs)
+}
+
+#[test]
+fn with_runs_the_descriptions_have_the_run_routes_and_every_schema() {
+    let [reads, all] = descriptions_of(&ops_with_runs()).map(|api| {
+        let mut found = Vec::new();
+        refs(&api, &mut found);
+        for target in found {
+            resolve(&api, target);
+        }
+        let mut ids: Vec<String> = operations(&api)
+            .into_iter()
+            .map(|(id, ..)| id)
+            .filter(|id| id.starts_with("runs."))
+            .collect();
+        ids.sort();
+        (ids, api)
+    });
+    assert_eq!(
+        reads.0,
+        ["runs.gate", "runs.get", "runs.list", "runs.needs_person"]
+    );
+    assert_eq!(
+        all.0,
+        [
+            "runs.answer_gate",
+            "runs.cancel",
+            "runs.gate",
+            "runs.get",
+            "runs.list",
+            "runs.needs_person",
+            "runs.resume"
+        ]
+    );
+    let api = all.1;
+    let schemas = &api["components"]["schemas"];
+    let fields = schemas["RunView"]["properties"].as_object().unwrap();
+    for secret in ["owner_token", "lease_until", "generation"] {
+        assert!(!fields.contains_key(secret), "{secret}");
+    }
+    let answer = &api["paths"]["/runs/{run}/gates/{step}"]["post"]["responses"]["409"];
+    assert!(!answer.is_null(), "a second answer is described");
+}
+
+#[test]
+fn without_runs_the_descriptions_have_no_run_routes() {
+    for api in descriptions() {
+        let paths = api["paths"].as_object().unwrap();
+        assert!(paths
+            .keys()
+            .all(|path| !path.starts_with("/runs") && path != "/needs-person"));
+    }
+}

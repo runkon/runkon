@@ -6501,7 +6501,7 @@ impl World {
     fn answer_gate(&self, step: &str, run: &str, engine: &Engine) {
         assert_eq!(
             self.runs
-                .approve_gate(step, "a person", None, None, self.clock.now())
+                .approve_gate(run, step, "a person", None, None, self.clock.now())
                 .expect("approve_gate"),
             GateAnswer::Recorded
         );

@@ -38,14 +38,26 @@ pub fn gate_approval_state_from_fields(
 }
 
 /// Outcome of [`GateDecisionStore::approve_gate`] and [`GateDecisionStore::reject_gate`].
+///
+/// Only [`Recorded`](Self::Recorded) wrote anything; every other variant says why the
+/// write changed nothing. Non-exhaustive, so a later variant isn't a breaking change:
+/// a caller's match needs a `_` arm.
 #[must_use]
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateAnswer {
-    /// The step was waiting and the decision was recorded.
+    /// The step was a waiting gate of the run and the decision was recorded.
     Recorded,
-    /// The step was not waiting (already answered, timed out, or cancelled with its
-    /// run); nothing was written. `status` is the step's current status.
+    /// The step was a gate of the run but not waiting (already answered, timed out, or
+    /// cancelled with its run); nothing was written. `status` is the step's current
+    /// status. An earlier gate of the same run, already answered, lands here.
     NotWaiting { status: WorkflowStepStatus },
+    /// The step is a step of another run; nothing was written.
+    OtherRun,
+    /// The run has no gate step with this id: the step is missing, or it is not a gate
+    /// (for example a step suspended for a pool place, which is also `waiting`). Nothing
+    /// was written.
+    NoGate,
 }
 
 /// Gate decisions: reading a gate step's approval state and recording an approval or a
@@ -58,26 +70,35 @@ pub enum GateAnswer {
 ///
 /// **Contract** (see the
 /// [backend contract](crate::traits::persistence#backend-contract)): an answer is a
-/// compare-and-set on the step's `waiting` status, atomic with its write, so a gate is
-/// answered at most once. `gate_approved_at` and `ended_at` come from the caller's `now`.
+/// compare-and-set, atomic with its write, on four facts of the step: its id, its run
+/// (`workflow_run_id`), that it is a gate (`gate_type` is set), and its `waiting`
+/// status. So a gate is answered at most once, and an answer naming the wrong run, or a
+/// waiting step that isn't a gate, changes nothing. `gate_approved_at` and `ended_at`
+/// come from the caller's `now`.
 pub trait GateDecisionStore: Send + Sync {
     fn get_gate_approval(&self, step_id: &str) -> Result<GateApprovalState, EngineError>;
-    /// Approve a gate step. Applies only while the step's status is `waiting`: otherwise
-    /// nothing is written (not even `gate_approved_by` or feedback) and the result is
-    /// [`GateAnswer::NotWaiting`] with the step's status. A missing step is an error.
-    /// An applied approval sets `gate_approved_at` and `ended_at` to `now`.
+    /// Approve the gate step `step_id` of run `run_id`. Applies only while the step is a
+    /// gate of that run and its status is `waiting`: otherwise nothing is written (not
+    /// even `gate_approved_by` or feedback) and the result says why:
+    /// [`GateAnswer::NotWaiting`] with the step's status, [`GateAnswer::OtherRun`] for a
+    /// step of another run, or [`GateAnswer::NoGate`] for a missing step or one that
+    /// isn't a gate. A missing step is not an error. An applied approval sets
+    /// `gate_approved_at` and `ended_at` to `now`.
     fn approve_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         approved_by: &str,
         feedback: Option<&str>,
         selections: Option<&[String]>,
         now: DateTime<Utc>,
     ) -> Result<GateAnswer, EngineError>;
-    /// Reject a gate step. Applies only while the step is `waiting`, like
-    /// [`approve_gate`](Self::approve_gate); an applied rejection sets `ended_at = now`.
+    /// Reject the gate step `step_id` of run `run_id`. Applies only while the step is a
+    /// waiting gate of that run, like [`approve_gate`](Self::approve_gate), with the
+    /// same results; an applied rejection sets `ended_at = now`.
     fn reject_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,

@@ -1,11 +1,12 @@
 //! The types a web API shows or takes have OpenAPI schemas (`utoipa` feature).
 
 use runkon_ops::{
-    Added, BeingFixedCleared, CapacityReset, CapacitySet, Changes, ClaimView, HolderView,
-    HoldsDropped, IdKind, ItemChanged, ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved,
-    NoAdd, PauseRequest, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId,
-    RemoveItems, Removed, Resumed, RetryItem, RunnerView, SetAfter, SetCapacity, StopAsked,
-    StopCancelled, Topic,
+    Added, AnswerGate, BeingFixedCleared, CancelRun, Cancelled, CapacityReset, CapacitySet,
+    Changes, ClaimView, GateAnswered, GateView, HolderView, HoldsDropped, IdKind, ItemChanged,
+    ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved, NeedsPerson, NoAdd, PauseRequest,
+    Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId, RemoveItems, Removed,
+    ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunnerView, SetAfter, SetCapacity,
+    StopAsked, StopCancelled, Topic,
 };
 use utoipa::openapi::schema::Schema;
 use utoipa::openapi::RefOr;
@@ -41,6 +42,14 @@ use utoipa::{OpenApi, ToSchema};
     StopAsked,
     StopCancelled,
     Topic,
+    RunPage,
+    RunDetail,
+    Cancelled,
+    GateView,
+    GateAnswered,
+    AnswerGate,
+    CancelRun,
+    ResumeRun,
 )))]
 struct Api;
 
@@ -93,6 +102,22 @@ fn every_view_request_result_and_refusal_has_a_schema() {
         "StopAsked",
         "StopCancelled",
         "Topic",
+        "RunPage",
+        "RunView",
+        "RunDetail",
+        "StepView",
+        "StepGate",
+        "FanOutView",
+        "Cancelled",
+        "GateView",
+        "GateChoice",
+        "GateAnswerView",
+        "GateAnswered",
+        "NextWait",
+        "AnswerGate",
+        "GateDecision",
+        "CancelRun",
+        "ResumeRun",
     ] {
         assert!(schemas[name].is_object(), "{name} has no schema");
     }
@@ -132,12 +157,23 @@ fn the_schemas_match_the_json() {
             "invalid_placement",
             "invalid_after",
             "invalid_pause",
-            "invalid_request"
+            "invalid_request",
+            "run_not_found",
+            "run_ended",
+            "run_not_resumable",
+            "run_not_queued",
+            "invalid_cursor",
+            "invalid_limit",
+            "gate_not_found",
+            "gate_not_waiting",
+            "gate_of_other_run",
+            "step_id_missing",
+            "unknown_selection"
         ])
     );
     assert_eq!(
         schemas["Topic"]["enum"],
-        serde_json::json!(["pools", "queue"])
+        serde_json::json!(["pools", "queue", "runs"])
     );
     let since = &schemas["HolderView"]["properties"]["since"];
     assert_eq!(since["format"], "date-time");
@@ -280,4 +316,36 @@ fn the_views_never_describe_a_token() {
     let runner = schemas_of::<RunnerView>();
     let properties = runner["RunnerView"]["properties"].as_object().unwrap();
     assert!(!properties.contains_key("generation"));
+}
+
+#[test]
+fn the_runs_have_schemas_without_the_lease_token() {
+    let api = serde_json::to_value(Api::openapi()).unwrap();
+    let schemas = &api["components"]["schemas"];
+    let run = schemas["RunView"]["properties"].as_object().expect("properties");
+    for hidden in ["owner_token", "lease_until", "generation", "inputs", "definition_snapshot"] {
+        assert!(!run.contains_key(hidden), "RunView shows {hidden}");
+    }
+    assert!(run.contains_key("held"));
+    let required = &schemas["AnswerGate"]["required"];
+    assert_eq!(*required, serde_json::json!(["decision"]));
+    assert_eq!(
+        schemas["GateDecision"]["enum"],
+        serde_json::json!(["approve", "reject"])
+    );
+    assert!(schemas["Refusal"]["properties"]["status"].is_object());
+}
+
+#[test]
+fn what_needs_a_person_has_a_schema_with_the_hosts_detail() {
+    let schemas = schemas_of::<NeedsPerson<TicketDetail>>();
+    for name in ["NeedsPerson", "PersonTask", "GateView", "ItemView", "TicketDetail"] {
+        assert!(schemas[name].is_object(), "{name} has no schema");
+    }
+    let mut found = Vec::new();
+    refs(&schemas, &mut found);
+    for target in found {
+        let name = target.trim_start_matches("#/components/schemas/");
+        assert!(schemas[name].is_object(), "{target} leads nowhere");
+    }
 }

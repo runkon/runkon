@@ -405,6 +405,7 @@ fn poll_resolver(
     match poll {
         GatePoll::Approved(feedback) => {
             let recorded = state.persistence.approve_gate(
+                &state.workflow_run_id,
                 step_id,
                 &actor,
                 feedback.as_deref(),
@@ -420,10 +421,13 @@ fn poll_resolver(
             })
         }
         GatePoll::Rejected(reason) => {
-            let recorded =
-                state
-                    .persistence
-                    .reject_gate(step_id, &actor, Some(&reason), chrono::Utc::now());
+            let recorded = state.persistence.reject_gate(
+                &state.workflow_run_id,
+                step_id,
+                &actor,
+                Some(&reason),
+                chrono::Utc::now(),
+            );
             if !resolver_decision_recorded(node, recorded, "rejection") {
                 return None;
             }
@@ -436,13 +440,21 @@ fn poll_resolver(
 }
 
 /// Whether a resolver's decision was recorded. When the step was no longer waiting, a
-/// manual decision (or a cancel) landed first: the next loop iteration reads it.
+/// manual decision (or a cancel) landed first: the next loop iteration reads it. Any
+/// other answer that changed nothing is logged and treated the same way.
 fn resolver_decision_recorded(node: &GateNode, recorded: Result<GateAnswer>, what: &str) -> bool {
     match recorded {
         Ok(GateAnswer::Recorded) => true,
         Ok(GateAnswer::NotWaiting { status }) => {
             tracing::debug!(
                 "Gate '{}': resolver {what} not recorded; the step is already {status}",
+                node.name
+            );
+            false
+        }
+        Ok(other) => {
+            tracing::warn!(
+                "Gate '{}': resolver {what} not recorded; the store answered {other:?}",
                 node.name
             );
             false
@@ -1434,10 +1446,11 @@ mod tests {
     fn manual_decision_wins_over_resolver_decision() {
         let (mut state, cp, run_id) = make_state(VecSink::new());
         let cp2 = Arc::clone(&cp);
+        let rid = run_id.clone();
         // The resolver's poll lets "alice" approve, then reports Rejected.
         let (polls, _seen) = install_resolver(&mut state, move |_, params| {
             assert_eq!(
-                cp2.approve_gate(&params.step_id, "alice", None, None, chrono::Utc::now())
+                cp2.approve_gate(&rid, &params.step_id, "alice", None, None, chrono::Utc::now())
                     .unwrap(),
                 GateAnswer::Recorded
             );
@@ -1478,6 +1491,16 @@ mod tests {
             &node,
             Err(EngineError::Persistence("x".into())),
             "rejection"
+        ));
+        assert!(!resolver_decision_recorded(
+            &node,
+            Ok(GateAnswer::OtherRun),
+            "approval"
+        ));
+        assert!(!resolver_decision_recorded(
+            &node,
+            Ok(GateAnswer::NoGate),
+            "approval"
         ));
     }
 
@@ -1667,12 +1690,13 @@ mod tests {
     fn a_manual_decision_ends_a_wait_with_no_limit() {
         let (mut state, cp, run_id) = make_state(VecSink::new());
         let cp2 = Arc::clone(&cp);
+        let rid = run_id.clone();
         let (_polls, _seen) =
             install_resolver_for(&mut state, GateKind::HumanApproval, move |n, params| {
                 advance_gate_clock(HOUR);
                 if n == 25 {
                     assert_eq!(
-                        cp2.approve_gate(&params.step_id, "alice", None, None, chrono::Utc::now())
+                        cp2.approve_gate(&rid, &params.step_id, "alice", None, None, chrono::Utc::now())
                             .unwrap(),
                         GateAnswer::Recorded
                     );
@@ -1944,7 +1968,7 @@ mod tests {
         let (mut state, cp, run_id) = make_state(VecSink::new());
         let id = seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
         assert_eq!(
-            cp.approve_gate(&id, "alice", None, None, chrono::Utc::now())
+            cp.approve_gate(&run_id, &id, "alice", None, None, chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -1957,7 +1981,7 @@ mod tests {
         let (mut state, cp, run_id) = make_state(VecSink::new());
         let id = seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
         assert_eq!(
-            cp.reject_gate(&id, "alice", Some("not yet"), chrono::Utc::now())
+            cp.reject_gate(&run_id, &id, "alice", Some("not yet"), chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -1972,7 +1996,7 @@ mod tests {
         node.on_timeout = OnTimeout::Continue;
         let id = seed_waiting_row(&mut state, &cp, &run_id, &node, HOUR);
         assert_eq!(
-            cp.reject_gate(&id, "alice", Some("not yet"), chrono::Utc::now())
+            cp.reject_gate(&run_id, &id, "alice", Some("not yet"), chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );

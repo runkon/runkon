@@ -1,6 +1,6 @@
 # runkon-ops
 
-What people do with runkon from a CLI, a terminal UI or a web app, as functions with a typed request, result and refusal. So far it covers the pools (list them, set and reset their sizes) and the queue (list its items, each with what it waits for, and change it: add, move, remove, retry, hold, pause, stop), and finds out when they changed.
+What people do with runkon from a CLI, a terminal UI or a web app, as functions with a typed request, result and refusal. It covers the pools (list them, set and reset their sizes), the queue (list its items, each with what it waits for, and change it: add, move, remove, retry, hold, pause, stop) and the workflow runs (list and read them, cancel and resume them, answer their gates, and list what needs a person), and finds out when they changed.
 
 [![crates.io](https://img.shields.io/crates/v/runkon-ops.svg)](https://crates.io/crates/runkon-ops)
 [![docs.rs](https://docs.rs/runkon-ops/badge.svg)](https://docs.rs/runkon-ops)
@@ -70,9 +70,31 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 - **Who is fixing an item** is the caller, given as `by`, never part of the request.
 - `QueueChanges` has the same changes with the detail and the add requests as JSON, for a caller that isn't generic over the host, such as `runkon-http`.
 
+### Runs
+
+`RunOps::new(runs, pools)` works on the workflow store and the pool store the engines use, from any process. `with_queue(queue_ops)` adds the queue, for `resume`, for whether a runner is live, and for parked items in `needs_person`.
+
+| Operation | What it returns | Refusals |
+|---|---|---|
+| `list(query, now)` | a `RunPage`: runs newest first by the query's statuses, workflow and roots only, and the `next` cursor when the page is full | `invalid_cursor`, `invalid_limit` |
+| `get(run, now)` | a `RunDetail`: the `RunView`, its `StepView`s and its child runs | `run_not_found` |
+| `inputs(run)`, `definition(run)` | the run's inputs, its definition snapshot | `run_not_found` |
+| `cancel(run, reason, now)` | `Cancelled`: the run as it is now, and `runner_live` | `run_not_found`, `run_ended` |
+| `resume(run, step, now)` | the queue item that will resume it, as `retry` returns it | `run_not_queued`, `run_not_found`, `run_not_resumable`, the retry's |
+| `gate(run, step)` | a `GateView` of a waiting gate: prompt, options, earlier answers | `step_id_missing`, `run_not_found`, `gate_not_found`, `gate_not_waiting` |
+| `answer_gate(run, step, answer, by, now)` | `GateAnswered`: the gate with its answer, the run, and what it waits for next (`NextWait`) | `step_id_missing`, `run_not_found`, `unknown_selection`, `gate_of_other_run`, `gate_not_found`, `gate_not_waiting` |
+| `needs_person(now)` | each gate waiting for a person and each parked item nobody is fixing, oldest first | none |
+
+- **The lease token is never shown.** A `RunView` is a chosen set of fields, without the lease token, generation, inputs or definition snapshot; a `StepView` leaves out the step's outputs.
+- **An answer names its run and step.** The store checks that the step is a waiting gate of that run in the same write, so of two answers the first is kept and the second refused as `gate_not_waiting`, with the gate's `status` in the refusal. An answer to another run's step, or to an earlier gate of the same run, changes nothing.
+- **Who answers** is the caller's `by`, recorded as the gate's `approved_by`, never part of the request.
+- **`cancel`** writes `cancelling` with the reason. An engine holding the run, in any process, ends it at its next step boundary or gate poll, and a live runner ends one that no engine holds. With neither, the operation ends the run and the runs under it itself, and frees their pool places, through `runkon_queue::cancel::RunEnder`.
+- **`resume`** is for runs of the queue: a retry of the parked item with `ResumeFrom`. A run outside the queue is refused as `run_not_queued`; resuming it means starting a process, which is the host's.
+- **`needs_person`** lists a gate once, under its own run and step, also when a parent run shows its wait.
+
 ### Live updates
 
-`ChangeWatcher::poll(now)` reads the pools, and the queue when it was given one with `with_queue`, compares them with its last reading and returns the topics that differ: `pools` and `queue`. It sees changes by any process, and what no write announces, such as a size whose time limit ran out or a pause that ran out. A renewed lease or a runner's heartbeat is no change. The first poll only records, and a failed one keeps the last reading. It has no thread or timer, so call it in your own loop:
+`ChangeWatcher::poll(now)` reads the pools, the queue when it was given one with `with_queue`, and the runs that haven't ended when it was given a `RunOps` with `with_runs`, compares them with its last reading and returns the topics that differ: `pools`, `queue` and `runs`, with the ids of the runs that changed. It sees changes by any process, and what no write announces, such as a size whose time limit ran out or a pause that ran out. A renewed lease or a runner's heartbeat is no change. The first poll only records, and a failed one keeps the last reading. It has no thread or timer, so call it in your own loop:
 
 ```rust
 use runkon_ops::{ChangeWatcher, OpError, PoolOps};
@@ -91,7 +113,7 @@ fn watch(pools: PoolOps) -> Result<(), OpError> {
 
 Labels are compared too. The hook runs for every row at every poll, and a label with a running time in it, such as "for 5 min", is reported each time it moves.
 
-The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. For a web or phone app, [`runkon-http`](../runkon-http/) has the routes. The plan for the runs is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
+The crate has no async runtime and no HTTP. Calls block on the store, so an async host runs them on a blocking thread. For a web or phone app, [`runkon-http`](../runkon-http/) has the routes. The design is in [docs/design/operations-and-http.md](../docs/design/operations-and-http.md).
 
 ## Install
 

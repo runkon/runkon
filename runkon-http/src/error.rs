@@ -25,6 +25,10 @@ pub struct ErrorBody {
     /// The ids the error is about, as the caller gave them. Empty for an error that isn't an
     /// operation's refusal.
     pub ids: Vec<RefusedId>,
+    /// The status of what a refusal is about, when that is its reason: a gate's status for
+    /// `gate_not_waiting`, a run's for `run_ended`. Left out otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 /// The errors that aren't an operation's refusal.
@@ -109,6 +113,11 @@ impl ApiError {
         Self::with_message(code, code.message())
     }
 
+    /// `invalid_query`, saying what is wrong.
+    pub(crate) fn invalid_query(message: impl Into<String>) -> Self {
+        Self::with_message(ApiCode::InvalidQuery, message)
+    }
+
     fn with_message(code: ApiCode, message: impl Into<String>) -> Self {
         Self {
             status: code.status(),
@@ -116,6 +125,7 @@ impl ApiError {
                 code: code.as_str().to_string(),
                 message: message.into(),
                 ids: Vec::new(),
+                status: None,
             },
             challenge: None,
         }
@@ -130,6 +140,7 @@ impl From<Refusal> for ApiError {
                 code: refusal.code.as_str().to_string(),
                 message: refusal.message,
                 ids: refusal.ids,
+                status: refusal.status,
             },
             challenge: None,
         }
@@ -191,6 +202,21 @@ mod tests {
         assert_eq!(refusal_status(RefusalKind::NotFound), 404);
         assert_eq!(refusal_status(RefusalKind::Conflict), 409);
         assert_eq!(refusal_status(RefusalKind::Invalid), 422);
+    }
+
+    #[test]
+    fn a_refusal_keeps_its_status() {
+        let refusal = Refusal::new(runkon_ops::RefusalCode::GateNotWaiting, "answered")
+            .with_status("completed");
+        let error = ApiError::from(refusal);
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.body.status.as_deref(), Some("completed"));
+        let json = serde_json::to_value(&error.body).unwrap();
+        assert_eq!(json["status"], "completed");
+
+        let plain = ApiError::new(ApiCode::Forbidden);
+        let json = serde_json::to_value(&plain.body).unwrap();
+        assert!(json.get("status").is_none(), "{json}");
     }
 
     #[test]

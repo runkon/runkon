@@ -697,12 +697,12 @@ macro_rules! flow_store_conformance {
                 let reject = waiting_gate(p, &id, gen, clock.now());
                 let approved = clock.advance(3);
                 assert_eq!(
-                    p.approve_gate(&approve, "alice", None, None, approved).unwrap(),
+                    p.approve_gate(&id, &approve, "alice", None, None, approved).unwrap(),
                     ::runkon_flow::traits::persistence::GateAnswer::Recorded
                 );
                 let rejected = clock.advance(3);
                 assert_eq!(
-                    p.reject_gate(&reject, "bob", Some("no"), rejected).unwrap(),
+                    p.reject_gate(&id, &reject, "bob", Some("no"), rejected).unwrap(),
                     ::runkon_flow::traits::persistence::GateAnswer::Recorded
                 );
                 let steps = p.get_steps(&id).unwrap();

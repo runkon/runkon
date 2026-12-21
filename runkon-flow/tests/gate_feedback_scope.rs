@@ -144,6 +144,7 @@ fn new_run(p: &InMemoryWorkflowPersistence) -> String {
 /// Move a seeded row to `waiting`, as a gate does, then approve it.
 fn approve_seeded_row(
     p: &InMemoryWorkflowPersistence,
+    run_id: &str,
     id: &str,
     approved_by: &str,
     feedback: Option<&str>,
@@ -167,8 +168,15 @@ fn approve_seeded_row(
     )
     .unwrap();
     assert_eq!(
-        p.approve_gate(id, approved_by, feedback, selections, chrono::Utc::now())
-            .unwrap(),
+        p.approve_gate(
+            run_id,
+            id,
+            approved_by,
+            feedback,
+            selections,
+            chrono::Utc::now(),
+        )
+        .unwrap(),
         GateAnswer::Recorded
     );
 }
@@ -203,7 +211,7 @@ fn seed_decided_gate(
             chrono::Utc::now(),
         )
         .unwrap();
-    approve_seeded_row(p, &id, "tester", feedback, selections);
+    approve_seeded_row(p, run_id, &id, "tester", feedback, selections);
 }
 
 fn decisions(pairs: &[(&str, Option<&str>)]) -> HashMap<String, Result<Option<String>, String>> {
@@ -329,7 +337,24 @@ fn seed_dry_run_gate_row(p: &InMemoryWorkflowPersistence, run_id: &str, name: &s
             chrono::Utc::now(),
         )
         .unwrap();
-    approve_seeded_row(p, &id, "dry-run", None, None);
+    // The engine's own write: the row is no gate step, so no gate answer applies to it.
+    p.update_step(
+        &id,
+        StepUpdate {
+            generation: 0,
+            status: WorkflowStepStatus::Completed,
+            child_run_id: None,
+            result_text: Some("dry-run: auto-approved".to_string()),
+            context_out: None,
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        },
+        chrono::Utc::now(),
+    )
+    .unwrap();
 }
 
 fn timeout_def(on_timeout: runkon_flow::dsl::OnTimeout) -> WorkflowDef {
