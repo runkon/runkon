@@ -152,6 +152,11 @@ impl Call {
         self.action.item().unwrap_or_default().to_string()
     }
 
+    /// The name of the caller the authorizer said yes to, or `None` without an authorizer.
+    pub(crate) fn actor(&self) -> Option<String> {
+        self.actor.as_ref().map(|actor| actor.name().to_string())
+    }
+
     /// The query string, as `T`. A value it can't read is `invalid_query`; a name it doesn't
     /// know is ignored.
     pub(crate) fn query<T: DeserializeOwned>(&self) -> Result<T, ApiError> {
@@ -240,7 +245,7 @@ fn finish<T>(
     match result {
         Ok(value) => {
             if !action.is_read() {
-                tracing::info!(actor, %operation, pool, "changed");
+                tracing::info!(actor, %operation, pool, item, "changed");
             }
             Ok(value)
         }

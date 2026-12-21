@@ -14,13 +14,15 @@ use chrono::{DateTime, Duration, Utc};
 use futures_util::StreamExt;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_http::{Action, Actor, Authorizer, Denied, Ops};
-use runkon_ops::{ItemText, OpsHost, PoolOps, QueueOps};
+use runkon_ops::{ItemAction, ItemText, OpsHost, PoolOps, QueueOps, Refusal, RefusalCode};
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus,
     PoolStore,
 };
 use runkon_queue::{
-    InMemoryQueueStore, ItemId, NewItem, PhaseDef, Phases, QueueItem, QueueStore, RunnerStores,
+    AfterTarget, Claimant, GateDeath, InMemoryQueueStore, ItemId, NewItem, ParkReason, Pause,
+    PhaseDef, Phases, PoolHold, QueueError, QueueItem, QueueStore, RetryOption, RunnerBeat,
+    RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore, RunnerStores, StartHold,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,8 +72,10 @@ fn hooked(
     (Arc::new(HookedStore { inner, hook }), other)
 }
 
-/// A ticket, the test host's item.
+/// A ticket, the test host's item, and what a caller sends to add one.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
 pub struct Ticket {
     pub number: u32,
 }
@@ -84,11 +88,41 @@ pub struct TicketDetail {
     pub number: u32,
 }
 
-/// The test host: tickets of the repository `shop`.
+/// The test host: tickets of the repository `shop`. It adds a ticket once, by its number, but
+/// not ticket 0. It allows nothing on ticket 2, nor closing an item by hand.
 pub struct Tickets;
+
+/// The test host's refusal.
+pub fn not_allowed(why: &str) -> Refusal {
+    Refusal::new(RefusalCode::NotAllowed, why)
+}
 
 impl OpsHost<Ticket> for Tickets {
     type ItemDetail = TicketDetail;
+    type AddRequest = Ticket;
+
+    fn new_item(&self, ticket: Ticket) -> Result<NewItem<Ticket>, Refusal> {
+        if ticket.number == 0 {
+            return Err(not_allowed("there is no ticket 0"));
+        }
+        let plan = phases().plan(&[]).expect("a plan");
+        let key = format!("shop#{}", ticket.number);
+        Ok(NewItem::new(ticket, plan).with_unique_key(key))
+    }
+
+    fn may(&self, item: &QueueItem<Ticket>, action: &ItemAction) -> Result<(), Refusal> {
+        let closes = |option: &RetryOption| *option == RetryOption::CloseAsDone;
+        match action {
+            _ if item.payload.number == 2 => Err(not_allowed("ticket 2 stays as it is")),
+            ItemAction::Retry { option } if closes(option) => {
+                Err(not_allowed("tickets are closed in the tracker"))
+            }
+            ItemAction::SetAfter {
+                then: Some(option), ..
+            } if closes(option) => Err(not_allowed("tickets are closed in the tracker")),
+            _ => Ok(()),
+        }
+    }
 
     fn item(&self, item: &QueueItem<Ticket>) -> ItemText<TicketDetail> {
         let number = item.payload.number;
@@ -107,6 +141,11 @@ pub const OPEN_ITEM: &str = "01JA0000000000000000000001";
 pub const DONE_ITEM: &str = "01JA0000000000000000000002";
 /// The id of no item.
 pub const NO_ITEM: &str = "01JA0000000000000000000003";
+/// The parked item of [`full_queue_ops`]: ticket 4, held by a person, with nothing to resume.
+pub const PARKED_ITEM: &str = "01JA0000000000000000000004";
+/// The busy item of [`full_queue_ops`]: ticket 5, claimed and being started, holding on
+/// [`OPEN_ITEM`] with `after`.
+pub const BUSY_ITEM: &str = "01JA0000000000000000000005";
 
 /// The phases of the test host.
 pub fn phases() -> Phases {
@@ -123,7 +162,11 @@ pub fn phases() -> Phases {
 pub fn queue_ops(
     hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static,
 ) -> (Ops, Arc<InMemoryQueueStore>) {
-    let (pools, _) = hooked(hook);
+    let hook = Arc::new(hook);
+    let (pools, _) = hooked({
+        let hook = Arc::clone(&hook);
+        move || (*hook)()
+    });
     let queue = Arc::new(InMemoryQueueStore::new());
     let now = Utc::now();
     for (id, number) in [(OPEN_ITEM, 1), (DONE_ITEM, 2)] {
@@ -139,9 +182,13 @@ pub fn queue_ops(
     item.close_as_done(now).expect("close");
     assert!(queue.update(&item, now).expect("update").is_applied());
 
+    let runner = HookedRunner {
+        inner: Arc::clone(&queue),
+        hook: Box::new(move || (*hook)()),
+    };
     let stores = RunnerStores {
         queue: queue.clone(),
-        runner: queue.clone(),
+        runner: Arc::new(runner),
         pools: Arc::clone(&pools),
         runs: Arc::new(InMemoryWorkflowPersistence::new()),
     };
@@ -155,6 +202,59 @@ pub fn queue_ops(
 
 pub fn working_queue_ops() -> Ops {
     queue_ops(|| Ok(())).0
+}
+
+/// The operations of [`queue_ops`] with more in the queue: also [`PARKED_ITEM`] and
+/// [`BUSY_ITEM`], and a live runner that was told to stop.
+pub fn full_queue_ops() -> Ops {
+    full_queue_ops_with(|| Ok(()))
+}
+
+/// [`full_queue_ops`], with `hook` as in [`queue_ops`].
+pub fn full_queue_ops_with(
+    hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static,
+) -> Ops {
+    let (ops, queue) = queue_ops(hook);
+    let now = Utc::now();
+    let lease = Duration::hours(1);
+    for (id, number) in [(PARKED_ITEM, 4), (BUSY_ITEM, 5)] {
+        let id = ItemId::from_str(id).expect("a valid id");
+        let plan = phases().plan(&[]).expect("a plan");
+        let new = NewItem::new(Ticket { number }, plan).with_id(id);
+        queue
+            .enqueue(new.encode().expect("encode"), now)
+            .expect("enqueue");
+    }
+    let parked = ItemId::from_str(PARKED_ITEM).expect("a valid id");
+    let mut item = queue.get(&parked).expect("get").expect("stored");
+    let reason = ParkReason::Held {
+        note: "wait for the release".to_string(),
+    };
+    item.park(reason, now).expect("park");
+    assert!(queue.update(&item, now).expect("update").is_applied());
+
+    let busy = ItemId::from_str(BUSY_ITEM).expect("a valid id");
+    let open = ItemId::from_str(OPEN_ITEM).expect("a valid id");
+    let mut item = queue.get(&busy).expect("get").expect("stored");
+    let lookup = |id: &ItemId| -> Result<Option<AfterTarget>, QueueError> {
+        Ok(queue.get(id)?.map(|other| AfterTarget::of(&other)))
+    };
+    item.set_after(open, lookup, now).expect("set_after");
+    assert!(queue.update(&item, now).expect("update").is_applied());
+    let claimant = Claimant::agent("runner");
+    let claimed = queue.claim(&busy, &claimant, lease, now).expect("claim");
+    assert!(claimed.granted().is_some());
+
+    let RunnerClaim::Granted(runner) = queue
+        .acquire_runner(&RunnerInfo::new("host-1"), lease, now)
+        .expect("acquire_runner")
+    else {
+        panic!("a runner is live already");
+    };
+    assert!(queue.request_stop(now).expect("request_stop"));
+    let beat = queue.heartbeat(&runner, lease, &[], &[], now);
+    assert!(beat.expect("heartbeat").is_applied());
+    ops
 }
 
 pub fn working_ops() -> PoolOps {
@@ -308,6 +408,108 @@ impl Events {
                 .unwrap_or_else(|| panic!("not a changed message: {block}"));
             return Some(serde_json::from_str(data).expect("JSON"));
         }
+    }
+}
+
+/// The runner's store of [`queue_ops`], with the same hook as its pools at every read and
+/// every change that an operation makes.
+pub struct HookedRunner {
+    inner: Arc<InMemoryQueueStore>,
+    hook: Hook,
+}
+
+impl HookedRunner {
+    fn hook(&self) -> Result<(), QueueError> {
+        (self.hook)().map_err(|error| QueueError::backend(error.to_string()))
+    }
+}
+
+impl RunnerStore for HookedRunner {
+    fn acquire_runner(
+        &self,
+        info: &RunnerInfo,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<RunnerClaim, QueueError> {
+        self.inner.acquire_runner(info, lease, now)
+    }
+
+    fn heartbeat(
+        &self,
+        lease: &RunnerLease,
+        ttl: Duration,
+        holds: &[PoolHold],
+        start_holds: &[StartHold],
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<RunnerBeat>, QueueError> {
+        self.inner.heartbeat(lease, ttl, holds, start_holds, now)
+    }
+
+    fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        self.hook()?;
+        self.inner.request_stop(now)
+    }
+
+    fn cancel_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        self.hook()?;
+        self.inner.cancel_stop(now)
+    }
+
+    fn drop_holds(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
+        self.hook()?;
+        self.inner.drop_holds(now)
+    }
+
+    fn release_runner(
+        &self,
+        lease: &RunnerLease,
+        now: DateTime<Utc>,
+    ) -> Result<Fenced<()>, QueueError> {
+        self.inner.release_runner(lease, now)
+    }
+
+    fn runner(&self) -> Result<Option<RunnerRecord>, QueueError> {
+        self.hook()?;
+        self.inner.runner()
+    }
+
+    fn set_paused(
+        &self,
+        paused: Option<Pause>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<Pause>, QueueError> {
+        self.hook()?;
+        self.inner.set_paused(paused, now)
+    }
+
+    fn pause(&self) -> Result<Option<Pause>, QueueError> {
+        self.hook()?;
+        self.inner.pause()
+    }
+
+    fn run_resumes(&self, run_id: &str) -> Result<u32, QueueError> {
+        self.inner.run_resumes(run_id)
+    }
+
+    fn record_resume(&self, run_id: &str, now: DateTime<Utc>) -> Result<u32, QueueError> {
+        self.inner.record_resume(run_id, now)
+    }
+
+    fn clear_resumes(&self, run_id: &str) -> Result<bool, QueueError> {
+        self.inner.clear_resumes(run_id)
+    }
+
+    fn gate_death(&self, run_id: &str) -> Result<Option<GateDeath>, QueueError> {
+        self.inner.gate_death(run_id)
+    }
+
+    fn set_gate_death(
+        &self,
+        run_id: &str,
+        death: Option<GateDeath>,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        self.inner.set_gate_death(run_id, death, now)
     }
 }
 

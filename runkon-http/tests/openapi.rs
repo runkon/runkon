@@ -10,8 +10,8 @@ use axum::http::Request;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use common::{
-    disk_error, empty, json_request, queue_ops, request, send, working_queue_ops, Events, Fixed,
-    Reply, DONE_ITEM, NO_ITEM, OPEN_ITEM,
+    disk_error, empty, full_queue_ops_with, json_request, request, send, working_queue_ops, Events,
+    Fixed, Reply, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
 };
 use runkon_http::{openapi, read_only, with_changes, Actor, Denied, HttpConfig, Ops};
 use serde_json::{json, Value};
@@ -53,11 +53,57 @@ fn described(api: &Value) -> BTreeSet<Answer> {
     found
 }
 
+/// The bodies of [`requests`]: between them, every route's refusals, on the queue of
+/// [`full_queue_ops_with`].
+fn bodies() -> Vec<Value> {
+    let until = Utc::now() + chrono::Duration::hours(1);
+    let option = |name: &str| json!({ "option": name });
+    vec![
+        // The pools.
+        json!({ "capacity": 2 }),
+        json!({ "capacity": 2, "until": until }),
+        // Adding: one, one the host can't read, one it refuses, and next to no item.
+        json!({ "items": [{ "number": 9 }] }),
+        json!({ "items": [{ "nope": 1 }] }),
+        json!({ "items": [{ "number": 0 }] }),
+        json!({ "items": [{ "number": 9 }], "place": { "before": NO_ITEM } }),
+        // Moving.
+        json!({ "items": [OPEN_ITEM], "place": "first" }),
+        json!({ "items": ["x"], "place": "first" }),
+        json!({ "items": [NO_ITEM], "place": "first" }),
+        json!({ "items": [DONE_ITEM], "place": "first" }),
+        json!({ "items": [OPEN_ITEM], "place": { "before": NO_ITEM } }),
+        json!({ "items": [], "place": "first" }),
+        // Removing.
+        json!({ "items": [OPEN_ITEM] }),
+        json!({ "items": ["x"] }),
+        json!({ "items": [NO_ITEM] }),
+        json!({ "items": [DONE_ITEM] }),
+        json!({ "items": [BUSY_ITEM] }),
+        // Retrying.
+        json!({}),
+        json!({ "option": option("run_phase_again") }),
+        json!({ "option": option("close_as_done") }),
+        // Holding on another item.
+        json!({ "other": PARKED_ITEM }),
+        json!({ "other": OPEN_ITEM }),
+        json!({ "other": BUSY_ITEM }),
+        json!({ "other": "x" }),
+        json!({ "other": OPEN_ITEM, "option": option("run_phase_again") }),
+        json!({ "other": OPEN_ITEM, "option": option("close_as_done") }),
+        // Marking as being fixed.
+        json!({ "note": "on it", "until": until }),
+        json!({ "note": "on it", "until": "2020-01-01T00:00:00Z" }),
+        // Pausing.
+        json!({ "reason": "release" }),
+        json!({ "reason": "" }),
+    ]
+}
+
 /// Requests for one route that between them get every answer its operation can give.
 fn requests(method: &str, path: &str) -> Vec<Request<Body>> {
     let at = |id: &str| path.replace("{pool}", id).replace("{item}", id);
     let agent = at("agent");
-    let until = Utc::now() + chrono::Duration::hours(1);
     let typed = |body: String| {
         request(method, &agent)
             .header("content-type", "application/json")
@@ -81,27 +127,46 @@ fn requests(method: &str, path: &str) -> Vec<Request<Body>> {
         empty(request(method, &format!("{agent}?items=done"))),
         empty(request(method, &format!("{agent}?items=all"))),
     ];
-    for item in [OPEN_ITEM, DONE_ITEM, NO_ITEM] {
-        requests.push(empty(request(method, &at(item))));
-    }
-    for pool in ["agent", "merge:*", "merge:shop~2Fmain", "merg:*", "a~2"] {
-        for body in [
-            json!({ "capacity": 2 }),
-            json!({ "capacity": 2, "until": until }),
-        ] {
-            requests.push(json_request(method, &at(pool), &body));
+    let targets: Vec<String> = if path.contains("{pool}") {
+        ["agent", "merge:*", "merge:shop~2Fmain", "merg:*", "a~2"]
+            .map(at)
+            .to_vec()
+    } else if path.contains("{item}") {
+        let items = [
+            OPEN_ITEM,
+            DONE_ITEM,
+            NO_ITEM,
+            PARKED_ITEM,
+            BUSY_ITEM,
+            "not-an-id",
+        ];
+        items.map(at).to_vec()
+    } else {
+        vec![path.to_string()]
+    };
+    for target in &targets {
+        requests.push(empty(request(method, target)));
+        // A read takes no body.
+        if method != "GET" {
+            for body in bodies() {
+                requests.push(json_request(method, target, &body));
+            }
         }
     }
     requests
 }
 
-/// Send every request to every router, check each body, and collect the answers.
-async fn seen(api: &Value, routers: &[Router]) -> BTreeSet<Answer> {
+/// Makes a router, as it is before any request.
+type Make = Box<dyn Fn() -> Router>;
+
+/// Send every request to a new router of each kind, check each body, and collect the answers.
+async fn seen(api: &Value, routers: &[Make]) -> BTreeSet<Answer> {
     let mut seen = BTreeSet::new();
     for (id, method, path) in operations(api) {
         for router in routers {
             for request in requests(&method, &path) {
-                let reply = send(router, request).await;
+                // A new one each time, so a change doesn't decide the next answer.
+                let reply = send(&router(), request).await;
                 let operation = &api["paths"][&path][method.to_lowercase()];
                 check_reply(api, operation, &reply, &id);
                 let code = reply.body.get("code").map(|_| reply.code().to_string());
@@ -187,8 +252,24 @@ fn matches(api: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), S
                 }
             }
             "allOf" => {
-                for part in rule.as_array().unwrap() {
-                    matches(api, part, value, at)?;
+                // Each part describes some of the fields, so a part sees only its own, and
+                // between them they must describe every one.
+                let parts = rule.as_array().unwrap();
+                let own: Vec<BTreeSet<&str>> = parts
+                    .iter()
+                    .map(|part| described_fields(api, part))
+                    .collect();
+                for (name, _) in value.as_object().into_iter().flatten() {
+                    if !own.iter().any(|names| names.contains(name.as_str())) {
+                        return wrong(format!("{name} isn't described"));
+                    }
+                }
+                for (part, names) in parts.iter().zip(&own) {
+                    let mut seen = value.clone();
+                    if let Some(fields) = seen.as_object_mut() {
+                        fields.retain(|name, _| names.contains(name.as_str()));
+                    }
+                    matches(api, part, &seen, at)?;
                 }
             }
             "items" => {
@@ -218,6 +299,23 @@ fn matches(api: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// The names of the fields `schema` describes, through its `$ref` and `allOf`.
+fn described_fields<'a>(api: &'a Value, schema: &'a Value) -> BTreeSet<&'a str> {
+    let mut names = BTreeSet::new();
+    if let Some(target) = schema["$ref"].as_str() {
+        names.extend(described_fields(api, resolve(api, target)));
+    }
+    if let Some(parts) = schema["allOf"].as_array().or(schema["oneOf"].as_array()) {
+        for part in parts {
+            names.extend(described_fields(api, part));
+        }
+    }
+    if let Some(properties) = schema["properties"].as_object() {
+        names.extend(properties.keys().map(String::as_str));
+    }
+    names
 }
 
 fn is_a(value: &Value, name: &str) -> bool {
@@ -270,18 +368,59 @@ fn descriptions() -> [Value; 2] {
     descriptions_of(&working_queue_ops())
 }
 
+/// Every store read or change fails, on the queue of [`full_queue_ops_with`].
 fn failing_ops() -> Ops {
-    queue_ops(|| Err(disk_error())).0
+    full_queue_ops_with(|| Err(disk_error()))
+}
+
+/// The answers described that no request here gets, each with why. The others must all be
+/// seen.
+const UNSEEN: &[(&str, u16, &str)] = &[
+    // The host makes a new id for each item, so none is given twice.
+    ("queue.add", 422, "invalid_placement"),
+    // Only a writer racing each try gets these.
+    ("queue.remove", 409, "changed_meanwhile"),
+    ("queue.retry", 409, "changed_meanwhile"),
+    ("queue.set_after", 409, "changed_meanwhile"),
+    ("queue.release_after", 409, "changed_meanwhile"),
+    ("queue.mark_being_fixed", 409, "changed_meanwhile"),
+    ("queue.clear_being_fixed", 409, "changed_meanwhile"),
+    // The test host refuses these on ticket 2 only, which is done and so refused first.
+    ("queue.release_after", 409, "not_allowed"),
+    ("queue.mark_being_fixed", 409, "not_allowed"),
+    ("queue.clear_being_fixed", 409, "not_allowed"),
+];
+
+/// Every answer `seen` is described, and every answer described is seen, but those in
+/// [`UNSEEN`].
+#[track_caller]
+fn check_answers(seen: &BTreeSet<Answer>, described: &BTreeSet<Answer>) {
+    let undescribed: Vec<&Answer> = seen.difference(described).collect();
+    assert!(undescribed.is_empty(), "not described: {undescribed:?}");
+    let unseen: Vec<&Answer> = described
+        .difference(seen)
+        .filter(|(id, status, code)| {
+            !UNSEEN
+                .iter()
+                .any(|(unseen_id, unseen_status, unseen_code)| {
+                    id == unseen_id
+                        && status == unseen_status
+                        && code.as_deref() == Some(*unseen_code)
+                })
+        })
+        .collect();
+    assert!(unseen.is_empty(), "described, never seen: {unseen:?}");
 }
 
 #[tokio::test]
 async fn the_read_only_description_is_what_the_router_does() {
     let [api, _] = descriptions();
     let config = HttpConfig::default;
-    let routers = [
-        read_only(working_queue_ops(), config()),
-        read_only(failing_ops(), config()),
+    let routers: [Make; 2] = [
+        Box::new(move || read_only(working_queue_ops(), config())),
+        Box::new(move || read_only(failing_ops(), config())),
     ];
+    // The reads have nothing unseen.
     assert_eq!(seen(&api, &routers).await, described(&api));
 }
 
@@ -289,14 +428,17 @@ async fn the_read_only_description_is_what_the_router_does() {
 async fn the_description_with_changes_is_what_the_router_does() {
     let [_, api] = descriptions();
     let config = HttpConfig::default;
-    let answering = |answer| with_changes(working_queue_ops(), config(), Fixed::new(answer));
-    let routers = [
+    let answering = |answer: Result<Actor, Denied>| -> Make {
+        Box::new(move || with_changes(working_queue_ops(), config(), Fixed::new(answer.clone())))
+    };
+    let routers: [Make; 5] = [
         answering(Ok(Actor::new("ann"))),
         answering(Err(Denied::unauthenticated("log in first"))),
         answering(Err(Denied::forbidden("not you"))),
-        with_changes(failing_ops(), config(), Fixed::yes()),
+        Box::new(move || with_changes(failing_ops(), config(), Fixed::yes())),
+        Box::new(move || with_changes(common::full_queue_ops(), config(), Fixed::yes())),
     ];
-    assert_eq!(seen(&api, &routers).await, described(&api));
+    check_answers(&seen(&api, &routers).await, &described(&api));
 }
 
 #[tokio::test]
@@ -335,8 +477,21 @@ fn the_descriptions_list_their_routes() {
             "pools.list",
             "pools.reset_capacity",
             "pools.set_capacity",
+            "queue.add",
+            "queue.cancel_stop",
+            "queue.clear_being_fixed",
+            "queue.drop_holds",
             "queue.get",
-            "queue.list"
+            "queue.list",
+            "queue.mark_being_fixed",
+            "queue.move",
+            "queue.pause",
+            "queue.release_after",
+            "queue.remove",
+            "queue.resume",
+            "queue.retry",
+            "queue.set_after",
+            "queue.stop_runner"
         ]
     );
 }

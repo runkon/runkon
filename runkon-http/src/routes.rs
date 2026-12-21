@@ -7,15 +7,22 @@ use std::pin::Pin;
 use axum::response::Response;
 use axum::routing::MethodFilter;
 #[cfg(feature = "utoipa")]
-use runkon_ops::{CapacityReset, CapacitySet, Changes, RefusalCode};
-use runkon_ops::{ItemFilter, PoolView, SetCapacity};
+use runkon_ops::{
+    CapacityReset, CapacitySet, Changes, HoldsDropped, Moved, Paused, RefusalCode, Resumed,
+    StopAsked, StopCancelled,
+};
+use runkon_ops::{
+    ItemFilter, MarkBeingFixed, MoveItems, PauseRequest, PoolView, RemoveItems, RetryItem,
+    SetAfter, SetCapacity,
+};
+use runkon_queue::Placement;
 use serde::{Deserialize, Serialize};
 
 use crate::auth::Operation;
 use crate::dispatch::Call;
 use crate::error::ApiError;
 #[cfg(feature = "utoipa")]
-use crate::openapi::{Docs, QueryDocs, SchemaOf, Success};
+use crate::openapi::{Body, Docs, QueryDocs, SchemaOf, Success};
 
 pub(crate) struct Route {
     pub(crate) operation: Operation,
@@ -34,6 +41,7 @@ pub(crate) type Handling = Pin<Box<dyn Future<Output = Result<Response, ApiError
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verb {
     Get,
+    Post,
     Put,
     Delete,
 }
@@ -42,6 +50,7 @@ impl Verb {
     pub(crate) fn filter(self) -> MethodFilter {
         match self {
             Self::Get => MethodFilter::GET,
+            Self::Post => MethodFilter::POST,
             Self::Put => MethodFilter::PUT,
             Self::Delete => MethodFilter::DELETE,
         }
@@ -88,7 +97,7 @@ static ROUTES: &[Route] = &[
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Set the size of a pool or pattern, for good or until a time",
-            request: Some(SchemaOf::of::<SetCapacity>()),
+            request: Some(Body::Json(SchemaOf::of::<SetCapacity>())),
             success: Success::Json(SchemaOf::of::<CapacitySet>()),
             refusals: &[
                 RefusalCode::InvalidPoolId,
@@ -164,6 +173,255 @@ static ROUTES: &[Route] = &[
             query: &[],
         },
     },
+    Route {
+        operation: Operation::AddItems,
+        method: Verb::Post,
+        path: "/queue",
+        handler: add_items,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Add items, made by the host from its own requests, as one block",
+            request: Some(Body::AddItems),
+            success: Success::Added,
+            refusals: &[
+                RefusalCode::InvalidRequest,
+                RefusalCode::NotAllowed,
+                RefusalCode::AnchorNotFound,
+                RefusalCode::InvalidPlacement,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::MoveItems,
+        method: Verb::Post,
+        path: "/queue/move",
+        handler: move_items,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Move items as one block, in the order given",
+            request: Some(Body::Json(SchemaOf::of::<MoveItems>())),
+            success: Success::Json(SchemaOf::of::<Moved>()),
+            refusals: &[
+                RefusalCode::InvalidItemId,
+                RefusalCode::ItemNotFound,
+                RefusalCode::NotAllowed,
+                RefusalCode::AnchorNotFound,
+                RefusalCode::InvalidPlacement,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::RemoveItems,
+        method: Verb::Post,
+        path: "/queue/remove",
+        handler: remove_items,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Remove items, all or none; not one whose run hasn't ended",
+            request: Some(Body::Json(SchemaOf::of::<RemoveItems>())),
+            success: Success::Removed,
+            refusals: &[
+                RefusalCode::InvalidItemId,
+                RefusalCode::ItemNotFound,
+                RefusalCode::ItemInFlight,
+                RefusalCode::NotAllowed,
+                RefusalCode::ChangedMeanwhile,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::RetryItem,
+        method: Verb::Post,
+        path: "/queue/{item}/retry",
+        handler: retry_item,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Retry a parked item, with an option its park offers or the recommended one",
+            request: Some(Body::Json(SchemaOf::of::<RetryItem>())),
+            success: Success::ItemChanged,
+            refusals: &[
+                RefusalCode::InvalidItemId,
+                RefusalCode::ItemNotFound,
+                RefusalCode::ItemNotParked,
+                RefusalCode::OptionNotOffered,
+                RefusalCode::NotAllowed,
+                RefusalCode::ChangedMeanwhile,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::SetAfter,
+        method: Verb::Post,
+        path: "/queue/{item}/after",
+        handler: set_after,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Hold an item until another is done; a parked one is retried then",
+            request: Some(Body::Json(SchemaOf::of::<SetAfter>())),
+            success: Success::ItemChanged,
+            refusals: &[
+                RefusalCode::InvalidItemId,
+                RefusalCode::ItemNotFound,
+                RefusalCode::ItemDone,
+                RefusalCode::InvalidAfter,
+                RefusalCode::ItemNotParked,
+                RefusalCode::OptionNotOffered,
+                RefusalCode::NotAllowed,
+                RefusalCode::ChangedMeanwhile,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::ReleaseAfter,
+        method: Verb::Delete,
+        path: "/queue/{item}/after",
+        handler: release_after,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Release an item from its hold on another now",
+            request: None,
+            success: Success::ItemChanged,
+            refusals: &[
+                RefusalCode::InvalidItemId,
+                RefusalCode::ItemNotFound,
+                RefusalCode::ItemParked,
+                RefusalCode::ItemDone,
+                RefusalCode::NoAfterHold,
+                RefusalCode::NotAllowed,
+                RefusalCode::ChangedMeanwhile,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::MarkBeingFixed,
+        method: Verb::Post,
+        path: "/queue/{item}/fixing",
+        handler: mark_being_fixed,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Mark a parked item as being fixed by the caller, until a time",
+            request: Some(Body::Json(SchemaOf::of::<MarkBeingFixed>())),
+            success: Success::ItemChanged,
+            refusals: &[
+                RefusalCode::InvalidItemId,
+                RefusalCode::ItemNotFound,
+                RefusalCode::ItemNotParked,
+                RefusalCode::InvalidUntil,
+                RefusalCode::NotAllowed,
+                RefusalCode::ChangedMeanwhile,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::ClearBeingFixed,
+        method: Verb::Delete,
+        path: "/queue/{item}/fixing",
+        handler: clear_being_fixed,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Clear a parked item's being-fixed mark",
+            request: None,
+            success: Success::BeingFixedCleared,
+            refusals: &[
+                RefusalCode::InvalidItemId,
+                RefusalCode::ItemNotFound,
+                RefusalCode::ItemNotParked,
+                RefusalCode::NotAllowed,
+                RefusalCode::ChangedMeanwhile,
+            ],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::PauseQueue,
+        method: Verb::Put,
+        path: "/queue/pause",
+        handler: pause_queue,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Pause the runner: nothing new starts but what the pause allows",
+            request: Some(Body::Json(SchemaOf::of::<PauseRequest>())),
+            success: Success::Json(SchemaOf::of::<Paused>()),
+            refusals: &[RefusalCode::InvalidPause],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::ResumeQueue,
+        method: Verb::Delete,
+        path: "/queue/pause",
+        handler: resume_queue,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Clear the pause",
+            request: None,
+            success: Success::Json(SchemaOf::of::<Resumed>()),
+            refusals: &[],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::StopRunner,
+        method: Verb::Post,
+        path: "/queue/runner/stop",
+        handler: stop_runner,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Ask the live runner to stop at its next poll; runs go on",
+            request: None,
+            success: Success::Json(SchemaOf::of::<StopAsked>()),
+            refusals: &[],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::CancelStop,
+        method: Verb::Post,
+        path: "/queue/runner/cancel-stop",
+        handler: cancel_stop,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Withdraw a stop the runner wasn't told of yet",
+            request: None,
+            success: Success::Json(SchemaOf::of::<StopCancelled>()),
+            refusals: &[RefusalCode::StopAlreadyDelivered],
+            query: &[],
+        },
+    },
+    Route {
+        operation: Operation::DropHolds,
+        method: Verb::Post,
+        path: "/queue/runner/drop-holds",
+        handler: drop_holds,
+        needs_queue: true,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Ask the live runner to drop its holds on pools and ask the host again",
+            request: None,
+            success: Success::Json(SchemaOf::of::<HoldsDropped>()),
+            refusals: &[],
+            query: &[],
+        },
+    },
 ];
 
 /// The routes of a router: all of them, or only the reads; and those of the queue only when
@@ -235,6 +493,112 @@ fn get_item(call: Call) -> Handling {
     Box::pin(call.run(move |ops, now| ops.queue()?.get(&item, now)))
 }
 
+/// The body of `POST /queue`.
+///
+/// Unknown fields are refused, as for every body.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddItems {
+    /// The host's add requests, each the JSON of its
+    /// [`AddRequest`](runkon_ops::OpsHost::AddRequest). One that isn't is `invalid_request`,
+    /// and nothing is added.
+    pub items: Vec<serde_json::Value>,
+    /// Where the items go, as one block in the order given. By default behind every item.
+    #[serde(default = "behind_every_item")]
+    pub place: Placement,
+}
+
+fn behind_every_item() -> Placement {
+    Placement::Last
+}
+
+fn add_items(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let AddItems { items, place } = call.json().await?;
+        call.run(move |ops, now| ops.queue()?.add(items, place, now))
+            .await
+    })
+}
+
+fn move_items(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let MoveItems { items, place } = call.json().await?;
+        call.run(move |ops, now| ops.queue()?.move_items(&items, place, now))
+            .await
+    })
+}
+
+fn remove_items(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let RemoveItems { items } = call.json().await?;
+        call.run(move |ops, now| ops.queue()?.remove(&items, now))
+            .await
+    })
+}
+
+fn retry_item(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let RetryItem { option } = call.json().await?;
+        let item = call.item();
+        call.run(move |ops, now| ops.queue()?.retry(&item, option, now))
+            .await
+    })
+}
+
+fn set_after(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let SetAfter { other, option } = call.json().await?;
+        let item = call.item();
+        call.run(move |ops, now| ops.queue()?.set_after(&item, &other, option, now))
+            .await
+    })
+}
+
+fn release_after(call: Call) -> Handling {
+    let item = call.item();
+    Box::pin(call.run(move |ops, now| ops.queue()?.release_after(&item, now)))
+}
+
+fn mark_being_fixed(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let request: MarkBeingFixed = call.json().await?;
+        let item = call.item();
+        // Who is fixing it is the caller the authorizer named, never a name in the body.
+        let by = call.actor();
+        call.run(move |ops, now| ops.queue()?.mark_being_fixed(&item, &request, by, now))
+            .await
+    })
+}
+
+fn clear_being_fixed(call: Call) -> Handling {
+    let item = call.item();
+    Box::pin(call.run(move |ops, now| ops.queue()?.clear_being_fixed(&item, now)))
+}
+
+fn pause_queue(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let request: PauseRequest = call.json().await?;
+        call.run(move |ops, now| ops.queue()?.pause(&request, now))
+            .await
+    })
+}
+
+fn resume_queue(call: Call) -> Handling {
+    Box::pin(call.run(|ops, now| ops.queue()?.resume(now)))
+}
+
+fn stop_runner(call: Call) -> Handling {
+    Box::pin(call.run(|ops, now| ops.queue()?.stop_runner(now)))
+}
+
+fn cancel_stop(call: Call) -> Handling {
+    Box::pin(call.run(|ops, now| ops.queue()?.cancel_stop(now)))
+}
+
+fn drop_holds(call: Call) -> Handling {
+    Box::pin(call.run(|ops, now| ops.queue()?.drop_holds(now)))
+}
+
 /// These walk the table, so a new route is covered as it is added.
 #[cfg(test)]
 mod tests {
@@ -245,7 +609,7 @@ mod tests {
     use axum::http::{Request, StatusCode};
     use axum::Router;
     use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-    use runkon_ops::{ItemText, OpsHost, PoolOps, QueueOps};
+    use runkon_ops::{ItemText, NoAdd, OpsHost, PoolOps, QueueOps};
     use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
     use runkon_queue::{InMemoryQueueStore, PhaseDef, Phases, QueueItem, RunnerStores};
     use serde_json::Value;
@@ -270,6 +634,7 @@ mod tests {
 
     impl OpsHost<Value> for Host {
         type ItemDetail = String;
+        type AddRequest = NoAdd;
 
         fn item(&self, item: &QueueItem<Value>) -> ItemText<String> {
             ItemText::new("an item", item.payload.to_string())
@@ -300,6 +665,7 @@ mod tests {
             .collect();
         let method = match route.method {
             Verb::Get => "GET",
+            Verb::Post => "POST",
             Verb::Put => "PUT",
             Verb::Delete => "DELETE",
         };

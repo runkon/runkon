@@ -63,9 +63,9 @@ use crate::host::{ItemText, OpsHost};
 ///
 /// [`PoolStore::status`]: runkon_pool::PoolStore::status
 pub struct QueueOps<P, H> {
-    stores: RunnerStores,
+    pub(crate) stores: RunnerStores,
     phases: Phases,
-    host: Arc<H>,
+    pub(crate) host: Arc<H>,
     payload: PhantomData<fn() -> P>,
 }
 
@@ -151,34 +151,65 @@ where
     ///
     /// Refusals: `invalid_item_id`, `item_not_found`. Errors: as [`list`](Self::list).
     pub fn get(&self, item: &str, now: DateTime<Utc>) -> Result<ItemView<H::ItemDetail>, OpError> {
-        let id = ItemId::from_str(item).map_err(|_| {
-            Refusal::new(
-                RefusalCode::InvalidItemId,
-                format!("invalid item id {item:?}: it isn't the id of a queue item"),
-            )
-            .about(IdKind::Item, item)
-        })?;
-        let stored = self
-            .stores
+        let id = parse_item_id(item)?;
+        let stored = self.stored(&id, item)?;
+        let mut views = self.views(std::slice::from_ref(&stored), now)?;
+        // One item in, one view out.
+        views
+            .pop()
+            .ok_or_else(|| OpError::failed(format!("no view of item {item}")))
+    }
+
+    /// The item with `id`, or `item_not_found` naming it as `given`.
+    pub(crate) fn stored(&self, id: &ItemId, given: &str) -> Result<StoredItem, OpError> {
+        self.stores
             .queue
-            .get(&id)
+            .get(id)
             .map_err(OpError::failed)?
-            .ok_or_else(|| {
-                Refusal::new(
-                    RefusalCode::ItemNotFound,
-                    format!("no queue item has the id {item}"),
-                )
-                .about(IdKind::Item, item)
-            })?;
-        let decoded = decode::<P>(&stored)?;
-        if stored.is_done() {
-            let text = self.host.item(&decoded);
-            return Ok(item_view(&stored, text, None));
+            .ok_or_else(|| not_found(&[given]).into())
+    }
+
+    /// The views of `items`, as stored, each with what it waits for, in the order given.
+    /// Done items wait for nothing, so when every one is done only the items are read.
+    pub(crate) fn views(
+        &self,
+        items: &[StoredItem],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ItemView<H::ItemDetail>>, OpError> {
+        let decoded = items
+            .iter()
+            .map(decode::<P>)
+            .collect::<Result<Vec<_>, _>>()?;
+        if items.iter().all(StoredItem::is_done) {
+            return Ok(items
+                .iter()
+                .zip(&decoded)
+                .map(|(stored, item)| item_view(stored, self.host.item(item), None))
+                .collect());
         }
         let open = self.stores.queue.list_open().map_err(OpError::failed)?;
         let reading = self.read(open, now)?;
         let others = reading.decode::<P>()?;
-        Ok(self.view(&stored, &decoded, &reading, &others, now))
+        Ok(items
+            .iter()
+            .zip(&decoded)
+            .map(|(stored, item)| {
+                if stored.is_done() {
+                    item_view(stored, self.host.item(item), None)
+                } else {
+                    self.view(stored, item, &reading, &others, now)
+                }
+            })
+            .collect())
+    }
+
+    /// The view of `stored` with no wait, for an item that is no longer in the queue.
+    pub(crate) fn view_without_wait(
+        &self,
+        stored: &StoredItem,
+    ) -> Result<ItemView<H::ItemDetail>, OpError> {
+        let item = decode::<P>(stored)?;
+        Ok(item_view(stored, self.host.item(&item), None))
     }
 
     /// The pools and the runner at `now`, beside `items`.
@@ -317,8 +348,33 @@ impl Reading {
     }
 }
 
-fn decode<P: DeserializeOwned>(stored: &StoredItem) -> Result<QueueItem<P>, OpError> {
+pub(crate) fn decode<P: DeserializeOwned>(stored: &StoredItem) -> Result<QueueItem<P>, OpError> {
     stored.decode().map_err(OpError::failed)
+}
+
+/// `item` as an [`ItemId`], or `invalid_item_id`.
+pub(crate) fn parse_item_id(item: &str) -> Result<ItemId, OpError> {
+    ItemId::from_str(item).map_err(|_| {
+        item_refusal(
+            RefusalCode::InvalidItemId,
+            format!("invalid item id {item:?}: it isn't the id of a queue item"),
+            item,
+        )
+    })
+}
+
+/// A refusal with `code` about the one queue item `item`.
+pub(crate) fn item_refusal(code: RefusalCode, message: impl Into<String>, item: &str) -> OpError {
+    Refusal::new(code, message).about(IdKind::Item, item).into()
+}
+
+/// `item_not_found`, naming each of `given` as the caller gave it.
+pub(crate) fn not_found(given: &[&str]) -> Refusal {
+    let message = match given {
+        [one] => format!("no queue item has the id {one}"),
+        many => format!("no queue item has the ids {}", many.join(", ")),
+    };
+    Refusal::new(RefusalCode::ItemNotFound, message).about_all(IdKind::Item, given.iter().copied())
 }
 
 /// The pool where the runner put `item` for `phase`, as a holder or a waiter.
@@ -558,14 +614,16 @@ impl<T: QueueReads + ?Sized> QueueReads for Arc<T> {
 }
 
 /// `view` with its detail as JSON.
-fn as_json<D: Serialize>(view: ItemView<D>) -> Result<ItemView<serde_json::Value>, OpError> {
+pub(crate) fn as_json<D: Serialize>(
+    view: ItemView<D>,
+) -> Result<ItemView<serde_json::Value>, OpError> {
     view.map_detail(|detail| serde_json::to_value(detail).map_err(OpError::failed))
 }
 
 impl<D> ItemView<D> {
     /// This view with `f` applied to its detail, the one place the other fields are carried
     /// over.
-    fn map_detail<E>(
+    pub(crate) fn map_detail<E>(
         self,
         f: impl FnOnce(D) -> Result<E, OpError>,
     ) -> Result<ItemView<E>, OpError> {
@@ -634,7 +692,7 @@ impl<D> QueueView<D> {
 /// The schemas of the views that carry the host's detail, written by hand: each is named
 /// without the detail's type, and its `detail` refers to that type's own schema.
 #[cfg(feature = "utoipa")]
-mod schema {
+pub(crate) mod schema {
     use std::borrow::Cow;
 
     use utoipa::openapi::schema::{
@@ -645,20 +703,20 @@ mod schema {
 
     use super::*;
 
-    type Schemas = Vec<(String, RefOr<Schema>)>;
+    pub(crate) type Schemas = Vec<(String, RefOr<Schema>)>;
 
-    fn reference<T: ToSchema>() -> RefOr<Schema> {
+    pub(crate) fn reference<T: ToSchema>() -> RefOr<Schema> {
         Ref::from_schema_name(T::name()).into()
     }
 
-    fn nullable(schema: RefOr<Schema>) -> RefOr<Schema> {
+    pub(crate) fn nullable(schema: RefOr<Schema>) -> RefOr<Schema> {
         OneOfBuilder::new()
             .item(ObjectBuilder::new().schema_type(Type::Null))
             .item(schema)
             .into()
     }
 
-    fn array(items: RefOr<Schema>) -> RefOr<Schema> {
+    pub(crate) fn array(items: RefOr<Schema>) -> RefOr<Schema> {
         ArrayBuilder::new().items(items).into()
     }
 
@@ -670,7 +728,7 @@ mod schema {
     }
 
     /// The schema of `T` and of every type in it.
-    fn collect<T: ToSchema>(schemas: &mut Schemas) {
+    pub(crate) fn collect<T: ToSchema>(schemas: &mut Schemas) {
         schemas.push((T::name().into_owned(), T::schema()));
         T::schemas(schemas);
     }
@@ -749,7 +807,7 @@ mod schema {
     }
 
     /// An object with `fields`, each a name, its schema and whether it is required.
-    fn object<const N: usize>(
+    pub(crate) fn object<const N: usize>(
         fields: [(&str, RefOr<Schema>, bool); N],
         description: &str,
     ) -> RefOr<Schema> {

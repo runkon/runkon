@@ -37,7 +37,7 @@ use runkon_flow::traits::script_env_provider::NoOpScriptEnvProvider;
 use runkon_flow::types::{GatePlace, WaitingOn, WorkflowResult, WorkflowRun, NO_AGENT_POOL};
 use runkon_flow::{
     CancellationReason, ChildRunInput, FlowEngine, FlowEngineBuilder, ItemProviderRegistry,
-    RunCancellationCause,
+    LongToolCalls, RunCancellationCause, ToolCallReporter,
 };
 use runkon_pool::{
     Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore,
@@ -232,6 +232,8 @@ struct Probe {
     persistence: Arc<Mutex<Option<Arc<dyn WorkflowPersistence>>>>,
     cancel_run: Arc<Mutex<Option<String>>>,
     hooks: Arc<Mutex<HashMap<String, Hook>>>,
+    /// The tool-call reporter each step was given, by step name.
+    reporters: Arc<Mutex<HashMap<String, Option<ToolCallReporter>>>>,
 }
 
 impl Probe {
@@ -242,7 +244,18 @@ impl Probe {
             persistence: Arc::default(),
             cancel_run: Arc::default(),
             hooks: Arc::default(),
+            reporters: Arc::default(),
         }
+    }
+
+    /// The tool-call reporter the step `name` was given, once it ran.
+    fn reporter(&self, name: &str) -> Option<ToolCallReporter> {
+        self.reporters
+            .lock()
+            .unwrap()
+            .get(name)
+            .cloned()
+            .expect("the step ran")
     }
 
     /// Call `hook` in each step `name`, after the step has noted the places.
@@ -282,6 +295,11 @@ impl ActionExecutor for Probe {
         _info: &StepInfo,
         params: &ActionParams,
     ) -> Result<ActionOutput, EngineError> {
+        let reporter = params.extensions.get::<ToolCallReporter>();
+        self.reporters
+            .lock()
+            .unwrap()
+            .insert(params.name.clone(), reporter.map(|r| (*r).clone()));
         if params.name == "delay" && params.inputs.get("item.id").map(String::as_str) == Some("i2")
         {
             std::thread::sleep(Duration::from_millis(300));
@@ -3186,4 +3204,421 @@ fn a_foreach_child_that_loses_its_lease_leaves_its_sibling_waiting() {
     assert_eq!(cancel_reason(&result), None);
     assert_eq!(h.probe.seen("a").len(), 1, "the sibling ran its step");
     assert_ne!(h.run(&run_id).status, WorkflowRunStatus::Cancelled);
+}
+
+// ---------------------------------------------------------------------------
+// Long tool calls: an agent step gives its place back while its agent waits (#378)
+// ---------------------------------------------------------------------------
+
+against_both_pool_stores!(
+    a_long_tool_call_lends_the_place_to_another_run,
+    short_subagent_and_overlapping_calls_keep_the_place,
+    nothing_changes_with_the_setting_off_or_without_reports,
+    a_step_that_completes_while_its_place_is_away_leaves_none,
+    a_step_that_fails_while_its_place_is_away_leaves_none_and_its_retry_asks_again,
+    a_step_cancelled_while_its_place_is_away_leaves_none,
+    a_step_that_times_out_while_its_place_is_away_leaves_none,
+    a_run_whose_step_ended_with_its_place_away_waits_for_one_and_resumes,
+    the_runs_setting_overrides_the_engines,
+);
+
+const LONG_CALL: Duration = Duration::from_millis(50);
+const GIVE_BACK: LongToolCalls = LongToolCalls::GiveBackAfter(LONG_CALL);
+
+enum Tool {
+    Start(&'static str, bool),
+    End(&'static str),
+    Finish,
+}
+
+/// Drives the agent of the `call` step of a name: it reports the tool calls it is told to,
+/// in order, and returns once told to finish (each attempt of the step once).
+struct Agent(std::sync::mpsc::Sender<Tool>);
+
+impl Agent {
+    fn of(h: &Harness, step: &str) -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rx = Mutex::new(rx);
+        let probe = h.probe.clone();
+        let name = step.to_string();
+        h.probe.during(step, move |_| {
+            let reporter = probe.reporter(&name);
+            let rx = rx.lock().unwrap();
+            while let Ok(tool) = rx.recv() {
+                match (tool, &reporter) {
+                    (Tool::Finish, _) => return,
+                    (Tool::Start(id, runs_agent), Some(r)) => r.started(id, runs_agent),
+                    (Tool::End(id), Some(r)) => r.ended(id),
+                    _ => {}
+                }
+            }
+        });
+        Self(tx)
+    }
+
+    fn start(&self, id: &'static str) {
+        self.0.send(Tool::Start(id, false)).expect("the agent");
+    }
+
+    fn start_subagent(&self, id: &'static str) {
+        self.0.send(Tool::Start(id, true)).expect("the agent");
+    }
+
+    fn end(&self, id: &'static str) {
+        self.0.send(Tool::End(id)).expect("the agent");
+    }
+
+    fn finish(&self) {
+        self.0.send(Tool::Finish).expect("the agent");
+    }
+}
+
+impl Harness {
+    /// The same harness with an engine whose agent steps give places back as `setting` says.
+    fn long_tool_calls(mut self, store: &Pools, setting: LongToolCalls) -> Self {
+        self.engine = Arc::new(
+            FlowEngineBuilder::new()
+                .pool_store(Arc::clone(store))
+                .gate_resolver(PendingReview)
+                .event_sink(Box::new(ForwardSink(Arc::clone(&self.events))))
+                .long_tool_calls(setting)
+                .build()
+                .expect("engine"),
+        );
+        self
+    }
+}
+
+/// Whether `pool` is held by exactly `runs`, in any order.
+fn held_by(store: &Pools, pool: &str, runs: &[&String]) -> bool {
+    let mut held = holding(store, pool);
+    held.sort();
+    let mut want: Vec<String> = runs.iter().map(|r| r.to_string()).collect();
+    want.sort();
+    held == want
+}
+
+/// Check, over `span`, that `pool` stays held by `runs` exactly.
+fn stays_held(store: &Pools, pool: &str, runs: &[&String], span: Duration) {
+    let end = std::time::Instant::now() + span;
+    while std::time::Instant::now() < end {
+        assert!(
+            held_by(store, pool, runs),
+            "pool {pool} held by {:?}, not {runs:?}",
+            holding(store, pool)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Start `def`, whose step `step` takes a place in the agent pool, and have the step's agent
+/// start a long tool call `t`, until the run has given its place back.
+fn lend(
+    h: &Harness,
+    store: &Pools,
+    def: &WorkflowDef,
+    step: &str,
+) -> (String, std::thread::JoinHandle<WorkflowResult>, Agent) {
+    let agent = Agent::of(h, step);
+    let (run, engine) = h.start_on_thread(def);
+    eventually("the step holds its place", || {
+        held_by(store, "agent", &[&run]).then_some(())
+    });
+    agent.start("t");
+    eventually("the place is given back during the long call", || {
+        holding(store, "agent").is_empty().then_some(())
+    });
+    (run, engine, agent)
+}
+
+/// `call(name, None)`, with `retries` and `timeout`.
+fn call_with(name: &str, retries: u32, timeout: Option<&str>) -> WorkflowNode {
+    let WorkflowNode::Call(node) = call(name, None) else {
+        unreachable!("call() builds a call node");
+    };
+    WorkflowNode::Call(CallNode {
+        retries,
+        timeout: timeout.map(str::to_string),
+        ..node
+    })
+}
+
+fn a_long_tool_call_lends_the_place_to_another_run(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1)]);
+    let h = Harness::new(memory(), &store, &[]).long_tool_calls(&store, GIVE_BACK);
+    let (a, a_engine, first) = lend(&h, &store, &make_def("wa", vec![call("a", None)]), "a");
+
+    // Another run's agent step starts meanwhile.
+    let second = Agent::of(&h, "b");
+    let (b, b_engine) = h.start_on_thread(&make_def("wb", vec![call("b", None)]));
+    eventually("the second run's agent step starts", || {
+        held_by(&store, "agent", &[&b]).then_some(())
+    });
+    assert_eq!(holders_of(&h.probe.seen("b")[0], "agent"), vec![b.clone()]);
+
+    // The call ends: the first run has its place back at once, over the size.
+    first.end("t");
+    eventually("the first run takes its place back", || {
+        held_by(&store, "agent", &[&a, &b]).then_some(())
+    });
+    // Its agent goes on: a new call is reported, and the run holds the place throughout.
+    first.start("t2");
+    first.end("t2");
+    stays_held(&store, "agent", &[&a, &b], LONG_CALL);
+
+    // While the pool is over its size, nobody new is granted.
+    let (c, result) = h.start(&make_def("wc", vec![call("c", None)]));
+    let suspension = result.suspended.expect("the pool is over its size");
+    assert_eq!(suspension.pool.as_str(), "agent");
+    assert!(h.probe.seen("c").is_empty());
+    assert!(grant(&store, "agent").is_empty());
+
+    first.finish();
+    second.finish();
+    assert!(a_engine.join().expect("the engine's thread").all_succeeded);
+    assert!(b_engine.join().expect("the engine's thread").all_succeeded);
+    assert!(holding(&store, "agent").is_empty());
+    let line = waiters(&store, "agent");
+    assert_eq!(line.len(), 1);
+    assert_eq!(line[0].holder.id(), c);
+}
+
+fn short_subagent_and_overlapping_calls_keep_the_place(make_pools: MakePools) {
+    const SHORT: [&str; 8] = ["s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7"];
+    let threshold = Duration::from_millis(300);
+    let store = make_pools(&[("agent", 1)]);
+    let h = Harness::new(memory(), &store, &[])
+        .long_tool_calls(&store, LongToolCalls::GiveBackAfter(threshold));
+    let agent = Agent::of(&h, "a");
+    let (a, engine) = h.start_on_thread(&make_def("wf", vec![call("a", None)]));
+    eventually("the step holds its place", || {
+        held_by(&store, "agent", &[&a]).then_some(())
+    });
+
+    // A short call.
+    agent.start("short");
+    agent.end("short");
+    stays_held(&store, "agent", &[&a], threshold * 2);
+
+    // A call that runs a subagent.
+    agent.start_subagent("task");
+    stays_held(&store, "agent", &[&a], threshold * 2);
+    agent.end("task");
+
+    // A long call next to short ones that keep starting.
+    agent.start("long");
+    let mut previous = None;
+    for short in SHORT {
+        agent.start(short);
+        if let Some(previous) = previous {
+            agent.end(previous);
+        }
+        previous = Some(short);
+        stays_held(&store, "agent", &[&a], threshold / 5);
+    }
+    // Only the long call is left: the place goes back, and a new call takes it back at once.
+    agent.end(previous.expect("a short call"));
+    eventually("the place is given back", || {
+        holding(&store, "agent").is_empty().then_some(())
+    });
+    agent.start("next");
+    eventually("a new call takes the place back", || {
+        held_by(&store, "agent", &[&a]).then_some(())
+    });
+
+    agent.finish();
+    assert!(engine.join().expect("the engine's thread").all_succeeded);
+    assert!(holding(&store, "agent").is_empty());
+}
+
+fn nothing_changes_with_the_setting_off_or_without_reports(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1)]);
+
+    // The setting off (the default): the step gets no reporter and keeps its place.
+    let h = Harness::new(memory(), &store, &[]);
+    let agent = Agent::of(&h, "a");
+    let (a, engine) = h.start_on_thread(&make_def("wf", vec![call("a", None)]));
+    eventually("the step holds its place", || {
+        held_by(&store, "agent", &[&a]).then_some(())
+    });
+    agent.start("t");
+    stays_held(&store, "agent", &[&a], LONG_CALL * 4);
+    assert!(h.probe.reporter("a").is_none());
+    agent.finish();
+    assert!(engine.join().expect("the engine's thread").all_succeeded);
+
+    // The setting on, and an agent that reports no tool calls.
+    let h = Harness::new(memory(), &store, &[]).long_tool_calls(&store, GIVE_BACK);
+    let agent = Agent::of(&h, "a");
+    let (a, engine) = h.start_on_thread(&make_def("wf", vec![call("a", None)]));
+    eventually("the step holds its place", || {
+        held_by(&store, "agent", &[&a]).then_some(())
+    });
+    stays_held(&store, "agent", &[&a], LONG_CALL * 4);
+    assert!(h.probe.reporter("a").is_some());
+    agent.finish();
+    assert!(engine.join().expect("the engine's thread").all_succeeded);
+    assert!(holding(&store, "agent").is_empty());
+}
+
+fn a_step_that_completes_while_its_place_is_away_leaves_none(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1)]);
+    let h = Harness::new(memory(), &store, &[]).long_tool_calls(&store, GIVE_BACK);
+    let def = make_def("wf", vec![call("a", None), call("b", None)]);
+    let (run, engine, agent) = lend(&h, &store, &def, "a");
+    agent.finish();
+    let result = engine.join().expect("the engine's thread");
+    assert!(result.all_succeeded && result.suspended.is_none());
+    // The next step took a place at its boundary.
+    assert_eq!(holders_of(&h.probe.seen("b")[0], "agent"), vec![run]);
+    assert!(holding(&store, "agent").is_empty());
+    // The call ends late: nothing is taken back.
+    h.probe.reporter("a").expect("a reporter").ended("t");
+    assert!(holding(&store, "agent").is_empty());
+}
+
+fn a_step_that_fails_while_its_place_is_away_leaves_none_and_its_retry_asks_again(
+    make_pools: MakePools,
+) {
+    let store = make_pools(&[("agent", 1)]);
+    let h = Harness::new(memory(), &store, &[]).long_tool_calls(&store, GIVE_BACK);
+    let def = make_def("wf", vec![call_with("fail", 1, None)]);
+    let (run, engine, agent) = lend(&h, &store, &def, "fail");
+    let reporter = h.probe.reporter("fail").expect("a reporter");
+    agent.finish();
+    // The retry asks for the place again before its agent starts.
+    eventually("the retry holds the place", || {
+        (h.probe.seen("fail").len() == 2).then_some(())
+    });
+    assert_eq!(holders_of(&h.probe.seen("fail")[1], "agent"), vec![run]);
+    agent.finish();
+    let result = engine.join().expect("the engine's thread");
+    assert!(!result.all_succeeded);
+    assert!(holding(&store, "agent").is_empty());
+    // The first attempt's call ends late: nothing is taken back.
+    reporter.ended("t");
+    assert!(holding(&store, "agent").is_empty());
+}
+
+fn a_step_cancelled_while_its_place_is_away_leaves_none(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1)]);
+    let h = Harness::new(memory(), &store, &[]).long_tool_calls(&store, GIVE_BACK);
+    let def = make_def("wf", vec![call("a", None)]);
+    let (run, engine, agent) = lend(&h, &store, &def, "a");
+    h.engine
+        .cancel_run(&run, CancellationReason::UserRequested(None))
+        .expect("cancel_run");
+    // The call ends after the cancel: the place isn't taken back.
+    agent.end("t");
+    stays_held(&store, "agent", &[], LONG_CALL * 2);
+    agent.finish();
+    engine.join().expect("the engine's thread");
+    assert_eq!(h.run(&run).status, WorkflowRunStatus::Cancelled);
+    assert!(holding(&store, "agent").is_empty());
+}
+
+fn a_step_that_times_out_while_its_place_is_away_leaves_none(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1)]);
+    let h = Harness::new(memory(), &store, &[]).long_tool_calls(&store, GIVE_BACK);
+    let def = make_def("wf", vec![call_with("a", 0, Some("300ms"))]);
+    let (run, engine, agent) = lend(&h, &store, &def, "a");
+    std::thread::sleep(Duration::from_millis(400));
+    // The call ends after the timeout: the place isn't taken back.
+    agent.end("t");
+    stays_held(&store, "agent", &[], LONG_CALL * 2);
+    agent.finish();
+    let result = engine.join().expect("the engine's thread");
+    assert!(!result.all_succeeded);
+    let step = h
+        .steps(&run)
+        .into_iter()
+        .find(|s| s.step_name == "a")
+        .expect("the step's row");
+    assert_eq!(step.status, WorkflowStepStatus::TimedOut);
+    assert!(holding(&store, "agent").is_empty());
+}
+
+fn a_run_whose_step_ended_with_its_place_away_waits_for_one_and_resumes(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1)]);
+    let h = Harness::new(memory(), &store, &[]).long_tool_calls(&store, GIVE_BACK);
+    let def = make_def("wa", vec![call("a", None), call("a2", None)]);
+    let (a, a_engine, first) = lend(&h, &store, &def, "a");
+
+    let second = Agent::of(&h, "b");
+    let (b, b_engine) = h.start_on_thread(&make_def("wb", vec![call("b", None)]));
+    eventually("the second run holds the place", || {
+        held_by(&store, "agent", &[&b]).then_some(())
+    });
+
+    // The first run's step ends while its place is away: its next step asks for one.
+    first.finish();
+    let result = a_engine.join().expect("the engine's thread");
+    let suspension = result.suspended.expect("the pool is full");
+    assert_eq!(suspension.step, "a2");
+    assert!(held_by(&store, "agent", &[&b]), "the first run holds none");
+
+    second.finish();
+    assert!(b_engine.join().expect("the engine's thread").all_succeeded);
+    assert_eq!(grant(&store, "agent"), vec![Holder::run(a.clone(), "a2")]);
+    let resumed = h.resume(&def, &a);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(holders_of(&h.probe.seen("a2")[0], "agent"), vec![a]);
+    assert!(places(&store).is_empty());
+}
+
+fn the_runs_setting_overrides_the_engines(make_pools: MakePools) {
+    let store = make_pools(&[("agent", 1)]);
+
+    // The engine holds; the run gives back.
+    let mut h = Harness::new(memory(), &store, &[]);
+    h.exec.long_tool_calls = Some(GIVE_BACK);
+    let def = make_def("wf", vec![call("a", None)]);
+    let (_, engine, agent) = lend(&h, &store, &def, "a");
+    agent.finish();
+    assert!(engine.join().expect("the engine's thread").all_succeeded);
+    assert!(holding(&store, "agent").is_empty());
+
+    // The engine gives back; the run holds.
+    let mut h = Harness::new(memory(), &store, &[]).long_tool_calls(&store, GIVE_BACK);
+    h.exec.long_tool_calls = Some(LongToolCalls::Hold);
+    let agent = Agent::of(&h, "a");
+    let (a, engine) = h.start_on_thread(&def);
+    eventually("the step holds its place", || {
+        held_by(&store, "agent", &[&a]).then_some(())
+    });
+    agent.start("t");
+    stays_held(&store, "agent", &[&a], LONG_CALL * 4);
+    assert!(h.probe.reporter("a").is_none());
+    agent.finish();
+    assert!(engine.join().expect("the engine's thread").all_succeeded);
+    assert!(holding(&store, "agent").is_empty());
+}
+
+#[test]
+fn no_reporter_for_a_parallel_block_a_parents_place_or_the_gate_place() {
+    let store = pool_store(&[("agent", 1), ("merge", 1)]);
+    let child = make_def("child", vec![call("c", None)]);
+    let h = Harness::new(memory(), &store, &[child]).long_tool_calls(&store, GIVE_BACK);
+
+    // A parallel block: one place for several agents.
+    let (_, result) = h.start(&make_def("wf", vec![parallel(&["p1", "p2"], None)]));
+    assert!(result.all_succeeded);
+    assert!(h.probe.reporter("p1").is_none());
+    assert!(h.probe.reporter("p2").is_none());
+
+    // A child under its parent's place.
+    let (_, result) = h.start(&make_def("wf", vec![call_wf("child", Some("agent"))]));
+    assert!(result.all_succeeded);
+    assert!(h.probe.reporter("c").is_none());
+
+    // A step in the gate place's pool, next to one with a place of its own.
+    item_place(&store, "merge", "item-1");
+    let mut h = h;
+    h.exec.gate_place = Some(gate_place("merge"));
+    let def = make_def("wf", vec![call("g", Some("merge")), call("own", None)]);
+    let (_, result) = h.start(&def);
+    assert!(result.all_succeeded);
+    assert!(h.probe.reporter("g").is_none());
+    assert!(h.probe.reporter("own").is_some());
+    assert!(holding(&store, "agent").is_empty());
 }
