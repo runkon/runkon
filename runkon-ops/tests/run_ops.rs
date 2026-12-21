@@ -159,11 +159,47 @@ impl Setup {
         self.run_under(None)
     }
 
+    /// The run's lease generation, which a write of its steps has to name.
+    fn generation(&self, run: &str) -> i64 {
+        self.runs
+            .get_run(run)
+            .expect("get_run")
+            .expect("the run")
+            .generation
+    }
+
     fn set_status(&self, run: &str, status: WorkflowRunStatus) {
+        if status == WorkflowRunStatus::Waiting {
+            return self.set_waiting(run);
+        }
         let _ = self
             .runs
             .update_run_status(run, status, None, None, now())
             .expect("status");
+    }
+
+    /// `run` left `waiting` as an engine leaves it: under a lease that it then gives up.
+    fn set_waiting(&self, run: &str) {
+        let engine = "an-engine-that-left";
+        let generation = self
+            .runs
+            .acquire_lease(run, engine, 60, now())
+            .expect("acquire_lease")
+            .expect("leased");
+        let waiting_on = WaitingOn::Resource {
+            run_id: run.to_string(),
+            pool: PoolKey::new("agent"),
+            step: "build".into(),
+            since: now().to_rfc3339(),
+        };
+        assert!(self
+            .runs
+            .set_run_waiting(run, engine, generation, &waiting_on)
+            .expect("set_run_waiting"));
+        assert!(self
+            .runs
+            .release_lease(run, engine, generation)
+            .expect("release_lease"));
     }
 
     /// A step of `run` named `name`, made `waiting`; a gate for a person when `gate`.
@@ -172,7 +208,7 @@ impl Setup {
             .runs
             .insert_step(
                 NewStep {
-                    generation: 0,
+                    generation: self.generation(run),
                     workflow_run_id: run.to_string(),
                     step_name: name.to_string(),
                     role: if gate.is_some() { "gate" } else { "actor" }.to_string(),
@@ -186,7 +222,14 @@ impl Setup {
             )
             .expect("insert_step");
         self.runs
-            .update_step(&id, status_only(WorkflowStepStatus::Waiting), now())
+            .update_step(
+                &id,
+                StepUpdate {
+                    generation: self.generation(run),
+                    ..status_only(WorkflowStepStatus::Waiting)
+                },
+                now(),
+            )
             .expect("waiting");
         id
     }

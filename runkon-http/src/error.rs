@@ -104,7 +104,8 @@ pub(crate) fn refusal_status(kind: RefusalKind) -> StatusCode {
 #[derive(Debug)]
 pub(crate) struct ApiError {
     status: StatusCode,
-    body: ErrorBody,
+    /// Boxed to keep the `Err` of a handler's `Result` small.
+    body: Box<ErrorBody>,
     challenge: Option<HeaderValue>,
 }
 
@@ -121,12 +122,12 @@ impl ApiError {
     fn with_message(code: ApiCode, message: impl Into<String>) -> Self {
         Self {
             status: code.status(),
-            body: ErrorBody {
+            body: Box::new(ErrorBody {
                 code: code.as_str().to_string(),
                 message: message.into(),
                 ids: Vec::new(),
                 status: None,
-            },
+            }),
             challenge: None,
         }
     }
@@ -136,12 +137,12 @@ impl From<Refusal> for ApiError {
     fn from(refusal: Refusal) -> Self {
         Self {
             status: refusal_status(refusal.code.kind()),
-            body: ErrorBody {
+            body: Box::new(ErrorBody {
                 code: refusal.code.as_str().to_string(),
                 message: refusal.message,
                 ids: refusal.ids,
                 status: refusal.status,
-            },
+            }),
             challenge: None,
         }
     }
@@ -185,7 +186,7 @@ impl From<QueryRejection> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let mut response = (self.status, Json(self.body)).into_response();
+        let mut response = (self.status, Json(*self.body)).into_response();
         if let Some(challenge) = self.challenge {
             response.headers_mut().insert(WWW_AUTHENTICATE, challenge);
         }

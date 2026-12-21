@@ -392,18 +392,18 @@ fn a_new_changed_or_ended_run_is_reported_with_its_id() {
     let run = new_run(&runs);
     let changes = watcher.poll(now()).expect("poll");
     assert_eq!(changes.topics, [Topic::Runs]);
-    assert_eq!(changes.runs, [run.clone()]);
+    assert_eq!(changes.runs, std::slice::from_ref(&run));
     assert!(watcher.poll(now()).expect("poll").is_empty());
 
     let _ = runs
         .update_run_status(&run, WorkflowRunStatus::Running, None, None, now())
         .expect("running");
-    assert_eq!(watcher.poll(now()).expect("poll").runs, [run.clone()]);
+    assert_eq!(watcher.poll(now()).expect("poll").runs, std::slice::from_ref(&run));
 
     let _ = runs
         .update_run_status(&run, WorkflowRunStatus::Completed, None, None, now())
         .expect("completed");
-    assert_eq!(watcher.poll(now()).expect("poll").runs, [run.clone()]);
+    assert_eq!(watcher.poll(now()).expect("poll").runs, std::slice::from_ref(&run));
     assert!(watcher.poll(now()).expect("poll").is_empty());
 }
 

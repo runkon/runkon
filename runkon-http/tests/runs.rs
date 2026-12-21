@@ -15,9 +15,10 @@ use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::persistence::{
     GateStepInfo, NewRun, NewStep, StepUpdate, WorkflowPersistence,
 };
+use runkon_flow::types::WaitingOn;
 use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation, Ops};
 use runkon_ops::{PoolOps, RunOps};
-use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
+use runkon_pool::{InMemoryPoolStore, PoolKey, PoolSpec, PoolStore};
 use serde_json::{json, Value};
 
 /// The lease token of a run an engine holds, which no body may show.
@@ -70,11 +71,47 @@ impl Runs {
             .id
     }
 
+    /// The run's lease generation, which a write of its steps has to name.
+    fn generation(&self, run: &str) -> i64 {
+        self.runs
+            .get_run(run)
+            .expect("get_run")
+            .expect("the run")
+            .generation
+    }
+
     fn set_status(&self, run: &str, status: WorkflowRunStatus) {
+        if status == WorkflowRunStatus::Waiting {
+            return self.set_waiting(run);
+        }
         let _ = self
             .runs
             .update_run_status(run, status, None, None, Utc::now())
             .expect("status");
+    }
+
+    /// `run` left `waiting` as an engine leaves it: under a lease that it then gives up.
+    fn set_waiting(&self, run: &str) {
+        let engine = "an-engine-that-left";
+        let generation = self
+            .runs
+            .acquire_lease(run, engine, 60, Utc::now())
+            .expect("acquire_lease")
+            .expect("leased");
+        let waiting_on = WaitingOn::Resource {
+            run_id: run.to_string(),
+            pool: PoolKey::new("agent"),
+            step: "build".into(),
+            since: Utc::now().to_rfc3339(),
+        };
+        assert!(self
+            .runs
+            .set_run_waiting(run, engine, generation, &waiting_on)
+            .expect("set_run_waiting"));
+        assert!(self
+            .runs
+            .release_lease(run, engine, generation)
+            .expect("release_lease"));
     }
 
     fn status(&self, run: &str) -> WorkflowRunStatus {
@@ -97,7 +134,7 @@ impl Runs {
             .runs
             .insert_step(
                 NewStep {
-                    generation: 0,
+                    generation: self.generation(run),
                     workflow_run_id: run.to_string(),
                     step_name: "sign_off".into(),
                     role: "gate".into(),
@@ -111,7 +148,7 @@ impl Runs {
             )
             .expect("insert_step");
         let waiting = StepUpdate {
-            generation: 0,
+            generation: self.generation(run),
             status: WorkflowStepStatus::Waiting,
             child_run_id: None,
             result_text: None,
