@@ -9,9 +9,7 @@ use runkon_flow::dsl::GateKind;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
-use runkon_flow::traits::persistence::{
-    GateStepInfo, WorkflowPersistence,
-};
+use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRunStep};
 use runkon_ops::{
     AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, QueueOps, Refusal,
@@ -932,7 +930,12 @@ fn gate_json_that_cant_be_read_is_left_out() {
     let answered = ops
         .answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now())
         .expect("answered");
-    assert!(answered.gate.answer.expect("an answer").selections.is_empty());
+    assert!(answered
+        .gate
+        .answer
+        .expect("an answer")
+        .selections
+        .is_empty());
     set("gate_selections", "not json");
     let detail = ops.get(&run, now()).expect("get");
     assert_eq!(detail.steps.len(), 1);

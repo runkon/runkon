@@ -487,10 +487,7 @@ impl From<&WorkflowRun> for RunSummary {
 }
 
 /// The rule of [`WorkflowRun::lease_expired`] and [`RunSummary::lease_expired`].
-fn lease_expired(
-    lease_until: Option<&str>,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Option<bool> {
+fn lease_expired(lease_until: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Option<bool> {
     match lease_until {
         None => Some(true),
         Some(until) => WorkflowRun::parse_stored_time(until).map(|until| until < now),

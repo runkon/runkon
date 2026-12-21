@@ -454,6 +454,9 @@ mod tests {
 
         let found = roots_of(&runs, listed).expect("roots");
         let found: Vec<&str> = found.iter().map(|(_, root)| root.as_str()).collect();
-        assert_eq!(found, [root.id.as_str(), root.id.as_str(), other.id.as_str()]);
+        assert_eq!(
+            found,
+            [root.id.as_str(), root.id.as_str(), other.id.as_str()]
+        );
     }
 }

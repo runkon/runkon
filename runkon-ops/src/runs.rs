@@ -393,12 +393,7 @@ impl RunOps {
     }
 
     /// The result of the answer just recorded for the gate `step` of `run`.
-    fn answered(
-        &self,
-        run: &str,
-        step: &str,
-        now: DateTime<Utc>,
-    ) -> Result<GateAnswered, OpError> {
+    fn answered(&self, run: &str, step: &str, now: DateTime<Utc>) -> Result<GateAnswered, OpError> {
         let gate = gate_at(&self.steps(run)?, step)
             .ok_or_else(|| OpError::failed(format!("gate {step} of run {run} is gone")))?;
         let stored = self.stored(run)?;

@@ -15,9 +15,7 @@ use runkon_pool::{PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::reap::is_held;
-use super::{
-    is_waiting, item_place, live_phase, pool_err, with_causes, Next, PollReport, Runner,
-};
+use super::{is_waiting, item_place, live_phase, pool_err, with_causes, Next, PollReport, Runner};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{QueueHost, ResumeReason, RunResume};

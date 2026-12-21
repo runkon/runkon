@@ -13,10 +13,10 @@ use chrono::{DateTime, Duration, Utc};
 use serde::de::DeserializeOwned;
 
 use super::{with_causes, PollReport, Runner};
-use crate::item::StoredItem;
 use crate::error::QueueError;
 use crate::host::QueueHost;
 use crate::item::ItemId;
+use crate::item::StoredItem;
 use crate::phase::PhaseName;
 use crate::runner_store::{PoolHold, RunnerBeat, StartHold};
 use crate::Fenced;
