@@ -29,15 +29,24 @@ pub(crate) struct Route {
     pub(crate) method: Verb,
     pub(crate) path: &'static str,
     pub(crate) handler: fn(Call) -> Handling,
-    /// Whether it is mounted only when the operations have a queue.
-    pub(crate) needs_queue: bool,
-    /// Whether it is mounted only when the operations have runs.
-    pub(crate) needs_runs: bool,
+    /// What the operations must have for it to be mounted.
+    pub(crate) requires: Requires,
     #[cfg(feature = "utoipa")]
     pub(crate) docs: Docs,
 }
 
 pub(crate) type Handling = Pin<Box<dyn Future<Output = Result<Response, ApiError>> + Send>>;
+
+/// What the operations must have for a route to be mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Requires {
+    /// Nothing more than they all have.
+    Nothing,
+    /// A queue.
+    Queue,
+    /// Runs.
+    Runs,
+}
 
 /// The methods routes use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,8 +74,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/pools",
         handler: list_pools,
-        needs_queue: false,
-        needs_runs: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Every pool in use, and every configured key and pattern",
@@ -81,8 +89,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/pools/{pool}",
         handler: get_pool,
-        needs_queue: false,
-        needs_runs: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "One pool or pattern",
@@ -97,8 +104,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Put,
         path: "/pools/{pool}/capacity",
         handler: set_pool_capacity,
-        needs_queue: false,
-        needs_runs: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Set the size of a pool or pattern, for good or until a time",
@@ -118,8 +124,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Delete,
         path: "/pools/{pool}/capacity",
         handler: reset_pool_capacity,
-        needs_queue: false,
-        needs_runs: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Clear the size set on a pool or pattern, so its default applies again",
@@ -134,8 +139,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/events",
         handler: watch_events,
-        needs_queue: false,
-        needs_runs: false,
+        requires: Requires::Nothing,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Live updates: what changed, as it changes",
@@ -150,8 +154,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/queue",
         handler: list_queue,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "The runner, and the queue's items with what each waits for",
@@ -171,8 +174,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/queue/{item}",
         handler: get_item,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "One queue item, open or done, with what it waits for",
@@ -187,8 +189,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue",
         handler: add_items,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Add items, made by the host from its own requests, as one block",
@@ -208,8 +209,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/move",
         handler: move_items,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Move items as one block, in the order given",
@@ -230,8 +230,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/remove",
         handler: remove_items,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Remove items, all or none; not one whose run hasn't ended",
@@ -252,8 +251,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/{item}/retry",
         handler: retry_item,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Retry a parked item, with an option its park offers or the recommended one",
@@ -275,8 +273,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/{item}/after",
         handler: set_after,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Hold an item until another is done; a parked one is retried then",
@@ -300,8 +297,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Delete,
         path: "/queue/{item}/after",
         handler: release_after,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Release an item from its hold on another now",
@@ -324,8 +320,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/{item}/fixing",
         handler: mark_being_fixed,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Mark a parked item as being fixed by the caller, until a time",
@@ -347,8 +342,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Delete,
         path: "/queue/{item}/fixing",
         handler: clear_being_fixed,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Clear a parked item's being-fixed mark",
@@ -369,8 +363,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Put,
         path: "/queue/pause",
         handler: pause_queue,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Pause the runner: nothing new starts but what the pause allows",
@@ -385,8 +378,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Delete,
         path: "/queue/pause",
         handler: resume_queue,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Clear the pause",
@@ -401,8 +393,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/runner/stop",
         handler: stop_runner,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Ask the live runner to stop at its next poll; runs go on",
@@ -417,8 +408,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/runner/cancel-stop",
         handler: cancel_stop,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Withdraw a stop the runner wasn't told of yet",
@@ -433,8 +423,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/queue/runner/drop-holds",
         handler: drop_holds,
-        needs_queue: true,
-        needs_runs: false,
+        requires: Requires::Queue,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Ask the live runner to drop its holds on pools and ask the host again",
@@ -449,8 +438,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/runs",
         handler: list_runs,
-        needs_queue: false,
-        needs_runs: true,
+        requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "A page of workflow runs, newest first",
@@ -499,8 +487,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/runs/{run}",
         handler: get_run,
-        needs_queue: false,
-        needs_runs: true,
+        requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "One run, with its steps and the runs it started",
@@ -515,8 +502,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/runs/{run}/cancel",
         handler: cancel_run,
-        needs_queue: false,
-        needs_runs: true,
+        requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Cancel a run, and the runs under it",
@@ -531,8 +517,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/runs/{run}/resume",
         handler: resume_run,
-        needs_queue: false,
-        needs_runs: true,
+        requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Resume a queued run, through a retry of its parked item",
@@ -553,8 +538,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/runs/{run}/gates/{step}",
         handler: get_gate,
-        needs_queue: false,
-        needs_runs: true,
+        requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "A gate that waits: its prompt, options and earlier answers",
@@ -574,8 +558,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Post,
         path: "/runs/{run}/gates/{step}",
         handler: answer_gate,
-        needs_queue: false,
-        needs_runs: true,
+        requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "Approve or reject a gate, as the caller",
@@ -598,8 +581,7 @@ static ROUTES: &[Route] = &[
         method: Verb::Get,
         path: "/needs-person",
         handler: needs_person,
-        needs_queue: false,
-        needs_runs: true,
+        requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
             summary: "The gates and parked items a person must act on, oldest first",
@@ -621,8 +603,11 @@ pub(crate) fn mounted(
     ROUTES
         .iter()
         .filter(move |route| with_changes || route.operation.is_read())
-        .filter(move |route| has_queue || !route.needs_queue)
-        .filter(move |route| has_runs || !route.needs_runs)
+        .filter(move |route| match route.requires {
+            Requires::Nothing => true,
+            Requires::Queue => has_queue,
+            Requires::Runs => has_runs,
+        })
 }
 
 /// The body of `GET /pools`.
@@ -984,18 +969,24 @@ mod tests {
                     assert!(known.contains(&name), "{}", route.path);
                 }
             }
-            assert_eq!(
-                route.path.starts_with("/queue"),
-                route.needs_queue,
-                "{}",
-                route.path
-            );
-            assert_eq!(
-                route.path.starts_with("/runs") || route.path == "/needs-person",
-                route.needs_runs,
-                "{}",
-                route.path
-            );
+        }
+    }
+
+    #[test]
+    fn a_route_is_mounted_only_with_what_it_requires() {
+        for (has_queue, has_runs) in [(false, false), (true, false), (false, true), (true, true)] {
+            let found: Vec<Operation> = mounted(true, has_queue, has_runs)
+                .map(|route| route.operation)
+                .collect();
+            for route in ROUTES {
+                let expected = match route.requires {
+                    Requires::Nothing => true,
+                    Requires::Queue => has_queue,
+                    Requires::Runs => has_runs,
+                };
+                let name = route.operation;
+                assert_eq!(found.contains(&name), expected, "{name}");
+            }
         }
     }
 

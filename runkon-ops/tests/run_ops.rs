@@ -254,6 +254,7 @@ on_every_store!(
     a_listed_run_is_held_while_its_lease_lasts,
     a_gate_is_read_while_it_waits,
     the_answer_says_what_the_run_waits_for_next,
+    a_run_nothing_will_continue_waits_for_its_host,
     a_cancel_leaves_a_run_a_live_engine_holds,
     a_cancel_ends_a_run_whose_engine_died,
     a_cancel_ends_a_run_waiting_at_a_gate_with_no_engine,
@@ -518,6 +519,20 @@ fn the_answer_says_what_the_run_waits_for_next(open: Open) {
         .answer_gate(&held, &gate, &AnswerGate::approve(), "ann", now())
         .expect("answered");
     assert_eq!(answered.next, NextWait::Engine);
+}
+
+fn a_run_nothing_will_continue_waits_for_its_host(open: Open) {
+    let s = open();
+    // A runner is live, but has no item for either run.
+    s.live_runner();
+    for ops in [s.ops(), s.ops_with_queue()] {
+        let run = s.run();
+        let gate = s.gate(&run);
+        let answered = ops
+            .answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now())
+            .expect("answered");
+        assert_eq!(answered.next, NextWait::Host);
+    }
 }
 
 // ---------------------------------------------------------------------------------------

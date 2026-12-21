@@ -18,7 +18,7 @@ use super::renew::Reapable;
 use super::{
     flow_err, is_waiting, item_of_root, own_resource_wait, parent_of, pool_err, PollReport, Runner,
 };
-use crate::cancel::LIVE_STATUSES;
+use crate::cancel::{LIVE_STATUSES, UNENDED_STATUSES};
 use crate::claim::ClaimEnd;
 use crate::error::QueueError;
 use crate::event::QueueEvent;
@@ -449,13 +449,12 @@ where
     /// ended root: there is nothing to do then. An ancestor that isn't among the listed runs
     /// is read once.
     fn run_trees(&self, now: DateTime<Utc>) -> Result<BTreeMap<String, RunTree>, QueueError> {
-        let mut statuses = LIVE_STATUSES.to_vec();
-        // Only to see which trees an engine still holds, and to find roots through them.
-        statuses.push(WorkflowRunStatus::Cancelling);
+        // The `cancelling` ones are only to see which trees an engine still holds, and to find
+        // roots through them.
         let (cancelling, runs): (Vec<WorkflowRun>, Vec<WorkflowRun>) = self
             .stores
             .runs
-            .list_active_runs(&statuses)
+            .list_active_runs(&UNENDED_STATUSES)
             .map_err(flow_err)?
             .into_iter()
             .partition(|run| run.status == WorkflowRunStatus::Cancelling);

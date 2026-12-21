@@ -1228,12 +1228,13 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
         let tx = conn.savepoint().map_err(db_err)?;
         let changed = tx
             .execute(
-                "UPDATE workflow_run_steps SET gate_approved_at = :now, gate_approved_by = :approved_by, \
+                &format!(
+                    "UPDATE workflow_run_steps SET gate_approved_at = :now, gate_approved_by = :approved_by, \
                  gate_feedback = :feedback, gate_selections = :selections_json, \
                  context_out = COALESCE(:context_out, context_out), \
                  status = 'completed', ended_at = :now \
-                 WHERE id = :id AND workflow_run_id = :run_id AND gate_type IS NOT NULL \
-                 AND status = 'waiting'",
+                 WHERE {ANSWERABLE_GATE_WHERE}"
+                ),
                 named_params![
                     ":now": now,
                     ":approved_by": approved_by,
@@ -1262,10 +1263,11 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
         let tx = conn.savepoint().map_err(db_err)?;
         let changed = tx
             .execute(
-                "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, gate_feedback = :feedback, \
+                &format!(
+                    "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, gate_feedback = :feedback, \
                  status = 'failed', ended_at = :ended_at \
-                 WHERE id = :id AND workflow_run_id = :run_id AND gate_type IS NOT NULL \
-                 AND status = 'waiting'",
+                 WHERE {ANSWERABLE_GATE_WHERE}"
+                ),
                 named_params![
                     ":rejected_by": rejected_by,
                     ":feedback": feedback,
@@ -1316,6 +1318,12 @@ fn gate_answer(
         }),
     )
 }
+
+/// The `WHERE` of both gate answer writes: step `:id` is a waiting gate of run `:run_id`.
+/// [`gate_unanswerable`] reads the same facts to say why a write changed nothing, so change
+/// them together.
+const ANSWERABLE_GATE_WHERE: &str = "id = :id AND workflow_run_id = :run_id \
+     AND gate_type IS NOT NULL AND status = 'waiting'";
 
 /// Why an answer to step `step_id` of run `run_id` would change nothing, or `None`
 /// when the step is a waiting gate of that run.

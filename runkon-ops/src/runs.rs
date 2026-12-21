@@ -13,8 +13,10 @@ use runkon_flow::traits::persistence::{
 };
 use runkon_flow::types::{RunSummary, StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep};
 use runkon_pool::PoolStore;
-use runkon_queue::cancel::{is_held, is_summary_held, root_of, roots_of, RunEnder};
-use runkon_queue::{QueueStore, RetryOption, RunnerStore};
+use runkon_queue::cancel::{
+    is_held, is_summary_held, root_of, roots_of, RunEnder, UNENDED_STATUSES,
+};
+use runkon_queue::{QueueStore, RetryOption, RunnerStore, StoredItem};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -28,15 +30,6 @@ type LabelHook = dyn Fn(&RunView) -> Option<String> + Send + Sync;
 
 /// How many runs [`RunOps::list`] returns when the query sets no limit.
 pub const DEFAULT_RUN_PAGE: usize = 50;
-
-/// The statuses of a run that hasn't ended.
-const UNENDED: [WorkflowRunStatus; 5] = [
-    WorkflowRunStatus::Pending,
-    WorkflowRunStatus::Running,
-    WorkflowRunStatus::Waiting,
-    WorkflowRunStatus::NeedsResume,
-    WorkflowRunStatus::Cancelling,
-];
 
 /// What a person does with workflow runs, over the workflow store and the pool store the
 /// engines use.
@@ -73,6 +66,19 @@ struct RunQueue {
     items: Arc<dyn QueueStore>,
     runner: Arc<dyn RunnerStore>,
     changes: Arc<dyn QueueChanges>,
+}
+
+impl RunQueue {
+    /// The open item whose current phase's run is `root`, if there is one.
+    fn open_item_of_run(&self, root: &str) -> Result<Option<StoredItem>, OpError> {
+        let items = self
+            .items
+            .list_open()
+            .map_err(OpError::during("reading the queue"))?;
+        Ok(items
+            .into_iter()
+            .find(|item| item.phase_run() == Some(root)))
+    }
 }
 
 impl fmt::Debug for RunOps {
@@ -269,14 +275,7 @@ impl RunOps {
         };
         let stored = self.stored(run)?;
         let root = self.root(&stored)?;
-        let items = queue
-            .items
-            .list_open()
-            .map_err(OpError::during("reading the queue"))?;
-        let Some(item) = items
-            .iter()
-            .find(|item| item.phase_run() == Some(root.as_str()))
-        else {
+        let Some(item) = queue.open_item_of_run(&root)? else {
             return Err(not_queued(run));
         };
         let offered = item.park.as_ref().is_some_and(|park| {
@@ -370,12 +369,12 @@ impl RunOps {
             GateAnswer::Recorded => {}
             GateAnswer::NotWaiting { status } => return Err(gate_not_waiting(run, step, &status)),
             GateAnswer::OtherRun => {
-                return Err(Refusal::new(
+                return Err(gate_refusal(
                     RefusalCode::GateOfOtherRun,
+                    run,
+                    step,
                     format!("step {step} is a step of another run, not of run {run}"),
                 )
-                .about(IdKind::Run, run)
-                .about(IdKind::Step, step)
                 .into())
             }
             GateAnswer::NoGate => return Err(gate_not_found(run, step)),
@@ -513,14 +512,7 @@ impl RunOps {
         let Some(queue) = &self.queue else {
             return Ok(NextWait::Host);
         };
-        let items = queue
-            .items
-            .list_open()
-            .map_err(OpError::during("reading the queue"))?;
-        if !items
-            .iter()
-            .any(|item| item.phase_run() == Some(root.as_str()))
-        {
+        if queue.open_item_of_run(&root)?.is_none() {
             return Ok(NextWait::Host);
         }
         if self.runner_live(now)? {
@@ -544,7 +536,7 @@ impl RunOps {
     /// The runs that haven't ended.
     fn unended(&self) -> Result<Vec<WorkflowRun>, OpError> {
         self.runs
-            .list_active_runs(&UNENDED)
+            .list_active_runs(&UNENDED_STATUSES)
             .map_err(OpError::during("listing runs that haven't ended"))
     }
 
@@ -674,10 +666,7 @@ fn check_selections(
         return Ok(());
     }
     let refuse = |message: String| -> OpError {
-        Refusal::new(RefusalCode::UnknownSelection, message)
-            .about(IdKind::Run, run)
-            .about(IdKind::Step, step)
-            .into()
+        gate_refusal(RefusalCode::UnknownSelection, run, step, message).into()
     };
     if answer.decision == GateDecision::Reject {
         return Err(refuse("a rejection takes no selections".to_string()));
@@ -720,33 +709,40 @@ fn run_ended(run: &str, status: &WorkflowRunStatus) -> OpError {
     .into()
 }
 
+/// A refusal about the gate `step` of `run`.
+fn gate_refusal(code: RefusalCode, run: &str, step: &str, message: String) -> Refusal {
+    Refusal::new(code, message)
+        .about(IdKind::Run, run)
+        .about(IdKind::Step, step)
+}
+
 fn gate_not_for_person(run: &str, step: &str, kind: &GateKind) -> OpError {
-    Refusal::new(
+    gate_refusal(
         RefusalCode::GateNotForPerson,
+        run,
+        step,
         format!("gate {step} of run {run} is a {kind} gate, which no person answers"),
     )
-    .about(IdKind::Run, run)
-    .about(IdKind::Step, step)
     .into()
 }
 
 fn gate_not_found(run: &str, step: &str) -> OpError {
-    Refusal::new(
+    gate_refusal(
         RefusalCode::GateNotFound,
+        run,
+        step,
         format!("run {run} has no gate step {step}"),
     )
-    .about(IdKind::Run, run)
-    .about(IdKind::Step, step)
     .into()
 }
 
 fn gate_not_waiting(run: &str, step: &str, status: &WorkflowStepStatus) -> OpError {
-    Refusal::new(
+    gate_refusal(
         RefusalCode::GateNotWaiting,
+        run,
+        step,
         format!("gate {step} of run {run} isn't waiting ({status})"),
     )
-    .about(IdKind::Run, run)
-    .about(IdKind::Step, step)
     .with_status(status.to_string())
     .into()
 }

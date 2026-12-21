@@ -65,6 +65,12 @@ pub(crate) const LIVE_STATUSES: [WorkflowRunStatus; 4] = [
     WorkflowRunStatus::NeedsResume,
 ];
 
+/// The statuses of a run that hasn't ended: those of a live run, and `cancelling`.
+pub const UNENDED_STATUSES: [WorkflowRunStatus; 5] = {
+    let [a, b, c, d] = LIVE_STATUSES;
+    [a, b, c, d, WorkflowRunStatus::Cancelling]
+};
+
 /// What [`RunEnder::finish_cancelled`] did.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -304,7 +310,7 @@ impl<'a> RunEnder<'a> {
 /// Whether an engine holds `run`: it has an owner whose lease hasn't run out. One whose
 /// lease can't be read counts as held.
 pub fn is_held(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
-    run.owner_token.is_some() && !lease_ran_out(run, now)
+    held(run.owner_token.as_deref(), || lease_ran_out(run, now))
 }
 
 /// The root of `run`'s run tree, through `parent_workflow_run_id`: an ancestor that is
@@ -317,8 +323,14 @@ pub fn root_of(runs: &dyn WorkflowPersistence, run: &WorkflowRun) -> Result<Stri
 
 /// Whether an engine holds the listed `run`, as [`is_held`] says of a run.
 pub fn is_summary_held(run: &RunSummary, now: DateTime<Utc>) -> bool {
-    run.owner_token.is_some()
-        && !ran_out(run.lease_expired(now), &run.id, run.lease_until.as_deref())
+    held(run.owner_token.as_deref(), || {
+        ran_out(run.lease_expired(now), &run.id, run.lease_until.as_deref())
+    })
+}
+
+/// The rule of a held run: it has an owner, and the owner's lease hasn't run out.
+fn held(owner_token: Option<&str>, lease_ran_out: impl FnOnce() -> bool) -> bool {
+    owner_token.is_some() && !lease_ran_out()
 }
 
 /// Each of `listed` with the root of its run tree, as [`root_of`] finds it. An ancestor

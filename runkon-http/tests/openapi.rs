@@ -4,16 +4,20 @@
 mod common;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
 use chrono::{DateTime, Utc};
 use common::{
-    disk_error, empty, full_queue_ops_with, json_request, request, send, working_queue_ops, Events,
+    disk_error, empty, full_queue_ops_with, json_request, request, send, working_ops, working_queue_ops, Events,
     Fixed, Reply, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
 };
+use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_http::{openapi, read_only, with_changes, Actor, Denied, HttpConfig, Ops};
+use runkon_ops::RunOps;
+use runkon_pool::{InMemoryPoolStore, PoolSpec};
 use serde_json::{json, Value};
 
 /// An operation, a status, and the `code` if it is an error.
@@ -550,22 +554,35 @@ fn the_descriptions_have_the_crates_version_and_every_schema() {
     }
 }
 
-/// The operations of [`working_queue_ops`], with the runs of its queue.
-fn ops_with_runs() -> Ops {
-    use std::sync::Arc;
-
-    use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-    use runkon_ops::RunOps;
-    use runkon_pool::{InMemoryPoolStore, PoolSpec};
-
+/// Runs on stores of their own.
+fn run_ops() -> RunOps {
     let pools = Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)]).unwrap());
-    let runs = RunOps::new(Arc::new(InMemoryWorkflowPersistence::new()), pools);
-    working_queue_ops().with_runs(runs)
+    RunOps::new(Arc::new(InMemoryWorkflowPersistence::new()), pools)
+}
+
+/// The operations of [`working_queue_ops`], with runs.
+fn ops_with_runs() -> Ops {
+    working_queue_ops().with_runs(run_ops())
+}
+
+/// The pools and runs of the tests, with no queue.
+fn ops_with_runs_and_no_queue() -> Ops {
+    Ops::from(working_ops()).with_runs(run_ops())
 }
 
 #[test]
 fn with_runs_the_descriptions_have_the_run_routes_and_every_schema() {
-    let [reads, all] = descriptions_of(&ops_with_runs()).map(|api| {
+    assert_run_routes(&ops_with_runs());
+}
+
+#[test]
+fn with_runs_and_no_queue_the_descriptions_have_the_run_routes_and_every_schema() {
+    assert_run_routes(&ops_with_runs_and_no_queue());
+}
+
+/// The descriptions over `ops` have every run route, and every schema they name.
+fn assert_run_routes(ops: &Ops) {
+    let [reads, all] = descriptions_of(ops).map(|api| {
         let mut found = Vec::new();
         refs(&api, &mut found);
         for target in found {
