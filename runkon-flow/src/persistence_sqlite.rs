@@ -3067,8 +3067,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            table_count, 4,
-            "table count must remain 4 (3 canonical + schema history) after second call"
+            table_count, 5,
+            "table count must remain 5 (3 canonical + schema history + wake counter) \
+             after second call"
         );
     }
 

@@ -2879,8 +2879,9 @@ mod tests {
         let order = store
             .reposition(&[moving.id], Placement::Before(last.id), now)
             .unwrap();
-        // The block fits in the gap: one items row written, no child rows.
-        assert_eq!(changes() - start, 1);
+        // The block fits in the gap: one items row and the wake counter written, no child
+        // rows.
+        assert_eq!(changes() - start, 2);
         let ids: Vec<ItemId> = order.iter().map(|i| i.id).collect();
         assert_eq!(
             ids.len(),
