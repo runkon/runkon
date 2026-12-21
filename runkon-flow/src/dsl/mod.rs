@@ -4,7 +4,9 @@ mod api;
 mod lexer;
 mod parser;
 mod script_utils;
-pub(crate) use script_utils::is_root_relative_script;
+#[cfg(test)]
+pub(crate) use script_utils::looks_like_script_path;
+pub(crate) use script_utils::resolve_run;
 mod types;
 pub(crate) mod validation;
 
@@ -17,8 +19,9 @@ pub use parser::parse_duration_str;
 pub(crate) use parser::parse_workflow_file;
 pub use parser::parse_workflow_str;
 pub use script_utils::{
-    default_skills_dir, make_layered_script_resolver, make_script_resolver, resolve_script_path,
-    resolve_script_path_checked, script_search_roots,
+    default_skills_dir, find_script, make_layered_script_lookup, make_layered_script_resolver,
+    make_script_resolver, resolve_script_path, resolve_script_path_checked, script_search_layers,
+    script_search_roots, ResolvedScript, ScriptLayer, ScriptLookupError, SCRIPT_ENDINGS,
 };
 pub(crate) use types::effective_require_output;
 #[allow(unused_imports)]
@@ -34,6 +37,6 @@ pub use types::{
 };
 pub(crate) use types::{is_cost_template, parse_cost_ceiling};
 pub use validation::{
-    validate_script_steps, validate_workflow_semantics, ValidationContext, ValidationError,
-    ValidationReport, WorkflowLoadError,
+    check_script_steps, validate_script_steps, validate_workflow_semantics, ScriptStepReport,
+    ScriptStepTarget, ValidationContext, ValidationError, ValidationReport, WorkflowLoadError,
 };

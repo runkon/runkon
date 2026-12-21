@@ -1,12 +1,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use crate::dsl::{InputDecl, ScriptNode, WorkflowDef};
 use crate::engine::{handle_on_fail, record_step_stopped, record_step_success, ExecutionState};
 use crate::engine_error::Result;
 use crate::prompt_builder::build_variable_map;
-use crate::traits::persistence::{StepProgressUpdate, StepUpdate};
+use crate::traits::persistence::{ScriptSource, StepProgressUpdate, StepUpdate};
 
 use super::script_live::{LiveOutput, LiveSnapshot, StreamFilter, StreamKind};
 use std::sync::Arc;
@@ -828,80 +828,66 @@ fn run_script_once(
     }
 }
 
-/// When a non-templated `run` is missing from the worktree, resolve it through the same
-/// layers validation uses (`script_search_roots`: worktree, repo, fallback roots, each
-/// with its `<config_dir>/scripts` subdir) and run its shell-quoted canonical path.
+/// The command a script step runs, and the file it names with its layer.
 ///
-/// A templated `run`, a worktree hit, or a miss for a `run` that is not script-shaped
-/// (it may be a plain shell command) keeps `script_cmd` unchanged. A miss for a
-/// script-shaped `run` is an `Err` naming the roots searched. A candidate that exists but cannot be
-/// validated (unresolvable, or escaping its root) is an `Err`, never a silent fallback.
+/// A templated `run` keeps `script_cmd` and records no file. Otherwise
+/// [`crate::dsl::resolve_run`], over the worktree, repo and fallback layers, decides what
+/// `run` is, as validation does. A shell command keeps `script_cmd` and records nothing.
+/// The file at `run` in the worktree also keeps `script_cmd`; any other file runs its
+/// shell-quoted canonical path. A missing script, two matches in one folder, or a
+/// candidate that can't be validated (unresolvable, or escaping its root) is an `Err`,
+/// never a silent fallback.
 fn layered_script_cmd(
     state: &ExecutionState,
     node: &ScriptNode,
     script_cmd: String,
-) -> Result<String, String> {
+) -> Result<(String, Option<ScriptSource>), String> {
     let ctx = &state.run_ctx;
-    if node.run.contains("{{") || ctx.working_dir().join(&node.run).exists() {
-        return Ok(script_cmd);
+    if node.run.contains("{{") {
+        return Ok((script_cmd, None));
     }
-    let roots = crate::dsl::script_search_roots(
-        ctx.working_dir(),
+    let working_dir = ctx.working_dir();
+    let layers = crate::dsl::script_search_layers(
+        working_dir,
         ctx.repo_path(),
         ctx.fallback_roots(),
         ctx.config_dir(),
         None,
     );
-    let root_refs: Vec<&Path> = roots.iter().map(PathBuf::as_path).collect();
-    match crate::dsl::resolve_script_path_checked(&node.run, &root_refs)? {
-        Some(canonical) => {
-            tracing::debug!(
-                "script '{}': resolved from layered root: {}",
-                node.name,
-                canonical.display()
-            );
-            Ok(crate::prompt_builder::shell_quote(
-                &canonical.to_string_lossy(),
-            ))
-        }
-        None if looks_like_script_path(&node.run) => Err(format!(
-            "script '{}' not found in the worktree or any layered root (searched: {})",
-            node.run,
-            root_refs
-                .iter()
-                .map(|r| r.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-        None => {
-            tracing::debug!(
-                "script '{}': '{}' is not a script path; running as written",
-                node.name,
-                node.run
-            );
-            Ok(script_cmd)
-        }
+    let Some(found) =
+        crate::dsl::resolve_run(&node.run, working_dir, &layers).map_err(|e| e.to_string())?
+    else {
+        tracing::debug!(
+            "script '{}': '{}' is left to the shell; running as written",
+            node.name,
+            node.run
+        );
+        return Ok((script_cmd, None));
+    };
+    // The file in the worktree at `run` runs as written, as it always has.
+    let as_written = found.root == working_dir && found.candidate == working_dir.join(&node.run);
+    let file = if as_written {
+        &found.candidate
+    } else {
+        &found.path
+    };
+    let source = ScriptSource {
+        file: file.to_string_lossy().into_owned(),
+        layer: found.layer.label(),
+    };
+    if as_written {
+        return Ok((script_cmd, Some(source)));
     }
-}
-
-/// Whether `run` names a script file rather than a shell command: one token with no
-/// whitespace or shell metacharacters, relative, and either containing a `/` or ending in
-/// a common script extension. A miss for such a value fails visibly; anything else (`make`,
-/// `echo hi`, `python3.11`, an absolute path) is left for the shell.
-fn looks_like_script_path(run: &str) -> bool {
-    const SCRIPT_EXTS: [&str; 7] = ["sh", "bash", "zsh", "py", "rb", "js", "pl"];
-    let plain = !run.is_empty()
-        && !run
-            .chars()
-            .any(|c| c.is_whitespace() || "|&;<>()$`\\\"'*?[]{}!#~".contains(c));
-    if !plain || !crate::dsl::is_root_relative_script(run) {
-        return false;
-    }
-    run.contains('/')
-        || Path::new(run)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| SCRIPT_EXTS.contains(&e))
+    tracing::debug!(
+        "script '{}': resolved from the {} layer: {}",
+        node.name,
+        found.layer,
+        found.path.display()
+    );
+    Ok((
+        crate::prompt_builder::shell_quote(&found.path.to_string_lossy()),
+        Some(source),
+    ))
 }
 
 pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: u32) -> Result<()> {
@@ -987,8 +973,8 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         crate::prompt_builder::Unresolved::Strip,
     );
 
-    let script_cmd = match layered_script_cmd(state, node, script_cmd) {
-        Ok(cmd) => cmd,
+    let (script_cmd, script_source) = match layered_script_cmd(state, node, script_cmd) {
+        Ok(found) => found,
         Err(e) => {
             let step_id = super::insert_step_record(
                 state,
@@ -1082,13 +1068,14 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
     let max_attempts = 1 + node.retries;
     let mut last_error = String::new();
     for attempt in 0..max_attempts {
-        let step_id = super::begin_retry_attempt(
+        let step_id = super::begin_retry_attempt_with_script(
             state,
             &node.name,
             crate::constants::STEP_ROLE_SCRIPT,
             pos,
             iteration,
             attempt,
+            script_source.clone(),
         )?;
 
         let log_path = state.script_env_provider.script_log_path(
@@ -3042,8 +3029,166 @@ mod tests {
         assert!(out.contains("plain-command"), "out: {out}");
     }
 
+    /// Run `run` as a script step under `ctx` and return the step's rows.
+    fn exec_rows(
+        ctx: NoopRunContext,
+        run: &str,
+    ) -> (Result<()>, Vec<crate::types::WorkflowRunStep>) {
+        let (persistence, run_id) = make_persistence();
+        let mut state =
+            crate::test_helpers::make_test_execution_state(persistence.clone(), run_id.clone());
+        state.run_ctx = Arc::new(ctx) as Arc<dyn crate::traits::run_context::RunContext>;
+        let node = make_node("layered", run);
+        let res = execute_script(&mut state, &node, 0);
+        (res, persistence.get_steps(&run_id).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn name_without_ending_runs_a_fallback_py_and_records_it() {
+        let wd = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        write_exec(
+            base.path(),
+            ".conductor/scripts/x.py",
+            "#!/bin/sh\necho from-fallback-py\n",
+        );
+        let ctx = NoopRunContext::default()
+            .with_working_dir(wd.path())
+            .with_fallback_roots(crate::lookup::FallbackRoots::new([base.path()]).unwrap());
+        let (res, steps) = exec_rows(ctx, ".conductor/scripts/x");
+        assert!(res.is_ok(), "{res:?}");
+        let step = &steps[0];
+        assert_eq!(step.status, WorkflowStepStatus::Completed);
+        assert!(
+            step.context_out
+                .as_deref()
+                .unwrap_or_default()
+                .contains("from-fallback-py"),
+            "{step:?}"
+        );
+        let expected = base
+            .path()
+            .join(".conductor/scripts/x.py")
+            .canonicalize()
+            .unwrap();
+        assert_eq!(
+            step.script_file.as_deref(),
+            Some(expected.to_string_lossy().as_ref())
+        );
+        assert_eq!(step.script_layer.as_deref(), Some("fallback:0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repo_py_wins_over_fallback_sh() {
+        let wd = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let base = tempfile::tempdir().unwrap();
+        write_exec(
+            repo.path(),
+            ".conductor/scripts/x.py",
+            "#!/bin/sh\necho from-repo-py\n",
+        );
+        write_exec(
+            base.path(),
+            ".conductor/scripts/x.sh",
+            "#!/bin/sh\necho from-fallback-sh\n",
+        );
+        let ctx = NoopRunContext::default()
+            .with_working_dir(wd.path())
+            .with_repo_path(repo.path())
+            .with_fallback_roots(crate::lookup::FallbackRoots::new([base.path()]).unwrap());
+        let (res, steps) = exec_rows(ctx, ".conductor/scripts/x");
+        assert!(res.is_ok(), "{res:?}");
+        let out = steps[0].context_out.clone().unwrap_or_default();
+        assert!(out.contains("from-repo-py"), "{out}");
+        assert!(!out.contains("from-fallback-sh"), "{out}");
+        assert_eq!(steps[0].script_layer.as_deref(), Some("repo"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_matches_in_one_folder_fail_the_step_naming_both() {
+        let wd = tempfile::tempdir().unwrap();
+        write_exec(wd.path(), "scripts/x.sh", "#!/bin/sh\necho sh\n");
+        write_exec(wd.path(), "scripts/x.py", "#!/bin/sh\necho py\n");
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (res, steps) = exec_rows(ctx, "scripts/x");
+        assert!(res.is_err());
+        let step = &steps[0];
+        assert_ne!(step.status, WorkflowStepStatus::Completed);
+        let err = step.result_text.clone().unwrap_or_default();
+        assert!(err.contains("x.sh") && err.contains("x.py"), "{err}");
+    }
+
+    #[test]
+    fn shell_command_records_no_script() {
+        let wd = tempfile::tempdir().unwrap();
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (res, steps) = exec_rows(ctx, "echo plain-command");
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(steps[0].script_file, None);
+        assert_eq!(steps[0].script_layer, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_name_with_ending_records_the_worktree_file() {
+        let wd = tempfile::tempdir().unwrap();
+        write_exec(wd.path(), "scripts/x.sh", "#!/bin/sh\necho from-worktree\n");
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (res, steps) = exec_rows(ctx, "scripts/x.sh");
+        assert!(res.is_ok(), "{res:?}");
+        let step = &steps[0];
+        assert!(step
+            .context_out
+            .as_deref()
+            .unwrap_or_default()
+            .contains("from-worktree"));
+        let expected = wd.path().join("scripts/x.sh");
+        assert_eq!(
+            step.script_file.as_deref(),
+            Some(expected.to_string_lossy().as_ref())
+        );
+        assert_eq!(step.script_layer.as_deref(), Some("worktree"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exact_extensionless_worktree_file_runs_and_is_recorded() {
+        let wd = tempfile::tempdir().unwrap();
+        write_exec(wd.path(), "scripts/x", "#!/bin/sh\necho from-exact\n");
+        write_exec(wd.path(), "scripts/x.py", "#!/bin/sh\necho from-py\n");
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (res, steps) = exec_rows(ctx, "scripts/x");
+        assert!(res.is_ok(), "{res:?}");
+        let step = &steps[0];
+        let out = step.context_out.clone().unwrap_or_default();
+        assert!(out.contains("from-exact"), "{out}");
+        assert!(!out.contains("from-py"), "{out}");
+        let expected = wd.path().join("scripts/x");
+        assert_eq!(
+            step.script_file.as_deref(),
+            Some(expected.to_string_lossy().as_ref())
+        );
+        assert_eq!(step.script_layer.as_deref(), Some("worktree"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_command_records_no_script() {
+        let wd = tempfile::tempdir().unwrap();
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (res, steps) = exec_rows(ctx, "/bin/echo");
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(steps[0].script_file, None);
+        assert_eq!(steps[0].script_layer, None);
+    }
+
     #[test]
     fn looks_like_script_path_classification() {
+        use crate::dsl::looks_like_script_path;
         for yes in ["x.sh", "a/b", "tools/run.py", "./x"] {
             assert!(looks_like_script_path(yes), "{yes}");
         }
