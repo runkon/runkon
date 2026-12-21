@@ -20,6 +20,15 @@
 //! [`PoolKey::id`] turns a key into a [`PoolId`], which fits in a URL path. The `runkon-ops`
 //! crate has the operations a person runs on pools, with labels, checks and refusals.
 //!
+//! # Waking a waiting process
+//!
+//! The [`wake`] module has a stored wake-up signal: a counter, one per database, that the
+//! stores raise in the same transaction as each event that can let something start (here a
+//! place released or reaped, or a pool's size set or reset). The queue runner waits on it
+//! with [`WakeWatch`] instead of only polling. SQLite keeps it in `runkon_wake`
+//! (`create_wake_table`, `raise_wake`, `SqliteWakeSignal`); the in-memory stores share a
+//! [`WakeCounter`] given to their `with_wake`.
+//!
 //! # Storage boundary
 //!
 //! [`PoolStore`] (with [`SchemaStore`]) is the whole interface to a backend; its module
@@ -75,12 +84,17 @@ mod spec;
 pub mod sqlite;
 pub mod store;
 pub mod types;
+pub mod wake;
 
 pub use error::PoolError;
 pub use id::PoolId;
 pub use memory::InMemoryPoolStore;
 pub use schema::{SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
 #[cfg(feature = "sqlite")]
-pub use sqlite::{SqlitePoolStore, POOL_SCHEMA_DDL};
+pub use sqlite::{
+    create_wake_table, raise_wake, SqlitePoolStore, SqliteWakeSignal, POOL_SCHEMA_DDL,
+    WAKE_TABLE_DDL,
+};
 pub use store::PoolStore;
 pub use types::{Fenced, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
+pub use wake::{WakeCounter, WakeMark, WakeSignal, WakeWatch, Woke};

@@ -12,7 +12,7 @@ categories = ["development-tools", "asynchronous"]
 [features]
 test-utils = []
 utoipa = ["dep:utoipa", "runkon-pool/utoipa"]
-sqlite = ["dep:rusqlite"]
+sqlite = ["dep:rusqlite", "runkon-pool/sqlite"]
 # Per-run engine diagnostics: thread-local tracing subscriber + per-run log file
 # + panic capture. Off by default — libraries shouldn't ship subscriber stacks
 # unconditionally. Enable when you want the `run_with_per_run_log` helper.

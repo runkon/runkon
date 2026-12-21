@@ -1566,6 +1566,64 @@ pub(crate) mod run_status_contract {
             RunStatusWrite::Applied
         );
     }
+
+    /// A store with a wake counter (read by `count`) raises it when a run ends or
+    /// suspends and when a gate's answer is recorded, and on nothing else.
+    pub(crate) fn raises_wake_on_end_suspend_and_answers(
+        p: &dyn WorkflowPersistence,
+        count: &dyn Fn() -> u64,
+    ) {
+        let id = new_run(p);
+        let approved = waiting_gate(p, &id, 0);
+        let rejected = waiting_gate(p, &id, 0);
+        assert_eq!(count(), 0, "inserting and updating steps doesn't raise");
+
+        let now = chrono::Utc::now();
+        assert_eq!(
+            p.approve_gate(&approved, "alice", None, None, now).unwrap(),
+            GateAnswer::Recorded
+        );
+        assert_eq!(count(), 1, "an approval raises");
+        assert!(matches!(
+            p.approve_gate(&approved, "alice", None, None, now).unwrap(),
+            GateAnswer::NotWaiting { .. }
+        ));
+        assert_eq!(count(), 1, "an answer to a gate not waiting doesn't raise");
+        assert_eq!(
+            p.reject_gate(&rejected, "bob", None, now).unwrap(),
+            GateAnswer::Recorded
+        );
+        assert_eq!(count(), 2, "a rejection raises");
+
+        let gen = p.acquire_lease(&id, "tok", 3600, now).unwrap().unwrap();
+        assert_eq!(
+            p.update_run_status_fenced(&id, "tok", gen, Running, None, None, now)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
+        assert_eq!(count(), 2, "a run going on doesn't raise");
+
+        let wait = WaitingOn::Resource {
+            run_id: id.clone(),
+            pool: PoolKey::new("agent"),
+            step: "build".to_string(),
+            since: T1.to_string(),
+        };
+        assert!(p.set_run_waiting(&id, "tok", gen, &wait).unwrap());
+        assert_eq!(count(), 3, "a run suspending raises");
+        assert!(!p.set_run_waiting(&id, "other", gen, &wait).unwrap());
+        assert_eq!(count(), 3, "a refused wait doesn't raise");
+        assert!(p.clear_run_waiting(&id, "tok", gen).unwrap());
+        assert_eq!(count(), 3, "a run resuming doesn't raise");
+
+        host_write(p, &id, Completed);
+        assert_eq!(count(), 4, "a run ending raises");
+        assert!(matches!(
+            p.update_run_status(&id, Failed, None, None, now).unwrap(),
+            RunStatusWrite::Kept { .. }
+        ));
+        assert_eq!(count(), 4, "a kept status doesn't raise");
+    }
 }
 
 /// Generate one `#[test]` per [`step_progress_contract`] check. `$fresh` builds a fresh

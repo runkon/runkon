@@ -17,7 +17,9 @@ use crate::error::QueueError;
 ///   to the runner, and whether it was asked to drop its holds.
 /// - 7: the items' unique key, and a unique index on it over the items that aren't done.
 /// - 8: a column for the items whose start the host holds, as the runner last reported them.
-pub const QUEUE_SCHEMA_VERSION: i64 = 8;
+/// - 9: the wake counter, `runkon_wake`, which the stores raise when an item can start (the
+///   pool and workflow migrations create the same table).
+pub const QUEUE_SCHEMA_VERSION: i64 = 9;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

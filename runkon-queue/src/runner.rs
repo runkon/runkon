@@ -65,6 +65,25 @@
 //!    suspensions are reported; claims and item-held places not renewed at this poll yet
 //!    are renewed; `queue.empty` fires when nothing is left.
 //!
+//! Grant and advance repeat, in rounds, while advance moved an item (it ended its phase,
+//! parked, or left a run that never started), up to [`max_rounds`](RunnerConfig::max_rounds)
+//! rounds: the place an ended run gave back, and the next phase of its item, are granted
+//! in the same poll, not a whole interval later. The lease is checked between steps.
+//!
+//! # Waking the runner
+//!
+//! [`run`](Runner::run) polls every [`poll_interval`](RunnerConfig::poll_interval), and
+//! sooner when a wake signal it [watches](Runner::watch) goes up: a counter in each
+//! database (`runkon_wake`) that the stores raise in the same transaction as each event
+//! that can let something start (a place given back or reaped, a pool made larger, an item
+//! added, moved, retried or released from a hold, a pause ended, a run ended or suspended,
+//! a gate answered). The runner reads the counts before each poll, so an event during the
+//! poll starts the next one at once; any number of events give one more poll, and two polls
+//! start at least [`min_poll_gap`](RunnerConfig::min_poll_gap) apart. The interval stays
+//! for what has no event: leases that run out, time limits and holds that end. A host with
+//! a loop of its own waits with [`wake_mark`](Runner::wake_mark) and
+//! [`wait_for_next_poll`](Runner::wait_for_next_poll).
+//!
 //! # Pausing vs stopping
 //!
 //! A stop ([`RunnerStore::request_stop`], [`RunnerStop::stop`]) ends the runner: nothing
@@ -140,7 +159,10 @@ use chrono::{DateTime, Duration, Utc};
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::WorkflowPersistence;
 use runkon_flow::types::{WaitingOn, WorkflowRun, NO_AGENT_POOL};
-use runkon_pool::{Holder, Place, PoolKey, PoolStatus, PoolStore};
+use runkon_pool::{
+    Holder, Place, PoolError, PoolKey, PoolStatus, PoolStore, WakeMark, WakeSignal, WakeWatch,
+    Woke,
+};
 use serde::de::DeserializeOwned;
 
 use crate::claim::{Claim, ClaimEnd, ClaimOutcome, Claimant};
@@ -163,8 +185,26 @@ pub const RUNNER_CLAIMANT: &str = "runkon-queue-runner";
 /// How a [`Runner`] polls and leases.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
-    /// How long [`Runner::run`] sleeps between polls. Default 5 seconds.
+    /// How long [`Runner::run`] waits between polls when nothing wakes it. Default 5
+    /// seconds.
+    ///
+    /// With a wake signal ([`Runner::watch`]), the runner polls as soon as the signal goes
+    /// up, and the interval is the fallback for what has no event: leases that run out,
+    /// time limits, holds that end, and a store that raises no signal. Without one, it is
+    /// the only way the runner learns of anything.
     pub poll_interval: std::time::Duration,
+    /// How often [`Runner::run`] reads its wake signals while it waits for the next poll.
+    /// Each read is one small read transaction per database, which takes no write lock.
+    /// Default 250 milliseconds.
+    pub wake_check: std::time::Duration,
+    /// The shortest time from the start of one poll to the start of the next when a wake
+    /// signal ends the wait, so a stream of events costs a poll per gap at most. The
+    /// interval wins when it is shorter. Default 1 second.
+    pub min_poll_gap: std::time::Duration,
+    /// The most rounds of grant and advance in one poll. A poll grants again after advance
+    /// moved an item, so an item whose run ended starts its next phase in the same poll.
+    /// 1 gives one round, as before this setting; 0 counts as 1. Default 10.
+    pub max_rounds: u32,
     /// The runner's own lease, renewed at the start of every poll and every third of it
     /// while the poll goes on, so a host call may take longer than this. A runner that stops
     /// polling for longer lets another one start. Default 60 seconds.
@@ -224,6 +264,9 @@ impl Default for RunnerConfig {
     fn default() -> Self {
         Self {
             poll_interval: std::time::Duration::from_secs(5),
+            wake_check: std::time::Duration::from_millis(250),
+            min_poll_gap: std::time::Duration::from_secs(1),
+            max_rounds: 10,
             runner_lease: Duration::seconds(60),
             claim_lease: Duration::minutes(10),
             place_lease: Duration::minutes(2),
@@ -340,6 +383,11 @@ pub struct Runner<P, H> {
     agent_pools: HashSet<PoolKey>,
     memory: Mutex<Memory>,
     stop: RunnerStop,
+    /// The wake signals [`run`](Self::run) waits on, one per database; empty when the
+    /// host gave none.
+    wake: WakeWatch,
+    /// A read of a wake signal failed and was logged; reset when a wait reads cleanly.
+    wake_failing: AtomicBool,
     _payload: PhantomData<fn() -> P>,
 }
 
@@ -423,6 +471,8 @@ where
                 clock: PollClock::start(now),
             }),
             stop: RunnerStop::default(),
+            wake: WakeWatch::new(),
+            wake_failing: AtomicBool::new(false),
             info,
             _payload: PhantomData,
         };
@@ -443,6 +493,73 @@ where
         }
         runner.learn_agent_pools();
         Ok(runner)
+    }
+
+    /// Wake [`run`](Self::run) (and [`wait_for_next_poll`](Self::wait_for_next_poll)) when
+    /// `signal` goes up, besides every [`poll_interval`](RunnerConfig::poll_interval). Call
+    /// it once per database the runner's stores use: with SQLite,
+    /// `runkon_pool::SqliteWakeSignal::open(path)`; with the in-memory stores, the
+    /// `WakeCounter` given to their `with_wake`.
+    pub fn watch(mut self, signal: Arc<dyn WakeSignal>) -> Self {
+        self.wake.add(signal);
+        self
+    }
+
+    /// The wake signals' counts now. Take it right before a poll and pass it to
+    /// [`wait_for_next_poll`](Self::wait_for_next_poll) after: an event during the poll
+    /// is then not lost.
+    pub fn wake_mark(&self) -> WakeMark {
+        self.wake.mark()
+    }
+
+    /// Wait for the next poll, for a host that runs its own loop instead of
+    /// [`run`](Self::run): until a wake signal differs from `since` (the
+    /// [`wake_mark`](Self::wake_mark) taken before the poll that started at
+    /// `poll_started`), or [`poll_interval`](RunnerConfig::poll_interval) after now,
+    /// whichever comes first, but never before
+    /// [`min_poll_gap`](RunnerConfig::min_poll_gap) after `poll_started`. With no signal
+    /// watched it waits the interval. Returns `true` when a stop was asked for
+    /// ([`RunnerStop::stop`]) meanwhile.
+    ///
+    /// A signal that can't be read counts as unchanged, so the runner falls back on the
+    /// interval; the first failure of a streak is logged.
+    pub fn wait_for_next_poll(&self, since: &WakeMark, poll_started: std::time::Instant) -> bool {
+        let interval_end = std::time::Instant::now() + self.config.poll_interval;
+        if self.wake.is_empty() {
+            return self.sleep_until(interval_end);
+        }
+        // A signal never starts a poll before the gap: it waits for it.
+        let gap_end = poll_started + self.config.min_poll_gap;
+        if self.sleep_until(gap_end.min(interval_end)) {
+            return true;
+        }
+        let mut failed = false;
+        let woke = self.wake.wait(
+            since,
+            interval_end,
+            self.config.wake_check,
+            || self.stop.is_stopped(),
+            |e| {
+                failed = true;
+                self.wake_read_failed(&e);
+            },
+        );
+        if !failed {
+            self.wake_failing.store(false, Ordering::SeqCst);
+        }
+        woke == Woke::Stopped || self.stop.is_stopped()
+    }
+
+    /// Log a failed read of a wake signal, once per streak.
+    fn wake_read_failed(&self, e: &PoolError) {
+        if !self.wake_failing.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                "runner {}: could not read a wake signal; polling every {:?} until it reads \
+                 again: {e}",
+                self.info.id,
+                self.config.poll_interval
+            );
+        }
     }
 
     /// The runner's identity.
@@ -494,7 +611,8 @@ where
         holds
     }
 
-    /// Run one poll at `now`: heartbeat, renew, reap, grant, advance. Tests drive the runner
+    /// Run one poll at `now`: heartbeat, renew, reap, then grant and advance in rounds (see
+    /// [`max_rounds`](RunnerConfig::max_rounds)). Tests drive the runner
     /// with it and a fixed clock; [`run`](Self::run) calls it in a loop.
     ///
     /// A failure on one item, run or pool is logged and the poll goes on. Errors:
@@ -548,7 +666,9 @@ where
         Ok(report)
     }
 
-    /// The steps of a poll after its heartbeat, up to the one that finds the lease gone.
+    /// The steps of a poll after its heartbeat, up to the one that finds the lease gone:
+    /// renew and reap once, then grant and advance in rounds while advance moved an item,
+    /// up to [`max_rounds`](RunnerConfig::max_rounds).
     fn work(&self, now: DateTime<Utc>, report: &mut PollReport) {
         let reapable = self.renew_live(now);
         if self.lease_lost() {
@@ -558,26 +678,38 @@ where
         if self.lease_lost() {
             return;
         }
-        self.grant(now, report);
-        if self.lease_lost() {
-            return;
+        for _ in 0..self.config.max_rounds.max(1) {
+            self.grant(now, report);
+            if self.lease_lost() {
+                return;
+            }
+            let moved = self.advance(now, report);
+            if moved == 0 || self.lease_lost() {
+                return;
+            }
         }
-        self.advance(now, report);
     }
 
-    /// Poll every [`poll_interval`](RunnerConfig::poll_interval) until stopped (by
-    /// [`RunnerStop::stop`] or [`RunnerStore::request_stop`]), then give the lease up with
+    /// Poll every [`poll_interval`](RunnerConfig::poll_interval), and as soon as a
+    /// [watched](Self::watch) wake signal goes up, until stopped (by [`RunnerStop::stop`]
+    /// or [`RunnerStore::request_stop`]), then give the lease up with
     /// [`shutdown`](Self::shutdown). Runs keep going.
+    ///
+    /// The signals are read before each poll, so an event during a poll starts the next
+    /// one at once, though never sooner than [`min_poll_gap`](RunnerConfig::min_poll_gap)
+    /// after the poll started. See [`wait_for_next_poll`](Self::wait_for_next_poll).
     ///
     /// Errors: those of [`poll_once`](Self::poll_once), after giving the lease up.
     pub fn run(&self) -> Result<(), QueueError> {
         let result = loop {
+            let mark = self.wake_mark();
+            let started = std::time::Instant::now();
             match self.poll_once(Utc::now()) {
                 Ok(report) if report.stop => break Ok(()),
                 Ok(_) => {}
                 Err(e) => break Err(e),
             }
-            if self.sleep_until_next_poll() {
+            if self.wait_for_next_poll(&mark, started) {
                 break Ok(());
             }
         };
@@ -611,17 +743,18 @@ where
         Ok(())
     }
 
-    /// Sleep for the poll interval in short slices; `true` when a stop was asked for.
-    fn sleep_until_next_poll(&self) -> bool {
-        let slice = std::time::Duration::from_millis(50).min(self.config.poll_interval);
-        let started = std::time::Instant::now();
-        while started.elapsed() < self.config.poll_interval {
+    /// Sleep until `deadline` in slices of at most 50 ms; `true` when a stop was asked for.
+    fn sleep_until(&self, deadline: std::time::Instant) -> bool {
+        loop {
             if self.stop.is_stopped() {
                 return true;
             }
-            std::thread::sleep(slice);
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            std::thread::sleep(left.min(std::time::Duration::from_millis(50)));
         }
-        self.stop.is_stopped()
     }
 
     // -----------------------------------------------------------------------

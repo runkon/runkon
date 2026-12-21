@@ -36,21 +36,28 @@ where
 {
     /// Move every item whose phase run ended, report new suspensions, and fire
     /// `queue.empty` once nothing is left. Each failure is logged.
-    pub(super) fn advance(&self, now: DateTime<Utc>, report: &mut PollReport) {
+    ///
+    /// Returns how many items left their run (moved on, parked, or back to waiting for a
+    /// new start), each of which may have given a place back or have a phase to start, so
+    /// the poll grants again.
+    pub(super) fn advance(&self, now: DateTime<Utc>, report: &mut PollReport) -> usize {
         let Some((items, statuses)) = self.snapshot(now) else {
-            return;
+            return 0;
         };
+        let mut moved = 0;
         for item in &items {
             if self.lease_lost() {
-                return;
+                return moved;
             }
             let id = item.id;
-            if let Err(e) = self.advance_item(item.clone(), &statuses, now, report) {
-                tracing::warn!("runner: could not move item {id} on: {e}");
+            match self.advance_item(item.clone(), &statuses, now, report) {
+                Ok(true) => moved += 1,
+                Ok(false) => {}
+                Err(e) => tracing::warn!("runner: could not move item {id} on: {e}"),
             }
         }
         if self.lease_lost() {
-            return;
+            return moved;
         }
         if let Err(e) = self.report_suspensions(&items) {
             tracing::warn!("runner: could not read the runs that wait for pools: {e}");
@@ -58,17 +65,19 @@ where
         if let Err(e) = self.check_empty() {
             tracing::warn!("runner: could not check whether the queue is empty: {e}");
         }
+        moved
     }
 
+    /// Move the item on when its phase run ended; `true` when it left its run.
     fn advance_item(
         &self,
         item: StoredItem,
         statuses: &[PoolStatus],
         now: DateTime<Utc>,
         report: &mut PollReport,
-    ) -> Result<(), QueueError> {
+    ) -> Result<bool, QueueError> {
         let Some((name, step, run_id)) = live_phase(&item) else {
-            return Ok(());
+            return Ok(false);
         };
         // Owned: `item` is replaced below, when its failed starts are cleared.
         let step = step.clone();
@@ -126,7 +135,7 @@ where
                     run: run.as_ref(),
                 };
                 if self.end_phase(&item, &def, place.as_ref(), ended, now, report)? {
-                    return Ok(());
+                    return Ok(true);
                 }
                 // The item waits for the run. Its gate, if it was at one, ended with it.
                 if gated {
@@ -177,7 +186,7 @@ where
                     // The item left the run, and gave back what is renewed below.
                     Ok(true) => {
                         report.advanced += 1;
-                        return Ok(());
+                        return Ok(true);
                     }
                     Err(e) => tracing::warn!(
                         "runner: could not start item {}'s run {} (phase {}) again: {e}",
@@ -198,7 +207,7 @@ where
                 self.renew_item_place(&item.id, place, now)?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Whether the gate's step row still waits, so it has no answer yet. False for a gate
