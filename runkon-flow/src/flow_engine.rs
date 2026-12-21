@@ -2762,6 +2762,7 @@ mod tests {
                     iteration: 0,
                     retry_count: Some(0),
                     gate: None,
+                    script: None,
                 },
                 chrono::Utc::now(),
             )
@@ -2877,6 +2878,7 @@ mod tests {
                     iteration,
                     retry_count: Some(0),
                     gate: None,
+                    script: None,
                 },
                 chrono::Utc::now(),
             )
@@ -3079,6 +3081,7 @@ mod tests {
                         iteration: 0,
                         retry_count: Some(0),
                         gate: None,
+                        script: None,
                     },
                     chrono::Utc::now(),
                 )
@@ -3210,6 +3213,7 @@ mod tests {
                     iteration: 0,
                     retry_count: Some(0),
                     gate: None,
+                    script: None,
                 },
                 chrono::Utc::now(),
             )
@@ -3306,6 +3310,7 @@ mod tests {
                     iteration: 0,
                     retry_count: Some(0),
                     gate: None,
+                    script: None,
                 },
                 chrono::Utc::now(),
             )
@@ -3344,6 +3349,7 @@ mod tests {
                             iteration: iter,
                             retry_count: Some(0),
                             gate: None,
+                            script: None,
                         },
                         chrono::Utc::now(),
                     )

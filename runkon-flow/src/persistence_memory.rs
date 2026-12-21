@@ -621,6 +621,9 @@ impl StepStore for InMemoryWorkflowPersistence {
             (WorkflowStepStatus::Pending, None, 0)
         };
         let gate_cols = new_step.gate_columns();
+        let (script_file, script_layer) = new_step
+            .script
+            .map_or((None, None), |s| (Some(s.file), Some(s.layer)));
         let expected_generation = new_step.generation;
         let step = WorkflowRunStep {
             id: id.clone(),
@@ -658,6 +661,8 @@ impl StepStore for InMemoryWorkflowPersistence {
             step_error: None,
             progress: None,
             last_output_at: None,
+            script_file,
+            script_layer,
         };
         // Check the generation and insert under one lock so a takeover cannot slip between.
         let mut store = self.lock()?;
@@ -1030,6 +1035,7 @@ mod tests {
             iteration: 0,
             retry_count: None,
             gate: None,
+            script: None,
         }
     }
 
@@ -1133,6 +1139,7 @@ mod tests {
                     iteration: 0,
                     retry_count: Some(0),
                     gate: None,
+                    script: None,
                 },
                 chrono::Utc::now(),
             )

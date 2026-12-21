@@ -75,7 +75,7 @@ pub const STEP_COLUMNS: &str =
      gate_type, gate_prompt, gate_timeout, gate_approved_by, gate_approved_at, gate_feedback, \
      structured_output, output_file, gate_options, gate_selections, \
      fan_out_total, fan_out_completed, fan_out_failed, fan_out_skipped, step_error, \
-     progress, last_output_at";
+     progress, last_output_at, script_file, script_layer";
 
 /// Canonical metadata key strings for the seven Claude-SDK metric fields.
 /// Writers (`ClaudeAgentExecutor`) and readers (`record_step_success`) must

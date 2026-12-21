@@ -139,6 +139,14 @@ lease and places, and returns a `WorkflowResult` whose `suspended` is set. Resum
 Without a pool store nothing changes. See
 [`docs/resource-pools.md`](../docs/resource-pools.md).
 
+## Script steps
+
+A `script` step's `run` is a shell command or a script file, searched for in the
+worktree, the repo and the fallback roots. A file can be named without its ending
+(`run = "scripts/verify"` finds `scripts/verify.sh`, `scripts/verify.py` or a compiled
+`scripts/verify`), so a repo can override a shared script in another language. See
+[Finding the script](../docs/script-steps.md#finding-the-script).
+
 ## License
 
 Dual-licensed under either:
