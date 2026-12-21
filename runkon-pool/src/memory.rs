@@ -10,6 +10,7 @@ use crate::schema::{SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
 use crate::spec::{self, Capacities};
 use crate::store::PoolStore;
 use crate::types::{Fenced, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
+use crate::wake::{self, WakeCounter};
 
 /// A holder's identity within a pool: its kind and id.
 type HolderKey = (&'static str, String);
@@ -108,9 +109,14 @@ struct State {
 /// atomic. Capacities (the defaults from the specs and the overrides set live) are kept in
 /// memory too. Its [`SchemaStore`] always reports the current version; `migrate` does
 /// nothing.
+///
+/// With [`with_wake`](Self::with_wake) it raises a [`WakeCounter`] when a place is released
+/// or reaped and when a pool's size is set or reset, as the SQLite store raises
+/// `runkon_wake`.
 #[derive(Debug)]
 pub struct InMemoryPoolStore {
     state: Arc<Mutex<State>>,
+    wake: Option<Arc<WakeCounter>>,
 }
 
 impl InMemoryPoolStore {
@@ -124,12 +130,22 @@ impl InMemoryPoolStore {
                 capacities: Capacities::new(specs)?,
                 pools: BTreeMap::new(),
             })),
+            wake: None,
         })
+    }
+
+    /// The store, raising `counter` on each event that can let something start: a place
+    /// released or reaped, a pool's size set, an override reset. Give the same counter to
+    /// the other in-memory stores and to the runner's `watch`.
+    pub fn with_wake(mut self, counter: Arc<WakeCounter>) -> Self {
+        self.wake = Some(counter);
+        self
     }
 
     /// Another store on this store's data, as a second process opening the same
     /// database: it shares the places, waiters and capacities, and records `specs` as
-    /// defaults (the last open wins), never touching an override.
+    /// defaults (the last open wins), never touching an override. It raises the same wake
+    /// counter as this store, if any.
     ///
     /// Errors: [`PoolError::InvalidSpec`] for bad specs, changing nothing.
     pub fn reopen(&self, specs: Vec<PoolSpec>) -> Result<Self, PoolError> {
@@ -138,6 +154,7 @@ impl InMemoryPoolStore {
         self.lock()?.capacities.record_defaults(&specs);
         Ok(Self {
             state: Arc::clone(&self.state),
+            wake: self.wake.clone(),
         })
     }
 
@@ -263,6 +280,7 @@ impl PoolStore for InMemoryPoolStore {
                 pools.remove(&place.pool);
             }
         }
+        wake::raise(self.wake.as_ref());
         Ok(Fenced::Applied(()))
     }
 
@@ -402,6 +420,9 @@ impl PoolStore for InMemoryPoolStore {
             reaped.extend(in_pool);
         }
         pools.retain(|_, state| !state.is_empty());
+        if !reaped.is_empty() {
+            wake::raise(self.wake.as_ref());
+        }
         Ok(reaped)
     }
 
@@ -433,13 +454,19 @@ impl PoolStore for InMemoryPoolStore {
         until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), PoolError> {
-        self.lock()?
-            .capacities
-            .set_override(key, capacity, until, now)
+        let mut guard = self.lock()?;
+        guard.capacities.set_override(key, capacity, until, now)?;
+        wake::raise(self.wake.as_ref());
+        Ok(())
     }
 
     fn reset_capacity(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<bool, PoolError> {
-        self.lock()?.capacities.clear_override(key, now)
+        let mut guard = self.lock()?;
+        let had = guard.capacities.clear_override(key, now)?;
+        if had {
+            wake::raise(self.wake.as_ref());
+        }
+        Ok(had)
     }
 }
 
@@ -474,6 +501,69 @@ mod tests {
             store.status(Utc::now()),
             Err(PoolError::Backend { .. })
         ));
+    }
+
+    use crate::wake::WakeSignal;
+
+    fn waking() -> (InMemoryPoolStore, Arc<WakeCounter>) {
+        let counter = Arc::new(WakeCounter::new());
+        let store = InMemoryPoolStore::new(vec![PoolSpec::new("a", 1)])
+            .unwrap()
+            .with_wake(counter.clone());
+        (store, counter)
+    }
+
+    fn count(counter: &WakeCounter) -> u64 {
+        counter.wake_count().unwrap()
+    }
+
+    #[test]
+    fn release_reap_and_sizes_raise_the_wake_counter() {
+        let (store, counter) = waking();
+        let a = PoolKey::new("a");
+        let now = Utc::now();
+        let lease = Duration::minutes(1);
+        let place = store
+            .acquire(&a, &Holder::run("r1", "s"), 0, lease, now)
+            .unwrap()
+            .unwrap();
+        assert!(store.renew(&place, lease, now).unwrap().is_applied());
+        store.status(now).unwrap();
+        assert_eq!(count(&counter), 0, "acquire, renew and status don't raise");
+
+        assert!(store.release(&place).unwrap().is_applied());
+        assert_eq!(count(&counter), 1);
+        assert!(store.release(&place).unwrap().is_stale());
+        assert_eq!(count(&counter), 1, "a stale release doesn't raise");
+
+        assert!(store.reap_expired(now).unwrap().is_empty());
+        assert_eq!(count(&counter), 1, "an empty reap doesn't raise");
+        store
+            .acquire(&a, &Holder::run("r2", "s"), 0, lease, now)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.reap_expired(now + Duration::hours(1)).unwrap().len(),
+            1
+        );
+        assert_eq!(count(&counter), 2);
+
+        store.set_capacity(&a, 3, None, now).unwrap();
+        assert_eq!(count(&counter), 3);
+        assert!(store.reset_capacity(&a, now).unwrap());
+        assert_eq!(count(&counter), 4);
+        assert!(!store.reset_capacity(&a, now).unwrap());
+        assert_eq!(count(&counter), 4, "a reset with no override doesn't raise");
+    }
+
+    #[test]
+    fn a_reopened_store_raises_the_same_counter() {
+        let (store, counter) = waking();
+        let other = store.reopen(vec![PoolSpec::new("a", 1)]).unwrap();
+        other
+            .set_capacity(&PoolKey::new("a"), 2, None, Utc::now())
+            .unwrap();
+        assert_eq!(count(&counter), 1);
     }
 
     #[test]

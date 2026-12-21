@@ -89,6 +89,15 @@ fn flow_pool_and_queue_stores_share_one_connection_to_one_file() {
                 "runkon_queue_schema_versions",
             ]
         );
+        // The three migrations create one wake counter between them.
+        let wake_rows: (i64, i64) = conn
+            .lock()
+            .expect("connection mutex")
+            .query_row("SELECT COUNT(*), MAX(count) FROM runkon_wake", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .expect("read the wake counter");
+        assert_eq!(wake_rows, (1, 0));
 
         // Use the queue and the pool, one after the other, as a host does.
         let item = queue

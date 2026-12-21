@@ -433,6 +433,20 @@ fn check_shape(
     Ok(())
 }
 
+/// Whether writing `next` over `stored` can let something start, so a store raises the
+/// wake counter in the same write: it clears a park (a retry, or an `after` hold set on a
+/// parked item), clears or changes an `after` hold, reopens a done item, changes the
+/// dependencies or moves the item. The runner's own writes (a phase started, ended or
+/// moved, a park, an attempt) match none of these, except clearing an `after` hold whose
+/// other item is done, which gives at most one more poll.
+pub(crate) fn wakes<P>(stored: &QueueItem<P>, next: &QueueItem<P>) -> bool {
+    (stored.park.is_some() && next.park.is_none())
+        || (stored.after.is_some() && stored.after != next.after)
+        || (stored.is_done() && !next.is_done())
+        || stored.depends_on != next.depends_on
+        || stored.position != next.position
+}
+
 /// `t` truncated to whole microseconds, as every store keeps its times.
 pub(crate) fn truncate(t: DateTime<Utc>) -> DateTime<Utc> {
     // Truncating to a microsecond only fails for times near the representable limits;
@@ -736,5 +750,83 @@ mod tests {
             .unwrap();
             assert_eq!(it.has_started(&["check".into()], t0()), started);
         }
+    }
+
+    #[test]
+    fn wakes_on_what_can_let_an_item_start() {
+        let stored = item();
+        let changed = |f: &dyn Fn(&mut QueueItem<()>)| {
+            let mut next = stored.clone();
+            f(&mut next);
+            next
+        };
+        let hold = After {
+            item: ItemId::new(),
+            then: None,
+            since: t0(),
+        };
+
+        assert!(
+            wakes(
+                &stored,
+                &changed(&|it: &mut QueueItem<()>| it.position += 1)
+            ),
+            "a move"
+        );
+        assert!(
+            wakes(
+                &stored,
+                &changed(&|it: &mut QueueItem<()>| {
+                    it.depends_on = vec![ItemRef::external("pr", "1")]
+                })
+            ),
+            "new dependencies"
+        );
+
+        let mut parked = stored.clone();
+        parked
+            .park(ParkReason::Held { note: "x".into() }, t0())
+            .unwrap();
+        let mut retried = parked.clone();
+        retried.park = None;
+        assert!(wakes(&parked, &retried), "a park cleared");
+        assert!(!wakes(&stored, &parked), "a park set");
+
+        let mut held = stored.clone();
+        held.after = Some(hold.clone());
+        assert!(!wakes(&stored, &held), "a hold set");
+        assert!(wakes(&held, &stored), "a hold cleared");
+        let mut moved_hold = held.clone();
+        moved_hold.after = Some(After {
+            item: ItemId::new(),
+            ..hold
+        });
+        assert!(wakes(&held, &moved_hold), "a hold changed");
+
+        let mut done = stored.clone();
+        done.phase = PhaseState::Done {
+            closed_by_person: true,
+            at: t0(),
+        };
+        assert!(wakes(&done, &stored), "a done item reopened");
+        assert!(!wakes(&stored, &done), "an item done");
+
+        assert!(
+            !wakes(
+                &stored,
+                &changed(&|it: &mut QueueItem<()>| {
+                    it.phase = PhaseState::in_phase("check", PhaseStep::Running)
+                })
+            ),
+            "a phase started"
+        );
+        assert!(
+            !wakes(
+                &stored,
+                &changed(&|it: &mut QueueItem<()>| it.max_attempts = 7)
+            ),
+            "another field"
+        );
+        assert!(!wakes(&stored, &stored.clone()), "nothing changed");
     }
 }

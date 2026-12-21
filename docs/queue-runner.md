@@ -36,8 +36,85 @@ runs.
 version 2: call `SchemaStore::migrate` at startup, as for version 1. Migrating a version-1
 database adds the two runner tables and keeps its items.
 
-`run` polls every `poll_interval`. A host with its own loop calls `poll_once(now)` and
+`run` polls every `poll_interval`, and sooner when a wake signal it watches goes up (see
+[Waking the runner](#waking-the-runner)). A host with its own loop calls `poll_once(now)` and
 reads the `PollReport` it returns, and calls `shutdown(now)` when it is done.
+
+## Waking the runner
+
+A runner that only polls finds out about everything up to a whole `poll_interval` late. So
+each database has a wake counter, the one-row table `runkon_wake`, that the stores raise in
+the same transaction as each event that can let something start, and only when the event
+changed a row:
+
+| Store | Raises the counter when |
+|---|---|
+| pools (`SqlitePoolStore`, `InMemoryPoolStore`) | a place is released (also by an engine at a step boundary) or reaped; a pool's size is set (`set_capacity`) or its override reset |
+| queue (`SqliteQueueStore`, `InMemoryQueueStore`) | an item is added (`enqueue`, `enqueue_at`), moved (`reposition`) or removed (`remove`, `remove_unchanged`); an `update` clears a park (a retry), clears or changes an `after` hold, reopens a done item, changes the dependencies or the position; a pause is set, changed or ended; the runner is asked to drop its holds |
+| runs (`SqliteWorkflowPersistence`, `InMemoryWorkflowPersistence`) | a run ends (a terminal status is written) or suspends (`set_run_waiting`), or a gate is answered (`approve_gate`, `reject_gate`) |
+
+The heartbeat, claims and their renewals, a phase starting or moving on, and a run's lease
+raise nothing, so an idle poll leaves the counter alone.
+
+`run` reads the counters before each poll and, after it, waits for one of them to change or for
+`poll_interval`, whichever comes first. Give the runner one signal per database its stores use:
+
+```rust
+// SQLite: one signal per file, each reading on a connection of its own.
+let runner = Runner::<MyPayload, _>::start(stores, host, info, config, Utc::now())?
+    .watch(Arc::new(SqliteWakeSignal::open(&db_path)?));
+
+// In memory: one counter the stores share.
+let wake = Arc::new(WakeCounter::new());
+let queue = Arc::new(InMemoryQueueStore::new().with_wake(wake.clone()));
+let pools = Arc::new(InMemoryPoolStore::new(specs)?.with_wake(wake.clone()));
+let runs = Arc::new(InMemoryWorkflowPersistence::new().with_wake(wake.clone()));
+let runner = Runner::<MyPayload, _>::start(stores, host, info, config, Utc::now())?
+    .watch(wake);
+```
+
+A read of `SqliteWakeSignal` is one small deferred transaction, so it takes no write lock
+and engines that write don't wait for it. `SqliteWakeSignal::open_checked` reads through a
+connection a host shares between its stores instead, waiting for that connection's mutex.
+
+**Stores of the host's own.** A host that writes run state, items or places itself (its own
+`WorkflowPersistence`, or SQL it runs on these tables) raises the counter in the same
+transaction, after a write that changed a row: `runkon_pool::raise_wake(&conn)` on SQLite,
+which does nothing on a database with no `runkon_wake`, or `WakeCounter::raise` in memory.
+A store that raises nothing still works: the runner learns of its events at the next interval.
+`runkon_pool::create_wake_table` creates the table for a host that runs its own migrations;
+the pool (version 4), queue (version 9) and workflow (version 7) migrations create it too.
+
+**A loop of the host's own.** Take `runner.wake_mark()` right before each `poll_once`, then
+call `runner.wait_for_next_poll(&mark, poll_started)`, which returns `true` when a stop was
+asked for. It is the wait `run` uses.
+
+**Settings** (`RunnerConfig`):
+
+- `wake_check` (250 ms): how often the signals are read while the runner waits, never more
+  than once every 10 ms.
+- `min_poll_gap` (1 s): the shortest time from the start of one poll to the start of the next
+  when a signal ends the wait. The interval wins when it is shorter.
+- `max_rounds` (10): the most rounds of grant and advance in one poll. After advance moved an
+  item (its phase ended, it parked, or it left a run that never started), the poll grants
+  again, so the place the run gave back and the item's next phase are granted in the same
+  poll. 1 gives one round, as before. Each round reads the open items and pool
+  statuses again and goes over every item, so a busy poll can cost up to `max_rounds` times
+  a quiet one.
+
+**The rules.**
+
+- No signal is lost: the counters are read before a poll, so an event during it, at any step,
+  starts the next poll at once.
+- No busy loop: any number of events during a poll give one more poll, at least
+  `min_poll_gap` after the last one started. What the runner writes itself (a place it gives
+  back, an `after` hold it releases) gives at most one more poll, which writes nothing.
+- Order doesn't change: a woken poll is an ordinary poll, with the same queue order, pauses,
+  holds and admission. Only the runner starts things.
+- The interval stays for what has no event: leases that run out, time limits, holds that end.
+  A signal that can't be read counts as unchanged, and is logged once until it reads again.
+- The count is stored, so an event while no runner is live is still there for the next one,
+  whose first poll comes at its start anyway.
 
 ## One runner per database
 

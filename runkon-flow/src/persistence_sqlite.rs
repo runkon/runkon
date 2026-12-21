@@ -640,7 +640,8 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
     migrate_v3_widen_status_checks(conn)?;
     migrate_v4_add_step_progress_columns(conn)?;
     migrate_v5_list_runs_indexes(conn)?;
-    migrate_v6_add_step_script_columns(conn)
+    migrate_v6_add_step_script_columns(conn)?;
+    migrate_v7_add_wake_counter(conn)
 }
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
@@ -699,6 +700,24 @@ const V3_DESCRIPTION: &str =
 
 const V4_DESCRIPTION: &str =
     "add workflow_run_steps.progress and last_output_at for live script progress (#388)";
+
+const V7_DESCRIPTION: &str =
+    "add runkon_wake, the counter that wakes the queue runner when a run ends (#390)";
+
+/// v7: create `runkon_wake`, the wake counter this store raises when a run ends or
+/// suspends and when a gate is answered (see `runkon_pool::wake`). The queue and pool
+/// migrations create the same table, so a database holding any of them has one counter.
+fn migrate_v7_add_wake_counter(conn: &Connection) -> Result<(), EngineError> {
+    runkon_pool::create_wake_table(conn).map_err(db_err)?;
+    record_version(conn, 7, V7_DESCRIPTION)
+}
+
+/// Raise the wake counter inside the caller's transaction or savepoint, after a write that
+/// can let something start. A database not yet migrated to v7 has no counter, and then it
+/// does nothing.
+fn raise_wake(conn: &Connection) -> Result<(), EngineError> {
+    runkon_pool::raise_wake(conn).map_err(db_err)
+}
 
 /// The nullable columns v4 adds to `workflow_run_steps`, with their types.
 const V4_STEP_COLUMNS: [(&str, &str); 2] = [("progress", "TEXT"), ("last_output_at", "TEXT")];
@@ -1192,13 +1211,15 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
             .filter(|s| !s.is_empty())
             .map(crate::helpers::format_gate_selection_context);
 
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         if let Some(sels) = selections {
             validate_gate_selections(&conn, step_id, sels)?;
         }
         let selections_json = serialize_gate_selections(selections)?;
         let now = now.to_rfc3339();
-        let changed = conn
+        // A savepoint, so the answer and the wake-up commit together.
+        let tx = conn.savepoint().map_err(db_err)?;
+        let changed = tx
             .execute(
                 "UPDATE workflow_run_steps SET gate_approved_at = :now, gate_approved_by = :approved_by, \
                  gate_feedback = :feedback, gate_selections = :selections_json, \
@@ -1214,7 +1235,7 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
                 ],
             )
             .map_err(db_err)?;
-        gate_answer(&conn, step_id, changed)
+        answer_gate(tx, step_id, changed)
     }
 
     fn reject_gate(
@@ -1224,9 +1245,11 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
         feedback: Option<&str>,
         now: DateTime<Utc>,
     ) -> Result<GateAnswer, EngineError> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         let now = now.to_rfc3339();
-        let changed = conn
+        // A savepoint, so the answer and the wake-up commit together.
+        let tx = conn.savepoint().map_err(db_err)?;
+        let changed = tx
             .execute(
                 "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, gate_feedback = :feedback, \
                  status = 'failed', ended_at = :ended_at WHERE id = :id AND status = 'waiting'",
@@ -1238,8 +1261,24 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
                 ],
             )
             .map_err(db_err)?;
-        gate_answer(&conn, step_id, changed)
+        answer_gate(tx, step_id, changed)
     }
+}
+
+/// Finish a gate answer's savepoint `tx`, whose update changed `changed` rows: a recorded
+/// answer raises the wake counter (the run can go on) and commits; otherwise the savepoint
+/// is dropped, rolling back nothing, and the answer is read as [`gate_answer`] does.
+fn answer_gate(
+    tx: rusqlite::Savepoint<'_>,
+    step_id: &str,
+    changed: usize,
+) -> Result<GateAnswer, EngineError> {
+    if changed > 0 {
+        raise_wake(&tx)?;
+        tx.commit().map_err(db_err)?;
+        return Ok(GateAnswer::Recorded);
+    }
+    gate_answer(&tx, step_id, changed)
 }
 
 /// The result of a gate answer that changed `changed` rows. On 0 changes, reads the
@@ -1362,6 +1401,10 @@ fn write_run_status(
         .map_err(db_err)?;
     }
     recompute_ancestor_waits_on(&tx, run_id)?;
+    if status.is_terminal() {
+        // The run ended: its item can move on, and its places are free.
+        raise_wake(&tx)?;
+    }
     tx.commit().map_err(db_err)?;
     Ok(RunStatusWrite::Applied)
 }
@@ -1684,6 +1727,8 @@ impl RunStore for SqliteWorkflowPersistence {
             .map_err(db_err)?;
         if changed > 0 {
             recompute_ancestor_waits_on(&tx, run_id)?;
+            // The run suspended: the runner may resume it once it can go on.
+            raise_wake(&tx)?;
             tx.commit().map_err(db_err)?;
         }
         Ok(changed > 0)
@@ -2442,7 +2487,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(violations, 0);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -2452,7 +2497,7 @@ mod tests {
         let sql = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
         assert_eq!(steps_sql(&conn), sql);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     /// `legacy_db()` plus a host-added column and a trigger. `ALTER TABLE ADD COLUMN`
@@ -2538,7 +2583,7 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1, "foreign_keys must be restored after the rebuild");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -2622,7 +2667,7 @@ mod tests {
                  VALUES ('s', 'r', 'script', 'stopped');",
         )
         .unwrap();
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -2686,7 +2731,7 @@ mod tests {
                 [],
             )
             .is_err());
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     /// A v2-era database (runkon's DDL before #256 and #257: no `'stopped'`, no
@@ -2722,7 +2767,7 @@ mod tests {
             [],
         )
         .expect("a migrated table must admit role 'loop'");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     /// A database already at the current v3 is not rebuilt again.
@@ -2755,7 +2800,7 @@ mod tests {
 
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
         let applied_again: String = conn
             .query_row(
                 "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
@@ -2778,7 +2823,7 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     #[test]
@@ -3055,8 +3100,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            table_count, 4,
-            "table count must remain 4 (3 canonical + schema history) after second call"
+            table_count, 5,
+            "table count must remain 5 (3 canonical + schema history + wake counter) \
+             after second call"
         );
     }
 
@@ -4491,7 +4537,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"progress".to_string()));
             assert!(columns.contains(&"last_output_at".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -4503,7 +4549,7 @@ mod tests {
         let c = conn.lock().unwrap();
         assert_eq!(step_columns(&c), columns);
         assert_eq!(steps_sql(&c), sql);
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     /// A host table that already has the columns (its own migration added them) isn't
@@ -4521,11 +4567,11 @@ mod tests {
         let before = (steps_sql(&conn), step_columns(&conn));
         create_canonical_schema(&conn).unwrap();
         assert_eq!((steps_sql(&conn), step_columns(&conn)), before);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     /// A v4 database without the `list_runs` indexes: migrating creates them, keeps the
-    /// row and a host column, and records v5.
+    /// row and a host column, and records the later versions.
     #[test]
     fn migrate_from_v4_adds_the_list_runs_indexes() {
         let indexes = [
@@ -4576,7 +4622,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("r1".to_string(), "wt1".to_string()));
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
     }
 
     /// The canonical DDL as v5 left it: without the columns v6 adds.
@@ -4614,7 +4660,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"script_file".to_string()));
             assert!(columns.contains(&"script_layer".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -4627,7 +4673,7 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(step_columns(&c), columns);
             assert_eq!(steps_sql(&c), sql);
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
         }
 
         let id = p
@@ -4673,6 +4719,60 @@ mod tests {
         assert_eq!(
             steps[0].last_output_at.as_deref(),
             Some("2026-01-01T00:00:00+00:00")
+        );
+    }
+
+    fn wake_count(p: &SqliteWorkflowPersistence) -> u64 {
+        let count: i64 = p
+            .lock()
+            .unwrap()
+            .query_row("SELECT count FROM runkon_wake WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        u64::try_from(count).unwrap()
+    }
+
+    #[test]
+    fn migrate_creates_the_wake_counter_at_zero() {
+        let conn = shared(rusqlite::Connection::open_in_memory().unwrap());
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        p.migrate().unwrap();
+        assert!(table_names(&conn.lock().unwrap()).contains(&"runkon_wake".to_string()));
+        assert_eq!(wake_count(&p), 0);
+        assert_eq!(FLOW_SCHEMA_VERSION, 7);
+    }
+
+    #[test]
+    fn run_end_suspend_and_gate_answers_raise_the_wake_counter() {
+        let (p, _) = make_run_db();
+        crate::test_helpers::run_status_contract::raises_wake_on_end_suspend_and_answers(
+            &p,
+            &|| wake_count(&p),
+        );
+    }
+
+    #[test]
+    fn a_raise_commits_with_its_write_inside_a_host_transaction() {
+        use crate::status::WorkflowRunStatus;
+        let (p, id) = make_run_db();
+        p.lock().unwrap().execute_batch("BEGIN").unwrap();
+        assert_eq!(
+            p.update_run_status(
+                &id,
+                WorkflowRunStatus::Completed,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
+            RunStatusWrite::Applied
+        );
+        p.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+        assert_eq!(
+            wake_count(&p),
+            0,
+            "the raise rolls back with the host's transaction"
         );
     }
 
