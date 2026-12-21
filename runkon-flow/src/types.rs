@@ -628,6 +628,13 @@ pub struct WorkflowRunStep {
     /// most once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the
     /// step runs. Cleared like `progress`.
     pub last_output_at: Option<String>,
+    /// The file a script step's attempt ran: the canonical path of a file found through
+    /// the layered lookup, or the worktree path of a `run` found in the worktree as
+    /// written. `None` for other steps and for a script `run` that is a shell command.
+    pub script_file: Option<String>,
+    /// The layer `script_file` was found in: `worktree`, `repo` or `fallback:<i>` (the
+    /// index of the fallback root). Set together with `script_file`.
+    pub script_layer: Option<String>,
 }
 
 /// How far a running script step is, as it reported with a line such as

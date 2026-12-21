@@ -93,6 +93,17 @@ Every row has at least one of the two capacities (a `CHECK` in SQLite). These tw
 
 **`sizes`** returns every row with a capacity in force, exact keys and patterns alike, ordered by `key`: the key, the capacity in force, the default, and the override with its time limit while it counts. It leaves out a row with neither in force, and doesn't say which pools are in use. It reads the whole table in one snapshot, so it never mixes two committed states.
 
+## `runkon_wake`
+
+The database's wake counter: a count that only goes up, one per database whichever crates' tables it holds. A process waiting for something to start (the queue runner) reads it a few times a second and polls when it changed.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | integer | Primary key. Always 1: the table has one row. |
+| `count` | integer | Raised by one in the same transaction as each write that can let something start, and only when that write changed a row. Starts at 0. |
+
+A pool store raises it when `release` deletes a place, when `reap_expired` deletes any, on every `set_capacity`, and when `reset_capacity` clears an override in force. `acquire`, `reacquire`, `reinstate`, `renew`, `join`, `transfer`, `cancel_wait` and `set_priority` don't. The queue and workflow stores raise it for their own events (see `storage/queue-tables.md` and `storage/workflow-tables.md`), and a host that writes these tables itself raises it in its own transaction. A reader reads it in a transaction that takes no write lock. A database without the table reads as 0, and a write there raises nothing. The pool, queue and workflow migrations each create the table with its row, if missing, so it exists once.
+
 ## `runkon_pool_schema_versions`
 
 One row per schema migration applied to the store.
@@ -108,6 +119,7 @@ One row per schema migration applied to the store.
 | 1 | pool tables | `runkon_pool_places`, `runkon_pool_waiters`, `runkon_pool_schema_versions` |
 | 2 | pool capacities | `runkon_pool_specs`, seeded with the migrating store's specs as defaults |
 | 3 | capacity time limits | the column `runkon_pool_specs.override_until`, null in existing rows, so their overrides have no time limit |
+| 4 | the wake counter | `runkon_wake`, with its one row at 0, unless the queue or workflow migration created it already |
 
 **Databases not yet migrated.** Opening never changes the schema, so a store must still read an older one. On version 2 it reads `override_until` as null; on version 1, with no `runkon_pool_specs`, it sizes pools by the specs it was opened with. `set_capacity` and `reset_capacity` fail on both until `migrate` has run. A process on an older build that opened the database before the migration keeps running: it ignores `override_until`, and its `set_capacity` leaves an old value there. So upgrade every process that opens the database.
 

@@ -44,7 +44,7 @@
 /// failed or stopped run (and its refusal of completed and cancelled runs), the
 /// waiting/cleared contract with propagation to a parent, times taken from the caller,
 /// crate-made ULID ids, idempotent fan-out inserts, a `NULL` `gate_timeout` for a gate
-/// with no time limit, idempotent migration, and `list_runs`: each filter (statuses,
+/// with no time limit, a step's script source written at insert, idempotent migration, and `list_runs`: each filter (statuses,
 /// workflow name, roots only, the children of one run, a combination), ended runs
 /// included, paging with the cursor while runs are added between pages, a fixed order
 /// for runs made in the same millisecond, the refused limits and cursors, and the
@@ -66,7 +66,7 @@ macro_rules! flow_store_conformance {
             use ::runkon_flow::traits::persistence::prelude::*;
             use ::runkon_flow::traits::persistence::{
                 FanOutItemStatus, FanOutItemUpdate, GateStepInfo, NewRun, NewStep, RunFilter,
-                RunStatusWrite, StepUpdate, LIST_RUNS_LIMIT,
+                RunStatusWrite, ScriptSource, StepUpdate, LIST_RUNS_LIMIT,
             };
             use ::runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
             use ::runkon_flow::engine_error::EngineError;
@@ -125,6 +125,7 @@ macro_rules! flow_store_conformance {
                     iteration: 0,
                     retry_count: running.then_some(0),
                     gate: None,
+                    script: None,
                 }
             }
 
@@ -787,6 +788,43 @@ macro_rules! flow_store_conformance {
                 let unlimited = row(&unlimited);
                 assert_eq!(unlimited.gate_type.as_deref(), Some("human_review"));
                 assert_eq!(unlimited.gate_timeout, None, "no limit is stored as NULL");
+            }
+
+            /// A step inserted with a script source reads back its `script_file` and
+            /// `script_layer`; a step inserted without one reads back `None` for both.
+            #[test]
+            fn script_source_round_trips() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (id, gen) = running_run(p, None, "tok", clock.now());
+                let mut step = new_step(&id, gen, true);
+                step.role = "script".to_string();
+                step.script = Some(ScriptSource {
+                    file: "/base/.conductor/scripts/verify.py".to_string(),
+                    layer: "fallback:0".to_string(),
+                });
+                let with = p.insert_step(step, clock.now()).expect("insert script step");
+                let without = p
+                    .insert_step(new_step(&id, gen, true), clock.now())
+                    .expect("insert plain step");
+                let steps = p.get_steps(&id).expect("get_steps");
+                let row = |step_id: &str| {
+                    steps
+                        .iter()
+                        .find(|s| s.id == step_id)
+                        .expect("step row")
+                        .clone()
+                };
+                let with = row(&with);
+                assert_eq!(
+                    with.script_file.as_deref(),
+                    Some("/base/.conductor/scripts/verify.py")
+                );
+                assert_eq!(with.script_layer.as_deref(), Some("fallback:0"));
+                let without = row(&without);
+                assert_eq!(without.script_file, None);
+                assert_eq!(without.script_layer, None);
             }
 
             /// `migrate` is idempotent, and a migrated store holds this build's version.

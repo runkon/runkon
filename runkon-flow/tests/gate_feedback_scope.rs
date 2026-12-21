@@ -207,6 +207,7 @@ fn seed_decided_gate(
                     timeout_secs: Some(60),
                     options: vec![],
                 }),
+                script: None,
             },
             chrono::Utc::now(),
         )
@@ -333,6 +334,7 @@ fn seed_dry_run_gate_row(p: &InMemoryWorkflowPersistence, run_id: &str, name: &s
                 iteration: 0,
                 retry_count: None,
                 gate: None,
+                script: None,
             },
             chrono::Utc::now(),
         )

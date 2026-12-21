@@ -2274,6 +2274,7 @@ impl Harness {
             iteration: 0,
             retry_count: None,
             gate,
+            script: None,
         };
         let row = p.insert_step(new, now).expect("insert_step");
         let update = StepUpdate {

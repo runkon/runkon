@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{
-    params, Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior,
+    params, Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior,
 };
 
 use crate::error::PoolError;
@@ -83,11 +83,128 @@ CREATE TABLE IF NOT EXISTS runkon_pool_specs (
 /// [`POOL_SCHEMA_DDL`] creates every table with `IF NOT EXISTS`, so migrating a version 1
 /// database adds only `runkon_pool_specs`, with every column. A version 2 database has that
 /// table without `override_until`, which [`add_override_until`] adds.
-const MIGRATIONS: [(i64, &str); 3] = [
+const MIGRATIONS: [(i64, &str); 4] = [
     (1, "pool tables"),
     (2, "pool capacities"),
     (3, "capacity time limits"),
+    (4, "the wake counter"),
 ];
+
+/// The wake counter's table, `runkon_wake`: one row (`id` 1) whose `count` only goes up.
+/// The pool, queue and workflow migrations all create it, so each database has one
+/// counter, whichever of them it holds. See [`crate::wake`].
+pub const WAKE_TABLE_DDL: &str = "
+CREATE TABLE IF NOT EXISTS runkon_wake (
+    id    INTEGER PRIMARY KEY CHECK (id = 1),
+    count INTEGER NOT NULL
+);
+INSERT OR IGNORE INTO runkon_wake (id, count) VALUES (1, 0);
+";
+
+/// Create the wake counter's table and its row when they are missing ([`WAKE_TABLE_DDL`]).
+/// Idempotent; run it inside the caller's migration transaction.
+pub fn create_wake_table(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(WAKE_TABLE_DDL)
+}
+
+/// Whether the database has the wake counter's table.
+fn has_wake_table(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'runkon_wake')",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Raise the wake counter by one, so a runner waiting on [`SqliteWakeSignal`] wakes.
+///
+/// Call it inside the open transaction of the event that can let something start (a place
+/// given back, an item added, a run ended), and only when the event changed a row: a
+/// reader that sees the new count then sees the change too, and a write that changed
+/// nothing wakes no one. On a database with no `runkon_wake` table (not yet migrated) it
+/// does nothing, so it never fails a store's write there.
+pub fn raise_wake(conn: &Connection) -> rusqlite::Result<()> {
+    if has_wake_table(conn)? {
+        conn.execute("UPDATE runkon_wake SET count = count + 1 WHERE id = 1", [])?;
+    }
+    Ok(())
+}
+
+/// [`raise_wake`] for this store's writes, with its error.
+fn raise_wake_in(conn: &Connection, op: &str) -> Result<(), PoolError> {
+    raise_wake(conn).map_err(db_err(op, "raise the wake counter"))
+}
+
+/// The wake counter of a SQLite database, read in a deferred transaction, so a read never
+/// takes the write lock. A database with no counter (not yet migrated) reads as 0.
+///
+/// Open it with [`open`](Self::open), on a connection of its own: the reads, a few each
+/// second, then never wait for the mutex an engine's writes hold.
+pub struct SqliteWakeSignal {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for SqliteWakeSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqliteWakeSignal").finish_non_exhaustive()
+    }
+}
+
+impl SqliteWakeSignal {
+    /// Open the database at `path` on a connection of its own, with WAL journal mode and a
+    /// 5-second busy timeout. It creates neither the database nor a table: a missing file
+    /// is an error, so a wrong path doesn't pass as a signal that never goes up.
+    pub fn open(path: &std::path::Path) -> Result<Self, PoolError> {
+        let op = format!("open the wake signal of {}", path.display());
+        let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
+        let conn =
+            Connection::open_with_flags(path, flags).map_err(db_err(&op, "open the database"))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(db_err(&op, "set journal_mode"))?;
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(db_err(&op, "set busy_timeout"))?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    /// Read the counter through a shared connection, for an in-memory database or one a
+    /// host shares between its stores. The reads then wait for that connection's mutex.
+    /// It reads the counter once, so a connection that can't read fails here.
+    pub fn open_checked(conn: Arc<Mutex<Connection>>) -> Result<Self, PoolError> {
+        let signal = Self { conn };
+        signal.read("open_checked the wake signal")?;
+        Ok(signal)
+    }
+
+    fn read(&self, op: &str) -> Result<u64, PoolError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| PoolError::backend("SqliteWakeSignal: mutex poisoned"))?;
+        let tx = deferred(&conn, op)?;
+        let count: Option<i64> = if has_wake_table(&tx).map_err(db_err(op, "look for the table"))? {
+            tx.query_row("SELECT count FROM runkon_wake WHERE id = 1", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(db_err(op, "read the count"))?
+        } else {
+            None
+        };
+        tx.commit().map_err(db_err(op, "commit"))?;
+        u64::try_from(count.unwrap_or(0)).map_err(|_| {
+            PoolError::backend(format!("SQLite pool store: {op}: a negative wake count"))
+        })
+    }
+}
+
+impl crate::wake::WakeSignal for SqliteWakeSignal {
+    fn wake_count(&self) -> Result<u64, PoolError> {
+        self.read("wake_count")
+    }
+}
 
 const PLACE_COLUMNS: &str =
     "pool, holder_kind, holder_id, holder_part, token, generation, lease_until, granted_at";
@@ -903,6 +1020,9 @@ impl PoolStore for SqlitePoolStore {
                 ],
             )
             .map_err(db_err(&op, "delete the place"))?;
+        if changed > 0 {
+            raise_wake_in(&tx, &op)?;
+        }
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(if changed == 0 {
             Fenced::Stale
@@ -1065,11 +1185,15 @@ impl PoolStore for SqlitePoolStore {
             .into_iter()
             .map(place_from)
             .collect::<Result<Vec<_>, _>>()?;
-        tx.execute(
-            "DELETE FROM runkon_pool_places WHERE lease_until < ?1",
-            params![now],
-        )
-        .map_err(db_err(op, "delete expired places"))?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM runkon_pool_places WHERE lease_until < ?1",
+                params![now],
+            )
+            .map_err(db_err(op, "delete expired places"))?;
+        if deleted > 0 {
+            raise_wake_in(&tx, op)?;
+        }
         tx.commit().map_err(db_err(op, "commit"))?;
         Ok(reaped)
     }
@@ -1116,6 +1240,8 @@ impl PoolStore for SqlitePoolStore {
             params![key.as_str(), i64::from(capacity), until.map(sqlite_time)],
         )
         .map_err(db_err(&op, "write the override"))?;
+        // Any new size may let a waiter in, or costs one idle poll when it is smaller.
+        raise_wake_in(&tx, &op)?;
         tx.commit().map_err(db_err(&op, "commit"))
     }
 
@@ -1140,6 +1266,9 @@ impl PoolStore for SqlitePoolStore {
             params![key.as_str()],
         )
         .map_err(db_err(&op, "clear the override"))?;
+        if had {
+            raise_wake_in(&tx, &op)?;
+        }
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(had)
     }
@@ -1151,8 +1280,8 @@ impl SchemaStore for SqlitePoolStore {
         schema_versions(&conn, "schema_version")
     }
 
-    /// Refuse a newer schema, then create the tables and the column an older version lacks,
-    /// record versions 1 to 3 and record the store's specs as the default capacities, in one
+    /// Refuse a newer schema, then create the tables (the wake counter's `runkon_wake`
+    /// included) and the column an older version lacks, record versions 1 to 4 and record the store's specs as the default capacities, in one
     /// transaction. A version 1 database gains `runkon_pool_specs`, and a version 2 one its
     /// `override_until` column, with no time limit on the overrides it holds. Both keep their
     /// places, waiters and capacities. Idempotent.
@@ -1164,6 +1293,7 @@ impl SchemaStore for SqlitePoolStore {
         tx.execute_batch(POOL_SCHEMA_DDL)
             .map_err(db_err(op, "create the tables"))?;
         add_override_until(&tx, op)?;
+        create_wake_table(&tx).map_err(db_err(op, "create the wake counter"))?;
         for (version, description) in MIGRATIONS {
             tx.execute(
                 "INSERT OR IGNORE INTO runkon_pool_schema_versions \
@@ -1247,8 +1377,8 @@ mod tests {
         store.migrate().unwrap();
         store.migrate().unwrap();
         assert_eq!(table_count(&conn), 4);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3]);
-        assert_eq!(POOL_SCHEMA_VERSION, 3);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(POOL_SCHEMA_VERSION, 4);
         assert!(store.schema_version().unwrap().is_current());
     }
 
@@ -1338,9 +1468,10 @@ mod tests {
         assert_eq!(sizes[0].default_capacity, Some(1));
 
         store.migrate().unwrap();
+        assert_eq!(wake_counts(&conn), vec![0]);
         assert_eq!(store.sizes(t0()).unwrap(), sizes);
         assert_eq!(table_count(&conn), 4);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3]);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
         assert!(store.schema_version().unwrap().is_current());
         assert_eq!(spec_rows(&conn), vec![("agent".to_string(), Some(1), None)]);
         let after = store.status(t0()).unwrap();
@@ -1445,7 +1576,8 @@ mod tests {
 
         store.migrate().unwrap();
         store.migrate().unwrap();
-        assert_eq!(version_rows(&conn), vec![1, 2, 3]);
+        assert_eq!(wake_counts(&conn), vec![0]);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
         assert!(store.schema_version().unwrap().is_current());
         assert_eq!(store.status(t0()).unwrap(), before, "everything is kept");
         assert_eq!(
@@ -1469,6 +1601,49 @@ mod tests {
         store.set_capacity(&agent, 2, until, t0()).unwrap();
         assert_eq!(store.status(t0()).unwrap()[0].override_until, until);
         assert_eq!(store.status(years_on).unwrap()[0].capacity, 3);
+    }
+
+    /// The wake counter's rows.
+    fn wake_counts(conn: &Arc<Mutex<Connection>>) -> Vec<i64> {
+        query_all(
+            &conn.lock().unwrap(),
+            "test",
+            "read the wake counter",
+            "SELECT count FROM runkon_wake",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn migrate_upgrades_a_version_3_database_and_creates_the_wake_counter() {
+        let conn = shared();
+        let store = held_and_waited(&conn);
+        conn.lock()
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE runkon_wake;
+                 DELETE FROM runkon_pool_schema_versions WHERE version > 3;",
+            )
+            .unwrap();
+        assert_eq!(store.schema_version().unwrap().stored, Some(3));
+        let before = store.status(t0()).unwrap();
+
+        store.migrate().unwrap();
+        assert_eq!(wake_counts(&conn), vec![0]);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4]);
+        assert!(store.schema_version().unwrap().is_current());
+        assert_eq!(store.status(t0()).unwrap(), before, "everything is kept");
+    }
+
+    #[test]
+    fn a_wake_signal_on_a_missing_file_fails_and_creates_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing.db");
+        let msg = SqliteWakeSignal::open(&path).unwrap_err().to_string();
+        assert!(msg.contains("missing.db"), "{msg}");
+        assert!(!path.exists());
     }
 
     #[test]
@@ -1654,7 +1829,10 @@ mod tests {
             store.migrate(),
             Err(PoolError::NewerSchema { .. })
         ));
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, POOL_SCHEMA_VERSION + 1]);
+        assert_eq!(
+            version_rows(&conn),
+            vec![1, 2, 3, 4, POOL_SCHEMA_VERSION + 1]
+        );
     }
 
     #[test]

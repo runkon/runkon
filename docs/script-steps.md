@@ -1,11 +1,83 @@
-# Script steps: live log and progress
+# Script steps: finding the script, live log and progress
 
-A `script` step runs a shell command. While it runs, its output reaches the step's log as
-it comes, and the script can say how far it is with progress lines. The first part of
-this page is for people who write scripts; the second is for hosts that embed
-runkon-flow.
+A `script` step runs a shell command or a script file. A file can be named without its
+ending, so an override can be written in another language. While the step runs, its
+output reaches the step's log as it comes, and the script can say how far it is with
+progress lines. The first part of this page is for people who write scripts; the second
+is for hosts that embed runkon-flow.
 
 ## For script authors
+
+### Finding the script
+
+A step's `run` is either a shell command or the name of a script file:
+
+```
+script verify { run = "scripts/verify" }      # a script file, found by name
+script lint   { run = "scripts/lint.sh" }     # exactly this file
+script build  { run = "make" }                # a shell command
+script greet  { run = "echo hi" }             # a shell command
+```
+
+A `run` names a file when it is one plain token (no spaces or shell characters), relative,
+without `..`, and either contains a `/` or ends in a common script ending such as `.sh`.
+`make`, `echo hi` and `python3.11` stay shell commands. A missing file is an error; a
+shell command is left to the shell.
+
+**Search order.** The file is looked for in these folders, in order, and the first folder
+with a match wins:
+
+1. the worktree, then its `<config_dir>/scripts` (`.conductor/scripts` by default);
+2. the repository, then its `<config_dir>/scripts` (skipped when it is the worktree);
+3. each fallback root, then its `<config_dir>/scripts`.
+
+So a repo's `scripts/verify.sh` overrides a shared one with the same name.
+
+**A name without the ending.** A `run` that contains a `/` and whose last part has no
+ending, such as `scripts/verify`, finds `scripts/verify` or `scripts/verify.<ending>`:
+
+- **The folders decide first.** The first folder with any match wins. A repo's
+  `verify.py` wins over a shared `verify.sh`, so an override can be in another language.
+- **In one folder, the exact file wins.** A `verify` with no ending wins over
+  `verify.sh` beside it. Among endings there is no order: two of them in one folder,
+  such as `verify.sh` and `verify.py`, are an error that names both and stops `validate`
+  and the run:
+
+  ```
+  Script step 'verify': 'scripts/verify' matches more than one file in '/repo/scripts':
+  verify.py, verify.sh; rename or remove all but one, or name the ending in `run`
+  ```
+
+- **Only one ending, and only a program's.** The ending must be one of `sh`, `bash`,
+  `zsh`, `ksh`, `fish`, `py`, `rb`, `pl`, `php`, `js`, `mjs`, `cjs`, `ts`, `lua`, `tcl`,
+  `r`, `jl`, `nu`, `ps1`, `swift`, `exs`, `groovy` and `awk`, in any case
+  (`runkon_flow::dsl::SCRIPT_ENDINGS`). So backups (`verify.sh.bak`, `verify.old`),
+  names with two endings (`verify.test.sh`) and data files (`verify.md`, `verify.toml`,
+  `verify.json`) never match. A script in a language not on the list is run by naming its
+  ending in `run`.
+- **Hidden files and folders never match.** `.verify.sh` doesn't, and neither does a
+  folder named `verify` or `verify.sh`.
+- **The `/` is required.** `run = "verify"` is a shell command, as before, so a
+  `make.py` at the repo root never turns `run = "make"` into a script.
+- **A name with an ending is exactly that file,** as always: `scripts/verify.sh` never
+  finds `scripts/verify.sh.py`.
+
+**The executable bit doesn't count.** Whether a file matches depends only on its name, so
+the match is the same on every platform and in every checkout. Archives, some git setups
+and copied fallback roots drop the bit, and Windows has none. If it counted, a repo's
+override that lost its `+x` would silently fall through to a shared script, and the wrong
+script would run. As it is, `validate` reports a matched file that isn't executable, with
+a `chmod +x` hint, and the run fails at the file.
+
+**Staying inside the folder.** A match, exact or by ending, must stay inside the folder
+it was found in. A symlink that points out of it is an error, never skipped.
+
+**Resume.** The file is looked up each time the step starts, a resumed run included,
+under the same rules and against the files as they are then. A step that completed before
+the resume isn't run again. If the files changed in between, a resumed step runs what the
+lookup finds now: a newly added override wins, a removed file is no longer found, and a
+folder that now holds two matches is an error. Each attempt's step row records the file
+it ran, so the change is visible.
 
 ### The log
 
@@ -92,6 +164,51 @@ with `FLOW_STOP: <reason>` as the last non-empty line of its stderr
 which line is last.
 
 ## For hosts
+
+### Checking and recording the script
+
+`runkon_flow::dsl::check_script_steps(def, &lookup)` checks a workflow's script steps
+with the run's lookup. Build `lookup` with `make_layered_script_lookup(working_dir,
+repo_path, fallback, config_dir)`, which decides each `run` as the run does: the same
+folders, and the same rules for what is a shell command. It returns a `ScriptStepReport`:
+
+- `errors`: a script name with no match (`Script step 'x': 'run' not found. Searched: …`),
+  with two matches in one folder (naming both), with a file that can't be used, or, on
+  unix, naming a file that isn't executable;
+- `targets`: one `ScriptStepTarget { step, run, file, layer }` per step that runs a file,
+  saying which file and in which layer (`ScriptLayer`). A shell command has none.
+
+Templated `run` values (`{{…}}`) are only known at run time and are skipped.
+`validate_script_steps` with `make_layered_script_resolver` keeps working and stops on
+two matches too, but it doesn't report the targets, it reports a shell command such as
+`make` as not found, and it also searches a skills dir when given one, which the run
+doesn't. `find_script(run, &layers)` with `script_search_layers(…)` looks up a single
+name.
+
+Each script attempt's step row records the file it ran and its layer, in two nullable
+columns of `workflow_run_steps`, read on `WorkflowRunStep`:
+
+- `script_file`: the canonical path of a file found through the lookup, or the worktree
+  path of a `run` found in the worktree as written.
+- `script_layer`: `worktree`, `repo` or `fallback:<i>` (the index of the fallback root).
+
+Both are `NULL` for a shell command and a templated `run`. They are written through
+`NewStep::script` (`ScriptSource { file, layer }`) in the same insert that creates the
+row, as `NewStep::gate` is; a custom store must persist them there.
+
+### Schema version 6
+
+The SQLite store's schema version 6 adds the two nullable columns to
+`workflow_run_steps`. `SchemaStore::migrate` adds them, and only those the table lacks. A
+host that owns the workflow tables and runs its own migrations adds them itself before
+running this build:
+
+```sql
+ALTER TABLE workflow_run_steps ADD COLUMN script_file TEXT;
+ALTER TABLE workflow_run_steps ADD COLUMN script_layer TEXT;
+```
+
+`runkon_flow::constants::STEP_COLUMNS` names both columns.
 
 ### The log path
 

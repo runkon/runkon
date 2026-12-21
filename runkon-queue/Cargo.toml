@@ -10,7 +10,7 @@ keywords = ["queue", "workflow", "lease", "fencing", "runkon"]
 categories = ["concurrency", "data-structures"]
 
 [features]
-sqlite = ["dep:rusqlite"]
+sqlite = ["dep:rusqlite", "runkon-pool/sqlite"]
 # OpenAPI schemas (`utoipa::ToSchema`) for the serializable types.
 utoipa = ["dep:utoipa", "runkon-flow/utoipa", "runkon-pool/utoipa"]
 
@@ -49,6 +49,9 @@ name = "runner"
 
 [[test]]
 name = "gate_places"
+
+[[test]]
+name = "wake"
 
 [[test]]
 name = "openapi"

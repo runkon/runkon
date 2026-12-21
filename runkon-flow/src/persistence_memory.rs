@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
 
@@ -21,6 +21,7 @@ use crate::traits::persistence::{
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{FanOutItemRow, GateWait, RunSummary, WaitingOn, WorkflowRun, WorkflowRunStep};
+use runkon_pool::{wake, WakeCounter};
 
 struct InMemoryStore {
     runs: HashMap<String, WorkflowRun>,
@@ -48,6 +49,8 @@ pub struct InMemoryWorkflowPersistence {
     fail_get_run: AtomicBool,
     /// When `true`, `acquire_lease` returns a `Persistence` error.
     fail_acquire_lease: AtomicBool,
+    /// Raised when a run ends or suspends and when a gate is answered.
+    wake: Option<Arc<WakeCounter>>,
 }
 
 impl InMemoryWorkflowPersistence {
@@ -64,6 +67,22 @@ impl InMemoryWorkflowPersistence {
             fail_get_steps: AtomicBool::new(false),
             fail_get_run: AtomicBool::new(false),
             fail_acquire_lease: AtomicBool::new(false),
+            wake: None,
+        }
+    }
+
+    /// The store, raising `counter` when a run ends or suspends and when a gate is
+    /// answered, as the SQLite store raises `runkon_wake`. Give the same counter to the
+    /// other in-memory stores and to the queue runner's `watch`.
+    pub fn with_wake(mut self, counter: Arc<WakeCounter>) -> Self {
+        self.wake = Some(counter);
+        self
+    }
+
+    /// Raise the wake counter after a status write applied a terminal status.
+    fn raise_on_end(&self, write: &RunStatusWrite, status_was_terminal: bool) {
+        if status_was_terminal && *write == RunStatusWrite::Applied {
+            wake::raise(self.wake.as_ref());
         }
     }
 }
@@ -399,6 +418,7 @@ impl GateDecisionStore for InMemoryWorkflowPersistence {
         }
         step.status = WorkflowStepStatus::Completed;
         step.ended_at = Some(now);
+        wake::raise(self.wake.as_ref());
         Ok(GateAnswer::Recorded)
     }
 
@@ -420,6 +440,7 @@ impl GateDecisionStore for InMemoryWorkflowPersistence {
         step.gate_feedback = feedback.map(String::from);
         step.status = WorkflowStepStatus::Failed;
         step.ended_at = Some(now);
+        wake::raise(self.wake.as_ref());
         Ok(GateAnswer::Recorded)
     }
 }
@@ -523,8 +544,11 @@ impl RunStore for InMemoryWorkflowPersistence {
         now: DateTime<Utc>,
     ) -> Result<RunStatusWrite, EngineError> {
         refuse_waiting_status(&status)?;
+        let terminal = status.is_terminal();
         let mut store = self.lock()?;
-        store.write_run_status(run_id, status, result_summary, error, now)
+        let write = store.write_run_status(run_id, status, result_summary, error, now)?;
+        self.raise_on_end(&write, terminal);
+        Ok(write)
     }
 
     fn update_run_status_fenced(
@@ -542,7 +566,10 @@ impl RunStore for InMemoryWorkflowPersistence {
         if store.fenced_run(run_id, token, generation)?.is_none() {
             return Err(lease_lost());
         }
-        store.write_run_status(run_id, status, result_summary, error, now)
+        let terminal = status.is_terminal();
+        let write = store.write_run_status(run_id, status, result_summary, error, now)?;
+        self.raise_on_end(&write, terminal);
+        Ok(write)
     }
 
     fn reopen_ended_run(
@@ -591,6 +618,7 @@ impl RunStore for InMemoryWorkflowPersistence {
                 run.status = WorkflowRunStatus::Waiting;
                 run.waiting_on = Some(waiting_on.clone());
                 recompute_ancestor_waits(&mut *store, run_id)?;
+                wake::raise(self.wake.as_ref());
                 Ok(true)
             }
             _ => Ok(false),
@@ -629,6 +657,9 @@ impl StepStore for InMemoryWorkflowPersistence {
             (WorkflowStepStatus::Pending, None, 0)
         };
         let gate_cols = new_step.gate_columns();
+        let (script_file, script_layer) = new_step
+            .script
+            .map_or((None, None), |s| (Some(s.file), Some(s.layer)));
         let expected_generation = new_step.generation;
         let step = WorkflowRunStep {
             id: id.clone(),
@@ -666,6 +697,8 @@ impl StepStore for InMemoryWorkflowPersistence {
             step_error: None,
             progress: None,
             last_output_at: None,
+            script_file,
+            script_layer,
         };
         // Check the generation and insert under one lock so a takeover cannot slip between.
         let mut store = self.lock()?;
@@ -1038,6 +1071,7 @@ mod tests {
             iteration: 0,
             retry_count: None,
             gate: None,
+            script: None,
         }
     }
 
@@ -1141,6 +1175,7 @@ mod tests {
                     iteration: 0,
                     retry_count: Some(0),
                     gate: None,
+                    script: None,
                 },
                 chrono::Utc::now(),
             )
@@ -1509,6 +1544,17 @@ mod tests {
 
         let items = p.get_fan_out_items(&step_id, None).unwrap();
         assert_eq!(items.len(), 2, "re-inserts should be idempotent");
+    }
+
+    #[test]
+    fn with_wake_raises_on_end_suspend_and_answers() {
+        use runkon_pool::WakeSignal;
+        let counter = Arc::new(WakeCounter::new());
+        let p = InMemoryWorkflowPersistence::new().with_wake(counter.clone());
+        crate::test_helpers::run_status_contract::raises_wake_on_end_suspend_and_answers(
+            &p,
+            &|| counter.wake_count().unwrap(),
+        );
     }
 
     #[test]

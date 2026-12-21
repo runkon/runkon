@@ -297,6 +297,7 @@
 //!         timeout_secs: None,
 //!         options: vec![],
 //!     }),
+//!     script: None,
 //! };
 //! let step = store.insert_step(gate, now)?;
 //! let waiting = StepUpdate {

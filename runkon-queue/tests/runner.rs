@@ -17,7 +17,7 @@ use runkon_flow::traits::persistence::{GateStepInfo, NewRun, NewStep, StepUpdate
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, NO_AGENT_POOL};
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus,
-    PoolStore,
+    PoolStore, WakeCounter, WakeSignal,
 };
 use runkon_queue::{
     Admission, AfterEnd, AfterTarget, AttemptEnd, BlockerStatus, Claim, ClaimEnd, ClaimEnded,
@@ -421,6 +421,8 @@ struct World {
     pools: Arc<InMemoryPoolStore>,
     runs: Arc<InMemoryWorkflowPersistence>,
     host: Arc<FakeHost>,
+    /// The wake counter the three stores raise; a runner wakes on it when it watches it.
+    wake: Arc<WakeCounter>,
 }
 
 /// An engine's hold on a run it took: its lease token and generation.
@@ -433,17 +435,24 @@ fn world(agent_capacity: u32) -> World {
     world_with(agent_capacity, phases())
 }
 
+/// The pools of the world, with `agent_capacity` places in `agent`.
+fn pool_specs(agent_capacity: u32) -> Vec<PoolSpec> {
+    vec![
+        PoolSpec::new("agent", agent_capacity),
+        PoolSpec::new("agent:*", 1),
+        PoolSpec::new("check", 1),
+        PoolSpec::new("merge:*", 1),
+    ]
+}
+
 fn world_with(agent_capacity: u32, phases: Phases) -> World {
     let clock = Arc::new(FakeClock::new());
-    let runs = Arc::new(InMemoryWorkflowPersistence::new());
+    let wake = Arc::new(WakeCounter::new());
+    let runs = Arc::new(InMemoryWorkflowPersistence::new().with_wake(Arc::clone(&wake)));
     let pools = Arc::new(
-        InMemoryPoolStore::new(vec![
-            PoolSpec::new("agent", agent_capacity),
-            PoolSpec::new("agent:*", 1),
-            PoolSpec::new("check", 1),
-            PoolSpec::new("merge:*", 1),
-        ])
-        .expect("valid specs"),
+        InMemoryPoolStore::new(pool_specs(agent_capacity))
+            .expect("valid specs")
+            .with_wake(Arc::clone(&wake)),
     );
     let host = Arc::new(FakeHost {
         phases,
@@ -481,18 +490,30 @@ fn world_with(agent_capacity: u32, phases: Phases) -> World {
     });
     World {
         clock,
-        queue: Arc::new(InMemoryQueueStore::new()),
+        queue: Arc::new(InMemoryQueueStore::new().with_wake(Arc::clone(&wake))),
         pools,
         runs,
         host,
+        wake,
     }
 }
 
+/// The tests count polls, each with one round of grant and advance; the rounds have tests
+/// of their own, with [`rounds_config`].
 fn config() -> RunnerConfig {
     RunnerConfig {
         poll_interval: std::time::Duration::from_millis(10),
         start_grace: Duration::seconds(10),
+        max_rounds: 1,
         ..RunnerConfig::default()
+    }
+}
+
+/// [`config`] with the default rounds.
+fn rounds_config() -> RunnerConfig {
+    RunnerConfig {
+        max_rounds: RunnerConfig::default().max_rounds,
+        ..config()
     }
 }
 
@@ -2379,17 +2400,19 @@ fn polls_and_queue_busy_read_only_the_open_items() {
     assert_eq!(queue.lists.load(Ordering::SeqCst), 0);
 }
 
-/// The world's pools, counting the calls that write the line.
-struct CountingPools {
-    inner: Arc<InMemoryPoolStore>,
-    line_writes: AtomicUsize,
-    /// Whether `status` fails.
-    unreadable: AtomicBool,
-    /// Whether `reinstate` fails.
-    reinstate_fails: AtomicBool,
+/// What a [`HookedPools`] does before each call, given the method's name; an error fails
+/// the call.
+trait PoolHook: Send + Sync {
+    fn before(&self, method: &'static str) -> Result<(), PoolError>;
 }
 
-impl PoolStore for CountingPools {
+/// The world's pools, with a hook before each call.
+struct HookedPools<H> {
+    inner: Arc<InMemoryPoolStore>,
+    hook: H,
+}
+
+impl<H: PoolHook> PoolStore for HookedPools<H> {
     fn acquire(
         &self,
         pool: &PoolKey,
@@ -2398,6 +2421,7 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Place>, PoolError> {
+        self.hook.before("acquire")?;
         self.inner.acquire(pool, holder, priority, lease, now)
     }
     fn reacquire(
@@ -2408,6 +2432,7 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Option<Place>, PoolError> {
+        self.hook.before("reacquire")?;
         self.inner.reacquire(pool, holder, priority, lease, now)
     }
     fn reinstate(
@@ -2417,12 +2442,7 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Place, PoolError> {
-        if self.reinstate_fails.load(Ordering::SeqCst) {
-            return Err(PoolError::Backend {
-                message: "reinstate refused".into(),
-                source: None,
-            });
-        }
+        self.hook.before("reinstate")?;
         self.inner.reinstate(pool, holder, lease, now)
     }
     fn renew(
@@ -2431,9 +2451,11 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Fenced<Place>, PoolError> {
+        self.hook.before("renew")?;
         self.inner.renew(place, lease, now)
     }
     fn release(&self, place: &Place) -> Result<Fenced<()>, PoolError> {
+        self.hook.before("release")?;
         self.inner.release(place)
     }
     fn join(
@@ -2443,7 +2465,7 @@ impl PoolStore for CountingPools {
         priority: i64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, PoolError> {
-        self.line_writes.fetch_add(1, Ordering::SeqCst);
+        self.hook.before("join")?;
         self.inner.join(pool, holder, priority, now)
     }
     fn transfer(
@@ -2453,10 +2475,11 @@ impl PoolStore for CountingPools {
         lease: Duration,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Fenced<Place>, PoolError> {
+        self.hook.before("transfer")?;
         self.inner.transfer(place, to, lease, now)
     }
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
-        self.line_writes.fetch_add(1, Ordering::SeqCst);
+        self.hook.before("cancel_wait")?;
         self.inner.cancel_wait(pool, holder)
     }
     fn set_priority(
@@ -2466,7 +2489,7 @@ impl PoolStore for CountingPools {
         priority: i64,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, PoolError> {
-        self.line_writes.fetch_add(1, Ordering::SeqCst);
+        self.hook.before("set_priority")?;
         self.inner.set_priority(pool, holder, priority, now)
     }
     fn grantable(
@@ -2474,21 +2497,19 @@ impl PoolStore for CountingPools {
         pool: &PoolKey,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Vec<Holder>, PoolError> {
+        self.hook.before("grantable")?;
         self.inner.grantable(pool, now)
     }
     fn reap_expired(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<Place>, PoolError> {
+        self.hook.before("reap_expired")?;
         self.inner.reap_expired(now)
     }
     fn status(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<PoolStatus>, PoolError> {
-        if self.unreadable.load(Ordering::SeqCst) {
-            return Err(PoolError::Backend {
-                message: "status refused".into(),
-                source: None,
-            });
-        }
+        self.hook.before("status")?;
         self.inner.status(now)
     }
     fn sizes(&self, now: chrono::DateTime<chrono::Utc>) -> Result<Vec<PoolSize>, PoolError> {
+        self.hook.before("sizes")?;
         self.inner.sizes(now)
     }
     fn set_capacity(
@@ -2498,6 +2519,7 @@ impl PoolStore for CountingPools {
         until: Option<chrono::DateTime<chrono::Utc>>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<(), PoolError> {
+        self.hook.before("set_capacity")?;
         self.inner.set_capacity(key, capacity, until, now)
     }
     fn reset_capacity(
@@ -2505,8 +2527,48 @@ impl PoolStore for CountingPools {
         key: &PoolKey,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, PoolError> {
+        self.hook.before("reset_capacity")?;
         self.inner.reset_capacity(key, now)
     }
+}
+
+/// Counts the calls that write the line, and fails the calls it is told to.
+#[derive(Default)]
+struct LineCounter {
+    line_writes: AtomicUsize,
+    /// Whether `status` fails.
+    unreadable: AtomicBool,
+    /// Whether `reinstate` fails.
+    reinstate_fails: AtomicBool,
+}
+
+impl PoolHook for LineCounter {
+    fn before(&self, method: &'static str) -> Result<(), PoolError> {
+        let refused = match method {
+            "join" | "cancel_wait" | "set_priority" => {
+                self.line_writes.fetch_add(1, Ordering::SeqCst);
+                false
+            }
+            "status" => self.unreadable.load(Ordering::SeqCst),
+            "reinstate" => self.reinstate_fails.load(Ordering::SeqCst),
+            _ => false,
+        };
+        if refused {
+            return Err(PoolError::Backend {
+                message: format!("{method} refused"),
+                source: None,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The world's pools, counting the calls that write the line.
+fn counting_pools(inner: &Arc<InMemoryPoolStore>) -> Arc<HookedPools<LineCounter>> {
+    Arc::new(HookedPools {
+        inner: Arc::clone(inner),
+        hook: LineCounter::default(),
+    })
 }
 
 #[test]
@@ -2517,12 +2579,7 @@ fn polls_that_change_nothing_do_not_write_the_line() {
     w.enqueue_item(
         NewItem::new(Value::Null, plan(&["run"])).depending_on(vec![ItemRef::external("pr", "1")]),
     );
-    let pools = Arc::new(CountingPools {
-        inner: Arc::clone(&w.pools),
-        line_writes: AtomicUsize::new(0),
-        unreadable: AtomicBool::new(false),
-        reinstate_fails: AtomicBool::new(false),
-    });
+    let pools = counting_pools(&w.pools);
     let runner = Runner::start(
         RunnerStores {
             pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
@@ -2537,7 +2594,7 @@ fn polls_that_change_nothing_do_not_write_the_line() {
     for _ in 0..3 {
         w.poll(&runner);
     }
-    assert_eq!(pools.line_writes.load(Ordering::SeqCst), 1, "one join");
+    assert_eq!(pools.hook.line_writes.load(Ordering::SeqCst), 1, "one join");
 }
 
 #[test]
@@ -4498,12 +4555,7 @@ fn polls_do_not_write_the_line_for_an_item_the_host_holds() {
     let w = world(1);
     let a = w.enqueue(&["run"]);
     w.gate(a, &[not_yet()]);
-    let pools = Arc::new(CountingPools {
-        inner: Arc::clone(&w.pools),
-        line_writes: AtomicUsize::new(0),
-        unreadable: AtomicBool::new(false),
-        reinstate_fails: AtomicBool::new(false),
-    });
+    let pools = counting_pools(&w.pools);
     let runner = Runner::start(
         RunnerStores {
             pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
@@ -4518,7 +4570,7 @@ fn polls_do_not_write_the_line_for_an_item_the_host_holds() {
     for _ in 0..3 {
         w.poll(&runner);
     }
-    assert_eq!(pools.line_writes.load(Ordering::SeqCst), 0);
+    assert_eq!(pools.hook.line_writes.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -6475,6 +6527,7 @@ impl World {
                         timeout_secs: None,
                         options: vec![],
                     }),
+                    script: None,
                 },
                 now,
             )
@@ -7546,12 +7599,7 @@ fn nothing_is_reaped_while_the_pools_cannot_be_read() {
     let w = world(1);
     let a = w.enqueue(&["finish"]);
     let b = w.enqueue(&["finish"]);
-    let pools = Arc::new(CountingPools {
-        inner: Arc::clone(&w.pools),
-        line_writes: AtomicUsize::new(0),
-        unreadable: AtomicBool::new(false),
-        reinstate_fails: AtomicBool::new(false),
-    });
+    let pools = counting_pools(&w.pools);
     let runner = Runner::start(
         RunnerStores {
             pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
@@ -7568,11 +7616,11 @@ fn nothing_is_reaped_while_the_pools_cannot_be_read() {
 
     w.clock.advance(GAP);
     w.renew_lease(&run, &engine);
-    pools.unreadable.store(true, Ordering::SeqCst);
+    pools.hook.unreadable.store(true, Ordering::SeqCst);
     assert_eq!(w.poll(&runner), PollReport::default());
     assert_eq!(w.held_by(a), held, "neither reaped nor renewed");
 
-    pools.unreadable.store(false, Ordering::SeqCst);
+    pools.hook.unreadable.store(false, Ordering::SeqCst);
     assert_eq!(w.poll(&runner), PollReport::default());
     w.assert_kept(a, &held);
     assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
@@ -7592,12 +7640,7 @@ fn what_a_store_failed_to_renew_is_not_reaped() {
             renew_fails: AtomicBool::new(false),
             renew_rejects: AtomicBool::new(false),
         });
-        let pools = Arc::new(CountingPools {
-            inner: Arc::clone(&w.pools),
-            line_writes: AtomicUsize::new(0),
-            unreadable: AtomicBool::new(false),
-            reinstate_fails: AtomicBool::new(false),
-        });
+        let pools = counting_pools(&w.pools);
         let runner = Runner::start(
             RunnerStores {
                 queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
@@ -7616,7 +7659,10 @@ fn what_a_store_failed_to_renew_is_not_reaped() {
         w.clock.advance(GAP);
         w.renew_lease(&run, &engine);
         queue.renew_fails.store(claim_fails, Ordering::SeqCst);
-        pools.reinstate_fails.store(!claim_fails, Ordering::SeqCst);
+        pools
+            .hook
+            .reinstate_fails
+            .store(!claim_fails, Ordering::SeqCst);
         assert_eq!(w.poll(&runner), PollReport::default());
         assert!(w.item(a).attempts.is_empty());
         let (claim, place) = w.held_by(a);
@@ -7628,7 +7674,7 @@ fn what_a_store_failed_to_renew_is_not_reaped() {
         assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
 
         queue.renew_fails.store(false, Ordering::SeqCst);
-        pools.reinstate_fails.store(false, Ordering::SeqCst);
+        pools.hook.reinstate_fails.store(false, Ordering::SeqCst);
         assert_eq!(w.poll(&runner), PollReport::default());
         w.assert_kept(a, &held);
     }
@@ -8866,4 +8912,798 @@ fn a_phase_that_runs_agents_keeps_its_place_at_gates() {
     w.poll(&runner);
     assert_eq!(w.start_of(&w.run_of(a)).gate_place, None);
     assert_eq!(w.item(a).gate_place(), None);
+}
+
+// ---------------------------------------------------------------------------
+// Rounds and waking (#390)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_ended_phase_moves_on_and_its_next_phase_starts_in_the_same_poll() {
+    let w = world(1);
+    let a = w.enqueue(&["run", "finish"]);
+    let runner = w.runner_with(rounds_config());
+    let (run, _) = w.start_phase(&runner, a);
+
+    w.complete(&run);
+    let report = w.poll(&runner);
+    let finish = w.run_of(a);
+    assert_ne!(finish, run);
+    assert_eq!(report.started, vec![finish]);
+    assert_eq!(report.advanced, 1);
+    assert_eq!(
+        w.item(a).current_phase().map(|p| p.as_str()),
+        Some("finish")
+    );
+    assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+}
+
+#[test]
+fn the_place_an_ended_phase_gives_back_goes_to_the_next_item_in_the_same_poll() {
+    // A `finish` phase keeps its item's place, which the runner gives back as it moves
+    // the item on: a later round grants it.
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["finish"]);
+    let runner = w.runner_with(rounds_config());
+    let (run_a, _) = w.start_phase(&runner, a);
+    assert_eq!(w.step_of(b), Some(PhaseStep::Waiting));
+
+    w.complete(&run_a);
+    let report = w.poll(&runner);
+    assert!(w.item(a).is_done());
+    assert_eq!(report.started, vec![w.run_of(b)]);
+}
+
+#[test]
+fn with_one_round_an_ended_phase_starts_its_next_phase_at_the_next_poll() {
+    let w = world(1);
+    let a = w.enqueue(&["run", "finish"]);
+    let runner = w.runner_with(RunnerConfig {
+        max_rounds: 1,
+        ..rounds_config()
+    });
+    let (run, _) = w.start_phase(&runner, a);
+
+    w.complete(&run);
+    let report = w.poll(&runner);
+    assert!(report.started.is_empty());
+    assert_eq!(report.advanced, 1);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+    let report = w.poll(&runner);
+    assert_eq!(report.started, vec![w.run_of(a)]);
+}
+
+#[test]
+fn rounds_stop_when_nothing_moves() {
+    // Zero rounds count as one, and a poll that moves nothing ends after its first round.
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner_with(RunnerConfig {
+        max_rounds: 0,
+        ..rounds_config()
+    });
+    let (run, _) = w.start_phase(&runner, a);
+    let report = w.poll(&runner);
+    assert_eq!(report.advanced, 0);
+    assert!(report.started.is_empty());
+    w.complete(&run);
+    assert_eq!(w.poll(&runner).advanced, 1);
+    assert!(w.item(a).is_done());
+}
+
+/// A real-time setting: an interval far longer than any test waits, and the default wake
+/// settings.
+fn waking_config() -> RunnerConfig {
+    RunnerConfig {
+        poll_interval: std::time::Duration::from_secs(60),
+        wake_check: RunnerConfig::default().wake_check,
+        min_poll_gap: RunnerConfig::default().min_poll_gap,
+        ..rounds_config()
+    }
+}
+
+/// A world whose clock reads the real time, for a runner driven by [`Runner::run`], which
+/// polls at the real time.
+fn real_time_world(agent_capacity: u32) -> World {
+    let w = world(agent_capacity);
+    w.clock.set(chrono::Utc::now());
+    w
+}
+
+/// Whether `done` holds within `limit`, looking every 20 ms.
+fn within(limit: std::time::Duration, done: impl Fn() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        if done() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// How long a woken runner may take to act on an event, by the ticket's measure.
+const WAKE_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Stops the runner when dropped, also when the test panics, so the thread ends.
+struct StopOnDrop(runkon_queue::RunnerStop);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Run `runner` with [`Runner::run`] on a thread while `body` runs, then stop it.
+fn while_running<R>(runner: &Runner<Value, FakeHost>, body: impl FnOnce() -> R) -> R {
+    std::thread::scope(|scope| {
+        let thread = scope.spawn(|| runner.run());
+        let out = {
+            let _stop = StopOnDrop(runner.stop_handle());
+            body()
+        };
+        thread
+            .join()
+            .expect("the runner thread")
+            .expect("the runner ends cleanly");
+        out
+    })
+}
+
+/// A runner of `w` with a 60 s interval, watching the world's wake counter.
+fn watching_runner(w: &World) -> Runner<Value, FakeHost> {
+    w.runner_with(waking_config())
+        .watch(Arc::clone(&w.wake) as Arc<dyn WakeSignal>)
+}
+
+#[test]
+fn a_waiting_item_starts_soon_after_a_place_is_given_back() {
+    let w = real_time_world(1);
+    let outside = w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["run"]);
+    let runner = watching_runner(&w);
+    w.poll(&runner);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+
+    while_running(&runner, || {
+        assert!(w.pools.release(&outside).expect("release").is_applied());
+        assert!(
+            within(WAKE_LIMIT, || w.step_of(a) == Some(PhaseStep::Running)),
+            "a starts"
+        );
+    });
+}
+
+#[test]
+fn a_suspended_run_goes_on_soon_after_a_place_is_given_back() {
+    let w = real_time_world(1);
+    let runner = watching_runner(&w);
+    let (run, other) = w.suspended_item(&runner);
+    w.poll(&runner);
+    assert!(w.resumes().is_empty());
+
+    while_running(&runner, || {
+        assert!(w.pools.release(&other).expect("release").is_applied());
+        assert!(
+            within(WAKE_LIMIT, || w.resumes().iter().any(|(r, _)| *r == run)),
+            "the run is resumed"
+        );
+    });
+}
+
+#[test]
+fn an_ended_run_moves_its_item_on_soon_after() {
+    let w = real_time_world(1);
+    let a = w.enqueue(&["run", "finish"]);
+    let runner = watching_runner(&w);
+    let (run, _) = w.start_phase(&runner, a);
+
+    while_running(&runner, || {
+        w.complete(&run);
+        assert!(
+            within(WAKE_LIMIT, || {
+                w.item(a).current_phase() == Some(&"finish".into())
+                    && w.step_of(a) == Some(PhaseStep::Running)
+            }),
+            "a's next phase starts"
+        );
+    });
+}
+
+#[test]
+fn an_answered_gate_is_seen_soon_after() {
+    let w = real_time_world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = watching_runner(&w);
+    let (run, engine) = w.start_phase(&runner, a);
+    let step = w.gate_row(&run, &engine);
+    // The gate names its step row, so the runner sees it open until it is answered.
+    let gate = GateWait {
+        run_id: run.clone(),
+        step_id: Some(step.clone()),
+        gate_name: "approve".into(),
+        kind: GateKind::HumanApproval,
+        prompt: None,
+        options: vec![],
+        approvals_needed: None,
+        since: w.clock.now().to_rfc3339(),
+    };
+    assert!(w
+        .runs
+        .set_run_waiting(
+            &run,
+            &engine.token,
+            engine.generation,
+            &WaitingOn::Person(gate)
+        )
+        .expect("set_run_waiting"));
+    w.poll(&runner);
+    assert!(matches!(w.step_of(a), Some(PhaseStep::Gated { .. })));
+
+    while_running(&runner, || {
+        // The engine goes on first, so a poll in between still sees the gate open, and
+        // the answer is what wakes the runner.
+        assert!(w
+            .runs
+            .clear_run_waiting(&run, &engine.token, engine.generation)
+            .expect("clear_run_waiting"));
+        assert_eq!(
+            w.runs
+                .approve_gate(&run, &step, "a person", None, None, w.clock.now())
+                .expect("approve_gate"),
+            GateAnswer::Recorded
+        );
+        assert!(
+            within(WAKE_LIMIT, || w.step_of(a) == Some(PhaseStep::Running)),
+            "a goes on from its gate"
+        );
+    });
+}
+
+#[test]
+fn an_added_item_starts_soon_after() {
+    let w = real_time_world(1);
+    let runner = watching_runner(&w);
+    w.poll(&runner);
+
+    while_running(&runner, || {
+        // Past the first poll of `run`, so only a wake-up starts the item before the interval.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let a = w.enqueue(&["run"]);
+        assert!(
+            within(WAKE_LIMIT, || w.step_of(a) == Some(PhaseStep::Running)),
+            "a starts"
+        );
+    });
+}
+
+#[test]
+fn a_waiting_item_starts_soon_after_its_pool_is_made_larger() {
+    let w = real_time_world(1);
+    w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["run"]);
+    let runner = watching_runner(&w);
+    w.poll(&runner);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+
+    while_running(&runner, || {
+        w.pools
+            .set_capacity(&PoolKey::new("agent"), 2, None, chrono::Utc::now())
+            .expect("set_capacity");
+        assert!(
+            within(WAKE_LIMIT, || w.step_of(a) == Some(PhaseStep::Running)),
+            "a starts"
+        );
+    });
+}
+
+/// Raises the wake counter once when an armed method is called, as an event in another
+/// process during that step of a poll.
+struct Raiser {
+    wake: Arc<WakeCounter>,
+    armed: Mutex<HashSet<&'static str>>,
+}
+
+impl PoolHook for Raiser {
+    fn before(&self, method: &'static str) -> Result<(), PoolError> {
+        // A renewal that finds its place gone reinstates it: the same step of a poll.
+        let step = if method == "reinstate" {
+            "renew"
+        } else {
+            method
+        };
+        if self.armed.lock().unwrap().remove(step) {
+            self.wake.raise();
+        }
+        Ok(())
+    }
+}
+
+/// Where in a poll a signal is raised, for [`a_signal_raised_at_any_step_of_a_poll_is_not_lost`].
+#[derive(Debug, Clone, Copy)]
+enum RaiseAt {
+    /// After the mark, before the heartbeat.
+    BeforeHeartbeat,
+    /// While the runner renews the place of a running phase.
+    Renew,
+    /// While it reaps expired places.
+    Reap,
+    /// While it grants: in the pool's line, in the host's admission, `prepare` and start.
+    GrantLine,
+    GrantAdmit,
+    GrantPrepare,
+    GrantStart,
+    /// While it advances: as it gives back the place of a phase that ended.
+    Advance,
+    /// Right after the poll.
+    AfterPoll,
+}
+
+#[test]
+fn a_signal_raised_at_any_step_of_a_poll_is_not_lost() {
+    use RaiseAt::*;
+    for at in [
+        BeforeHeartbeat,
+        Renew,
+        Reap,
+        GrantLine,
+        GrantAdmit,
+        GrantPrepare,
+        GrantStart,
+        Advance,
+        AfterPoll,
+    ] {
+        let w = world(1);
+        let pools = Arc::new(HookedPools {
+            inner: Arc::clone(&w.pools),
+            hook: Raiser {
+                wake: Arc::clone(&w.wake),
+                armed: Mutex::default(),
+            },
+        });
+        let runner = Runner::start(
+            RunnerStores {
+                pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
+                ..w.stores()
+            },
+            Arc::clone(&w.host),
+            RunnerInfo::new("test host"),
+            RunnerConfig {
+                min_poll_gap: std::time::Duration::from_millis(50),
+                max_rounds: 1,
+                ..waking_config()
+            },
+            w.clock.now(),
+        )
+        .expect("start")
+        .watch(Arc::clone(&w.wake) as Arc<dyn WakeSignal>);
+
+        // A `finish` phase keeps its item's place, which the runner renews each poll.
+        let a = w.enqueue(&["finish"]);
+        let (run, _) = w.start_phase(&runner, a);
+        match at {
+            GrantLine | GrantAdmit | GrantPrepare | GrantStart => {
+                w.enqueue(&["run"]);
+            }
+            Advance => w.complete(&run),
+            _ => {}
+        }
+
+        let mark = runner.wake_mark();
+        let started = std::time::Instant::now();
+        match at {
+            BeforeHeartbeat => w.wake.raise(),
+            Renew => {
+                pools.hook.armed.lock().unwrap().insert("renew");
+            }
+            Reap => {
+                pools.hook.armed.lock().unwrap().insert("reap_expired");
+            }
+            GrantLine => {
+                pools.hook.armed.lock().unwrap().insert("join");
+            }
+            GrantAdmit => {
+                let wake = Arc::clone(&w.wake);
+                *w.host.on_admit.lock().unwrap() = Some(Box::new(move || wake.raise()));
+            }
+            GrantPrepare => {
+                let wake = Arc::clone(&w.wake);
+                *w.host.on_prepare.lock().unwrap() = Some(Box::new(move || wake.raise()));
+            }
+            GrantStart => {
+                let wake = Arc::clone(&w.wake);
+                *w.host.on_start_run.lock().unwrap() = Some(Box::new(move || wake.raise()));
+            }
+            Advance => {
+                pools.hook.armed.lock().unwrap().insert("release");
+            }
+            AfterPoll => {}
+        }
+        w.poll(&runner);
+        if matches!(at, AfterPoll) {
+            w.wake.raise();
+        }
+        assert!(
+            pools.hook.armed.lock().unwrap().is_empty(),
+            "{at:?}: the step ran"
+        );
+        assert!(!runner.wait_for_next_poll(&mark, started), "{at:?}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{at:?}: woken, not by the interval"
+        );
+    }
+}
+
+#[test]
+fn a_poll_that_changes_nothing_does_not_raise_the_signal() {
+    let w = world(1);
+    let a = w.enqueue(&["finish"]);
+    w.enqueue_item(
+        NewItem::new(Value::Null, plan(&["run"])).depending_on(vec![ItemRef::external("pr", "1")]),
+    );
+    let runner = watching_runner(&w);
+    w.start_phase(&runner, a);
+    w.poll(&runner);
+
+    let mark = runner.wake_mark();
+    w.clock.advance(5);
+    w.poll(&runner);
+    w.poll(&runner);
+    assert_eq!(
+        runner.wake_mark(),
+        mark,
+        "the runner's own idle polls raise nothing"
+    );
+}
+
+/// The world's runner store, counting heartbeats: one per poll.
+struct CountingBeats {
+    inner: Arc<InMemoryQueueStore>,
+    beats: AtomicUsize,
+}
+
+impl RunnerStore for CountingBeats {
+    fn acquire_runner(
+        &self,
+        info: &RunnerInfo,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<runkon_queue::RunnerClaim, QueueError> {
+        self.inner.acquire_runner(info, lease, now)
+    }
+    fn heartbeat(
+        &self,
+        lease: &runkon_queue::RunnerLease,
+        ttl: Duration,
+        holds: &[runkon_queue::PoolHold],
+        start_holds: &[StartHold],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<runkon_queue::RunnerBeat>, QueueError> {
+        self.beats.fetch_add(1, Ordering::SeqCst);
+        self.inner.heartbeat(lease, ttl, holds, start_holds, now)
+    }
+    fn request_stop(&self, now: chrono::DateTime<chrono::Utc>) -> Result<bool, QueueError> {
+        self.inner.request_stop(now)
+    }
+    fn cancel_stop(&self, now: chrono::DateTime<chrono::Utc>) -> Result<bool, QueueError> {
+        self.inner.cancel_stop(now)
+    }
+    fn drop_holds(&self, now: chrono::DateTime<chrono::Utc>) -> Result<bool, QueueError> {
+        self.inner.drop_holds(now)
+    }
+    fn release_runner(
+        &self,
+        lease: &runkon_queue::RunnerLease,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<()>, QueueError> {
+        self.inner.release_runner(lease, now)
+    }
+    fn runner(&self) -> Result<Option<runkon_queue::RunnerRecord>, QueueError> {
+        self.inner.runner()
+    }
+    fn set_paused(
+        &self,
+        paused: Option<Pause>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<Pause>, QueueError> {
+        self.inner.set_paused(paused, now)
+    }
+    fn pause(&self) -> Result<Option<Pause>, QueueError> {
+        self.inner.pause()
+    }
+    fn run_resumes(&self, run_id: &str) -> Result<u32, QueueError> {
+        self.inner.run_resumes(run_id)
+    }
+    fn record_resume(
+        &self,
+        run_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u32, QueueError> {
+        self.inner.record_resume(run_id, now)
+    }
+    fn clear_resumes(&self, run_id: &str) -> Result<bool, QueueError> {
+        self.inner.clear_resumes(run_id)
+    }
+    fn gate_death(&self, run_id: &str) -> Result<Option<GateDeath>, QueueError> {
+        self.inner.gate_death(run_id)
+    }
+    fn set_gate_death(
+        &self,
+        run_id: &str,
+        death: Option<GateDeath>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), QueueError> {
+        self.inner.set_gate_death(run_id, death, now)
+    }
+}
+
+/// A runner of `w` with `config`, watching the world's counter, whose heartbeats `beats`
+/// counts.
+fn counted_runner(
+    w: &World,
+    config: RunnerConfig,
+) -> (Runner<Value, FakeHost>, Arc<CountingBeats>) {
+    let beats = Arc::new(CountingBeats {
+        inner: Arc::clone(&w.queue),
+        beats: AtomicUsize::new(0),
+    });
+    let runner = Runner::start(
+        RunnerStores {
+            runner: Arc::clone(&beats) as Arc<dyn RunnerStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        config,
+        w.clock.now(),
+    )
+    .expect("start")
+    .watch(Arc::clone(&w.wake) as Arc<dyn WakeSignal>);
+    (runner, beats)
+}
+
+#[test]
+fn an_idle_runner_polls_no_more_often_than_its_interval() {
+    let w = real_time_world(1);
+    let (runner, beats) = counted_runner(
+        &w,
+        RunnerConfig {
+            poll_interval: std::time::Duration::from_secs(1),
+            ..waking_config()
+        },
+    );
+    let before = w.wake.wake_count().expect("count");
+    while_running(&runner, || {
+        std::thread::sleep(std::time::Duration::from_millis(2_500));
+    });
+    // Polls at 0 s, after 1 s and after 2 s at the most.
+    let polls = beats.beats.load(Ordering::SeqCst);
+    assert!((1..=3).contains(&polls), "{polls} polls");
+    assert_eq!(w.wake.wake_count().expect("count"), before);
+}
+
+#[test]
+fn a_thousand_signals_in_a_second_give_a_few_polls() {
+    let w = real_time_world(1);
+    let (runner, beats) = counted_runner(&w, waking_config());
+    while_running(&runner, || {
+        assert!(within(WAKE_LIMIT, || beats.beats.load(Ordering::SeqCst) >= 1));
+        let start = std::time::Instant::now();
+        for i in 0..1_000u32 {
+            w.wake.raise();
+            let next = start + std::time::Duration::from_micros(900) * (i + 1);
+            std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+        }
+        // Let every poll the signals cause run.
+        std::thread::sleep(std::time::Duration::from_millis(1_600));
+    });
+    // The first poll, one after the minimum gap, and one more when signals came during it.
+    let polls = beats.beats.load(Ordering::SeqCst);
+    assert!((2..=3).contains(&polls), "{polls} polls");
+}
+
+#[test]
+fn a_runner_with_no_signal_waits_its_interval() {
+    let w = world(1);
+    let runner = w.runner_with(RunnerConfig {
+        poll_interval: std::time::Duration::from_millis(200),
+        ..waking_config()
+    });
+    let mark = runner.wake_mark();
+    let started = std::time::Instant::now();
+    w.wake.raise();
+    assert!(!runner.wait_for_next_poll(&mark, started));
+    assert!(started.elapsed() >= std::time::Duration::from_millis(200));
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_the_next_poll() {
+    let w = world(1);
+    let runner = watching_runner(&w);
+    let stop = runner.stop_handle();
+    let mark = runner.wake_mark();
+    let started = std::time::Instant::now();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        stop.stop();
+    });
+    assert!(runner.wait_for_next_poll(&mark, started));
+    stopper.join().expect("stopper");
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+}
+
+#[test]
+fn a_signal_never_starts_a_poll_before_the_minimum_gap() {
+    let w = world(1);
+    let runner = w
+        .runner_with(RunnerConfig {
+            min_poll_gap: std::time::Duration::from_millis(300),
+            ..waking_config()
+        })
+        .watch(Arc::clone(&w.wake) as Arc<dyn WakeSignal>);
+    let mark = runner.wake_mark();
+    let started = std::time::Instant::now();
+    w.wake.raise();
+    assert!(!runner.wait_for_next_poll(&mark, started));
+    let waited = started.elapsed();
+    assert!(
+        waited >= std::time::Duration::from_millis(300),
+        "{waited:?}"
+    );
+    assert!(waited < std::time::Duration::from_secs(10), "{waited:?}");
+}
+
+/// The SQLite stores on one file, as two processes open them: the runner's, and another
+/// that makes the events.
+#[cfg(feature = "sqlite")]
+mod across_processes {
+    use super::*;
+    use runkon_pool::{SchemaStore as PoolSchemaStore, SqlitePoolStore, SqliteWakeSignal};
+    use runkon_queue::{SchemaStore as QueueSchemaStore, SqliteQueueStore};
+
+    struct Database {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+    }
+
+    fn database() -> Database {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("queue.db");
+        let pools = SqlitePoolStore::open(&path, pool_specs(1)).expect("open the pools");
+        PoolSchemaStore::migrate(&pools).expect("migrate the pools");
+        let queue = SqliteQueueStore::open(&path).expect("open the queue");
+        QueueSchemaStore::migrate(&queue).expect("migrate the queue");
+        Database { _dir: dir, path }
+    }
+
+    /// The other process's stores.
+    fn other(db: &Database) -> (SqlitePoolStore, SqliteQueueStore) {
+        (
+            SqlitePoolStore::open(&db.path, pool_specs(1)).expect("open the pools"),
+            SqliteQueueStore::open(&db.path).expect("open the queue"),
+        )
+    }
+
+    /// The runner's process: its own stores on the file, the world's runs and host, and the
+    /// wake signal of the file.
+    fn sqlite_runner(w: &World, db: &Database) -> Runner<Value, FakeHost> {
+        let queue = Arc::new(SqliteQueueStore::open(&db.path).expect("open the queue"));
+        let pools = SqlitePoolStore::open(&db.path, pool_specs(1)).expect("open the pools");
+        Runner::start(
+            RunnerStores {
+                queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+                runner: queue as Arc<dyn RunnerStore>,
+                pools: Arc::new(pools) as Arc<dyn PoolStore>,
+                runs: Arc::clone(&w.runs) as Arc<dyn WorkflowPersistence>,
+            },
+            Arc::clone(&w.host),
+            RunnerInfo::new("test host"),
+            waking_config(),
+            chrono::Utc::now(),
+        )
+        .expect("start")
+        .watch(Arc::new(
+            SqliteWakeSignal::open(&db.path).expect("open the signal"),
+        ))
+    }
+
+    fn step_of(queue: &SqliteQueueStore, id: ItemId) -> Option<PhaseStep> {
+        match queue.get(&id).expect("get").expect("the item").phase {
+            PhaseState::InPhase { step, .. } => Some(step),
+            _ => None,
+        }
+    }
+
+    fn enqueue(queue: &SqliteQueueStore, phases: &[&str]) -> ItemId {
+        queue
+            .enqueue(NewItem::new(Value::Null, plan(phases)), chrono::Utc::now())
+            .expect("enqueue")
+            .id
+    }
+
+    #[test]
+    fn another_process_wakes_the_runner_with_a_place_an_item_and_a_larger_pool() {
+        let w = real_time_world(1);
+        let db = database();
+        let (pools, queue) = other(&db);
+        let agent = PoolKey::new("agent");
+        let outside = pools
+            .acquire(
+                &agent,
+                &Holder::run("outside-run", "elsewhere"),
+                0,
+                Duration::minutes(10),
+                chrono::Utc::now(),
+            )
+            .expect("acquire")
+            .expect("the pool has room");
+        let a = enqueue(&queue, &["run"]);
+        let runner = sqlite_runner(&w, &db);
+
+        while_running(&runner, || {
+            assert!(
+                within(WAKE_LIMIT, || step_of(&queue, a)
+                    == Some(PhaseStep::Waiting)),
+                "a waits for the agent pool"
+            );
+            // A place given back.
+            assert!(pools.release(&outside).expect("release").is_applied());
+            assert!(
+                within(WAKE_LIMIT, || step_of(&queue, a)
+                    == Some(PhaseStep::Running)),
+                "a starts"
+            );
+
+            // An item added, in a pool with room.
+            let b = enqueue(&queue, &["finish"]);
+            assert!(
+                within(WAKE_LIMIT, || step_of(&queue, b)
+                    == Some(PhaseStep::Running)),
+                "b starts"
+            );
+
+            // A pool made larger: a holds the agent pool's one place.
+            let c = enqueue(&queue, &["run"]);
+            assert!(
+                within(WAKE_LIMIT, || step_of(&queue, c)
+                    == Some(PhaseStep::Waiting)),
+                "c waits for the agent pool"
+            );
+            pools
+                .set_capacity(&agent, 2, None, chrono::Utc::now())
+                .expect("set_capacity");
+            assert!(
+                within(WAKE_LIMIT, || step_of(&queue, c)
+                    == Some(PhaseStep::Running)),
+                "c starts"
+            );
+        });
+    }
+
+    #[test]
+    fn a_signal_raised_while_no_runner_is_live_is_seen_by_the_next_one() {
+        let w = real_time_world(1);
+        let db = database();
+        let (_, queue) = other(&db);
+        let signal = SqliteWakeSignal::open(&db.path).expect("open the signal");
+        let before = signal.wake_count().expect("count");
+        let a = enqueue(&queue, &["run"]);
+        assert!(
+            signal.wake_count().expect("count") > before,
+            "the signal is stored"
+        );
+
+        let runner = sqlite_runner(&w, &db);
+        while_running(&runner, || {
+            assert!(
+                within(WAKE_LIMIT, || step_of(&queue, a)
+                    == Some(PhaseStep::Running)),
+                "a starts without waiting an interval"
+            );
+        });
+    }
 }

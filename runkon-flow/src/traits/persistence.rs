@@ -293,6 +293,22 @@ pub struct NewStep {
     /// in the same write that creates the row (`gate_type`, `gate_prompt`,
     /// `gate_timeout`, `gate_options`) so no reader sees a gate step without it.
     pub gate: Option<GateStepInfo>,
+    /// The script file a script step's attempt runs, and its layer. `Some` only for
+    /// script steps whose `run` names a file; backends must persist it in the same write
+    /// that creates the row (`script_file`, `script_layer`), as for [`NewStep::gate`].
+    pub script: Option<ScriptSource>,
+}
+
+/// The file a script step ran and the layer it was found in, carried on
+/// [`NewStep::script`] and stored in the `script_file` and `script_layer` columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptSource {
+    /// The path of the file that ran: the canonical path for a file found through the
+    /// lookup, or the worktree path for a `run` found in the worktree as written.
+    pub file: String,
+    /// The layer the file was found in: `worktree`, `repo` or `fallback:<i>` (the index of
+    /// the fallback root). See [`crate::dsl::ScriptLayer`].
+    pub layer: String,
 }
 
 /// One selectable option of a human gate.
@@ -1308,6 +1324,7 @@ mod gate_info_tests {
             iteration: 0,
             retry_count: None,
             gate,
+            script: None,
         }
     }
 

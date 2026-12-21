@@ -44,13 +44,16 @@ impl CancellationToken {
     }
 
     pub fn cancel(&self, reason: CancellationReason) {
+        // Hold the reason's lock across setting the flag: another thread that sees the
+        // token cancelled then waits for the reason instead of reading none.
+        let mut slot = self.0.reason.lock().unwrap_or_else(|e| e.into_inner());
         if self
             .0
             .cancelled
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            *self.0.reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+            *slot = Some(reason);
         }
     }
 
@@ -91,6 +94,22 @@ pub(crate) struct ExecutionContext<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_is_not_seen_cancelled_before_its_reason_is_stored() {
+        let tok = CancellationToken::new();
+        let slot = tok.0.reason.lock().unwrap();
+        let canceller = {
+            let tok = tok.clone();
+            std::thread::spawn(move || tok.cancel(CancellationReason::Timeout))
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!tok.is_cancelled());
+        drop(slot);
+        canceller.join().unwrap();
+        assert!(tok.is_cancelled());
+        assert!(matches!(tok.reason(), Some(CancellationReason::Timeout)));
+    }
 
     #[test]
     fn new_token_is_not_cancelled() {

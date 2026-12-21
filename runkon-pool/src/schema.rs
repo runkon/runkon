@@ -7,7 +7,7 @@ use crate::error::PoolError;
 
 /// The pool schema version this build of runkon-pool expects: the highest version
 /// [`migrate`](SchemaStore::migrate) records in `runkon_pool_schema_versions`.
-pub const POOL_SCHEMA_VERSION: i64 = 3;
+pub const POOL_SCHEMA_VERSION: i64 = 4;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

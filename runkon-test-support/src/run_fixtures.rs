@@ -147,6 +147,7 @@ macro_rules! run_fixtures {
                     iteration: 0,
                     retry_count: None,
                     gate,
+                    script: None,
                 };
                 runs.insert_step(new, now).expect("insert_step")
             }

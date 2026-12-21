@@ -1897,6 +1897,7 @@ mod tests {
                         timeout_secs: node.timeout_secs,
                         options: vec![],
                     }),
+                    script: None,
                 },
                 began,
             )
