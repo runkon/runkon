@@ -292,6 +292,17 @@ impl StoredItem {
             serde_json::from_value(self.payload.clone()).map_err(QueueError::payload(self.id))?;
         Ok(self.with_payload(payload))
     }
+
+    /// The run of the item's current phase, if it has started one.
+    pub fn phase_run(&self) -> Option<&str> {
+        match &self.phase {
+            PhaseState::InPhase {
+                run_id: Some(run_id),
+                ..
+            } => Some(run_id),
+            _ => None,
+        }
+    }
 }
 
 /// An item to enqueue. Build one with [`NewItem::new`], whose id is fresh and whose

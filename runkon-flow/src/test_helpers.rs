@@ -1349,12 +1349,45 @@ pub(crate) mod run_status_contract {
             GateAnswer::NoGate
         );
 
+        // With selections, an unanswerable step gets the same answers, not a
+        // validation error, and nothing is written.
+        let chosen = ["a".to_string()];
+        let approve = |run_id: &str, step_id: &str| {
+            p.approve_gate(
+                run_id,
+                step_id,
+                "bob",
+                None,
+                Some(&chosen[..]),
+                chrono::Utc::now(),
+            )
+            .unwrap()
+        };
+        assert_eq!(approve(&id, &gate), GateAnswer::OtherRun);
+        assert_eq!(approve(&id, &plain), GateAnswer::NoGate);
+        assert_eq!(approve(&id, "missing"), GateAnswer::NoGate);
+        for (run_id, step_id) in [(&other, &gate), (&id, &plain)] {
+            let row = step(p, run_id, step_id);
+            assert_eq!(row.status, WorkflowStepStatus::Waiting);
+            assert!(row.gate_approved_by.is_none());
+            assert!(row.gate_selections.is_none());
+        }
+
         // The gate of its own run is still answerable.
         assert_eq!(
             p.approve_gate(&other, &gate, "carol", None, None, chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
+        assert_eq!(
+            approve(&other, &gate),
+            GateAnswer::NotWaiting {
+                status: WorkflowStepStatus::Completed
+            }
+        );
+        let row = step(p, &other, &gate);
+        assert_eq!(row.gate_approved_by.as_deref(), Some("carol"));
+        assert!(row.gate_selections.is_none());
     }
 
     pub(crate) fn run_waiting_writes_are_fenced(p: &dyn WorkflowPersistence) {

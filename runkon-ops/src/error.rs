@@ -212,6 +212,9 @@ pub enum RefusalCode {
     GateNotWaiting,
     /// The step is a step of another run.
     GateOfOtherRun,
+    /// The gate isn't one a person answers: a resolver decides it (`pr_approval`,
+    /// `pr_checks`, `quality`).
+    GateNotForPerson,
     /// No step id was given.
     StepIdMissing,
     /// A selection isn't among the gate's options, or selections came with a rejection or
@@ -252,6 +255,7 @@ impl RefusalCode {
             Self::GateNotFound => "gate_not_found",
             Self::GateNotWaiting => "gate_not_waiting",
             Self::GateOfOtherRun => "gate_of_other_run",
+            Self::GateNotForPerson => "gate_not_for_person",
             Self::StepIdMissing => "step_id_missing",
             Self::UnknownSelection => "unknown_selection",
         }
@@ -290,6 +294,7 @@ impl RefusalCode {
             | Self::InvalidCursor
             | Self::InvalidLimit
             | Self::GateOfOtherRun
+            | Self::GateNotForPerson
             | Self::StepIdMissing
             | Self::UnknownSelection => RefusalKind::Invalid,
         }
@@ -378,6 +383,7 @@ mod tests {
             RefusalCode::GateNotFound,
             RefusalCode::GateNotWaiting,
             RefusalCode::GateOfOtherRun,
+            RefusalCode::GateNotForPerson,
             RefusalCode::StepIdMissing,
             RefusalCode::UnknownSelection,
         ] {
@@ -418,6 +424,7 @@ mod tests {
             (RefusalCode::GateNotFound, RefusalKind::NotFound),
             (RefusalCode::GateNotWaiting, RefusalKind::Conflict),
             (RefusalCode::GateOfOtherRun, RefusalKind::Invalid),
+            (RefusalCode::GateNotForPerson, RefusalKind::Invalid),
             (RefusalCode::StepIdMissing, RefusalKind::Invalid),
             (RefusalCode::UnknownSelection, RefusalKind::Invalid),
         ] {

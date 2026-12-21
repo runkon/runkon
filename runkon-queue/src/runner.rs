@@ -1138,7 +1138,7 @@ where
 
 /// The item whose current phase run is `root`, if any.
 fn item_of_root<'a>(items: &'a [StoredItem], root: &str) -> Option<&'a StoredItem> {
-    items.iter().find(|item| phase_run(item) == Some(root))
+    items.iter().find(|item| item.phase_run() == Some(root))
 }
 
 /// Whether `holder` waits in `pool`, from a `status()` read.
@@ -1148,17 +1148,6 @@ fn is_waiting(statuses: &[PoolStatus], pool: &PoolKey, holder: &Holder) -> bool 
         .filter(|s| &s.pool == pool)
         .flat_map(|s| s.waiters.iter())
         .any(|w| w.holder.same_as(holder))
-}
-
-/// The run of the item's current phase, if it has started one.
-fn phase_run(item: &StoredItem) -> Option<&str> {
-    match &item.phase {
-        PhaseState::InPhase {
-            run_id: Some(run_id),
-            ..
-        } => Some(run_id),
-        _ => None,
-    }
 }
 
 /// The phase `item` is in, its step and its run, when the item is live: neither done nor

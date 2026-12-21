@@ -9,20 +9,16 @@ use std::sync::Arc;
 use axum::Router;
 use chrono::Utc;
 use common::{empty, json_request, request, send, Events, Fixed, Reply};
-use runkon_flow::dsl::GateKind;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
-use runkon_flow::traits::persistence::{
-    GateStepInfo, NewRun, NewStep, StepUpdate, WorkflowPersistence,
-};
-use runkon_flow::types::WaitingOn;
+use runkon_flow::status::WorkflowRunStatus;
+use runkon_flow::traits::persistence::WorkflowPersistence;
 use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation, Ops};
 use runkon_ops::{PoolOps, RunOps};
-use runkon_pool::{InMemoryPoolStore, PoolKey, PoolSpec, PoolStore};
+use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
 use serde_json::{json, Value};
 
-/// The lease token of a run an engine holds, which no body may show.
-const TOKEN: &str = "lease-token-that-must-not-leak";
+runkon_test_support::run_fixtures!();
+use run_fixtures::{person_gate, TOKEN};
 
 /// A run id no run has.
 const NO_RUN: &str = "01JA0000000000000000000009";
@@ -57,61 +53,11 @@ impl Runs {
 
     /// A pending run of `workflow`, under `parent` when given.
     fn run(&self, workflow: &str, parent: Option<&str>) -> String {
-        let new = NewRun {
-            workflow_name: workflow.into(),
-            parent_run_id: String::new(),
-            dry_run: false,
-            trigger: "manual".into(),
-            definition_snapshot: None,
-            parent_workflow_run_id: parent.map(str::to_string),
-        };
-        self.runs
-            .create_run(new, Utc::now())
-            .expect("create_run")
-            .id
-    }
-
-    /// The run's lease generation, which a write of its steps has to name.
-    fn generation(&self, run: &str) -> i64 {
-        self.runs
-            .get_run(run)
-            .expect("get_run")
-            .expect("the run")
-            .generation
+        run_fixtures::create_run(self.runs.as_ref(), workflow, parent, Utc::now())
     }
 
     fn set_status(&self, run: &str, status: WorkflowRunStatus) {
-        if status == WorkflowRunStatus::Waiting {
-            return self.set_waiting(run);
-        }
-        let _ = self
-            .runs
-            .update_run_status(run, status, None, None, Utc::now())
-            .expect("status");
-    }
-
-    /// `run` left `waiting` as an engine leaves it: under a lease that it then gives up.
-    fn set_waiting(&self, run: &str) {
-        let engine = "an-engine-that-left";
-        let generation = self
-            .runs
-            .acquire_lease(run, engine, 60, Utc::now())
-            .expect("acquire_lease")
-            .expect("leased");
-        let waiting_on = WaitingOn::Resource {
-            run_id: run.to_string(),
-            pool: PoolKey::new("agent"),
-            step: "build".into(),
-            since: Utc::now().to_rfc3339(),
-        };
-        assert!(self
-            .runs
-            .set_run_waiting(run, engine, generation, &waiting_on)
-            .expect("set_run_waiting"));
-        assert!(self
-            .runs
-            .release_lease(run, engine, generation)
-            .expect("release_lease"));
+        run_fixtures::set_status(self.runs.as_ref(), run, status, Utc::now());
     }
 
     fn status(&self, run: &str) -> WorkflowRunStatus {
@@ -124,45 +70,8 @@ impl Runs {
 
     /// A gate for a person of `run`, waiting.
     fn gate(&self, run: &str) -> String {
-        let gate = GateStepInfo {
-            gate_type: GateKind::HumanApproval,
-            prompt: Some("Ship it?".into()),
-            timeout_secs: None,
-            options: Vec::new(),
-        };
-        let id = self
-            .runs
-            .insert_step(
-                NewStep {
-                    generation: self.generation(run),
-                    workflow_run_id: run.to_string(),
-                    step_name: "sign_off".into(),
-                    role: "gate".into(),
-                    can_commit: false,
-                    position: 0,
-                    iteration: 0,
-                    retry_count: None,
-                    gate: Some(gate),
-                },
-                Utc::now(),
-            )
-            .expect("insert_step");
-        let waiting = StepUpdate {
-            generation: self.generation(run),
-            status: WorkflowStepStatus::Waiting,
-            child_run_id: None,
-            result_text: None,
-            context_out: None,
-            markers_out: None,
-            retry_count: None,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
-        };
-        self.runs
-            .update_step(&id, waiting, Utc::now())
-            .expect("waiting");
-        id
+        let gate = Some(person_gate(vec![]));
+        run_fixtures::waiting_step(self.runs.as_ref(), run, "sign_off", gate, Utc::now())
     }
 
     /// A run waiting at a gate, held by an engine with [`TOKEN`].
@@ -283,6 +192,17 @@ async fn a_run_or_gate_that_isnt_there_is_not_found() {
     let reply = send(&router, get(&format!("/runs/{NO_RUN}"))).await;
     assert_eq!((reply.status, reply.code()), (404, "run_not_found"));
     let reply = send(&router, get(&format!("/runs/{run}/gates/{NO_RUN}"))).await;
+    assert_eq!((reply.status, reply.code()), (404, "gate_not_found"));
+}
+
+#[tokio::test]
+async fn a_path_that_isnt_utf8_is_not_found_as_what_it_names() {
+    let runs = Runs::new();
+    let run = runs.run("ticket-to-pr", None);
+    let router = runs.reads();
+    let reply = send(&router, get("/runs/%FF")).await;
+    assert_eq!((reply.status, reply.code()), (404, "run_not_found"));
+    let reply = send(&router, get(&format!("/runs/{run}/gates/%FF"))).await;
     assert_eq!((reply.status, reply.code()), (404, "gate_not_found"));
 }
 

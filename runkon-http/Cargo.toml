@@ -29,6 +29,8 @@ utoipa = { version = "5", optional = true }
 [dev-dependencies]
 runkon-flow = { workspace = true }
 runkon-pool = { workspace = true }
+# Path only, so `cargo publish` strips it (runkon-test-support is not published).
+runkon-test-support = { path = "../runkon-test-support" }
 # With its default features, for the server in the example and the docs.
 axum = "0.8"
 serde_json = "1"

@@ -13,8 +13,8 @@ use runkon_flow::traits::persistence::{
 };
 use runkon_flow::types::{RunSummary, StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep};
 use runkon_pool::PoolStore;
-use runkon_queue::cancel::{is_held, root_of, RunEnder};
-use runkon_queue::{PhaseState, QueueStore, RetryOption, RunnerStore, StoredItem};
+use runkon_queue::cancel::{is_held, is_summary_held, root_of, roots_of, RunEnder};
+use runkon_queue::{QueueStore, RetryOption, RunnerStore};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -165,7 +165,7 @@ impl RunOps {
             .flatten();
         let runs = summaries
             .iter()
-            .map(|run| self.labelled(RunView::of_summary(run, now)))
+            .map(|run| self.labelled(RunView::of(run, now)))
             .collect();
         Ok(RunPage { runs, next })
     }
@@ -268,14 +268,14 @@ impl RunOps {
             return Err(not_queued(run));
         };
         let stored = self.stored(run)?;
-        let root = root_of(self.runs.as_ref(), &stored).map_err(OpError::failed)?;
+        let root = self.root(&stored)?;
         let items = queue
             .items
             .list_open()
             .map_err(OpError::during("reading the queue"))?;
         let Some(item) = items
             .iter()
-            .find(|item| phase_run(item) == Some(root.as_str()))
+            .find(|item| item.phase_run() == Some(root.as_str()))
         else {
             return Err(not_queued(run));
         };
@@ -309,11 +309,7 @@ impl RunOps {
         check_step(step)?;
         self.stored(run)?;
         let steps = self.steps(run)?;
-        let Some(view) = steps
-            .iter()
-            .find(|row| row.id == step)
-            .and_then(|row| GateView::of(row, &steps))
-        else {
+        let Some(view) = gate_at(&steps, step) else {
             return Err(gate_not_found(run, step));
         };
         if view.status != WorkflowStepStatus::Waiting {
@@ -328,12 +324,19 @@ impl RunOps {
     /// The check that `step` is a waiting gate of `run` and the write are one step in the
     /// store, so of two answers the first is kept and the second refused with the gate's
     /// status, and an answer for another run's step or an earlier gate changes nothing.
+    /// Only a gate that waits for a person ([`GateKind::waits_on_person`]) is answered: a
+    /// resolver decides a `pr_approval`, `pr_checks` or `quality` gate, and no answer here
+    /// skips it.
     /// The result has the gate and run as they are now, and what the run waits for next.
     ///
-    /// Refusals: `step_id_missing`; `run_not_found`; `unknown_selection` for a selection
+    /// Refusals: `step_id_missing`; `run_not_found`; `gate_not_for_person` for a gate a
+    /// resolver decides; `unknown_selection` for a selection
     /// that isn't among the gate's options, or for selections with a rejection or to a
     /// gate without options; `gate_of_other_run`; `gate_not_found`; `gate_not_waiting`,
     /// with the gate's status.
+    ///
+    /// A [`OpError::Failed`] that says the answer was recorded came from reading what came
+    /// of it: don't answer again.
     pub fn answer_gate(
         &self,
         run: &str,
@@ -344,12 +347,11 @@ impl RunOps {
     ) -> Result<GateAnswered, OpError> {
         check_step(step)?;
         self.stored(run)?;
-        let steps = self.steps(run)?;
-        if let Some(gate) = steps
-            .iter()
-            .find(|row| row.id == step)
-            .and_then(|row| GateView::of(row, &steps))
-        {
+        // A gate's kind never changes, so it is safe to check before the write.
+        if let Some(gate) = gate_at(&self.steps(run)?, step) {
+            if !gate.kind.waits_on_person() {
+                return Err(gate_not_for_person(run, step, &gate.kind));
+            }
             check_selections(&gate, answer, run, step)?;
         }
         let feedback = answer.feedback.as_deref();
@@ -383,11 +385,21 @@ impl RunOps {
                 )))
             }
         }
-        let steps = self.steps(run)?;
-        let gate = steps
-            .iter()
-            .find(|row| row.id == step)
-            .and_then(|row| GateView::of(row, &steps))
+        self.answered(run, step, now)
+            .map_err(OpError::during(format!(
+                "the answer to gate {step} of run {run} was recorded, but reading what came \
+                 of it failed"
+            )))
+    }
+
+    /// The result of the answer just recorded for the gate `step` of `run`.
+    fn answered(
+        &self,
+        run: &str,
+        step: &str,
+        now: DateTime<Utc>,
+    ) -> Result<GateAnswered, OpError> {
+        let gate = gate_at(&self.steps(run)?, step)
             .ok_or_else(|| OpError::failed(format!("gate {step} of run {run} is gone")))?;
         let stored = self.stored(run)?;
         let next = self.next_wait(&stored, step, now)?;
@@ -414,23 +426,21 @@ impl RunOps {
         let mut tasks = Vec::new();
         for run in &waiting {
             let steps = self.steps(&run.id)?;
-            for row in steps.iter().filter(|row| waits_for_person(row)) {
-                if !seen.insert(row.id.clone()) {
+            for gate in waiting_person_gates(&steps) {
+                if !seen.insert(gate.step_id.clone()) {
                     continue;
                 }
-                if let Some(gate) = GateView::of(row, &steps) {
-                    let since = gate
-                        .since
-                        .as_deref()
-                        .and_then(WorkflowRun::parse_stored_time)
-                        .or_else(|| WorkflowRun::parse_stored_time(&run.started_at))
-                        .unwrap_or(now);
-                    tasks.push(PersonTask {
-                        since,
-                        gate: Some(gate),
-                        item: None,
-                    });
-                }
+                let since = gate
+                    .since
+                    .as_deref()
+                    .and_then(WorkflowRun::parse_stored_time)
+                    .or_else(|| WorkflowRun::parse_stored_time(&run.started_at))
+                    .unwrap_or(now);
+                tasks.push(PersonTask {
+                    since,
+                    gate: Some(gate),
+                    item: None,
+                });
             }
         }
         if let Some(queue) = &self.queue {
@@ -463,12 +473,8 @@ impl RunOps {
         &self,
         now: DateTime<Utc>,
     ) -> Result<BTreeMap<String, RunFingerprint>, OpError> {
-        let runs = self
-            .runs
-            .list_active_runs(&UNENDED)
-            .map_err(OpError::during("listing runs that haven't ended"))?;
         let mut prints = BTreeMap::new();
-        for run in &runs {
+        for run in &self.unended()? {
             let mut view = self.view(run, now);
             // Held or not moves when a lease runs out, which isn't a change of the run.
             view.held = false;
@@ -489,25 +495,18 @@ impl RunOps {
         answered: &str,
         now: DateTime<Utc>,
     ) -> Result<NextWait, OpError> {
-        let root = root_of(self.runs.as_ref(), run).map_err(OpError::failed)?;
+        let root = self.root(run)?;
         let tree = self.tree(&root)?;
-        let mut gates: Vec<(String, GateView)> = Vec::new();
+        let mut gates = Vec::new();
         for member in tree
             .iter()
             .filter(|r| r.status == WorkflowRunStatus::Waiting)
         {
             let steps = self.steps(&member.id)?;
-            for row in steps
-                .iter()
-                .filter(|row| row.id != answered && waits_for_person(row))
-            {
-                if let Some(gate) = GateView::of(row, &steps) {
-                    gates.push((gate.since.clone().unwrap_or_default(), gate));
-                }
-            }
+            gates.extend(waiting_person_gates(&steps).filter(|gate| gate.step_id != answered));
         }
-        gates.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some((_, gate)) = gates.into_iter().next() {
+        gates.sort_by(|a, b| a.since.cmp(&b.since));
+        if let Some(gate) = gates.into_iter().next() {
             return Ok(NextWait::Gate {
                 run_id: gate.run_id,
                 step_id: gate.step_id,
@@ -525,7 +524,7 @@ impl RunOps {
             .map_err(OpError::during("reading the queue"))?;
         if !items
             .iter()
-            .any(|item| phase_run(item) == Some(root.as_str()))
+            .any(|item| item.phase_run() == Some(root.as_str()))
         {
             return Ok(NextWait::Host);
         }
@@ -538,17 +537,28 @@ impl RunOps {
 
     /// The runs of the tree under `root` that haven't ended, `root` among them.
     fn tree(&self, root: &str) -> Result<Vec<WorkflowRun>, OpError> {
-        let runs = self
-            .runs
+        let rooted = roots_of(self.runs.as_ref(), self.unended()?).map_err(OpError::during(
+            format!("finding the runs of the tree of run {root}"),
+        ))?;
+        Ok(rooted
+            .into_iter()
+            .filter_map(|(run, of)| (of == root).then_some(run))
+            .collect())
+    }
+
+    /// The runs that haven't ended.
+    fn unended(&self) -> Result<Vec<WorkflowRun>, OpError> {
+        self.runs
             .list_active_runs(&UNENDED)
-            .map_err(OpError::during("listing runs that haven't ended"))?;
-        let mut tree = Vec::new();
-        for run in runs {
-            if root_of(self.runs.as_ref(), &run).map_err(OpError::failed)? == root {
-                tree.push(run);
-            }
-        }
-        Ok(tree)
+            .map_err(OpError::during("listing runs that haven't ended"))
+    }
+
+    /// The root of `run`'s run tree.
+    fn root(&self, run: &WorkflowRun) -> Result<String, OpError> {
+        root_of(self.runs.as_ref(), run).map_err(OpError::during(format!(
+            "finding the root of run {}",
+            run.id
+        )))
     }
 
     /// The runs `run` started, newest first, every page of them.
@@ -565,7 +575,7 @@ impl RunOps {
             after = page.last().map(|child| child.id.clone());
             children.extend(
                 page.iter()
-                    .map(|child| self.labelled(RunView::of_summary(child, now))),
+                    .map(|child| self.labelled(RunView::of(child, now))),
             );
             if !full {
                 return Ok(children);
@@ -605,7 +615,7 @@ impl RunOps {
     }
 
     fn view(&self, run: &WorkflowRun, now: DateTime<Utc>) -> RunView {
-        self.labelled(RunView::of_run(run, now))
+        self.labelled(RunView::of(&RunSummary::from(run), now))
     }
 
     /// `view` with the host's label, where it gives one.
@@ -624,21 +634,20 @@ pub(crate) struct RunFingerprint {
     steps: Vec<(String, WorkflowStepStatus)>,
 }
 
-/// The item whose current phase run is `run`, if it started one.
-fn phase_run(item: &StoredItem) -> Option<&str> {
-    match &item.phase {
-        PhaseState::InPhase {
-            run_id: Some(run_id),
-            ..
-        } => Some(run_id),
-        _ => None,
-    }
+/// The gate of the step `step` among a run's `steps`, or `None` when there is no such
+/// step or it isn't a gate.
+fn gate_at(steps: &[WorkflowRunStep], step: &str) -> Option<GateView> {
+    let row = steps.iter().find(|row| row.id == step)?;
+    GateView::of(row, steps)
 }
 
-/// Whether `row` is a waiting gate for a person.
-fn waits_for_person(row: &WorkflowRunStep) -> bool {
-    row.status == WorkflowStepStatus::Waiting
-        && row.gate_kind().is_some_and(|kind| kind.waits_on_person())
+/// The gates among a run's `steps` that wait for a person.
+fn waiting_person_gates(steps: &[WorkflowRunStep]) -> impl Iterator<Item = GateView> + '_ {
+    steps
+        .iter()
+        .filter(|row| row.status == WorkflowStepStatus::Waiting)
+        .filter_map(|row| GateView::of(row, steps))
+        .filter(|gate| gate.kind.waits_on_person())
 }
 
 /// Whether `text` is a ULID, in either case: 26 characters of Crockford's base 32, the
@@ -713,6 +722,16 @@ fn run_ended(run: &str, status: &WorkflowRunStatus) -> OpError {
     )
     .about(IdKind::Run, run)
     .with_status(status.to_string())
+    .into()
+}
+
+fn gate_not_for_person(run: &str, step: &str, kind: &GateKind) -> OpError {
+    Refusal::new(
+        RefusalCode::GateNotForPerson,
+        format!("gate {step} of run {run} is a {kind} gate, which no person answers"),
+    )
+    .about(IdKind::Run, run)
+    .about(IdKind::Step, step)
     .into()
 }
 
@@ -919,29 +938,8 @@ pub struct RunView {
 }
 
 impl RunView {
-    fn of_run(run: &WorkflowRun, now: DateTime<Utc>) -> Self {
-        Self {
-            id: run.id.clone(),
-            workflow_name: run.workflow_name.clone(),
-            workflow_title: run.workflow_title.clone(),
-            label: default_label(run.workflow_title.as_deref(), &run.workflow_name),
-            status: run.status.clone(),
-            parent_run_id: run.parent_workflow_run_id.clone(),
-            started_at: run.started_at.clone(),
-            ended_at: run.ended_at.clone(),
-            error: run.error.clone(),
-            result_summary: run.result_summary.clone(),
-            waiting_on: run.waiting_on.clone(),
-            dry_run: run.dry_run,
-            trigger: run.trigger.clone(),
-            iteration: run.iteration,
-            total_duration_ms: run.total_duration_ms,
-            has_definition_snapshot: run.definition_snapshot.is_some(),
-            held: is_held(run, now),
-        }
-    }
-
-    fn of_summary(run: &RunSummary, now: DateTime<Utc>) -> Self {
+    /// The view of `run`: of a listed run, or of a whole one through its summary.
+    fn of(run: &RunSummary, now: DateTime<Utc>) -> Self {
         Self {
             id: run.id.clone(),
             workflow_name: run.workflow_name.clone(),
@@ -959,25 +957,13 @@ impl RunView {
             iteration: run.iteration,
             total_duration_ms: run.total_duration_ms,
             has_definition_snapshot: run.has_definition_snapshot,
-            held: summary_held(run, now),
+            held: is_summary_held(run, now),
         }
     }
 }
 
 fn default_label(title: Option<&str>, name: &str) -> String {
     title.filter(|t| !t.is_empty()).unwrap_or(name).to_string()
-}
-
-/// Whether an engine holds the listed `run`, as [`is_held`] says of a run. One whose lease
-/// can't be read counts as held.
-fn summary_held(run: &RunSummary, now: DateTime<Utc>) -> bool {
-    if run.owner_token.is_none() {
-        return false;
-    }
-    match run.lease_until.as_deref() {
-        None => false,
-        Some(until) => WorkflowRun::parse_stored_time(until).is_none_or(|until| until > now),
-    }
 }
 
 /// A step of a run as a person sees it. Leaves out its outputs (`context_out`,
@@ -1128,23 +1114,50 @@ impl GateView {
 }
 
 /// The options of a gate row, from its stored `gate_options` JSON. A malformed list reads
-/// as no options.
+/// as no options, and an entry without a string `value` is left out, each with a warning.
 fn gate_choices(row: &WorkflowRunStep) -> Vec<GateChoice> {
-    row.gate_options
-        .as_deref()
-        .and_then(|json| serde_json::from_str::<Vec<serde_json::Value>>(json).ok())
-        .unwrap_or_default()
+    stored_json::<Vec<serde_json::Value>>(row, "gate_options", row.gate_options.as_deref())
         .into_iter()
         .filter_map(|option| {
-            let value = option.get("value")?.as_str()?.to_string();
+            let Some(value) = option.get("value").and_then(|value| value.as_str()) else {
+                tracing::warn!(
+                    "step {} of run {} has a gate option without a value: {option}",
+                    row.id,
+                    row.workflow_run_id
+                );
+                return None;
+            };
             let label = option
                 .get("label")
                 .and_then(|label| label.as_str())
-                .unwrap_or(&value)
+                .unwrap_or(value)
                 .to_string();
-            Some(GateChoice { value, label })
+            Some(GateChoice {
+                value: value.to_string(),
+                label,
+            })
         })
         .collect()
+}
+
+/// The JSON in `column` of `row` as `T`; the default, with a warning, when it can't be
+/// read.
+fn stored_json<T: DeserializeOwned + Default>(
+    row: &WorkflowRunStep,
+    column: &str,
+    json: Option<&str>,
+) -> T {
+    let Some(json) = json else {
+        return T::default();
+    };
+    serde_json::from_str(json).unwrap_or_else(|e| {
+        tracing::warn!(
+            "can't read the {column} of step {} of run {}: {e}",
+            row.id,
+            row.workflow_run_id
+        );
+        T::default()
+    })
 }
 
 /// One option of a gate.
@@ -1184,11 +1197,7 @@ impl GateAnswerView {
         } else {
             return None;
         };
-        let selections = row
-            .gate_selections
-            .as_deref()
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or_default();
+        let selections = stored_json(row, "gate_selections", row.gate_selections.as_deref());
         Some(Self {
             decision,
             by: row.gate_approved_by.clone(),

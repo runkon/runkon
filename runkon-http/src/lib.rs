@@ -146,7 +146,8 @@
 //!   [`with_changes`].
 //! - **A second answer** to a gate gets 409 `gate_not_waiting`, with the gate's `status` in
 //!   the [`ErrorBody`]. An answer naming a step of another run gets 422
-//!   `gate_of_other_run`, and changes nothing.
+//!   `gate_of_other_run`, and changes nothing. So does an answer to a gate a resolver
+//!   decides, such as `pr_checks`, with 422 `gate_not_for_person`.
 //! - **`GET /runs?status=`** takes the statuses repeated (`?status=running&status=waiting`)
 //!   or comma-separated.
 //!

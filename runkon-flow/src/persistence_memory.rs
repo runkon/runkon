@@ -10,7 +10,8 @@ use crate::engine_error::EngineError;
 use crate::extensions::Extensions;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::gate_approval_store::{
-    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
+    gate_approval_state_from_fields, gate_unanswerable_reason, GateAnswer, GateApprovalState,
+    GateDecisionStore,
 };
 use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
@@ -334,21 +335,18 @@ impl InMemoryStore {
         run_id: &str,
         step_id: &str,
     ) -> std::result::Result<&mut WorkflowRunStep, GateAnswer> {
-        let Some(step) = self.steps.get_mut(step_id) else {
-            return Err(GateAnswer::NoGate);
-        };
-        if step.workflow_run_id != run_id {
-            return Err(GateAnswer::OtherRun);
+        let step = self.steps.get_mut(step_id);
+        let facts = step.as_deref().map(|step| {
+            (
+                step.workflow_run_id.as_str(),
+                step.gate_type.is_some(),
+                &step.status,
+            )
+        });
+        match gate_unanswerable_reason(run_id, facts) {
+            Some(answer) => Err(answer),
+            None => step.ok_or(GateAnswer::NoGate),
         }
-        if step.gate_type.is_none() {
-            return Err(GateAnswer::NoGate);
-        }
-        if step.status != WorkflowStepStatus::Waiting {
-            return Err(GateAnswer::NotWaiting {
-                status: step.status.clone(),
-            });
-        }
-        Ok(step)
     }
 }
 

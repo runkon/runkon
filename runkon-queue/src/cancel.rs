@@ -49,7 +49,7 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::{RunStatusWrite, WorkflowPersistence};
-use runkon_flow::types::WorkflowRun;
+use runkon_flow::types::{RunSummary, WorkflowRun};
 use runkon_pool::{Holder, Place, PoolStatus, PoolStore};
 
 use crate::error::QueueError;
@@ -136,8 +136,10 @@ impl<'a> RunEnder<'a> {
         let statuses = self.pools.status(now).map_err(pool_err)?;
         let why = format!("its parent run {} was cancelled", run.id);
         let mut finished = CancelFinished::default();
+        // The ancestors read from the store, once each for all the nested runs.
+        let mut read = HashMap::new();
         for nested in runs.iter().filter(|r| self.is_abandoned(r, now)) {
-            if self.is_under(nested, &run.id, &listed)?
+            if self.is_under(nested, &run.id, &listed, &mut read)?
                 && self.end_run(
                     &nested.id,
                     WorkflowRunStatus::Cancelled,
@@ -189,18 +191,19 @@ impl<'a> RunEnder<'a> {
     }
 
     /// Whether `run` is nested in `ancestor`, at any depth, reading only the runs between
-    /// them that aren't in `listed`.
+    /// them that aren't in `listed`, and keeping them in `read`.
     pub(crate) fn is_under(
         &self,
         run: &WorkflowRun,
         ancestor: &str,
         listed: &HashMap<&str, &WorkflowRun>,
+        read: &mut HashMap<String, Option<WorkflowRun>>,
     ) -> Result<bool, QueueError> {
         let mut under = false;
         walk_up(
             run,
             listed,
-            &mut HashMap::new(),
+            read,
             |id| self.runs.get_run(id).map_err(flow_err),
             |id| {
                 under = id == ancestor;
@@ -312,6 +315,34 @@ pub fn root_of(runs: &dyn WorkflowPersistence, run: &WorkflowRun) -> Result<Stri
     })
 }
 
+/// Whether an engine holds the listed `run`, as [`is_held`] says of a run.
+pub fn is_summary_held(run: &RunSummary, now: DateTime<Utc>) -> bool {
+    run.owner_token.is_some()
+        && !ran_out(run.lease_expired(now), &run.id, run.lease_until.as_deref())
+}
+
+/// Each of `listed` with the root of its run tree, as [`root_of`] finds it. An ancestor
+/// that isn't in `listed` is read once, however many of the runs are under it.
+pub fn roots_of(
+    runs: &dyn WorkflowPersistence,
+    listed: Vec<WorkflowRun>,
+) -> Result<Vec<(WorkflowRun, String)>, QueueError> {
+    let roots = {
+        let by_id: HashMap<&str, &WorkflowRun> =
+            listed.iter().map(|r| (r.id.as_str(), r)).collect();
+        let mut read = HashMap::new();
+        listed
+            .iter()
+            .map(|run| {
+                root_among(run, &by_id, &mut read, |id| {
+                    runs.get_run(id).map_err(flow_err)
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    Ok(listed.into_iter().zip(roots).collect())
+}
+
 /// The root of `run`'s run tree: an ancestor that is missing is the root. Ancestors are
 /// read as [`walk_up`] reads them.
 pub(crate) fn root_among(
@@ -371,12 +402,13 @@ pub(crate) fn parent_of(run: &WorkflowRun) -> Option<&str> {
 /// Whether `run`'s lease ran out before `now`. A run with no lease counts as expired; one
 /// whose lease can't be read does not, so a live run is never taken for dead.
 pub(crate) fn lease_ran_out(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
-    run.lease_expired(now).unwrap_or_else(|| {
-        tracing::warn!(
-            "can't read run {}'s lease {:?}; treating it as live",
-            run.id,
-            run.lease_until
-        );
+    ran_out(run.lease_expired(now), &run.id, run.lease_until.as_deref())
+}
+
+/// `expired`, or `false` with a warning when the lease of run `id` can't be read.
+fn ran_out(expired: Option<bool>, id: &str, lease_until: Option<&str>) -> bool {
+    expired.unwrap_or_else(|| {
+        tracing::warn!("can't read run {id}'s lease {lease_until:?}; treating it as live");
         false
     })
 }
@@ -389,4 +421,39 @@ pub(crate) fn flow_err(e: runkon_flow::engine_error::EngineError) -> QueueError 
 /// A pool store error as a queue error.
 pub(crate) fn pool_err(e: runkon_pool::PoolError) -> QueueError {
     QueueError::backend_source("pool store", e)
+}
+
+#[cfg(test)]
+mod tests {
+    use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+    use runkon_flow::traits::persistence::{NewRun, RunStore};
+
+    use super::*;
+
+    #[test]
+    fn each_listed_run_has_its_root_through_ancestors_not_listed() {
+        let runs = InMemoryWorkflowPersistence::new();
+        let now = Utc::now();
+        let make = |parent: Option<&str>| {
+            let new = NewRun {
+                workflow_name: "build".into(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "manual".into(),
+                definition_snapshot: None,
+                parent_workflow_run_id: parent.map(str::to_string),
+            };
+            let id = runs.create_run(new, now).expect("create_run").id;
+            runs.get_run(&id).expect("get_run").expect("the run")
+        };
+        let root = make(None);
+        let middle = make(Some(&root.id));
+        let leaves = vec![make(Some(&middle.id)), make(Some(&middle.id))];
+        let other = make(None);
+        let listed = [leaves, vec![other.clone()]].concat();
+
+        let found = roots_of(&runs, listed).expect("roots");
+        let found: Vec<&str> = found.iter().map(|(_, root)| root.as_str()).collect();
+        assert_eq!(found, [root.id.as_str(), root.id.as_str(), other.id.as_str()]);
+    }
 }

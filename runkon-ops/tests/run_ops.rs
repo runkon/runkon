@@ -10,7 +10,7 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::persistence::{
-    GateOption, GateStepInfo, NewRun, NewStep, StepUpdate, WorkflowPersistence,
+    GateStepInfo, WorkflowPersistence,
 };
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRunStep};
 use runkon_ops::{
@@ -25,6 +25,9 @@ use runkon_queue::{
 };
 use runkon_test_support::FakeClock;
 use serde::{Deserialize, Serialize};
+
+runkon_test_support::run_fixtures!();
+use run_fixtures::{person_gate, TOKEN};
 
 // ---------------------------------------------------------------------------------------
 // The host and the stores
@@ -45,9 +48,6 @@ impl OpsHost<Ticket> for Tickets {
         ItemText::new(format!("#{number}"), number)
     }
 }
-
-/// The lease token of a run an engine holds, which no result may show.
-const TOKEN: &str = "lease-token-that-must-not-leak";
 
 struct Setup {
     runs: Arc<dyn WorkflowPersistence>,
@@ -108,21 +108,6 @@ fn plan() -> Vec<PhaseName> {
     phases().plan(&[]).expect("a plan")
 }
 
-fn status_only(status: WorkflowStepStatus) -> StepUpdate {
-    StepUpdate {
-        generation: 0,
-        status,
-        child_run_id: None,
-        result_text: None,
-        context_out: None,
-        markers_out: None,
-        retry_count: None,
-        structured_output: None,
-        step_error: None,
-        output_file: None,
-    }
-}
-
 impl Setup {
     fn ops(&self) -> RunOps {
         RunOps::new(Arc::clone(&self.runs), Arc::clone(&self.pools))
@@ -144,94 +129,20 @@ impl Setup {
 
     /// A pending run, under `parent` when given.
     fn run_under(&self, parent: Option<&str>) -> String {
-        let new = NewRun {
-            workflow_name: "ticket-to-pr".into(),
-            parent_run_id: String::new(),
-            dry_run: false,
-            trigger: "queue".into(),
-            definition_snapshot: None,
-            parent_workflow_run_id: parent.map(str::to_string),
-        };
-        self.runs.create_run(new, now()).expect("create_run").id
+        run_fixtures::create_run(self.runs.as_ref(), "ticket-to-pr", parent, now())
     }
 
     fn run(&self) -> String {
         self.run_under(None)
     }
 
-    /// The run's lease generation, which a write of its steps has to name.
-    fn generation(&self, run: &str) -> i64 {
-        self.runs
-            .get_run(run)
-            .expect("get_run")
-            .expect("the run")
-            .generation
-    }
-
     fn set_status(&self, run: &str, status: WorkflowRunStatus) {
-        if status == WorkflowRunStatus::Waiting {
-            return self.set_waiting(run);
-        }
-        let _ = self
-            .runs
-            .update_run_status(run, status, None, None, now())
-            .expect("status");
+        run_fixtures::set_status(self.runs.as_ref(), run, status, now());
     }
 
-    /// `run` left `waiting` as an engine leaves it: under a lease that it then gives up.
-    fn set_waiting(&self, run: &str) {
-        let engine = "an-engine-that-left";
-        let generation = self
-            .runs
-            .acquire_lease(run, engine, 60, now())
-            .expect("acquire_lease")
-            .expect("leased");
-        let waiting_on = WaitingOn::Resource {
-            run_id: run.to_string(),
-            pool: PoolKey::new("agent"),
-            step: "build".into(),
-            since: now().to_rfc3339(),
-        };
-        assert!(self
-            .runs
-            .set_run_waiting(run, engine, generation, &waiting_on)
-            .expect("set_run_waiting"));
-        assert!(self
-            .runs
-            .release_lease(run, engine, generation)
-            .expect("release_lease"));
-    }
-
-    /// A step of `run` named `name`, made `waiting`; a gate for a person when `gate`.
+    /// A step of `run` named `name`, made `waiting`; a gate when `gate` is given.
     fn waiting_step(&self, run: &str, name: &str, gate: Option<GateStepInfo>) -> String {
-        let id = self
-            .runs
-            .insert_step(
-                NewStep {
-                    generation: self.generation(run),
-                    workflow_run_id: run.to_string(),
-                    step_name: name.to_string(),
-                    role: if gate.is_some() { "gate" } else { "actor" }.to_string(),
-                    can_commit: false,
-                    position: 0,
-                    iteration: 0,
-                    retry_count: None,
-                    gate,
-                },
-                now(),
-            )
-            .expect("insert_step");
-        self.runs
-            .update_step(
-                &id,
-                StepUpdate {
-                    generation: self.generation(run),
-                    ..status_only(WorkflowStepStatus::Waiting)
-                },
-                now(),
-            )
-            .expect("waiting");
-        id
+        run_fixtures::waiting_step(self.runs.as_ref(), run, name, gate, now())
     }
 
     /// A waiting gate for a person of `run`.
@@ -313,21 +224,6 @@ impl Setup {
     }
 }
 
-fn person_gate(options: Vec<&str>) -> GateStepInfo {
-    GateStepInfo {
-        gate_type: GateKind::HumanApproval,
-        prompt: Some("Ship it?".into()),
-        timeout_secs: None,
-        options: options
-            .into_iter()
-            .map(|value| GateOption {
-                value: value.to_string(),
-                label: value.to_uppercase(),
-            })
-            .collect(),
-    }
-}
-
 /// The refusal of `result`, which must be one.
 #[track_caller]
 fn refusal<T: std::fmt::Debug>(result: Result<T, OpError>) -> Refusal {
@@ -356,6 +252,8 @@ on_every_store!(
     a_step_waiting_for_a_pool_place_is_no_gate,
     selections_must_be_the_gates_options,
     an_answer_needs_a_step_and_a_run,
+    a_gate_a_resolver_decides_is_not_answered,
+    a_listed_run_is_held_while_its_lease_lasts,
     a_gate_is_read_while_it_waits,
     the_answer_says_what_the_run_waits_for_next,
     a_cancel_leaves_a_run_a_live_engine_holds,
@@ -447,6 +345,8 @@ fn an_answer_for_an_earlier_gate_changes_nothing(open: Open) {
     // The later round shows the earlier answer as feedback so far.
     let view = ops.gate(&run, &later).expect("the later gate");
     assert_eq!(view.earlier.len(), 1);
+    assert_eq!(view.earlier[0].decision, GateDecision::Reject);
+    assert_eq!(view.earlier[0].by.as_deref(), Some("ann"));
     assert_eq!(view.earlier[0].feedback.as_deref(), Some("again"));
 }
 
@@ -516,6 +416,44 @@ fn an_answer_needs_a_step_and_a_run(open: Open) {
     assert_eq!(refused.code, RefusalCode::GateNotFound);
 }
 
+fn a_gate_a_resolver_decides_is_not_answered(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    for kind in [GateKind::PrChecks, GateKind::PrApproval] {
+        let info = GateStepInfo {
+            gate_type: kind,
+            ..person_gate(vec![])
+        };
+        let gate = s.waiting_step(&run, "checks", Some(info));
+        for answer in [AnswerGate::approve(), AnswerGate::reject()] {
+            let refused = refusal(ops.answer_gate(&run, &gate, &answer, "ann", now()));
+            assert_eq!(refused.code, RefusalCode::GateNotForPerson);
+        }
+        let row = s.step(&run, &gate);
+        assert_eq!(row.status, WorkflowStepStatus::Waiting);
+        assert!(row.gate_approved_by.is_none());
+    }
+}
+
+fn a_listed_run_is_held_while_its_lease_lasts(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let parent = s.run();
+    let held = s.run_under(Some(&parent));
+    s.lease(&held, now(), 3600);
+    let lapsed = s.run_under(Some(&parent));
+    s.lease(&lapsed, now() - Duration::hours(2), 60);
+
+    let listed = ops.list(&RunQuery::new(), now()).expect("list").runs;
+    let children = ops.get(&parent, now()).expect("get").children;
+    for views in [listed, children] {
+        let is_held = |id: &str| views.iter().find(|r| r.id == id).expect("listed").held;
+        assert!(is_held(&held));
+        assert!(!is_held(&lapsed));
+    }
+}
+
 fn a_gate_is_read_while_it_waits(open: Open) {
     let s = open();
     let ops = s.ops();
@@ -563,6 +501,16 @@ fn the_answer_says_what_the_run_waits_for_next(open: Open) {
         .answer_gate(&child, &second, &AnswerGate::approve(), "ann", now())
         .expect("answered");
     assert_eq!(answered.next, NextWait::RunnerStopped);
+
+    // Queued and not held, with a runner live.
+    s.live_runner();
+    let queued = s.run();
+    let gate = s.gate(&queued);
+    s.item_running(2, &queued);
+    let answered = ops
+        .answer_gate(&queued, &gate, &AnswerGate::approve(), "ann", now())
+        .expect("answered");
+    assert_eq!(answered.next, NextWait::Runner);
 
     // An engine holds it.
     let held = s.run();
@@ -928,4 +876,64 @@ fn no_result_has_the_lease_token(open: Open) {
         assert!(!body.contains("lease_until"), "{body}");
         assert!(!body.contains("generation"), "{body}");
     }
+}
+
+// ---------------------------------------------------------------------------------------
+// A store that is damaged or fails, on SQLite, whose file a test can change
+
+/// The setup's workflow database, or its queue's, opened again.
+fn database(s: &Setup, file: &str) -> rusqlite::Connection {
+    let dir = s._dir.as_ref().expect("a SQLite setup");
+    rusqlite::Connection::open(dir.path().join(file)).expect("open")
+}
+
+#[test]
+fn a_failure_after_an_answer_says_the_answer_was_recorded() {
+    let s = sqlite();
+    let ops = s.ops_with_queue();
+    let run = s.run();
+    let gate = s.gate(&run);
+    database(&s, "queue.db")
+        .execute_batch("ALTER TABLE runkon_queue_items RENAME TO gone")
+        .expect("rename");
+
+    let error = ops
+        .answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now())
+        .expect_err("the queue can't be read");
+    assert_eq!(error.refusal(), None);
+    let message = error.to_string();
+    assert!(message.contains("was recorded"), "{message}");
+    assert!(message.contains(&gate), "{message}");
+    assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Completed);
+}
+
+#[test]
+fn gate_json_that_cant_be_read_is_left_out() {
+    let s = sqlite();
+    let ops = s.ops();
+    let run = s.run();
+    let gate = s.waiting_step(&run, "pick", Some(person_gate(vec!["a"])));
+    let flow = database(&s, "flow.db");
+    let set = |column: &str, json: &str| {
+        flow.execute(
+            &format!("UPDATE workflow_run_steps SET {column} = ?1 WHERE id = ?2"),
+            [json, gate.as_str()],
+        )
+        .expect("update");
+    };
+
+    set("gate_options", "not json");
+    assert!(ops.gate(&run, &gate).expect("gate").options.is_empty());
+    set("gate_options", r#"[{"label":"no value"},{"value":"b"}]"#);
+    let options = ops.gate(&run, &gate).expect("gate").options;
+    assert_eq!(options.len(), 1);
+    assert_eq!(options[0].value, "b");
+
+    let answered = ops
+        .answer_gate(&run, &gate, &AnswerGate::approve(), "ann", now())
+        .expect("answered");
+    assert!(answered.gate.answer.expect("an answer").selections.is_empty());
+    set("gate_selections", "not json");
+    let detail = ops.get(&run, now()).expect("get");
+    assert_eq!(detail.steps.len(), 1);
 }

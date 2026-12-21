@@ -586,6 +586,7 @@ static ROUTES: &[Route] = &[
                 RefusalCode::RunNotFound,
                 RefusalCode::UnknownSelection,
                 RefusalCode::GateOfOtherRun,
+                RefusalCode::GateNotForPerson,
                 RefusalCode::GateNotFound,
                 RefusalCode::GateNotWaiting,
             ],

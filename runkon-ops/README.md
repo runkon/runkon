@@ -82,11 +82,12 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 | `cancel(run, reason, now)` | `Cancelled`: the run as it is now, and `runner_live` | `run_not_found`, `run_ended` |
 | `resume(run, step, now)` | the queue item that will resume it, as `retry` returns it | `run_not_queued`, `run_not_found`, `run_not_resumable`, the retry's |
 | `gate(run, step)` | a `GateView` of a waiting gate: prompt, options, earlier answers | `step_id_missing`, `run_not_found`, `gate_not_found`, `gate_not_waiting` |
-| `answer_gate(run, step, answer, by, now)` | `GateAnswered`: the gate with its answer, the run, and what it waits for next (`NextWait`) | `step_id_missing`, `run_not_found`, `unknown_selection`, `gate_of_other_run`, `gate_not_found`, `gate_not_waiting` |
+| `answer_gate(run, step, answer, by, now)` | `GateAnswered`: the gate with its answer, the run, and what it waits for next (`NextWait`) | `step_id_missing`, `run_not_found`, `gate_not_for_person`, `unknown_selection`, `gate_of_other_run`, `gate_not_found`, `gate_not_waiting` |
 | `needs_person(now)` | each gate waiting for a person and each parked item nobody is fixing, oldest first | none |
 
 - **The lease token is never shown.** A `RunView` is a chosen set of fields, without the lease token, generation, inputs or definition snapshot; a `StepView` leaves out the step's outputs.
 - **An answer names its run and step.** The store checks that the step is a waiting gate of that run in the same write, so of two answers the first is kept and the second refused as `gate_not_waiting`, with the gate's `status` in the refusal. An answer to another run's step, or to an earlier gate of the same run, changes nothing.
+- **Only a person's gate is answered.** A `pr_approval`, `pr_checks` or `quality` gate is decided by its resolver, so an answer to it is refused as `gate_not_for_person`.
 - **Who answers** is the caller's `by`, recorded as the gate's `approved_by`, never part of the request.
 - **`cancel`** writes `cancelling` with the reason. An engine holding the run, in any process, ends it at its next step boundary or gate poll, and a live runner ends one that no engine holds. With neither, the operation ends the run and the runs under it itself, and frees their pool places, through `runkon_queue::cancel::RunEnder`.
 - **`resume`** is for runs of the queue: a retry of the parked item with `ResumeFrom`. A run outside the queue is refused as `run_not_queued`; resuming it means starting a process, which is the host's.

@@ -60,6 +60,31 @@ pub enum GateAnswer {
     NoGate,
 }
 
+/// Why an answer to a step, named as one of run `run_id`, changes nothing, or `None`
+/// when the step is a waiting gate of that run. `step` is the stored row's run, whether
+/// it is a gate, and its status; `None` when there is no such row. The built-in backends
+/// share it, so they can't disagree.
+pub(crate) fn gate_unanswerable_reason(
+    run_id: &str,
+    step: Option<(&str, bool, &WorkflowStepStatus)>,
+) -> Option<GateAnswer> {
+    let Some((step_run, is_gate, status)) = step else {
+        return Some(GateAnswer::NoGate);
+    };
+    if step_run != run_id {
+        return Some(GateAnswer::OtherRun);
+    }
+    if !is_gate {
+        return Some(GateAnswer::NoGate);
+    }
+    if *status != WorkflowStepStatus::Waiting {
+        return Some(GateAnswer::NotWaiting {
+            status: status.clone(),
+        });
+    }
+    None
+}
+
 /// Gate decisions: reading a gate step's approval state and recording an approval or a
 /// rejection.
 ///

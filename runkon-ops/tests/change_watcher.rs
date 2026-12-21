@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::traits::persistence::{LeaseStore, NewRun, RunStore};
+use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
+use runkon_flow::traits::persistence::{LeaseStore, RunStore};
 use runkon_ops::{
     ChangeWatcher, Changes, ItemText, NoAdd, OpsHost, PoolOps, QueueOps, RunOps, Topic,
 };
@@ -20,6 +20,8 @@ use runkon_queue::{
 };
 use runkon_test_support::FakeClock;
 use serde_json::{json, Value};
+
+runkon_test_support::run_fixtures!();
 
 /// Two handles on the same pools: one to watch and one to change them. The directory, if
 /// any, has the database.
@@ -365,15 +367,7 @@ fn watched_runs() -> (ChangeWatcher, Arc<InMemoryWorkflowPersistence>) {
 }
 
 fn new_run(runs: &InMemoryWorkflowPersistence) -> String {
-    let new = NewRun {
-        workflow_name: "build".into(),
-        parent_run_id: String::new(),
-        dry_run: false,
-        trigger: "manual".into(),
-        definition_snapshot: None,
-        parent_workflow_run_id: None,
-    };
-    runs.create_run(new, now()).expect("create_run").id
+    run_fixtures::create_run(runs, "build", None, now())
 }
 
 #[test]
@@ -410,6 +404,24 @@ fn a_new_changed_or_ended_run_is_reported_with_its_id() {
         watcher.poll(now()).expect("poll").runs,
         std::slice::from_ref(&run)
     );
+    assert!(watcher.poll(now()).expect("poll").is_empty());
+}
+
+#[test]
+fn a_new_or_changed_step_is_reported_with_its_runs_id() {
+    let (mut watcher, runs) = watched_runs();
+    let run = new_run(&runs);
+    watcher.poll(now()).expect("poll");
+
+    let step = run_fixtures::insert_step(runs.as_ref(), &run, "build", None, now());
+    let changes = watcher.poll(now()).expect("poll");
+    assert_eq!(changes.runs, std::slice::from_ref(&run), "a new step");
+    assert!(watcher.poll(now()).expect("poll").is_empty());
+
+    let status = WorkflowStepStatus::Running;
+    run_fixtures::set_step_status(runs.as_ref(), &run, &step, status, now());
+    let changes = watcher.poll(now()).expect("poll");
+    assert_eq!(changes.runs, std::slice::from_ref(&run), "a step's status");
     assert!(watcher.poll(now()).expect("poll").is_empty());
 }
 

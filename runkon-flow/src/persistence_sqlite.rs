@@ -20,7 +20,8 @@ use crate::engine_error::EngineError;
 use crate::extensions::Extensions;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::gate_approval_store::{
-    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
+    gate_approval_state_from_fields, gate_unanswerable_reason, GateAnswer, GateApprovalState,
+    GateDecisionStore,
 };
 use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
@@ -1263,24 +1264,21 @@ fn gate_unanswerable(
         )
         .optional()
         .map_err(db_err)?;
-    let Some((step_run, gate_type, status)) = row else {
-        return Ok(Some(GateAnswer::NoGate));
-    };
-    if step_run != run_id {
-        return Ok(Some(GateAnswer::OtherRun));
-    }
-    if gate_type.is_none() {
-        return Ok(Some(GateAnswer::NoGate));
-    }
-    let status = status.parse::<WorkflowStepStatus>().map_err(|e| {
-        EngineError::Persistence(format!(
-            "step {step_id}: unrecognised status '{status}': {e}"
-        ))
-    })?;
-    if status == WorkflowStepStatus::Waiting {
-        return Ok(None);
-    }
-    Ok(Some(GateAnswer::NotWaiting { status }))
+    let row = row
+        .map(|(step_run, gate_type, status)| -> Result<_, EngineError> {
+            let status = status.parse::<WorkflowStepStatus>().map_err(|e| {
+                EngineError::Persistence(format!(
+                    "step {step_id}: unrecognised status '{status}': {e}"
+                ))
+            })?;
+            Ok((step_run, gate_type.is_some(), status))
+        })
+        .transpose()?;
+    Ok(gate_unanswerable_reason(
+        run_id,
+        row.as_ref()
+            .map(|(step_run, is_gate, status)| (step_run.as_str(), *is_gate, status)),
+    ))
 }
 
 /// SQL predicate on `status` (the run's current status) and `:status` (the requested
