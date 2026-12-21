@@ -6527,6 +6527,7 @@ impl World {
                         timeout_secs: None,
                         options: vec![],
                     }),
+                    script: None,
                 },
                 now,
             )

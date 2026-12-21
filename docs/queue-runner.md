@@ -83,7 +83,7 @@ transaction, after a write that changed a row: `runkon_pool::raise_wake(&conn)` 
 which does nothing on a database with no `runkon_wake`, or `WakeCounter::raise` in memory.
 A store that raises nothing still works: the runner learns of its events at the next interval.
 `runkon_pool::create_wake_table` creates the table for a host that runs its own migrations;
-the pool (version 4), queue (version 9) and workflow (version 6) migrations create it too.
+the pool (version 4), queue (version 9) and workflow (version 7) migrations create it too.
 
 **A loop of the host's own.** Take `runner.wake_mark()` right before each `poll_once`, then
 call `runner.wait_for_next_poll(&mark, poll_started)`, which returns `true` when a stop was
