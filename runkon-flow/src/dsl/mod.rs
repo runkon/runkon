@@ -4,9 +4,9 @@ mod api;
 mod lexer;
 mod parser;
 mod script_utils;
-pub(crate) use script_utils::{
-    find_script_opt, is_plain_script_token, is_root_relative_script, uses_ending_lookup,
-};
+#[cfg(test)]
+pub(crate) use script_utils::looks_like_script_path;
+pub(crate) use script_utils::resolve_run;
 mod types;
 pub(crate) mod validation;
 

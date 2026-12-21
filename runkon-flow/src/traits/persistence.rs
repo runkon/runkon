@@ -306,8 +306,8 @@ pub struct ScriptSource {
     /// The path of the file that ran: the canonical path for a file found through the
     /// lookup, or the worktree path for a `run` found in the worktree as written.
     pub file: String,
-    /// The layer the file was found in: `worktree`, `repo`, `fallback:<i>` (the index of
-    /// the fallback root) or `skills`. See [`crate::dsl::ScriptLayer`].
+    /// The layer the file was found in: `worktree`, `repo` or `fallback:<i>` (the index of
+    /// the fallback root). See [`crate::dsl::ScriptLayer`].
     pub layer: String,
 }
 

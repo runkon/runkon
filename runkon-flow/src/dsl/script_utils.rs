@@ -385,30 +385,83 @@ pub fn default_skills_dir() -> Option<PathBuf> {
 
 /// Build a resolver closure suitable for passing to `validate_script_steps`.
 ///
-/// The closure's `Err` lists the paths searched, or, for a name that matches two files
-/// by ending in one folder, names both. [`make_layered_script_lookup`] with
-/// `check_script_steps` reports the same with the file and layer each step runs.
+/// The closure's `Err` is the whole message, the [`ScriptLookupError`] as text: an
+/// absolute path, no match (with the paths searched), two matches by ending in one folder,
+/// or a file that can't be used. [`make_layered_script_lookup`] with `check_script_steps`
+/// also follows the run's rules for shell commands, and reports the file and layer each
+/// step runs.
 pub fn make_script_resolver(
     search_roots: Vec<PathBuf>,
 ) -> impl Fn(&str) -> Result<PathBuf, String> {
     move |run| {
         let root_refs: Vec<&Path> = search_roots.iter().map(|p| p.as_path()).collect();
-        match find_in_roots(run, &root_refs) {
-            Ok(Some((_, candidate, _))) => return Ok(candidate),
-            Err(e @ ScriptLookupError::Ambiguous { .. }) => return Err(e.to_string()),
-            // No hit, or a hit that fails containment: reported as not found, as before.
-            Ok(None) | Err(_) => {}
-        }
-        if Path::new(run).is_absolute() {
-            Err(format!(
-                "absolute paths are not allowed in `run:` (got '{run}'); use a path relative to the configured search roots"
-            ))
+        let error = if Path::new(run).is_absolute() {
+            ScriptLookupError::Absolute {
+                run: run.to_string(),
+            }
         } else {
-            let pairs = script_search_paths(run, &root_refs);
-            let searched: Vec<String> =
-                pairs.iter().map(|(_, c)| c.display().to_string()).collect();
-            Err(searched.join(", "))
-        }
+            match find_in_roots(run, &root_refs) {
+                Ok(Some((_, candidate, _))) => return Ok(candidate),
+                Ok(None) => ScriptLookupError::NotFound {
+                    run: run.to_string(),
+                    searched: script_search_paths(run, &root_refs)
+                        .into_iter()
+                        .map(|(_, candidate)| candidate)
+                        .collect(),
+                },
+                Err(e) => e,
+            }
+        };
+        Err(error.to_string())
+    }
+}
+
+/// Whether `run` names a script file rather than a shell command: one token with no
+/// whitespace or shell metacharacters, relative, and either containing a `/` or ending in
+/// a common script extension. A miss for such a value fails visibly; anything else (`make`,
+/// `echo hi`, `python3.11`, an absolute path) is left for the shell.
+pub(crate) fn looks_like_script_path(run: &str) -> bool {
+    const SCRIPT_EXTS: [&str; 7] = ["sh", "bash", "zsh", "py", "rb", "js", "pl"];
+    if !is_plain_script_token(run) || !is_root_relative_script(run) {
+        return false;
+    }
+    run.contains('/')
+        || Path::new(run)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SCRIPT_EXTS.contains(&e))
+}
+
+/// The file a script step with this `run` executes, or `None` when `run` is left to the
+/// shell as written. The one decision shared by the run and `check_script_steps`.
+///
+/// - A `run` with an ending, or without a `/`, that is present in `working_dir` runs as
+///   written. It names that file only when it is relative and contains a `/`; otherwise
+///   the shell searches `PATH`.
+/// - Any other `run` is looked up in `layers`. A miss is an error for a `run` that is
+///   looked up by ending or [`looks_like_script_path`], and a shell command otherwise.
+pub(crate) fn resolve_run(
+    run: &str,
+    working_dir: &Path,
+    layers: &[(PathBuf, ScriptLayer)],
+) -> Result<Option<ResolvedScript>, ScriptLookupError> {
+    let by_ending = uses_ending_lookup(run);
+    let written = working_dir.join(run);
+    if !by_ending && written.exists() {
+        let names_file = run.contains('/') && !Path::new(run).is_absolute();
+        return Ok(names_file.then(|| ResolvedScript {
+            path: written.canonicalize().unwrap_or_else(|_| written.clone()),
+            candidate: written,
+            root: working_dir.to_path_buf(),
+            layer: ScriptLayer::Worktree,
+        }));
+    }
+    match find_script_opt(run, layers)? {
+        None if by_ending || looks_like_script_path(run) => Err(ScriptLookupError::NotFound {
+            run: run.to_string(),
+            searched: layers.iter().map(|(root, _)| root.join(run)).collect(),
+        }),
+        found => Ok(found),
     }
 }
 
@@ -473,18 +526,19 @@ pub fn make_layered_script_resolver(
     ))
 }
 
-/// Build a lookup closure for `check_script_steps` that searches the same layers as the
-/// run (worktree, repo, fallback roots, then the skills dir) with [`find_script`], so
-/// each hit carries its file and layer.
+/// Build a lookup closure for `check_script_steps` that decides each `run` as the run
+/// does: the same layers (worktree, repo, fallback roots; the run doesn't search a skills
+/// dir) and the same rules for what is a shell command. `Ok(Some(_))` is the file the
+/// step runs, with its layer; `Ok(None)` is a `run` left to the shell.
 pub fn make_layered_script_lookup(
     working_dir: &Path,
     repo_path: &Path,
     fallback: &FallbackRoots,
     config_dir: &Path,
-    skills_dir: Option<&Path>,
-) -> impl Fn(&str) -> Result<ResolvedScript, ScriptLookupError> {
-    let layers = script_search_layers(working_dir, repo_path, fallback, config_dir, skills_dir);
-    move |run| find_script(run, &layers)
+) -> impl Fn(&str) -> Result<Option<ResolvedScript>, ScriptLookupError> {
+    let layers = script_search_layers(working_dir, repo_path, fallback, config_dir, None);
+    let working_dir = working_dir.to_path_buf();
+    move |run| resolve_run(run, &working_dir, &layers)
 }
 
 #[cfg(test)]

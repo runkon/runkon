@@ -169,27 +169,28 @@ which line is last.
 
 `runkon_flow::dsl::check_script_steps(def, &lookup)` checks a workflow's script steps
 with the run's lookup. Build `lookup` with `make_layered_script_lookup(working_dir,
-repo_path, fallback, config_dir, skills_dir)`, which searches the same folders as the run
-(and the skills dir, when given, last). It returns a `ScriptStepReport`:
+repo_path, fallback, config_dir)`, which decides each `run` as the run does: the same
+folders, and the same rules for what is a shell command. It returns a `ScriptStepReport`:
 
-- `errors`: a `run` with no match (`Script step 'x': 'run' not found. Searched: …`), with
-  two matches in one folder (naming both), or, on unix, naming a file that isn't
-  executable;
-- `targets`: one `ScriptStepTarget { step, run, file, layer }` per step whose file was
-  found, saying which file the step will run and in which layer (`ScriptLayer`).
+- `errors`: a script name with no match (`Script step 'x': 'run' not found. Searched: …`),
+  with two matches in one folder (naming both), with a file that can't be used, or, on
+  unix, naming a file that isn't executable;
+- `targets`: one `ScriptStepTarget { step, run, file, layer }` per step that runs a file,
+  saying which file and in which layer (`ScriptLayer`). A shell command has none.
 
 Templated `run` values (`{{…}}`) are only known at run time and are skipped.
 `validate_script_steps` with `make_layered_script_resolver` keeps working and stops on
-two matches too, but it doesn't report the targets. `find_script(run, &layers)` with
-`script_search_layers(…)` looks up a single name.
+two matches too, but it doesn't report the targets, it reports a shell command such as
+`make` as not found, and it also searches a skills dir when given one, which the run
+doesn't. `find_script(run, &layers)` with `script_search_layers(…)` looks up a single
+name.
 
 Each script attempt's step row records the file it ran and its layer, in two nullable
 columns of `workflow_run_steps`, read on `WorkflowRunStep`:
 
 - `script_file`: the canonical path of a file found through the lookup, or the worktree
   path of a `run` found in the worktree as written.
-- `script_layer`: `worktree`, `repo`, `fallback:<i>` (the index of the fallback root) or
-  `skills`.
+- `script_layer`: `worktree`, `repo` or `fallback:<i>` (the index of the fallback root).
 
 Both are `NULL` for a shell command and a templated `run`. They are written through
 `NewStep::script` (`ScriptSource { file, layer }`) in the same insert that creates the

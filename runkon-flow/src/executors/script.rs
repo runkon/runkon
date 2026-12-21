@@ -830,23 +830,13 @@ fn run_script_once(
 
 /// The command a script step runs, and the file it names with its layer.
 ///
-/// - A templated `run` keeps `script_cmd` and records no file.
-/// - A `run` looked up by its name without the ending (it contains a `/` and has no
-///   ending, see [`crate::dsl::find_script`]) is found through the same layers
-///   validation uses (`script_search_layers`: worktree, repo, fallback roots, each with
-///   its `<config_dir>/scripts` subdir). The exact file in the worktree keeps
-///   `script_cmd`; any other match runs its shell-quoted canonical path. No match, or two
-///   matches in one folder, is an `Err`.
-/// - Any other `run` present in the worktree keeps `script_cmd`; it records the worktree
-///   file when `run` contains a `/` (only then does the shell run that file rather than
-///   search `PATH`). When it is missing from the worktree it is resolved through the
-///   layers by its exact name and runs its shell-quoted canonical path. A miss for a
-///   `run` that is not script-shaped (it may be a plain shell command) keeps
-///   `script_cmd` and records nothing; a miss for a script-shaped `run` is an `Err`
-///   naming the roots searched.
-///
-/// A candidate that exists but cannot be validated (unresolvable, or escaping its root) is
-/// an `Err`, never a silent fallback.
+/// A templated `run` keeps `script_cmd` and records no file. Otherwise
+/// [`crate::dsl::resolve_run`], over the worktree, repo and fallback layers, decides what
+/// `run` is, as validation does. A shell command keeps `script_cmd` and records nothing.
+/// The file at `run` in the worktree also keeps `script_cmd`; any other file runs its
+/// shell-quoted canonical path. A missing script, two matches in one folder, or a
+/// candidate that can't be validated (unresolvable, or escaping its root) is an `Err`,
+/// never a silent fallback.
 fn layered_script_cmd(
     state: &ExecutionState,
     node: &ScriptNode,
@@ -857,14 +847,6 @@ fn layered_script_cmd(
         return Ok((script_cmd, None));
     }
     let working_dir = ctx.working_dir();
-    let by_ending = crate::dsl::uses_ending_lookup(&node.run);
-    if !by_ending && working_dir.join(&node.run).exists() {
-        let source = node.run.contains('/').then(|| ScriptSource {
-            file: working_dir.join(&node.run).to_string_lossy().into_owned(),
-            layer: crate::dsl::ScriptLayer::Worktree.label(),
-        });
-        return Ok((script_cmd, source));
-    }
     let layers = crate::dsl::script_search_layers(
         working_dir,
         ctx.repo_path(),
@@ -872,65 +854,40 @@ fn layered_script_cmd(
         ctx.config_dir(),
         None,
     );
-    match crate::dsl::find_script_opt(&node.run, &layers).map_err(|e| e.to_string())? {
-        Some(found) => {
-            let source = ScriptSource {
-                file: found.path.to_string_lossy().into_owned(),
-                layer: found.layer.label(),
-            };
-            if found.root == working_dir && found.candidate == working_dir.join(&node.run) {
-                // The exact file in the worktree runs as written, as it always has.
-                let source = ScriptSource {
-                    file: found.candidate.to_string_lossy().into_owned(),
-                    ..source
-                };
-                return Ok((script_cmd, Some(source)));
-            }
-            tracing::debug!(
-                "script '{}': resolved from the {} layer: {}",
-                node.name,
-                found.layer,
-                found.path.display()
-            );
-            Ok((
-                crate::prompt_builder::shell_quote(&found.path.to_string_lossy()),
-                Some(source),
-            ))
-        }
-        None if by_ending || looks_like_script_path(&node.run) => Err(format!(
-            "script '{}' not found in the worktree or any layered root (searched: {})",
-            node.run,
-            layers
-                .iter()
-                .map(|(r, _)| r.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
-        None => {
-            tracing::debug!(
-                "script '{}': '{}' is not a script path; running as written",
-                node.name,
-                node.run
-            );
-            Ok((script_cmd, None))
-        }
+    let Some(found) = crate::dsl::resolve_run(&node.run, working_dir, &layers)
+        .map_err(|e| e.to_string())?
+    else {
+        tracing::debug!(
+            "script '{}': '{}' is left to the shell; running as written",
+            node.name,
+            node.run
+        );
+        return Ok((script_cmd, None));
+    };
+    // The file in the worktree at `run` runs as written, as it always has.
+    let as_written = found.root == working_dir && found.candidate == working_dir.join(&node.run);
+    let file = if as_written {
+        &found.candidate
+    } else {
+        &found.path
+    };
+    let source = ScriptSource {
+        file: file.to_string_lossy().into_owned(),
+        layer: found.layer.label(),
+    };
+    if as_written {
+        return Ok((script_cmd, Some(source)));
     }
-}
-
-/// Whether `run` names a script file rather than a shell command: one token with no
-/// whitespace or shell metacharacters, relative, and either containing a `/` or ending in
-/// a common script extension. A miss for such a value fails visibly; anything else (`make`,
-/// `echo hi`, `python3.11`, an absolute path) is left for the shell.
-fn looks_like_script_path(run: &str) -> bool {
-    const SCRIPT_EXTS: [&str; 7] = ["sh", "bash", "zsh", "py", "rb", "js", "pl"];
-    if !crate::dsl::is_plain_script_token(run) || !crate::dsl::is_root_relative_script(run) {
-        return false;
-    }
-    run.contains('/')
-        || Path::new(run)
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| SCRIPT_EXTS.contains(&e))
+    tracing::debug!(
+        "script '{}': resolved from the {} layer: {}",
+        node.name,
+        found.layer,
+        found.path.display()
+    );
+    Ok((
+        crate::prompt_builder::shell_quote(&found.path.to_string_lossy()),
+        Some(source),
+    ))
 }
 
 pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: u32) -> Result<()> {
@@ -3197,8 +3154,41 @@ mod tests {
         assert_eq!(step.script_layer.as_deref(), Some("worktree"));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn exact_extensionless_worktree_file_runs_and_is_recorded() {
+        let wd = tempfile::tempdir().unwrap();
+        write_exec(wd.path(), "scripts/x", "#!/bin/sh\necho from-exact\n");
+        write_exec(wd.path(), "scripts/x.py", "#!/bin/sh\necho from-py\n");
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (res, steps) = exec_rows(ctx, "scripts/x");
+        assert!(res.is_ok(), "{res:?}");
+        let step = &steps[0];
+        let out = step.context_out.clone().unwrap_or_default();
+        assert!(out.contains("from-exact"), "{out}");
+        assert!(!out.contains("from-py"), "{out}");
+        let expected = wd.path().join("scripts/x");
+        assert_eq!(
+            step.script_file.as_deref(),
+            Some(expected.to_string_lossy().as_ref())
+        );
+        assert_eq!(step.script_layer.as_deref(), Some("worktree"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn absolute_command_records_no_script() {
+        let wd = tempfile::tempdir().unwrap();
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (res, steps) = exec_rows(ctx, "/bin/echo");
+        assert!(res.is_ok(), "{res:?}");
+        assert_eq!(steps[0].script_file, None);
+        assert_eq!(steps[0].script_layer, None);
+    }
+
     #[test]
     fn looks_like_script_path_classification() {
+        use crate::dsl::looks_like_script_path;
         for yes in ["x.sh", "a/b", "tools/run.py", "./x"] {
             assert!(looks_like_script_path(yes), "{yes}");
         }
