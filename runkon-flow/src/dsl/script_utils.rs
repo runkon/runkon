@@ -963,9 +963,10 @@ mod tests {
             repo.path(),
             &fb,
             Path::new(".conductor"),
-            None,
         );
-        let hit = lookup(".conductor/scripts/verify").unwrap();
+        let hit = lookup(".conductor/scripts/verify")
+            .unwrap()
+            .expect("a script name, not a shell command");
         assert_eq!(hit.layer, ScriptLayer::Fallback(0));
         assert_eq!(
             hit.path,
