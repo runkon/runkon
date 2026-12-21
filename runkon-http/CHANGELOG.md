@@ -1,5 +1,23 @@
 # Changelog — runkon-http
 
+## 0.22.0 — Breaking
+
+- **Added:** `GET /queue` (`?items=open`, the default, or `?items=all`) and `GET /queue/{item}`, with what each item waits for and the host's `detail`, mounted when the operations have a queue: `Ops::with_queue(QueueOps)`. Their operations are `queue.list` and `queue.get`, and `Action::item()` has the item's id from the path. A wrong `items` value is a 422 with the code `invalid_query`; an unknown or malformed item is `item_not_found` or `invalid_item_id`.
+- **Added:** the `queue` topic on `GET /events`, when the operations have a queue. `Ops::watcher()` makes the watcher of the pools and the queue, for a host that makes its own `LiveUpdates`.
+- **Added:** `DetailSchema`, what the host's item detail needs to be shown: with the `utoipa` feature, a schema (`utoipa::ToSchema`), which the OpenAPI description shows as each item's `detail`; without it, nothing.
+- **Changed (breaking):** `openapi::read_only()` and `openapi::with_changes()` take `&Ops`, since the description depends on which routes the operations mount and on the host's detail type. Pass the same `Ops` you give the router, such as `openapi::read_only(&Ops::from(pools.clone()))`.
+
+- **Added:** the queue's changes, in `with_changes` when the operations have a queue: `POST /queue` (add), `POST /queue/move`, `POST /queue/remove`, `POST /queue/{item}/retry`, `POST` and `DELETE /queue/{item}/after`, `POST` and `DELETE /queue/{item}/fixing`, `PUT` and `DELETE /queue/pause`, and `POST /queue/runner/stop`, `/cancel-stop` and `/drop-holds`, with their `Operation`s (`queue.add` … `queue.drop_holds`) and their OpenAPI descriptions. Each answer has `runner_live`.
+- **Added:** `AddItems`, the body of `POST /queue`: the host's add requests and an optional `place`.
+- **Added:** who is fixing an item is the `Actor` the authorizer returned, never part of the body; each change's log line names the item.
+- **Changed (breaking):** `Ops::with_queue` needs a payload that serializes (`P: Serialize`), and with the `utoipa` feature a schema of the host's `AddRequest` too (`NoAdd` has one).
+- **Changed:** `runkon-queue` and `serde_json` are no longer optional or dev-only dependencies.
+
+- **Added:** the runs' routes, mounted when the operations have runs (`Ops::with_runs`): `GET /runs` (a page, with `status`, `workflow`, `roots`, `after` and `limit`), `GET /runs/{run}`, `POST /runs/{run}/cancel`, `POST /runs/{run}/resume`, `GET /runs/{run}/gates/{step}`, `POST /runs/{run}/gates/{step}` and `GET /needs-person`, in the OpenAPI descriptions too. A gate is answered as the `Actor` the authorizer returned; the body can't name who answers.
+- **Added:** the `Operation` variants `ListRuns`, `GetRun`, `CancelRun`, `ResumeRun`, `GetGate`, `AnswerGate` and `NeedsPerson`, and the run's and step's ids from the path in `Action` (`Action::run`, `Action::step`).
+- **Added:** with runs, `GET /events` has the `runs` topic, and a message lists the ids of the runs that changed as `runs`.
+- **Added:** `ErrorBody::status`, the status of what a refusal is about, such as the gate's for `gate_not_waiting`; left out when there is none.
+
 ## 0.21.0 — Breaking
 
 - **Added:** the crate, with the pool operations of `runkon-ops` as an axum 0.8 router that a host mounts in its own server: `GET /pools`, `GET /pools/{pool}`, and `PUT` and `DELETE /pools/{pool}/capacity`, where `{pool}` is the pool's id. `read_only` has the reads. `with_changes` also has the changes and needs an `Authorizer`, which it asks about every operation before the body is read. The crate has no authorizer that allows everyone.

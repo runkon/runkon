@@ -1,5 +1,10 @@
 # Changelog — runkon-runtimes
 
+## 0.22.0 — Breaking
+
+- **Changed (breaking):** `RuntimeEvent` gets `ToolCallStarted { id, runs_agent }` and `ToolCallEnded { id }`, the tool calls an agent starts and ends (`runs_agent`: the call runs a subagent), and is now `#[non_exhaustive]`. A `match` on `RuntimeEvent` outside this crate needs a `_` arm.
+- **Added:** `LineEventParser::extra_events`, for the events a line reports besides the one `classify` returns, such as several tool calls. `drain_stream_json` sends them to the sink before `classify`'s event. The default reports none, so existing parsers, and the `cli` and `script` runtimes, report no tool calls.
+
 ## 0.16.0 — Breaking
 
 - **Changed:** `tracker::EventSink` is renamed `RuntimeEventSink`, so it is not confused

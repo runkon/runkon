@@ -1,5 +1,9 @@
 # Changelog — runkon-anthropic
 
+## 0.22.0 — Breaking
+
+- **Added:** the Claude runtime reports its agent's tool calls: `ClaudeLineEventParser` turns `tool_use` blocks into `RuntimeEvent::ToolCallStarted` and `tool_result` blocks into `ToolCallEnded`. Calls of the tools in `SUBAGENT_TOOL_NAMES` (`Task`, `Agent`) report `runs_agent: true`, and lines from inside a subagent report none. For runkon-flow to give an agent step's pool place back during long tool calls, set `ClaudeAgentContext::event_sink` to `runkon_flow_executors::with_tool_call_reporter(sink, &params.extensions)`; without it the step keeps its place as before.
+
 ## 0.12.0 — Breaking
 
 - **Changed (breaking):** `ClaudeAgentContext` has a new required `fallback_roots` field.
