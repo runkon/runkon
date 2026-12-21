@@ -4487,6 +4487,61 @@ mod tests {
         assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
     }
 
+    /// A v4 database without the `list_runs` indexes: migrating creates them, keeps the
+    /// row and a host column, and records v5.
+    #[test]
+    fn migrate_from_v4_adds_the_list_runs_indexes() {
+        let indexes = [
+            "idx_workflow_runs_workflow_name_id",
+            "idx_workflow_runs_parent_id",
+            "idx_workflow_runs_status_id",
+        ];
+        let existing = |conn: &rusqlite::Connection| -> Vec<&str> {
+            indexes
+                .into_iter()
+                .filter(|name| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' \
+                         AND tbl_name = 'workflow_runs' AND name = ?1)",
+                        [name],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(CANONICAL_SCHEMA_DDL).unwrap();
+        for name in indexes {
+            conn.execute_batch(&format!("DROP INDEX {name}")).unwrap();
+        }
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        for v in 1..=4 {
+            record_version(&conn, v, "earlier").unwrap();
+        }
+        conn.execute_batch(
+            "ALTER TABLE workflow_runs ADD COLUMN worktree_id TEXT;
+             INSERT INTO workflow_runs (id, workflow_name, worktree_id)
+                 VALUES ('r1', 'wf', 'wt1');",
+        )
+        .unwrap();
+        assert!(existing(&conn).is_empty());
+
+        let conn = shared(conn);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        p.migrate().unwrap();
+        let c = conn.lock().unwrap();
+        assert_eq!(existing(&c), indexes);
+        let row: (String, String) = c
+            .query_row("SELECT id, worktree_id FROM workflow_runs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("r1".to_string(), "wt1".to_string()));
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5]);
+    }
+
     /// A stored progress value that doesn't parse reads as none instead of failing.
     #[test]
     fn malformed_stored_progress_reads_as_none() {
