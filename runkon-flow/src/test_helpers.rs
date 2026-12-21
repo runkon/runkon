@@ -1739,7 +1739,10 @@ pub(crate) mod step_progress_contract {
         let (run_id, step_id, gen) = running_step(p);
         let r = p.set_step_progress(&step_id, update(gen - 1, "stale", 1, 1));
         assert!(
-            matches!(r, Err(EngineError::Cancelled(CancellationReason::LeaseLost))),
+            matches!(
+                r,
+                Err(EngineError::Cancelled(CancellationReason::LeaseLost))
+            ),
             "{r:?}"
         );
         assert_eq!(step(p, &run_id, &step_id).progress, None);

@@ -199,7 +199,9 @@ impl StreamFilter {
         if let Some(m) = block_marker {
             let trimmed = trim_start(p);
             // Leading whitespace may precede a block marker; bound how long it is held.
-            if trimmed.len() < m.len() && m.starts_with(trimmed) && p.len() <= PROGRESS_LINE_MAX_BYTES
+            if trimmed.len() < m.len()
+                && m.starts_with(trimmed)
+                && p.len() <= PROGRESS_LINE_MAX_BYTES
             {
                 return LineClass::Undecided;
             }
@@ -559,7 +561,9 @@ mod tests {
     #[test]
     fn valid_progress_lines_parse() {
         assert_eq!(
-            parse_progress_line(br#"<<<PROGRESS>>> {"doing": "UI tests", "done": 43, "total": 74}"#),
+            parse_progress_line(
+                br#"<<<PROGRESS>>> {"doing": "UI tests", "done": 43, "total": 74}"#
+            ),
             Some(progress("UI tests", Some(43), Some(74)))
         );
         assert_eq!(
@@ -591,7 +595,12 @@ mod tests {
             long.as_bytes(),
         ];
         for line in lines {
-            assert_eq!(parse_progress_line(line), None, "{}", String::from_utf8_lossy(line));
+            assert_eq!(
+                parse_progress_line(line),
+                None,
+                "{}",
+                String::from_utf8_lossy(line)
+            );
         }
     }
 
@@ -655,7 +664,8 @@ mod tests {
 
     #[test]
     fn a_progress_prefix_held_at_eof_is_flushed_as_output() {
-        let (tail, log, progress_seen) = run(StreamKind::Stdout, &[b"<<<PROGRESS>>> {\"doing\":\"x\"}"]);
+        let (tail, log, progress_seen) =
+            run(StreamKind::Stdout, &[b"<<<PROGRESS>>> {\"doing\":\"x\"}"]);
         assert_eq!(tail, b"<<<PROGRESS>>> {\"doing\":\"x\"}");
         assert_eq!(log, tail);
         assert!(progress_seen.is_empty());
@@ -676,7 +686,10 @@ mod tests {
     #[test]
     fn a_flow_output_block_stays_in_the_tail_but_out_of_the_log() {
         let input = b"before\n<<<FLOW_OUTPUT>>>\n{\"markers\":[]}\n<<<END_FLOW_OUTPUT>>>\nafter\n";
-        let (tail, log, _) = run(StreamKind::Stdout, &[&input[..10], &input[10..30], &input[30..]]);
+        let (tail, log, _) = run(
+            StreamKind::Stdout,
+            &[&input[..10], &input[10..30], &input[30..]],
+        );
         assert_eq!(tail, input);
         assert_eq!(log, b"before\nafter\n");
     }
@@ -718,9 +731,10 @@ mod tests {
 
     #[test]
     fn without_progress_the_tail_is_the_input_byte_for_byte() {
-        let input: Vec<u8> = b"plain\n  <<<FLOW_OUTPUT>>>\n{\"context\":\"c\"}\n<<<END_FLOW_OUTPUT>>>\n\
+        let input: Vec<u8> =
+            b"plain\n  <<<FLOW_OUTPUT>>>\n{\"context\":\"c\"}\n<<<END_FLOW_OUTPUT>>>\n\
             <<<PROGRESS without json\n\xff\xfe binary\r\n<<<\n<<\nlast without newline"
-            .to_vec();
+                .to_vec();
         for split in [1, 2, 3, 7, 64, input.len()] {
             let chunks: Vec<&[u8]> = input.chunks(split).collect();
             let (tail, _, progress_seen) = run(StreamKind::Stdout, &chunks);

@@ -1771,7 +1771,9 @@ impl StepStore for SqliteWorkflowPersistence {
             .optional()
             .map_err(db_err)?;
         match fence_holds {
-            None => Err(EngineError::Persistence(format!("step {step_id} not found"))),
+            None => Err(EngineError::Persistence(format!(
+                "step {step_id} not found"
+            ))),
             Some(false) => Err(lease_lost()),
             Some(true) => Ok(()),
         }

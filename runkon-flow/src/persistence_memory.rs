@@ -721,7 +721,9 @@ impl StepStore for InMemoryWorkflowPersistence {
             return Err(lease_lost());
         }
         let Some(step) = store.steps.get_mut(step_id) else {
-            return Err(EngineError::Persistence(format!("step {step_id} not found")));
+            return Err(EngineError::Persistence(format!(
+                "step {step_id} not found"
+            )));
         };
         if step.status != WorkflowStepStatus::Running {
             return Ok(());

@@ -643,12 +643,7 @@ fn run_script_once(
     };
 
     let stdout_handle = match child.stdout.take() {
-        Some(p) => spawn_reader_thread(
-            p,
-            StreamKind::Stdout,
-            STDOUT_CAPTURE_CAP,
-            Arc::clone(live),
-        ),
+        Some(p) => spawn_reader_thread(p, StreamKind::Stdout, STDOUT_CAPTURE_CAP, Arc::clone(live)),
         None => {
             let _ = child.kill();
             let _ = child.wait();
@@ -659,12 +654,7 @@ fn run_script_once(
         }
     };
     let stderr_handle = match child.stderr.take() {
-        Some(p) => spawn_reader_thread(
-            p,
-            StreamKind::Stderr,
-            STDERR_CAPTURE_CAP,
-            Arc::clone(live),
-        ),
+        Some(p) => spawn_reader_thread(p, StreamKind::Stderr, STDERR_CAPTURE_CAP, Arc::clone(live)),
         None => {
             let _ = child.kill();
             let _ = child.wait();
@@ -2270,9 +2260,7 @@ mod tests {
             as Arc<dyn crate::traits::run_context::RunContext>;
         state.script_env_provider = Arc::new(LogPathProvider(dir.path().to_path_buf()));
         let sink = crate::test_helpers::VecSink::new();
-        state.event_sinks = Arc::from(vec![
-            Arc::clone(&sink) as Arc<dyn crate::events::EventSink>
-        ]);
+        state.event_sinks = Arc::from(vec![Arc::clone(&sink) as Arc<dyn crate::events::EventSink>]);
         (cp, run_id, state, sink)
     }
 
@@ -2347,9 +2335,10 @@ mod tests {
         let p = Arc::clone(&persistence);
         let rid = run_id.clone();
         let seen_path = Poller::spawn(move || {
-            p.get_steps(&rid).unwrap().iter().any(|s| {
-                s.status == WorkflowStepStatus::Running && s.output_file.is_some()
-            })
+            p.get_steps(&rid)
+                .unwrap()
+                .iter()
+                .any(|s| s.status == WorkflowStepStatus::Running && s.output_file.is_some())
         });
         execute_script(
             &mut state,
@@ -2357,8 +2346,14 @@ mod tests {
             0,
         )
         .unwrap();
-        assert!(seen_log.stop(), "the first line must be in the log while the script sleeps");
-        assert!(seen_path.stop(), "the log path must be on the row while the script runs");
+        assert!(
+            seen_log.stop(),
+            "the first line must be in the log while the script sleeps"
+        );
+        assert!(
+            seen_path.stop(),
+            "the log path must be on the row while the script runs"
+        );
 
         let steps = persistence.get_steps(&run_id).unwrap();
         let log = std::fs::read_to_string(steps[0].output_file.as_ref().unwrap()).unwrap();
@@ -2374,7 +2369,10 @@ mod tests {
         let mut node = make_node("slow", "echo before; sleep 5");
         node.timeout = Some(2);
         assert!(execute_script(&mut state, &node, 0).is_err());
-        assert!(seen_live.stop(), "the live log must hold the output before the timeout");
+        assert!(
+            seen_live.stop(),
+            "the live log must hold the output before the timeout"
+        );
 
         let steps = persistence.get_steps(&run_id).unwrap();
         assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
@@ -2397,7 +2395,8 @@ mod tests {
             }
             false
         });
-        let script = "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c 6000000; echo; echo LAST_LINE";
+        let script =
+            "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c 6000000; echo; echo LAST_LINE";
         execute_script(&mut state, &make_node("endless", script), 0).unwrap();
         poller.stop();
 
@@ -2435,10 +2434,11 @@ mod tests {
             "last_output_at must move with the second line: {times:?}"
         );
         let step = &cp.get_steps(&run_id).unwrap()[0];
-        let stored = chrono::DateTime::parse_from_rfc3339(step.last_output_at.as_deref().unwrap())
-            .unwrap();
+        let stored =
+            chrono::DateTime::parse_from_rfc3339(step.last_output_at.as_deref().unwrap()).unwrap();
         assert_eq!(stored, last);
-        let ended = chrono::DateTime::parse_from_rfc3339(step.ended_at.as_deref().unwrap()).unwrap();
+        let ended =
+            chrono::DateTime::parse_from_rfc3339(step.ended_at.as_deref().unwrap()).unwrap();
         assert!(
             ended - stored >= chrono::Duration::milliseconds(1500),
             "last_output_at must stand still while the script is quiet: {stored} vs {ended}"
@@ -2468,7 +2468,11 @@ mod tests {
         let seen = poller.stop();
         let step = &persistence.get_steps(&run_id).unwrap()[0];
         assert_eq!(step.status, WorkflowStepStatus::Completed);
-        assert_eq!(step.progress.as_ref(), Some(&want), "an ended step keeps its progress");
+        assert_eq!(
+            step.progress.as_ref(),
+            Some(&want),
+            "an ended step keeps its progress"
+        );
         seen
     }
 
@@ -2538,7 +2542,10 @@ mod tests {
         assert_eq!(step.progress.as_ref(), Some(&last));
         assert_eq!(step.context_out.as_deref(), Some(""));
         let events = progress_events(&sink);
-        assert!(!events.is_empty() && events.len() <= writes.len(), "{events:?}");
+        assert!(
+            !events.is_empty() && events.len() <= writes.len(),
+            "{events:?}"
+        );
         assert_eq!(events.last(), Some(&last));
     }
 
