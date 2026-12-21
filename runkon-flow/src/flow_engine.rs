@@ -2452,6 +2452,7 @@ mod tests {
                 EngineEvent::StepStarted { .. } => "StepStarted",
                 EngineEvent::StepCompleted { .. } => "StepCompleted",
                 EngineEvent::StepRetrying { .. } => "StepRetrying",
+                EngineEvent::StepProgress { .. } => "StepProgress",
                 EngineEvent::GateWaiting { .. } => "GateWaiting",
                 EngineEvent::GateResolved { .. } => "GateResolved",
                 EngineEvent::FanOutItemsCollected { .. } => "FanOutItemsCollected",
