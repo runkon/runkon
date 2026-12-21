@@ -958,12 +958,8 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         touch(base.path(), ".conductor/scripts/verify.py");
         let fb = FallbackRoots::new([base.path()]).unwrap();
-        let lookup = make_layered_script_lookup(
-            repo.path(),
-            repo.path(),
-            &fb,
-            Path::new(".conductor"),
-        );
+        let lookup =
+            make_layered_script_lookup(repo.path(), repo.path(), &fb, Path::new(".conductor"));
         let hit = lookup(".conductor/scripts/verify")
             .unwrap()
             .expect("a script name, not a shell command");
