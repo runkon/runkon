@@ -104,6 +104,11 @@ impl Action {
 
     /// The queue item's id from the path, if the route has one. It is the caller's text, so
     /// it may be no item's id: the operation checks that later.
+    ///
+    /// Routes that act on several items, `POST /queue`, `POST /queue/move` and
+    /// `POST /queue/remove`, have them in the body, which isn't read before the authorizer
+    /// says yes. So for those this is `None`: decide by the operation, or check the items in
+    /// [`OpsHost::may`](runkon_ops::OpsHost::may).
     pub fn item(&self) -> Option<&str> {
         self.item.as_deref()
     }
@@ -133,6 +138,32 @@ pub enum Operation {
     ListQueue,
     /// `GET /queue/{item}`.
     GetItem,
+    /// `POST /queue`.
+    AddItems,
+    /// `POST /queue/move`.
+    MoveItems,
+    /// `POST /queue/remove`.
+    RemoveItems,
+    /// `POST /queue/{item}/retry`.
+    RetryItem,
+    /// `POST /queue/{item}/after`.
+    SetAfter,
+    /// `DELETE /queue/{item}/after`.
+    ReleaseAfter,
+    /// `POST /queue/{item}/fixing`.
+    MarkBeingFixed,
+    /// `DELETE /queue/{item}/fixing`.
+    ClearBeingFixed,
+    /// `PUT /queue/pause`.
+    PauseQueue,
+    /// `DELETE /queue/pause`.
+    ResumeQueue,
+    /// `POST /queue/runner/stop`.
+    StopRunner,
+    /// `POST /queue/runner/cancel-stop`.
+    CancelStop,
+    /// `POST /queue/runner/drop-holds`.
+    DropHolds,
 }
 
 impl Operation {
@@ -147,6 +178,19 @@ impl Operation {
             Self::WatchEvents => "events.watch",
             Self::ListQueue => "queue.list",
             Self::GetItem => "queue.get",
+            Self::AddItems => "queue.add",
+            Self::MoveItems => "queue.move",
+            Self::RemoveItems => "queue.remove",
+            Self::RetryItem => "queue.retry",
+            Self::SetAfter => "queue.set_after",
+            Self::ReleaseAfter => "queue.release_after",
+            Self::MarkBeingFixed => "queue.mark_being_fixed",
+            Self::ClearBeingFixed => "queue.clear_being_fixed",
+            Self::PauseQueue => "queue.pause",
+            Self::ResumeQueue => "queue.resume",
+            Self::StopRunner => "queue.stop_runner",
+            Self::CancelStop => "queue.cancel_stop",
+            Self::DropHolds => "queue.drop_holds",
         }
     }
 
@@ -158,7 +202,21 @@ impl Operation {
             | Self::WatchEvents
             | Self::ListQueue
             | Self::GetItem => true,
-            Self::SetPoolCapacity | Self::ResetPoolCapacity => false,
+            Self::SetPoolCapacity
+            | Self::ResetPoolCapacity
+            | Self::AddItems
+            | Self::MoveItems
+            | Self::RemoveItems
+            | Self::RetryItem
+            | Self::SetAfter
+            | Self::ReleaseAfter
+            | Self::MarkBeingFixed
+            | Self::ClearBeingFixed
+            | Self::PauseQueue
+            | Self::ResumeQueue
+            | Self::StopRunner
+            | Self::CancelStop
+            | Self::DropHolds => false,
         }
     }
 }
@@ -170,7 +228,8 @@ impl fmt::Display for Operation {
 }
 
 /// Who is calling, as the [`Authorizer`] knows them. A change is recorded under this name; a
-/// request's body can't give another.
+/// request's body can't give another. `POST /queue/{item}/fixing` records it as who is
+/// fixing the item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Actor {
     name: String,

@@ -679,6 +679,11 @@ pub struct WorkflowExecConfig {
     /// the pool has more holders than its size and no other run of the tree works. Set it on the root run; children share the root's. Defaults to
     /// `None`, and does nothing without a pool store.
     pub gate_place: Option<GatePlace>,
+    /// Whether this run's agent `call` steps give their own pool place back while their agent
+    /// waits for long tool calls, overriding the engine's setting
+    /// (`FlowEngineBuilder::long_tool_calls`) for this run and its children. Defaults to
+    /// `None`, which means the engine's setting.
+    pub long_tool_calls: Option<crate::pools::LongToolCalls>,
 }
 
 /// A pool place held for a whole run tree by a holder other than its runs, such as the queue
@@ -718,6 +723,7 @@ impl std::fmt::Debug for WorkflowExecConfig {
             .field("start_place", &self.start_place)
             .field("agent_pool", &self.agent_pool)
             .field("gate_place", &self.gate_place)
+            .field("long_tool_calls", &self.long_tool_calls)
             .finish()
     }
 }
@@ -737,6 +743,7 @@ impl Default for WorkflowExecConfig {
             start_place: None,
             agent_pool: None,
             gate_place: None,
+            long_tool_calls: None,
         }
     }
 }

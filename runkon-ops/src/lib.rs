@@ -4,7 +4,8 @@
 //!
 //! So far the crate covers pools ([`PoolOps`]): list them with who holds and who waits, and
 //! set or reset a size; and the queue ([`QueueOps`]): list its items, each with what it waits
-//! for. [`ChangeWatcher`] tells a screen when to read them again.
+//! for, and [change](#changing-the-queue) it. [`ChangeWatcher`] tells a screen when to read
+//! them again.
 //!
 //! - **Any process.** Operations work on the store, so no runner has to be live.
 //! - **Time is passed in** as `now`, as in the stores.
@@ -83,7 +84,7 @@
 //!
 //! use chrono::Utc;
 //! use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-//! use runkon_ops::{ItemFilter, ItemText, OpsHost, QueueOps};
+//! use runkon_ops::{ItemFilter, ItemText, NoAdd, OpsHost, QueueOps};
 //! use runkon_pool::{InMemoryPoolStore, PoolSpec};
 //! use runkon_queue::{
 //!     InMemoryQueueStore, NewItem, PhaseDef, Phases, QueueItem, QueueStore, RunnerStores, Wait,
@@ -100,6 +101,8 @@
 //!
 //! impl OpsHost<Ticket> for Tickets {
 //!     type ItemDetail = u32;
+//!     // It adds no items through the operations.
+//!     type AddRequest = NoAdd;
 //!
 //!     fn item(&self, item: &QueueItem<Ticket>) -> ItemText<u32> {
 //!         let number = item.payload.number;
@@ -130,6 +133,105 @@
 //! # }
 //! ```
 //!
+//! # Changing the queue
+//!
+//! [`QueueOps`] changes the queue too, from any process: [`add`](QueueOps::add),
+//! [`move_items`](QueueOps::move_items), [`remove`](QueueOps::remove),
+//! [`retry`](QueueOps::retry), [`set_after`](QueueOps::set_after) and
+//! [`release_after`](QueueOps::release_after),
+//! [`mark_being_fixed`](QueueOps::mark_being_fixed) and
+//! [`clear_being_fixed`](QueueOps::clear_being_fixed), [`pause`](QueueOps::pause) and
+//! [`resume`](QueueOps::resume), and the runner's [`stop_runner`](QueueOps::stop_runner),
+//! [`cancel_stop`](QueueOps::cancel_stop) and [`drop_holds`](QueueOps::drop_holds).
+//!
+//! - **The host adds the items.** A caller sends the host's own
+//!   [`AddRequest`](OpsHost::AddRequest), and [`OpsHost::new_item`] makes the item of it. A
+//!   host that adds none writes `type AddRequest = NoAdd;`.
+//! - **The host can refuse, never allow.** [`OpsHost::may`] is asked about each
+//!   [`ItemAction`] after runkon's own checks passed.
+//! - **Lost races are tried again,** at most 5 times, each try reading and checking
+//!   everything again. Then the refusal is `changed_meanwhile`.
+//! - **`remove` is all or none,** and refuses an item whose run hasn't ended
+//!   (`item_in_flight`, naming the run). A run whose engine died hasn't ended: the runner
+//!   resumes it.
+//! - **Every result says whether a runner is live** (`runner_live`). With none, the change is
+//!   stored, but nothing starts until one runs.
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use chrono::Utc;
+//! use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+//! use runkon_ops::{ItemText, OpError, OpsHost, QueueOps, Refusal, RefusalCode};
+//! use runkon_pool::{InMemoryPoolStore, PoolSpec};
+//! use runkon_queue::{
+//!     InMemoryQueueStore, NewItem, ParkReason, PhaseDef, Phases, Placement, QueueItem,
+//!     QueueStore, RunnerStores,
+//! };
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Serialize, Deserialize)]
+//! struct Ticket {
+//!     number: u32,
+//! }
+//!
+//! /// Adds a ticket by its number, once.
+//! struct Tickets(Phases);
+//!
+//! impl OpsHost<Ticket> for Tickets {
+//!     type ItemDetail = u32;
+//!     type AddRequest = Ticket;
+//!
+//!     fn item(&self, item: &QueueItem<Ticket>) -> ItemText<u32> {
+//!         ItemText::new(format!("Ticket {}", item.payload.number), item.payload.number)
+//!     }
+//!
+//!     fn new_item(&self, ticket: Ticket) -> Result<NewItem<Ticket>, Refusal> {
+//!         let plan = self.0.plan(&[]).map_err(|error| {
+//!             Refusal::new(RefusalCode::InvalidRequest, error.to_string())
+//!         })?;
+//!         let key = format!("ticket-{}", ticket.number);
+//!         Ok(NewItem::new(ticket, plan).with_unique_key(key))
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let queue = Arc::new(InMemoryQueueStore::new());
+//! let stores = RunnerStores {
+//!     queue: queue.clone(),
+//!     runner: queue.clone(),
+//!     pools: Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)])?),
+//!     runs: Arc::new(InMemoryWorkflowPersistence::new()),
+//! };
+//! let phases = Phases::new(vec![PhaseDef::new("run", "ticket-to-pr", "agent")])?;
+//! let ops = QueueOps::new(stores, phases.clone(), Tickets(phases));
+//! let now = Utc::now();
+//!
+//! let added = ops.add(vec![Ticket { number: 7 }], Placement::Last, now)?;
+//! // Stored, but no runner is live to start it.
+//! assert!(!added.runner_live);
+//! let id = added.items[0].item.id.to_string();
+//!
+//! // Only a parked item can be retried.
+//! match ops.retry(&id, None, now) {
+//!     Err(OpError::Refused(refusal)) => assert_eq!(refusal.code, RefusalCode::ItemNotParked),
+//!     other => panic!("expected a refusal, got {other:?}"),
+//! }
+//! let mut item = queue.get(&added.items[0].item.id)?.expect("stored");
+//! item.park(ParkReason::Held { note: "wait".into() }, now)?;
+//! assert!(queue.update(&item, now)?.is_applied());
+//! ops.retry(&id, None, now)?;
+//!
+//! // Its run hasn't started, so it can go.
+//! let removed = ops.remove(&[id], now)?;
+//! assert_eq!(removed.items[0].label, "Ticket 7");
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`QueueChanges`] has the same changes with the add requests and the detail as JSON, for a
+//! caller that isn't generic over the host, such as `runkon-http`.
+//!
 //! # Live updates
 //!
 //! [`ChangeWatcher::poll`] reads the pools, and the queue when it has one
@@ -154,17 +256,23 @@
 //!
 //! # Features
 //!
-//! - `utoipa`: OpenAPI schemas (`utoipa::ToSchema`) for the views, results, request,
-//!   changes and refusals.
+//! - `utoipa`: OpenAPI schemas (`utoipa::ToSchema`) for the views, results, requests,
+//!   changes and refusals, and for [`NoAdd`].
 
 pub mod changes;
 pub mod error;
 pub mod host;
 pub mod pools;
 pub mod queue;
+pub mod queue_changes;
 
 pub use changes::{ChangeWatcher, Changes, Topic};
 pub use error::{IdKind, OpError, Refusal, RefusalCode, RefusalKind, RefusedId};
-pub use host::{ItemText, OpsHost};
+pub use host::{ItemAction, ItemText, NoAdd, OpsHost};
 pub use pools::{CapacityReset, CapacitySet, HolderView, PoolOps, PoolRef, PoolView, SetCapacity};
 pub use queue::{ClaimView, ItemFilter, ItemView, QueueOps, QueueReads, QueueView, RunnerView};
+pub use queue_changes::{
+    Added, AddedItem, BeingFixedCleared, HoldsDropped, ItemChanged, MarkBeingFixed, MoveItems,
+    Moved, PauseRequest, Paused, QueueChanges, RemoveItems, Removed, Resumed, RetryItem, SetAfter,
+    StopAsked, StopCancelled,
+};

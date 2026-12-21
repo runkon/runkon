@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-use runkon_ops::{ChangeWatcher, Changes, ItemText, OpsHost, PoolOps, QueueOps, Topic};
+use runkon_ops::{ChangeWatcher, Changes, ItemText, NoAdd, OpsHost, PoolOps, QueueOps, Topic};
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolKey, PoolSpec, PoolStore, SchemaStore,
     SqlitePoolStore,
@@ -258,6 +258,7 @@ struct Plain;
 
 impl OpsHost<Value> for Plain {
     type ItemDetail = ();
+    type AddRequest = NoAdd;
 
     fn item(&self, item: &QueueItem<Value>) -> ItemText<()> {
         ItemText::new(item.payload.to_string(), ())

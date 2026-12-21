@@ -105,6 +105,51 @@ pub struct PriorStepAttempt {
     pub step_error: Option<String>,
 }
 
+/// Hears an agent's tool calls, for [`ToolCallReporter`]. Implemented by the engine; also
+/// public so executors and tests can make a reporter of their own.
+pub trait ToolCallListener: Send + Sync {
+    /// The agent started the tool call `id`. `runs_agent`: the call runs another agent (a
+    /// subagent), so the agent counts as working while it is open.
+    fn started(&self, id: &str, runs_agent: bool);
+    /// The tool call `id` ended.
+    fn ended(&self, id: &str);
+}
+
+/// Where an agent executor reports its agent's tool calls.
+///
+/// The engine inserts one into `ActionParams.extensions` for an agent `call` step whose
+/// pool place may be given back while its agent waits for long tool calls (see
+/// [`LongToolCalls`](crate::pools::LongToolCalls)); there is none otherwise. An executor
+/// that can tell its agent's tool calls apart reports each one's start and end with the
+/// call's id; one that can't reports nothing, and the step keeps its place.
+///
+/// Cheap to clone; safe to call from any thread. A report after the step has ended is
+/// ignored.
+#[derive(Clone)]
+pub struct ToolCallReporter(Arc<dyn ToolCallListener>);
+
+impl ToolCallReporter {
+    pub fn new(listener: Arc<dyn ToolCallListener>) -> Self {
+        Self(listener)
+    }
+
+    /// Report that the agent started the tool call `id`.
+    pub fn started(&self, id: &str, runs_agent: bool) {
+        self.0.started(id, runs_agent);
+    }
+
+    /// Report that the tool call `id` ended.
+    pub fn ended(&self, id: &str) {
+        self.0.ended(id);
+    }
+}
+
+impl std::fmt::Debug for ToolCallReporter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToolCallReporter").finish_non_exhaustive()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

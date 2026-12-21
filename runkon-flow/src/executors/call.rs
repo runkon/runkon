@@ -103,11 +103,8 @@ fn execute_call_inner(
 
     // The step boundary: keep, release or swap the run's pool place. A call takes the
     // host's agent pool unless it declares a resource.
-    crate::pools::enter_step(
-        state,
-        agent_label,
-        crate::pools::StepPool::DeclaredOrAgent(node.resource.as_deref()),
-    )?;
+    let step_pool = crate::pools::StepPool::DeclaredOrAgent(node.resource.as_deref());
+    let resolved_pool = crate::pools::enter_step_in(state, agent_label, step_pool)?;
 
     // Load output schema if specified
     let schema = schema_name
@@ -120,8 +117,16 @@ fn execute_call_inner(
     // Retry loop
     let max_attempts = 1 + node.retries;
     let mut last_error = String::new();
+    // The previous attempt ended while its place was given back during a long tool call.
+    let mut place_given_back = false;
 
     for attempt in 0..max_attempts {
+        // A retry starts new work: it asks for the place again, as at a step boundary.
+        if place_given_back {
+            crate::pools::enter_own_pool(state, agent_label, step_pool)?;
+            place_given_back = false;
+        }
+
         // Insert step record as running (emits StepRetrying when attempt > 0, then
         // StepStarted)
         let step_id =
@@ -140,7 +145,7 @@ fn execute_call_inner(
 
         let info = super::build_step_info(state, &step_id);
 
-        let params = build_action_params(
+        let mut params = build_action_params(
             agent_label,
             inputs,
             with_refs.to_vec(),
@@ -196,6 +201,25 @@ fn execute_call_inner(
                 Ok(tok)
             })
             .transpose()?;
+
+        // Long tool calls: give the run's own place back while the agent only waits for
+        // them. Only with the setting on and a place of the run's own in this step's pool.
+        // The step's token stops it taking the place back after a cancel or a timeout.
+        let lender = crate::pools::tool_call_lender(
+            state,
+            agent_label,
+            resolved_pool.as_ref(),
+            step_token
+                .clone()
+                .unwrap_or_else(|| state.cancellation.clone()),
+        );
+        if let Some(lender) = &lender {
+            let listener: Arc<dyn crate::extensions::ToolCallListener> = lender.clone();
+            params
+                .extensions
+                .insert(crate::extensions::ToolCallReporter::new(listener));
+            crate::pools::spawn_lender_ticker(lender);
+        }
 
         // Heartbeat keeper: polls every 500 ms and ticks last_heartbeat while the
         // executor blocks in registry.dispatch(). Without this, a long-running agent
@@ -281,6 +305,14 @@ fn execute_call_inner(
         }
         timer_done.store(true, Ordering::Relaxed);
         heartbeat_done.store(true, Ordering::Relaxed);
+        // No report changes the place any more. One given back stays so: the run holds none.
+        if lender.as_ref().is_some_and(|lender| lender.close()) {
+            tracing::info!(
+                "Step '{agent_label}' ended while its place was given back during a tool call; \
+                 the run holds no place"
+            );
+            place_given_back = true;
+        }
 
         // Timeout check: if the step token was cancelled while dispatch ran,
         // the step exceeded its DSL-level time limit.

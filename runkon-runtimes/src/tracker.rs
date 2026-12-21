@@ -29,7 +29,10 @@ impl<T: RuntimeEventSink + Send + Sync> RunEventSink for T {}
 pub use RuntimeEventSink as EventSink;
 
 /// Events emitted by a running agent process, parsed from its stdout stream.
+///
+/// `#[non_exhaustive]`: match it with a `_` arm, so a later variant doesn't break the match.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum RuntimeEvent {
     /// Agent has reported its model and session id (Claude: `system.init`).
     Init {
@@ -65,6 +68,15 @@ pub enum RuntimeEvent {
         error: String,
         session_id: Option<String>,
     },
+
+    /// The agent started a tool call. `id` is the call's id in the runtime's stream.
+    /// `runs_agent`: the call runs another agent (a subagent), so the agent counts as
+    /// working for as long as the call is open. A runtime that can't tell tool calls
+    /// apart reports none.
+    ToolCallStarted { id: String, runs_agent: bool },
+
+    /// A tool call ended, with the `id` of its [`RuntimeEvent::ToolCallStarted`].
+    ToolCallEnded { id: String },
 }
 
 /// A no-op event sink for hosts that don't care about progress events.
@@ -167,6 +179,19 @@ mod tests {
             RuntimeEvent::Failed {
                 error: "oops".to_string(),
                 session_id: None,
+            },
+        );
+        sink.on_event(
+            "run-1",
+            RuntimeEvent::ToolCallStarted {
+                id: "toolu_1".to_string(),
+                runs_agent: false,
+            },
+        );
+        sink.on_event(
+            "run-1",
+            RuntimeEvent::ToolCallEnded {
+                id: "toolu_1".to_string(),
             },
         );
     }

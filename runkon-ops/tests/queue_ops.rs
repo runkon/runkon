@@ -7,7 +7,7 @@ use std::sync::Arc;
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_ops::{
-    IdKind, ItemFilter, ItemText, ItemView, OpError, OpsHost, QueueOps, QueueReads, Refusal,
+    IdKind, ItemFilter, ItemText, ItemView, NoAdd, OpError, OpsHost, QueueOps, QueueReads, Refusal,
     RefusalCode,
 };
 use runkon_pool::{
@@ -49,6 +49,7 @@ struct Tickets {
 
 impl OpsHost<Ticket> for Tickets {
     type ItemDetail = TicketDetail;
+    type AddRequest = NoAdd;
 
     fn item(&self, item: &runkon_queue::QueueItem<Ticket>) -> ItemText<TicketDetail> {
         let Ticket { repo, number } = &item.payload;
@@ -93,6 +94,7 @@ struct Messages;
 
 impl OpsHost<Message> for Messages {
     type ItemDetail = MessageDetail;
+    type AddRequest = NoAdd;
 
     fn item(&self, item: &runkon_queue::QueueItem<Message>) -> ItemText<MessageDetail> {
         let subject = &item.payload.subject;
