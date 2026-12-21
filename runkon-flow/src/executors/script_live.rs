@@ -289,7 +289,9 @@ fn trim_start(bytes: &[u8]) -> &[u8] {
 /// The step's log as it is written while the script runs: chronological, with a
 /// `--- stdout ---` or `--- stderr ---` header each time the stream changes.
 ///
-/// The file is created on the first bytes, owner-only on unix. When it would pass
+/// [`append`](Self::append) only buffers, so a pipe reader never waits on the file;
+/// [`flush`](Self::flush) writes what is new. The file is created by the first flush that
+/// has bytes, owner-only on unix. When it would pass
 /// [`LOG_CAP`] it is rewritten from its newest `LOG_CAP / 2` bytes after a
 /// `… [truncated N bytes]` line, so disk and memory stay bounded for endless output. A
 /// write error is logged once and turns the live log off for the attempt; it never fails
@@ -300,6 +302,10 @@ pub(super) struct LiveLog {
     file: Option<std::fs::File>,
     /// The file's text after the truncation line, newest bytes last.
     body: Vec<u8>,
+    /// How much of `body` is in the file.
+    written: usize,
+    /// Set when bytes were cut from `body`, so the next flush replaces the file's text.
+    rewrite: bool,
     /// Bytes dropped by rewrites so far.
     dropped: u64,
     last_stream: Option<StreamKind>,
@@ -311,26 +317,53 @@ impl LiveLog {
             path,
             file: None,
             body: Vec::new(),
+            written: 0,
+            rewrite: false,
             dropped: 0,
             last_stream: None,
         }
     }
 
-    /// Append `bytes` of `stream`, with a header when the stream changed.
+    /// Buffer `bytes` of `stream`, with a header when the stream changed.
     pub(super) fn append(&mut self, stream: StreamKind, bytes: &[u8]) {
         if bytes.is_empty() || self.path.is_none() {
             return;
         }
-        let mut new = Vec::with_capacity(bytes.len() + 16);
         if self.last_stream != Some(stream) {
             if !self.body.is_empty() && !self.body.ends_with(b"\n") {
-                new.push(b'\n');
+                self.body.push(b'\n');
             }
-            new.extend_from_slice(stream.header());
+            self.body.extend_from_slice(stream.header());
             self.last_stream = Some(stream);
         }
-        new.extend_from_slice(bytes);
-        if let Err(e) = self.write(&new) {
+        self.body.extend_from_slice(bytes);
+        if self.note().len() + self.body.len() > LOG_CAP {
+            self.cut_to_newest_half();
+        }
+    }
+
+    /// Keep the newest half, from a line start when one is near, else a char boundary.
+    fn cut_to_newest_half(&mut self) {
+        let mut cut = self.body.len() - LOG_CAP / 2;
+        match self.body[cut..].iter().position(|&b| b == b'\n') {
+            Some(nl) if nl < LOG_CAP / 4 => cut += nl + 1,
+            _ => {
+                while cut < self.body.len() && (self.body[cut] & 0b1100_0000) == 0b1000_0000 {
+                    cut += 1;
+                }
+            }
+        }
+        self.dropped += cut as u64;
+        self.body.drain(..cut);
+        self.rewrite = true;
+    }
+
+    /// Write what was appended since the last flush to the file.
+    pub(super) fn flush(&mut self) {
+        if self.path.is_none() || (!self.rewrite && self.written == self.body.len()) {
+            return;
+        }
+        if let Err(e) = self.write() {
             if let Some(path) = self.path.take() {
                 tracing::warn!(
                     "script: failed to write live log {}: {e}; it is written again when the \
@@ -343,45 +376,27 @@ impl LiveLog {
         }
     }
 
-    fn write(&mut self, new: &[u8]) -> std::io::Result<()> {
+    fn write(&mut self) -> std::io::Result<()> {
         let Some(path) = self.path.as_deref() else {
             return Ok(());
         };
-        if self.file.is_none() {
-            self.file = Some(open_private_log(path)?);
-        }
-        let note_len = self.note().len();
-        self.body.extend_from_slice(new);
-        if note_len + self.body.len() <= LOG_CAP {
-            return self.file_mut()?.write_all(new);
-        }
-        // Keep the newest half, from a line start when one is near, else a char boundary.
-        let mut cut = self.body.len() - LOG_CAP / 2;
-        match self.body[cut..].iter().position(|&b| b == b'\n') {
-            Some(nl) if nl < LOG_CAP / 4 => cut += nl + 1,
-            _ => {
-                while cut < self.body.len() && (self.body[cut] & 0b1100_0000) == 0b1000_0000 {
-                    cut += 1;
-                }
-            }
-        }
-        self.dropped += cut as u64;
-        self.body.drain(..cut);
         let note = self.note();
-        let Some(file) = self.file.as_mut() else {
-            return Err(std::io::Error::other("live log file is not open"));
+        let file = match &mut self.file {
+            Some(file) => file,
+            closed => closed.insert(open_private_log(path)?),
         };
-        use std::io::Seek;
-        file.set_len(0)?;
-        file.seek(std::io::SeekFrom::Start(0))?;
-        file.write_all(note.as_bytes())?;
-        file.write_all(&self.body)
-    }
-
-    fn file_mut(&mut self) -> std::io::Result<&mut std::fs::File> {
-        self.file
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("live log file is not open"))
+        if self.rewrite {
+            use std::io::Seek;
+            file.set_len(0)?;
+            file.seek(std::io::SeekFrom::Start(0))?;
+            file.write_all(note.as_bytes())?;
+            file.write_all(&self.body)?;
+        } else {
+            file.write_all(&self.body[self.written..])?;
+        }
+        self.written = self.body.len();
+        self.rewrite = false;
+        Ok(())
     }
 
     fn note(&self) -> String {
@@ -392,8 +407,10 @@ impl LiveLog {
         }
     }
 
-    /// Stop writing and close the file, so the final log can replace it.
+    /// Flush, then stop writing and close the file, so the final log can replace it. The
+    /// flushed text is what stays when the final log can't be written.
     pub(super) fn close(&mut self) {
+        self.flush();
         self.file = None;
         self.path = None;
         self.body = Vec::new();
@@ -425,14 +442,10 @@ fn open_private_log(path: &Path) -> std::io::Result<std::fs::File> {
 
 /// What the readers have seen so far, shared with the executor's monitor.
 struct LiveState {
-    last_output_at: Option<DateTime<Utc>>,
-    /// Counts chunks with output, so the monitor can tell that something changed.
-    output_seq: u64,
-    progress: Option<StepProgress>,
-    /// Counts progress lines, so the monitor can tell new progress from old.
-    progress_seq: u64,
+    /// What [`LiveOutput::snapshot`] copies out.
+    seen: LiveSnapshot,
     open_streams: usize,
-    /// Set by a reader, cleared by the monitor's wait.
+    /// Set when a stream closes, cleared by the monitor's wait.
     changed: bool,
     log: LiveLog,
 }
@@ -441,8 +454,10 @@ struct LiveState {
 #[derive(Debug, Clone, Default)]
 pub(super) struct LiveSnapshot {
     pub last_output_at: Option<DateTime<Utc>>,
+    /// Counts chunks with output, so the monitor can tell that something changed.
     pub output_seq: u64,
     pub progress: Option<StepProgress>,
+    /// Counts progress lines, so the monitor can tell new progress from old.
     pub progress_seq: u64,
 }
 
@@ -456,10 +471,7 @@ impl LiveOutput {
     pub(super) fn new(log_path: Option<PathBuf>, streams: usize) -> Self {
         Self {
             state: Mutex::new(LiveState {
-                last_output_at: None,
-                output_seq: 0,
-                progress: None,
-                progress_seq: 0,
+                seen: LiveSnapshot::default(),
                 open_streams: streams,
                 changed: false,
                 log: LiveLog::new(log_path),
@@ -474,20 +486,18 @@ impl LiveOutput {
     }
 
     /// Record what a reader got from one read: `had_output` when the read returned bytes.
+    /// Doesn't wake the monitor or touch the file: the monitor picks it up on its next tick.
     pub(super) fn record(&self, stream: StreamKind, had_output: bool, filtered: Filtered) {
         let mut s = self.lock();
         if had_output {
-            s.last_output_at = Some(Utc::now());
-            s.output_seq += 1;
+            s.seen.last_output_at = Some(Utc::now());
+            s.seen.output_seq += 1;
         }
         if let Some(progress) = filtered.progress {
-            s.progress = Some(progress);
-            s.progress_seq += 1;
+            s.seen.progress = Some(progress);
+            s.seen.progress_seq += 1;
         }
         s.log.append(stream, &filtered.log);
-        s.changed = true;
-        drop(s);
-        self.changed.notify_all();
     }
 
     /// A reader reached the end of its stream.
@@ -504,7 +514,7 @@ impl LiveOutput {
         self.lock().open_streams == 0
     }
 
-    /// Wait until a reader records something, or `timeout` passes.
+    /// Wait until a stream closes, or `timeout` passes.
     pub(super) fn wait(&self, timeout: Duration) {
         let s = self.lock();
         let (mut s, _) = self
@@ -515,13 +525,12 @@ impl LiveOutput {
     }
 
     pub(super) fn snapshot(&self) -> LiveSnapshot {
-        let s = self.lock();
-        LiveSnapshot {
-            last_output_at: s.last_output_at,
-            output_seq: s.output_seq,
-            progress: s.progress.clone(),
-            progress_seq: s.progress_seq,
-        }
+        self.lock().seen.clone()
+    }
+
+    /// Write the output recorded since the last flush to the live log.
+    pub(super) fn flush_log(&self) {
+        self.lock().log.flush();
     }
 
     /// Stop the live log, so the final log can be written over it.
@@ -533,14 +542,7 @@ impl LiveOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn progress(doing: &str, done: Option<u64>, total: Option<u64>) -> StepProgress {
-        StepProgress {
-            doing: doing.to_string(),
-            done,
-            total,
-        }
-    }
+    use crate::test_helpers::step_progress as progress;
 
     /// Feed `chunks` through a filter and collect the tail, the log and every progress.
     fn run(stream: StreamKind, chunks: &[&[u8]]) -> (Vec<u8>, Vec<u8>, Vec<StepProgress>) {
@@ -760,6 +762,7 @@ mod tests {
         log.append(StreamKind::Stdout, b"two");
         log.append(StreamKind::Stderr, b"err\n");
         log.append(StreamKind::Stdout, b"three\n");
+        log.flush();
         assert_eq!(
             read(&path),
             "--- stdout ---\none\ntwo\n--- stderr ---\nerr\n--- stdout ---\nthree\n"
@@ -772,10 +775,30 @@ mod tests {
         let path = dir.path().join("sub/s.log");
         let mut log = LiveLog::new(Some(path.clone()));
         log.append(StreamKind::Stdout, b"");
+        log.flush();
         assert!(!path.exists());
         assert!(!dir.path().join("sub").exists());
         log.append(StreamKind::Stdout, b"x");
+        assert!(!path.exists(), "append only buffers");
+        log.flush();
         assert!(path.exists());
+    }
+
+    #[test]
+    fn live_log_reaches_the_file_on_flush_and_on_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.log");
+        let mut log = LiveLog::new(Some(path.clone()));
+        log.append(StreamKind::Stdout, b"one\n");
+        log.flush();
+        log.append(StreamKind::Stdout, b"two\n");
+        assert_eq!(read(&path), "--- stdout ---\none\n");
+        log.flush();
+        log.flush();
+        assert_eq!(read(&path), "--- stdout ---\none\ntwo\n");
+        log.append(StreamKind::Stdout, b"three\n");
+        log.close();
+        assert_eq!(read(&path), "--- stdout ---\none\ntwo\nthree\n");
     }
 
     #[cfg(unix)]
@@ -786,6 +809,7 @@ mod tests {
         let path = dir.path().join("a/s.log");
         let mut log = LiveLog::new(Some(path.clone()));
         log.append(StreamKind::Stderr, b"secret\n");
+        log.flush();
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(path.parent().unwrap()), 0o700);
@@ -805,13 +829,18 @@ mod tests {
                 StreamKind::Stdout
             };
             log.append(stream, line);
+            if i % 100 == 0 {
+                log.flush();
+            }
             total += line.len();
             if i % 5000 == 0 {
+                log.flush();
                 assert!(std::fs::metadata(&path).unwrap().len() as usize <= LOG_CAP + 64);
             }
             assert!(log.body.len() <= LOG_CAP + 64);
         }
         log.append(StreamKind::Stdout, b"NEWEST\n");
+        log.flush();
         assert!(total > 5 * 1024 * 1024);
         let text = read(&path);
         assert!(text.len() <= LOG_CAP + 64, "{}", text.len());
@@ -843,9 +872,9 @@ mod tests {
         assert_eq!(snap.progress_seq, 1);
         assert!(snap.last_output_at.is_some());
         assert_eq!(snap.progress, Some(progress("a", None, None)));
-        live.wait(Duration::from_secs(5));
         assert!(!live.streams_closed());
         live.stream_closed();
+        live.wait(Duration::from_secs(5));
         live.stream_closed();
         assert!(live.streams_closed());
     }

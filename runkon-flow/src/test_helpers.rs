@@ -6,7 +6,9 @@ use crate::dsl::{AgentRef, CallNode, WorkflowDef, WorkflowNode, WorkflowTrigger}
 use crate::events::{EngineEventData, EventSink};
 use crate::traits::action_executor::{ActionParams, StepInfo};
 use crate::traits::persistence::prelude::*;
+use crate::traits::persistence::NewRun;
 use crate::traits::run_context::{NoopRunContext, RunContext};
+use crate::types::StepProgress;
 
 pub fn make_run_ctx() -> Arc<dyn RunContext> {
     Arc::new(
@@ -14,6 +16,32 @@ pub fn make_run_ctx() -> Arc<dyn RunContext> {
             .with_run_id("r1")
             .with_workflow_name("wf"),
     )
+}
+
+/// Create a manually triggered run of workflow `wf` and return its id.
+pub fn create_test_run(persistence: &dyn WorkflowPersistence) -> String {
+    persistence
+        .create_run(
+            NewRun {
+                workflow_name: "wf".to_string(),
+                parent_run_id: String::new(),
+                dry_run: false,
+                trigger: "manual".to_string(),
+                definition_snapshot: None,
+                parent_workflow_run_id: None,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap()
+        .id
+}
+
+pub fn step_progress(doing: &str, done: Option<u64>, total: Option<u64>) -> StepProgress {
+    StepProgress {
+        doing: doing.to_string(),
+        done,
+        total,
+    }
 }
 
 pub fn make_step_info() -> StepInfo {
@@ -1582,27 +1610,13 @@ pub(crate) mod step_progress_contract {
     use crate::cancellation_reason::CancellationReason;
     use crate::engine_error::EngineError;
     use crate::status::WorkflowStepStatus;
-    use crate::traits::persistence::{
-        NewRun, NewStep, StepProgressUpdate, StepUpdate, WorkflowPersistence,
-    };
+    use crate::test_helpers::{create_test_run, step_progress};
+    use crate::traits::persistence::{NewStep, StepProgressUpdate, StepUpdate, WorkflowPersistence};
     use crate::types::{StepProgress, WorkflowRunStep};
 
     /// A leased run with one running step; returns (run id, step id, generation).
     fn running_step(p: &dyn WorkflowPersistence) -> (String, String, i64) {
-        let run_id = p
-            .create_run(
-                NewRun {
-                    workflow_name: "wf".to_string(),
-                    parent_run_id: String::new(),
-                    dry_run: false,
-                    trigger: "test".to_string(),
-                    definition_snapshot: None,
-                    parent_workflow_run_id: None,
-                },
-                chrono::Utc::now(),
-            )
-            .unwrap()
-            .id;
+        let run_id = create_test_run(p);
         let gen = p
             .acquire_lease(&run_id, "tok", 3600, chrono::Utc::now())
             .unwrap()
@@ -1635,11 +1649,7 @@ pub(crate) mod step_progress_contract {
     }
 
     fn progress(doing: &str, done: u64) -> StepProgress {
-        StepProgress {
-            doing: doing.to_string(),
-            done: Some(done),
-            total: Some(10),
-        }
+        step_progress(doing, Some(done), Some(10))
     }
 
     fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {

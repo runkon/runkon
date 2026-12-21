@@ -297,7 +297,14 @@ fn spawn_reader_thread<R: Read + Send + 'static>(
 fn join_output(
     stdout_handle: std::thread::JoinHandle<Captured>,
     stderr_handle: std::thread::JoinHandle<Captured>,
+    live: &LiveOutput,
 ) -> (String, CapturedOutput) {
+    // A process the script left behind can hold a pipe open after the script is gone:
+    // keep its output reaching the live log until the readers are done.
+    while !live.streams_closed() && !(stdout_handle.is_finished() && stderr_handle.is_finished()) {
+        live.wait(MONITOR_POLL);
+        live.flush_log();
+    }
     let (stdout, stdout_dropped) = join_pipe(stdout_handle, "stdout", false);
     let (stderr, stderr_dropped) = join_pipe(stderr_handle, "stderr", true);
     let output = CapturedOutput {
@@ -669,10 +676,16 @@ fn run_script_once(
     let start = Instant::now();
     let deadline = node
         .timeout
-        .map(|secs| (secs, start + Duration::from_secs(secs)));
+        // A timeout too large to add to the clock is no deadline.
+        .and_then(|secs| {
+            start
+                .checked_add(Duration::from_secs(secs))
+                .map(|deadline| (secs, deadline))
+        });
 
-    // Poll the child instead of blocking in `wait`, so the live state can be written
-    // while the script runs. A reader's output wakes the loop early.
+    // Poll the child instead of blocking in `wait`, so the live log and state can be
+    // written while the script runs, at most once per `MONITOR_POLL` however much it
+    // prints. A stream closing wakes the loop early.
     let mut idle_wait = Duration::from_millis(1);
     let status = loop {
         match child.try_wait() {
@@ -681,7 +694,7 @@ fn run_script_once(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let (_, output) = join_output(stdout_handle, stderr_handle);
+                let (_, output) = join_output(stdout_handle, stderr_handle, live);
                 return ScriptAttempt::Failed {
                     error: format!("Script '{}' wait failed: {e}", node.name),
                     output: Some(output),
@@ -694,7 +707,7 @@ fn run_script_once(
             if now >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                let (_, output) = join_output(stdout_handle, stderr_handle);
+                let (_, output) = join_output(stdout_handle, stderr_handle, live);
                 return ScriptAttempt::Failed {
                     error: format!("Script '{}' timed out after {}s", node.name, timeout_secs),
                     output: Some(output),
@@ -703,18 +716,19 @@ fn run_script_once(
             wait = wait.min(deadline - now);
         }
         if live.streams_closed() {
-            // Both pipes are at EOF, so no output will wake the loop: only the exit is
+            // Both pipes are at EOF, so nothing will wake the loop: only the exit is
             // left to see. Back off from a short sleep so a quick exit returns at once.
             std::thread::sleep(wait.min(idle_wait));
             idle_wait = (idle_wait * 2).min(MONITOR_POLL);
         } else {
             live.wait(wait);
         }
+        live.flush_log();
         reporter.tick(&live.snapshot());
     };
     let duration_ms = start.elapsed().as_millis() as i64;
 
-    let (stdout, output) = join_output(stdout_handle, stderr_handle);
+    let (stdout, output) = join_output(stdout_handle, stderr_handle, live);
 
     if !status.success() {
         let exit_code = status.code().unwrap_or(-1);
@@ -1318,7 +1332,7 @@ mod tests {
     use crate::status::WorkflowStepStatus;
 
     use crate::traits::persistence::prelude::*;
-    use crate::traits::persistence::NewRun;
+    use crate::test_helpers::{create_test_run, step_progress as progress};
     use crate::traits::run_context::NoopRunContext;
 
     use std::collections::HashMap;
@@ -1326,23 +1340,14 @@ mod tests {
 
     fn make_persistence() -> (Arc<InMemoryWorkflowPersistence>, String) {
         let p = Arc::new(InMemoryWorkflowPersistence::new());
-        let run = p
-            .create_run(
-                NewRun {
-                    workflow_name: "wf".to_string(),
-                    parent_run_id: String::new(),
-                    dry_run: false,
-                    trigger: "manual".to_string(),
-                    definition_snapshot: None,
-                    parent_workflow_run_id: None,
-                },
-                chrono::Utc::now(),
-            )
-            .unwrap();
-        (p, run.id)
+        let run_id = create_test_run(p.as_ref());
+        (p, run_id)
     }
 
-    fn make_state(persistence: Arc<InMemoryWorkflowPersistence>, run_id: String) -> ExecutionState {
+    fn make_state(
+        persistence: Arc<impl WorkflowPersistence + 'static>,
+        run_id: String,
+    ) -> ExecutionState {
         let mut state = crate::test_helpers::make_test_execution_state(persistence, run_id);
         state.run_ctx = Arc::new(NoopRunContext::default().with_working_dir(std::env::temp_dir()))
             as Arc<dyn crate::traits::run_context::RunContext>;
@@ -2238,26 +2243,8 @@ mod tests {
         Arc<crate::test_helpers::VecSink>,
     ) {
         let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
-        let run_id = cp
-            .create_run(
-                NewRun {
-                    workflow_name: "wf".to_string(),
-                    parent_run_id: String::new(),
-                    dry_run: false,
-                    trigger: "manual".to_string(),
-                    definition_snapshot: None,
-                    parent_workflow_run_id: None,
-                },
-                chrono::Utc::now(),
-            )
-            .unwrap()
-            .id;
-        let mut state = crate::test_helpers::make_test_execution_state(
-            Arc::clone(&cp) as Arc<dyn crate::traits::persistence::WorkflowPersistence>,
-            run_id.clone(),
-        );
-        state.run_ctx = Arc::new(NoopRunContext::default().with_working_dir(std::env::temp_dir()))
-            as Arc<dyn crate::traits::run_context::RunContext>;
+        let run_id = create_test_run(cp.as_ref());
+        let mut state = make_state(Arc::clone(&cp), run_id.clone());
         state.script_env_provider = Arc::new(LogPathProvider(dir.path().to_path_buf()));
         let sink = crate::test_helpers::VecSink::new();
         state.event_sinks = Arc::from(vec![Arc::clone(&sink) as Arc<dyn crate::events::EventSink>]);
@@ -2305,14 +2292,6 @@ mod tests {
             .collect()
     }
 
-    fn progress(doing: &str, done: Option<u64>, total: Option<u64>) -> crate::types::StepProgress {
-        crate::types::StepProgress {
-            doing: doing.to_string(),
-            done,
-            total,
-        }
-    }
-
     fn progress_events(sink: &crate::test_helpers::VecSink) -> Vec<crate::types::StepProgress> {
         sink.collected()
             .into_iter()
@@ -2321,6 +2300,37 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_timeout_too_large_for_the_clock_is_no_deadline() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let mut node = make_node("forever", "sleep 0.2");
+        node.timeout = Some(u64::MAX);
+        execute_script(&mut state, &node, 0).unwrap();
+        let steps = persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].status, WorkflowStepStatus::Completed);
+    }
+
+    #[test]
+    fn output_after_the_script_exits_reaches_the_live_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, _, mut state) = state_with_log_dir(&dir);
+        let log_dir = dir.path().to_path_buf();
+        let started = Instant::now();
+        // The left-behind process holds the pipes until about 3 s, when the final log is
+        // written: seeing "late" well before that means the live log got it.
+        let seen_live = Poller::spawn(move || {
+            logs_in(&log_dir).contains("late") && started.elapsed() < Duration::from_secs(2)
+        });
+        execute_script(
+            &mut state,
+            &make_node("left", "(sleep 0.3; echo late; sleep 3) &"),
+            0,
+        )
+        .unwrap();
+        assert!(seen_live.stop());
     }
 
     #[test]
@@ -2498,26 +2508,8 @@ mod tests {
                 std::sync::Mutex::new(conn),
             )),
         );
-        let run_id = persistence
-            .create_run(
-                NewRun {
-                    workflow_name: "wf".to_string(),
-                    parent_run_id: String::new(),
-                    dry_run: false,
-                    trigger: "manual".to_string(),
-                    definition_snapshot: None,
-                    parent_workflow_run_id: None,
-                },
-                chrono::Utc::now(),
-            )
-            .unwrap()
-            .id;
-        let mut state = crate::test_helpers::make_test_execution_state(
-            Arc::clone(&persistence) as Arc<dyn crate::traits::persistence::WorkflowPersistence>,
-            run_id.clone(),
-        );
-        state.run_ctx = Arc::new(NoopRunContext::default().with_working_dir(std::env::temp_dir()))
-            as Arc<dyn crate::traits::run_context::RunContext>;
+        let run_id = create_test_run(persistence.as_ref());
+        let state = make_state(Arc::clone(&persistence), run_id.clone());
         assert!(progress_seen_while_running(persistence, run_id, state));
     }
 
