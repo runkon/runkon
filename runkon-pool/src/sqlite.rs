@@ -23,8 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{
-    params, Connection, OpenFlags, OptionalExtension, Params, Row, Transaction,
-    TransactionBehavior,
+    params, Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, TransactionBehavior,
 };
 
 use crate::error::PoolError;
@@ -159,8 +158,8 @@ impl SqliteWakeSignal {
     pub fn open(path: &std::path::Path) -> Result<Self, PoolError> {
         let op = format!("open the wake signal of {}", path.display());
         let flags = OpenFlags::default().difference(OpenFlags::SQLITE_OPEN_CREATE);
-        let conn = Connection::open_with_flags(path, flags)
-            .map_err(db_err(&op, "open the database"))?;
+        let conn =
+            Connection::open_with_flags(path, flags).map_err(db_err(&op, "open the database"))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(db_err(&op, "set journal_mode"))?;
         conn.pragma_update(None, "busy_timeout", 5000)
