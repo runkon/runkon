@@ -9432,7 +9432,11 @@ fn a_poll_that_changes_nothing_does_not_raise_the_signal() {
     w.clock.advance(5);
     w.poll(&runner);
     w.poll(&runner);
-    assert_eq!(runner.wake_mark(), mark, "the runner's own idle polls raise nothing");
+    assert_eq!(
+        runner.wake_mark(),
+        mark,
+        "the runner's own idle polls raise nothing"
+    );
 }
 
 /// The world's runner store, counting heartbeats: one per poll.
@@ -9614,17 +9618,21 @@ fn a_stop_ends_the_wait_for_the_next_poll() {
 #[test]
 fn a_signal_never_starts_a_poll_before_the_minimum_gap() {
     let w = world(1);
-    let runner = w.runner_with(RunnerConfig {
-        min_poll_gap: std::time::Duration::from_millis(300),
-        ..waking_config()
-    })
-    .watch(Arc::clone(&w.wake) as Arc<dyn WakeSignal>);
+    let runner = w
+        .runner_with(RunnerConfig {
+            min_poll_gap: std::time::Duration::from_millis(300),
+            ..waking_config()
+        })
+        .watch(Arc::clone(&w.wake) as Arc<dyn WakeSignal>);
     let mark = runner.wake_mark();
     let started = std::time::Instant::now();
     w.wake.raise();
     assert!(!runner.wait_for_next_poll(&mark, started));
     let waited = started.elapsed();
-    assert!(waited >= std::time::Duration::from_millis(300), "{waited:?}");
+    assert!(
+        waited >= std::time::Duration::from_millis(300),
+        "{waited:?}"
+    );
     assert!(waited < std::time::Duration::from_secs(10), "{waited:?}");
 }
 
@@ -9677,7 +9685,9 @@ mod across_processes {
             chrono::Utc::now(),
         )
         .expect("start")
-        .watch(Arc::new(SqliteWakeSignal::open(&db.path).expect("open the signal")))
+        .watch(Arc::new(
+            SqliteWakeSignal::open(&db.path).expect("open the signal"),
+        ))
     }
 
     fn step_of(queue: &SqliteQueueStore, id: ItemId) -> Option<PhaseStep> {
@@ -9715,34 +9725,39 @@ mod across_processes {
 
         while_running(&runner, || {
             assert!(
-                within(WAKE_LIMIT, || step_of(&queue, a) == Some(PhaseStep::Waiting)),
+                within(WAKE_LIMIT, || step_of(&queue, a)
+                    == Some(PhaseStep::Waiting)),
                 "a waits for the agent pool"
             );
             // A place given back.
             assert!(pools.release(&outside).expect("release").is_applied());
             assert!(
-                within(WAKE_LIMIT, || step_of(&queue, a) == Some(PhaseStep::Running)),
+                within(WAKE_LIMIT, || step_of(&queue, a)
+                    == Some(PhaseStep::Running)),
                 "a starts"
             );
 
             // An item added, in a pool with room.
             let b = enqueue(&queue, &["finish"]);
             assert!(
-                within(WAKE_LIMIT, || step_of(&queue, b) == Some(PhaseStep::Running)),
+                within(WAKE_LIMIT, || step_of(&queue, b)
+                    == Some(PhaseStep::Running)),
                 "b starts"
             );
 
             // A pool made larger: a holds the agent pool's one place.
             let c = enqueue(&queue, &["run"]);
             assert!(
-                within(WAKE_LIMIT, || step_of(&queue, c) == Some(PhaseStep::Waiting)),
+                within(WAKE_LIMIT, || step_of(&queue, c)
+                    == Some(PhaseStep::Waiting)),
                 "c waits for the agent pool"
             );
             pools
                 .set_capacity(&agent, 2, None, chrono::Utc::now())
                 .expect("set_capacity");
             assert!(
-                within(WAKE_LIMIT, || step_of(&queue, c) == Some(PhaseStep::Running)),
+                within(WAKE_LIMIT, || step_of(&queue, c)
+                    == Some(PhaseStep::Running)),
                 "c starts"
             );
         });
@@ -9764,7 +9779,8 @@ mod across_processes {
         let runner = sqlite_runner(&w, &db);
         while_running(&runner, || {
             assert!(
-                within(WAKE_LIMIT, || step_of(&queue, a) == Some(PhaseStep::Running)),
+                within(WAKE_LIMIT, || step_of(&queue, a)
+                    == Some(PhaseStep::Running)),
                 "a starts without waiting an interval"
             );
         });

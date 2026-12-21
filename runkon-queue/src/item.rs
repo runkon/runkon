@@ -766,7 +766,13 @@ mod tests {
             since: t0(),
         };
 
-        assert!(wakes(&stored, &changed(&|it: &mut QueueItem<()>| it.position += 1)), "a move");
+        assert!(
+            wakes(
+                &stored,
+                &changed(&|it: &mut QueueItem<()>| it.position += 1)
+            ),
+            "a move"
+        );
         assert!(
             wakes(
                 &stored,
@@ -815,7 +821,10 @@ mod tests {
             "a phase started"
         );
         assert!(
-            !wakes(&stored, &changed(&|it: &mut QueueItem<()>| it.max_attempts = 7)),
+            !wakes(
+                &stored,
+                &changed(&|it: &mut QueueItem<()>| it.max_attempts = 7)
+            ),
             "another field"
         );
         assert!(!wakes(&stored, &stored.clone()), "nothing changed");

@@ -1776,7 +1776,10 @@ mod tests {
             store.migrate(),
             Err(PoolError::NewerSchema { .. })
         ));
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, POOL_SCHEMA_VERSION + 1]);
+        assert_eq!(
+            version_rows(&conn),
+            vec![1, 2, 3, 4, POOL_SCHEMA_VERSION + 1]
+        );
     }
 
     #[test]

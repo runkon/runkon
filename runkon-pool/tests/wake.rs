@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{Duration, Utc};
-use rusqlite::Connection;
 use runkon_pool::{
     create_wake_table, raise_wake, Holder, PoolKey, PoolSpec, PoolStore, SchemaStore,
     SqlitePoolStore, SqliteWakeSignal, WakeSignal,
 };
+use rusqlite::Connection;
 
 fn specs() -> Vec<PoolSpec> {
     vec![PoolSpec::new("agent", 1)]
@@ -101,7 +101,10 @@ fn pool_writes_raise_the_counter_only_when_they_change_a_row() {
         .acquire(&agent, &Holder::run("r2", "s"), 1, lease, now)
         .unwrap()
         .unwrap();
-    assert_eq!(store.reap_expired(now + Duration::hours(1)).unwrap().len(), 1);
+    assert_eq!(
+        store.reap_expired(now + Duration::hours(1)).unwrap().len(),
+        1
+    );
     assert_eq!(count(&path), 2);
 
     store.set_capacity(&agent, 3, None, now).unwrap();

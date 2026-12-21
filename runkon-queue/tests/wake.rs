@@ -6,8 +6,8 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use runkon_pool::{WakeCounter, WakeSignal};
 use runkon_queue::{
-    Claimant, InMemoryQueueStore, ItemRevision, NewItem, ParkReason, Pause, Placement,
-    QueueStore, RemoveOutcome, RunnerClaim, RunnerInfo, RunnerStore,
+    Claimant, InMemoryQueueStore, ItemRevision, NewItem, ParkReason, Pause, Placement, QueueStore,
+    RemoveOutcome, RunnerClaim, RunnerInfo, RunnerStore,
 };
 use serde_json::Value;
 

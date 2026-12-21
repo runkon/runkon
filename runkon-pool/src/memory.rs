@@ -542,7 +542,10 @@ mod tests {
             .acquire(&a, &Holder::run("r2", "s"), 0, lease, now)
             .unwrap()
             .unwrap();
-        assert_eq!(store.reap_expired(now + Duration::hours(1)).unwrap().len(), 1);
+        assert_eq!(
+            store.reap_expired(now + Duration::hours(1)).unwrap().len(),
+            1
+        );
         assert_eq!(count(&counter), 2);
 
         store.set_capacity(&a, 3, None, now).unwrap();

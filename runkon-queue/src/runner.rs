@@ -160,8 +160,7 @@ use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::WorkflowPersistence;
 use runkon_flow::types::{WaitingOn, WorkflowRun, NO_AGENT_POOL};
 use runkon_pool::{
-    Holder, Place, PoolError, PoolKey, PoolStatus, PoolStore, WakeMark, WakeSignal, WakeWatch,
-    Woke,
+    Holder, Place, PoolError, PoolKey, PoolStatus, PoolStore, WakeMark, WakeSignal, WakeWatch, Woke,
 };
 use serde::de::DeserializeOwned;
 

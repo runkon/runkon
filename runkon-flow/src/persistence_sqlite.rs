@@ -4643,12 +4643,22 @@ mod tests {
         let (p, id) = make_run_db();
         p.lock().unwrap().execute_batch("BEGIN").unwrap();
         assert_eq!(
-            p.update_run_status(&id, WorkflowRunStatus::Completed, None, None, chrono::Utc::now())
-                .unwrap(),
+            p.update_run_status(
+                &id,
+                WorkflowRunStatus::Completed,
+                None,
+                None,
+                chrono::Utc::now()
+            )
+            .unwrap(),
             RunStatusWrite::Applied
         );
         p.lock().unwrap().execute_batch("ROLLBACK").unwrap();
-        assert_eq!(wake_count(&p), 0, "the raise rolls back with the host's transaction");
+        assert_eq!(
+            wake_count(&p),
+            0,
+            "the raise rolls back with the host's transaction"
+        );
     }
 
     #[test]
