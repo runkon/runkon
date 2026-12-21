@@ -4,7 +4,10 @@
 mod in_memory {
     use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 
-    runkon_test_support::flow_store_conformance!(InMemoryWorkflowPersistence::new());
+    runkon_test_support::flow_store_conformance!(
+        InMemoryWorkflowPersistence::new(),
+        dismiss: |s: &InMemoryWorkflowPersistence, id: &str| s.set_run_dismissed(id, true)
+    );
 }
 
 #[cfg(feature = "sqlite")]
@@ -47,6 +50,7 @@ mod sqlite {
 
     runkon_test_support::flow_store_conformance!(
         sqlite_store(),
-        newer_schema: sqlite_newer_schema
+        newer_schema: sqlite_newer_schema,
+        dismiss: |s: &SqliteWorkflowPersistence, id: &str| s.set_run_dismissed(id, true)
     );
 }
