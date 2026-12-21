@@ -596,6 +596,14 @@ impl World {
         }
     }
 
+    /// The id of the run whose step is the person's gate the item's run tree waits at.
+    fn gate_run(&self, id: ItemId) -> Option<String> {
+        match self.run_of(id)?.waiting_on? {
+            WaitingOn::Person(gate) => Some(gate.run_id),
+            _ => None,
+        }
+    }
+
     /// Whether the item's run is suspended for a place in the merge pool.
     fn is_suspended(&self, id: ItemId) -> bool {
         let Some(run) = self.run_of(id) else {
@@ -612,10 +620,11 @@ impl World {
     /// A person approves the gate the item's run tree waits at.
     fn approve(&self, id: ItemId) {
         let row = self.gate_row(id).expect("the run waits at its gate");
+        let run = self.gate_run(id).expect("the run waits at its gate");
         let answer = self
             .shared
             .runs
-            .approve_gate(&row, "a person", None, None, Utc::now())
+            .approve_gate(&run, &row, "a person", None, None, Utc::now())
             .expect("approve_gate");
         assert_eq!(answer, GateAnswer::Recorded);
     }

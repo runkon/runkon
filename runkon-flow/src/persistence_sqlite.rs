@@ -20,7 +20,8 @@ use crate::engine_error::EngineError;
 use crate::extensions::Extensions;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::traits::gate_approval_store::{
-    gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
+    gate_approval_state_from_fields, gate_unanswerable_reason, GateAnswer, GateApprovalState,
+    GateDecisionStore,
 };
 use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
@@ -1201,6 +1202,7 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
 
     fn approve_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         approved_by: &str,
         feedback: Option<&str>,
@@ -1213,6 +1215,11 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
 
         let mut conn = self.lock()?;
         if let Some(sels) = selections {
+            // Selections are checked against a gate of this run only: for any other
+            // step the answer changes nothing, and says why, without an error.
+            if let Some(answer) = gate_unanswerable(&conn, run_id, step_id)? {
+                return Ok(answer);
+            }
             validate_gate_selections(&conn, step_id, sels)?;
         }
         let selections_json = serialize_gate_selections(selections)?;
@@ -1221,10 +1228,13 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
         let tx = conn.savepoint().map_err(db_err)?;
         let changed = tx
             .execute(
-                "UPDATE workflow_run_steps SET gate_approved_at = :now, gate_approved_by = :approved_by, \
+                &format!(
+                    "UPDATE workflow_run_steps SET gate_approved_at = :now, gate_approved_by = :approved_by, \
                  gate_feedback = :feedback, gate_selections = :selections_json, \
                  context_out = COALESCE(:context_out, context_out), \
-                 status = 'completed', ended_at = :now WHERE id = :id AND status = 'waiting'",
+                 status = 'completed', ended_at = :now \
+                 WHERE {ANSWERABLE_GATE_WHERE}"
+                ),
                 named_params![
                     ":now": now,
                     ":approved_by": approved_by,
@@ -1232,14 +1242,16 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
                     ":selections_json": selections_json,
                     ":context_out": context_out,
                     ":id": step_id,
+                    ":run_id": run_id,
                 ],
             )
             .map_err(db_err)?;
-        answer_gate(tx, step_id, changed)
+        answer_gate(tx, run_id, step_id, changed)
     }
 
     fn reject_gate(
         &self,
+        run_id: &str,
         step_id: &str,
         rejected_by: &str,
         feedback: Option<&str>,
@@ -1251,17 +1263,21 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
         let tx = conn.savepoint().map_err(db_err)?;
         let changed = tx
             .execute(
-                "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, gate_feedback = :feedback, \
-                 status = 'failed', ended_at = :ended_at WHERE id = :id AND status = 'waiting'",
+                &format!(
+                    "UPDATE workflow_run_steps SET gate_approved_by = :rejected_by, gate_feedback = :feedback, \
+                 status = 'failed', ended_at = :ended_at \
+                 WHERE {ANSWERABLE_GATE_WHERE}"
+                ),
                 named_params![
                     ":rejected_by": rejected_by,
                     ":feedback": feedback,
                     ":ended_at": now,
                     ":id": step_id,
+                    ":run_id": run_id,
                 ],
             )
             .map_err(db_err)?;
-        answer_gate(tx, step_id, changed)
+        answer_gate(tx, run_id, step_id, changed)
     }
 }
 
@@ -1270,6 +1286,7 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
 /// is dropped, rolling back nothing, and the answer is read as [`gate_answer`] does.
 fn answer_gate(
     tx: rusqlite::Savepoint<'_>,
+    run_id: &str,
     step_id: &str,
     changed: usize,
 ) -> Result<GateAnswer, EngineError> {
@@ -1278,35 +1295,66 @@ fn answer_gate(
         tx.commit().map_err(db_err)?;
         return Ok(GateAnswer::Recorded);
     }
-    gate_answer(&tx, step_id, changed)
+    gate_answer(&tx, run_id, step_id, changed)
 }
 
 /// The result of a gate answer that changed `changed` rows. On 0 changes, reads the
-/// step under the same lock: a missing step is an error, otherwise it was not waiting.
+/// step under the same lock to say why.
 fn gate_answer(
     conn: &Connection,
+    run_id: &str,
     step_id: &str,
     changed: usize,
 ) -> Result<GateAnswer, EngineError> {
     if changed > 0 {
         return Ok(GateAnswer::Recorded);
     }
-    let status: Option<String> = conn
+    Ok(
+        gate_unanswerable(conn, run_id, step_id)?.unwrap_or(GateAnswer::NotWaiting {
+            // The guarded write changed nothing although the step reads as a waiting gate
+            // of the run: only another connection's write in between does that, and it
+            // has since put the step back to waiting. Report it as still waiting.
+            status: WorkflowStepStatus::Waiting,
+        }),
+    )
+}
+
+/// The `WHERE` of both gate answer writes: step `:id` is a waiting gate of run `:run_id`.
+/// [`gate_unanswerable`] reads the same facts to say why a write changed nothing, so change
+/// them together.
+const ANSWERABLE_GATE_WHERE: &str = "id = :id AND workflow_run_id = :run_id \
+     AND gate_type IS NOT NULL AND status = 'waiting'";
+
+/// Why an answer to step `step_id` of run `run_id` would change nothing, or `None`
+/// when the step is a waiting gate of that run.
+fn gate_unanswerable(
+    conn: &Connection,
+    run_id: &str,
+    step_id: &str,
+) -> Result<Option<GateAnswer>, EngineError> {
+    let row: Option<(String, Option<String>, String)> = conn
         .query_row(
-            "SELECT status FROM workflow_run_steps WHERE id = ?1",
+            "SELECT workflow_run_id, gate_type, status FROM workflow_run_steps WHERE id = ?1",
             [step_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()
         .map_err(db_err)?;
-    let status =
-        status.ok_or_else(|| EngineError::Persistence(format!("step {step_id} not found")))?;
-    let status = status.parse::<WorkflowStepStatus>().map_err(|e| {
-        EngineError::Persistence(format!(
-            "step {step_id}: unrecognised status '{status}': {e}"
-        ))
-    })?;
-    Ok(GateAnswer::NotWaiting { status })
+    let row = row
+        .map(|(step_run, gate_type, status)| -> Result<_, EngineError> {
+            let status = status.parse::<WorkflowStepStatus>().map_err(|e| {
+                EngineError::Persistence(format!(
+                    "step {step_id}: unrecognised status '{status}': {e}"
+                ))
+            })?;
+            Ok((step_run, gate_type.is_some(), status))
+        })
+        .transpose()?;
+    Ok(gate_unanswerable_reason(
+        run_id,
+        row.as_ref()
+            .map(|(step_run, is_gate, status)| (step_run.as_str(), *is_gate, status)),
+    ))
 }
 
 /// SQL predicate on `status` (the run's current status) and `:status` (the requested
@@ -3679,8 +3727,8 @@ mod tests {
         }
     }
 
-    fn make_gate_step_db() -> (SqliteWorkflowPersistence, String) {
-        let (p, _run_id, step_id) = make_step_db();
+    fn make_gate_step_db() -> (SqliteWorkflowPersistence, String, String) {
+        let (p, run_id, step_id) = make_step_db();
         p.lock()
             .unwrap()
             .execute(
@@ -3689,7 +3737,7 @@ mod tests {
                 [&step_id],
             )
             .unwrap();
-        (p, step_id)
+        (p, run_id, step_id)
     }
 
     fn gate_row(
@@ -3709,10 +3757,16 @@ mod tests {
     #[test]
     fn update_step_completes_a_rejected_gate_that_continues() {
         // A person's rejection through reject_gate, then the engine continuing past it.
-        let (p, step_id) = make_gate_step_db();
+        let (p, run_id, step_id) = make_gate_step_db();
         assert_eq!(
-            p.reject_gate(&step_id, "alice", Some("another round"), chrono::Utc::now())
-                .unwrap(),
+            p.reject_gate(
+                &run_id,
+                &step_id,
+                "alice",
+                Some("another round"),
+                chrono::Utc::now()
+            )
+            .unwrap(),
             GateAnswer::Recorded
         );
         p.update_step(&step_id, completed_rejected(), chrono::Utc::now())
@@ -3727,9 +3781,9 @@ mod tests {
     #[test]
     fn update_step_keeps_a_rejected_gate_failed_on_a_failed_write() {
         // Without on_reject = continue the engine writes failed: nothing changes.
-        let (p, step_id) = make_gate_step_db();
+        let (p, run_id, step_id) = make_gate_step_db();
         assert_eq!(
-            p.reject_gate(&step_id, "alice", None, chrono::Utc::now())
+            p.reject_gate(&run_id, &step_id, "alice", None, chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );
@@ -3743,7 +3797,7 @@ mod tests {
     #[test]
     fn update_step_does_not_complete_a_failed_gate_nobody_rejected() {
         // A gate that failed another way (a timeout, a recovery pass) has no rejecter.
-        let (p, step_id) = make_gate_step_db();
+        let (p, _run_id, step_id) = make_gate_step_db();
         p.lock()
             .unwrap()
             .execute(
@@ -3758,9 +3812,9 @@ mod tests {
 
     #[test]
     fn update_step_rejected_gate_completion_respects_the_lease_fence() {
-        let (p, step_id) = make_gate_step_db();
+        let (p, run_id, step_id) = make_gate_step_db();
         assert_eq!(
-            p.reject_gate(&step_id, "alice", None, chrono::Utc::now())
+            p.reject_gate(&run_id, &step_id, "alice", None, chrono::Utc::now())
                 .unwrap(),
             GateAnswer::Recorded
         );

@@ -9,9 +9,7 @@ use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::start::{AfterFailure, FailedStart};
-use super::{
-    item_of_root, live_phase, phase_run, pool_err, with_causes, Next, PollReport, Runner, StartHold,
-};
+use super::{item_of_root, live_phase, pool_err, with_causes, Next, PollReport, Runner, StartHold};
 use crate::after::{after_status, AfterStatus};
 use crate::claim::{check_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
 use crate::error::QueueError;
@@ -271,7 +269,7 @@ where
     ) -> bool {
         let by_run: HashMap<&str, &StoredItem> = items
             .iter()
-            .filter_map(|item| Some((phase_run(item)?, item)))
+            .filter_map(|item| Some((item.phase_run()?, item)))
             .collect();
         let waiting_runs =
             statuses

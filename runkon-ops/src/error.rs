@@ -90,6 +90,10 @@ pub struct Refusal {
     pub message: String,
     /// The ids the refusal is about, as the caller gave them.
     pub ids: Vec<RefusedId>,
+    /// The status of what the refusal is about, when that is the reason: a gate's status
+    /// for `gate_not_waiting`, a run's for `run_ended`. Left out of the JSON when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
 }
 
 impl Refusal {
@@ -99,7 +103,15 @@ impl Refusal {
             code,
             message: message.into(),
             ids: Vec::new(),
+            status: None,
         }
+    }
+
+    /// The refusal with the status of what it is about.
+    #[must_use]
+    pub fn with_status(mut self, status: impl Into<String>) -> Self {
+        self.status = Some(status.into());
+        self
     }
 
     /// The refusal with one more id it is about.
@@ -181,6 +193,33 @@ pub enum RefusalCode {
     InvalidPause,
     /// The request isn't one the host takes, such as an item to add that it can't read.
     InvalidRequest,
+    /// No workflow run has the id.
+    RunNotFound,
+    /// The run has ended. The refusal's `status` is the run's.
+    RunEnded,
+    /// The run's queue item isn't parked with an offer to resume that run.
+    RunNotResumable,
+    /// The run isn't the run of a queue item, so only its host can resume it.
+    RunNotQueued,
+    /// The cursor isn't a run id.
+    InvalidCursor,
+    /// The page size is 0 or over the store's limit.
+    InvalidLimit,
+    /// The run has no gate step with the id. A step of another run reads as not found too.
+    GateNotFound,
+    /// The gate isn't waiting: it was answered, timed out, or ended with its run. The
+    /// refusal's `status` is the gate step's.
+    GateNotWaiting,
+    /// The step is a step of another run.
+    GateOfOtherRun,
+    /// The gate isn't one a person answers: a resolver decides it (`pr_approval`,
+    /// `pr_checks`, `quality`).
+    GateNotForPerson,
+    /// No step id was given.
+    StepIdMissing,
+    /// A selection isn't among the gate's options, or selections came with a rejection or
+    /// for a gate without options.
+    UnknownSelection,
 }
 
 impl RefusalCode {
@@ -207,6 +246,18 @@ impl RefusalCode {
             Self::InvalidAfter => "invalid_after",
             Self::InvalidPause => "invalid_pause",
             Self::InvalidRequest => "invalid_request",
+            Self::RunNotFound => "run_not_found",
+            Self::RunEnded => "run_ended",
+            Self::RunNotResumable => "run_not_resumable",
+            Self::RunNotQueued => "run_not_queued",
+            Self::InvalidCursor => "invalid_cursor",
+            Self::InvalidLimit => "invalid_limit",
+            Self::GateNotFound => "gate_not_found",
+            Self::GateNotWaiting => "gate_not_waiting",
+            Self::GateOfOtherRun => "gate_of_other_run",
+            Self::GateNotForPerson => "gate_not_for_person",
+            Self::StepIdMissing => "step_id_missing",
+            Self::UnknownSelection => "unknown_selection",
         }
     }
 
@@ -214,7 +265,11 @@ impl RefusalCode {
     /// HTTP layer does. Codes that a later release adds have one too.
     pub fn kind(self) -> RefusalKind {
         match self {
-            Self::UnknownPool | Self::ItemNotFound | Self::AnchorNotFound => RefusalKind::NotFound,
+            Self::UnknownPool
+            | Self::ItemNotFound
+            | Self::AnchorNotFound
+            | Self::RunNotFound
+            | Self::GateNotFound => RefusalKind::NotFound,
             Self::ChangedMeanwhile
             | Self::ItemInFlight
             | Self::ItemNotParked
@@ -223,7 +278,11 @@ impl RefusalCode {
             | Self::NoAfterHold
             | Self::OptionNotOffered
             | Self::StopAlreadyDelivered
-            | Self::NotAllowed => RefusalKind::Conflict,
+            | Self::NotAllowed
+            | Self::RunEnded
+            | Self::RunNotResumable
+            | Self::RunNotQueued
+            | Self::GateNotWaiting => RefusalKind::Conflict,
             Self::InvalidPoolId
             | Self::InvalidUntil
             | Self::CapacityTooLarge
@@ -231,7 +290,13 @@ impl RefusalCode {
             | Self::InvalidPlacement
             | Self::InvalidAfter
             | Self::InvalidPause
-            | Self::InvalidRequest => RefusalKind::Invalid,
+            | Self::InvalidRequest
+            | Self::InvalidCursor
+            | Self::InvalidLimit
+            | Self::GateOfOtherRun
+            | Self::GateNotForPerson
+            | Self::StepIdMissing
+            | Self::UnknownSelection => RefusalKind::Invalid,
         }
     }
 }
@@ -278,6 +343,8 @@ pub enum IdKind {
     Item,
     /// A workflow run, by its id.
     Run,
+    /// A step of a workflow run, by its id.
+    Step,
 }
 
 #[cfg(test)]
@@ -307,6 +374,18 @@ mod tests {
             RefusalCode::InvalidAfter,
             RefusalCode::InvalidPause,
             RefusalCode::InvalidRequest,
+            RefusalCode::RunNotFound,
+            RefusalCode::RunEnded,
+            RefusalCode::RunNotResumable,
+            RefusalCode::RunNotQueued,
+            RefusalCode::InvalidCursor,
+            RefusalCode::InvalidLimit,
+            RefusalCode::GateNotFound,
+            RefusalCode::GateNotWaiting,
+            RefusalCode::GateOfOtherRun,
+            RefusalCode::GateNotForPerson,
+            RefusalCode::StepIdMissing,
+            RefusalCode::UnknownSelection,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
             assert_eq!(code.to_string(), code.as_str());
@@ -336,6 +415,18 @@ mod tests {
             (RefusalCode::InvalidAfter, RefusalKind::Invalid),
             (RefusalCode::InvalidPause, RefusalKind::Invalid),
             (RefusalCode::InvalidRequest, RefusalKind::Invalid),
+            (RefusalCode::RunNotFound, RefusalKind::NotFound),
+            (RefusalCode::RunEnded, RefusalKind::Conflict),
+            (RefusalCode::RunNotResumable, RefusalKind::Conflict),
+            (RefusalCode::RunNotQueued, RefusalKind::Conflict),
+            (RefusalCode::InvalidCursor, RefusalKind::Invalid),
+            (RefusalCode::InvalidLimit, RefusalKind::Invalid),
+            (RefusalCode::GateNotFound, RefusalKind::NotFound),
+            (RefusalCode::GateNotWaiting, RefusalKind::Conflict),
+            (RefusalCode::GateOfOtherRun, RefusalKind::Invalid),
+            (RefusalCode::GateNotForPerson, RefusalKind::Invalid),
+            (RefusalCode::StepIdMissing, RefusalKind::Invalid),
+            (RefusalCode::UnknownSelection, RefusalKind::Invalid),
         ] {
             assert_eq!(code.kind(), kind, "{code}");
         }
@@ -378,6 +469,26 @@ mod tests {
             serde_json::to_value(&refusal).unwrap()["ids"],
             serde_json::json!([{ "kind": "item", "id": "x" }, { "kind": "run", "id": "r1" }])
         );
+    }
+
+    #[test]
+    fn a_status_is_in_the_json_only_when_set() {
+        let refusal = Refusal::new(RefusalCode::GateNotWaiting, "the gate was answered")
+            .about(IdKind::Run, "r1")
+            .about(IdKind::Step, "s1")
+            .with_status("completed");
+        let json = serde_json::json!({
+            "code": "gate_not_waiting",
+            "message": "the gate was answered",
+            "ids": [{ "kind": "run", "id": "r1" }, { "kind": "step", "id": "s1" }],
+            "status": "completed",
+        });
+        assert_eq!(serde_json::to_value(&refusal).unwrap(), json);
+        assert_eq!(serde_json::from_value::<Refusal>(json).unwrap(), refusal);
+
+        let plain = Refusal::new(RefusalCode::RunNotFound, "no such run");
+        let json = serde_json::to_value(&plain).unwrap();
+        assert!(json.get("status").is_none(), "{json}");
     }
 
     #[test]

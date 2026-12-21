@@ -392,7 +392,7 @@ fn human_gate_emits_started_while_waiting_and_completed_when_approved() {
     assert_eq!(step_events(&sink, &run_id), vec![started("review")]);
 
     assert_eq!(
-        p.approve_gate(&gate_id, "tester", None, None, chrono::Utc::now())
+        p.approve_gate(&run_id, &gate_id, "tester", None, None, chrono::Utc::now())
             .unwrap(),
         GateAnswer::Recorded
     );

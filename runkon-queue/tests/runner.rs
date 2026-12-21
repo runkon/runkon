@@ -6554,7 +6554,7 @@ impl World {
     fn answer_gate(&self, step: &str, run: &str, engine: &Engine) {
         assert_eq!(
             self.runs
-                .approve_gate(step, "a person", None, None, self.clock.now())
+                .approve_gate(run, step, "a person", None, None, self.clock.now())
                 .expect("approve_gate"),
             GateAnswer::Recorded
         );
@@ -9152,7 +9152,7 @@ fn an_answered_gate_is_seen_soon_after() {
             .expect("clear_run_waiting"));
         assert_eq!(
             w.runs
-                .approve_gate(&step, "a person", None, None, w.clock.now())
+                .approve_gate(&run, &step, "a person", None, None, w.clock.now())
                 .expect("approve_gate"),
             GateAnswer::Recorded
         );

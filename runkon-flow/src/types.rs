@@ -486,7 +486,21 @@ impl From<&WorkflowRun> for RunSummary {
     }
 }
 
+/// The rule of [`WorkflowRun::lease_expired`] and [`RunSummary::lease_expired`].
+fn lease_expired(lease_until: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Option<bool> {
+    match lease_until {
+        None => Some(true),
+        Some(until) => WorkflowRun::parse_stored_time(until).map(|until| until < now),
+    }
+}
+
 impl RunSummary {
+    /// Whether this run's lease ran out before `now`, as
+    /// [`WorkflowRun::lease_expired`] says of the full run.
+    pub fn lease_expired(&self, now: chrono::DateTime<chrono::Utc>) -> Option<bool> {
+        lease_expired(self.lease_until.as_deref(), now)
+    }
+
     /// The full run, with the definition snapshot a backend read separately.
     #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     pub(crate) fn into_run(self, definition_snapshot: Option<String>) -> WorkflowRun {
@@ -547,10 +561,7 @@ impl WorkflowRun {
     /// as expired. `None` when `lease_until` is present but can't be read by
     /// [`parse_stored_time`](Self::parse_stored_time): the lease may well be live.
     pub fn lease_expired(&self, now: chrono::DateTime<chrono::Utc>) -> Option<bool> {
-        match self.lease_until.as_deref() {
-            None => Some(true),
-            Some(until) => Self::parse_stored_time(until).map(|until| until < now),
-        }
+        lease_expired(self.lease_until.as_deref(), now)
     }
 
     /// Whether this run was triggered by a workflow hook (prevents infinite chains).

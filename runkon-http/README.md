@@ -30,11 +30,19 @@ The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/
 | `POST /queue/runner/stop` | ask the live runner to stop | none |
 | `POST /queue/runner/cancel-stop` | withdraw the stop before the runner is told | `stop_already_delivered` |
 | `POST /queue/runner/drop-holds` | drop the host's holds on starts | none |
+| `GET /runs` | a page of workflow runs, newest first: `?status=waiting,failed&workflow=…&roots=true&after=01J…&limit=50` | `invalid_cursor`, `invalid_limit` (`invalid_query` for a value it can't read) |
+| `GET /runs/{run}` | one run, with its steps and the runs it started | `run_not_found` |
+| `POST /runs/{run}/cancel` | cancel a run and the runs under it: `{"reason": "…"}`, where `reason` is optional | `run_not_found`, `run_ended` |
+| `POST /runs/{run}/resume` | resume a queued run through a retry of its parked item: `{"step": "…"}`, where `step` is optional | `run_not_queued`, `run_not_found`, `run_not_resumable`, `changed_meanwhile` |
+| `GET /runs/{run}/gates/{step}` | a gate: its prompt, options and earlier answers | `run_not_found`, `gate_not_found`, `step_id_missing` |
+| `POST /runs/{run}/gates/{step}` | answer a gate as the caller: `{"decision": "approve", "feedback": "…", "selections": ["…"]}` | `run_not_found`, `gate_not_found`, `gate_not_waiting`, `gate_of_other_run`, `gate_not_for_person`, `unknown_selection`, `step_id_missing` |
+| `GET /needs-person` | the waiting gates, and the parked items nobody is fixing, oldest first | none |
 | `GET /events` | live updates: what changed, as it changes | none |
 
 - **`{pool}` is the pool's id**, which every pool in an answer has as `id`. `merge:shop/main` is at `/pools/merge:shop~2Fmain`, and the pattern `merge:*` at `/pools/merge:*`. Pools named exactly `.` or `..` can't be reached, because URL clients drop such a path segment, also when it is written `%2E`.
 - **The queue's routes** are there when the operations have a queue: `Ops::from(pools).with_queue(QueueOps::new(stores, phases, host))`, where `host` is your `runkon_ops::OpsHost`. Each item has runkon's fields, what it waits for as `wait`, and your own fields as `detail`. `{item}` is the item's id. A change of an item can also be refused with `invalid_item_id`, `item_not_found` and your host's own codes, such as `not_allowed`.
 - **Changing the queue.** Each answer has the items changed and `runner_live`: with no runner live, the change is stored but nothing acts on it until one starts. What `POST /queue` takes for each item is your `OpsHost::AddRequest`; a host that adds nothing has `NoAdd`, and every request is refused. Who is fixing an item is the `Actor` your authorizer returned, never part of the body. A change that loses a race with the runner five times is refused as `changed_meanwhile`, and can be sent again.
+- **The runs' routes** are there when the operations have runs: `ops.with_runs(RunOps::new(runs, pools))`, and `.with_queue(queue_ops)` on the `RunOps` to resume queued runs and list parked items. No answer has a run's lease token. Who answers a gate is the `Actor` your authorizer returned, never part of the body; of two answers to the same gate the second is refused as `gate_not_waiting`, with the gate's `status` in the error. Only a gate that waits for a person is answered; one a resolver decides, such as `pr_checks`, is refused as `gate_not_for_person`. The answer says what the run waits for next as `next`. A cancel writes `cancelling`; with no runner live and no engine holding the run, it ends the run itself.
 - **Two routers.** `read_only(ops, config)` has the reads, `/events` included, and asks nobody. `with_changes(ops, config, authorizer)` has all routes, and doesn't compile without an authorizer.
 - **It opens no port.** The process, TLS, login and CORS are the host's.
 
@@ -47,7 +55,7 @@ event: changed
 data: {"topics":["pools","queue"]}
 ```
 
-The topics are `pools`, and `queue` when there is a queue. A runner's heartbeat or a renewed lease is no change, but a pause that runs out is.
+The topics are `pools`, `queue` when there is a queue, and `runs` when there are runs; a `runs` message also lists the ids of the runs that changed as `runs`. A runner's heartbeat or a renewed lease is no change, but a pause that runs out is.
 
 - **The first message names every topic,** and so does one to a client that fell behind. Nothing is replayed.
 - **One watcher serves every connection.** It reads the pools, and the queue, every 2 seconds, compares them with the last reading, and stops while nobody is connected. It sees changes by any process, and a size whose time limit ran out. It doesn't see a change that was undone between two readings.
@@ -75,7 +83,7 @@ The authorizer is asked once, when the stream opens, so a login that ends later 
 
 ## Who may do what
 
-**The authorizer** is yours to write. It gets the request without its body and the `Action` (the operation, the pool's or item's id from the path, and whether it is a read), and returns the `Actor` who is calling or a denial. It is asked about reads too. There is none in the crate that allows everyone. It runs on the async runtime, so a slow login check belongs in your own middleware.
+**The authorizer** is yours to write. It gets the request without its body and the `Action` (the operation, the pool's, item's, run's or step's id from the path, and whether it is a read), and returns the `Actor` who is calling or a denial. It is asked about reads too. There is none in the crate that allows everyone. It runs on the async runtime, so a slow login check belongs in your own middleware.
 
 Two checks run before it, because any page open in a browser on the same machine can reach a local server:
 

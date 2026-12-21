@@ -12,10 +12,11 @@ use std::time::Instant;
 use chrono::{DateTime, Duration, Utc};
 use serde::de::DeserializeOwned;
 
-use super::{phase_run, with_causes, PollReport, Runner};
+use super::{with_causes, PollReport, Runner};
 use crate::error::QueueError;
 use crate::host::QueueHost;
 use crate::item::ItemId;
+use crate::item::StoredItem;
 use crate::phase::PhaseName;
 use crate::runner_store::{PoolHold, RunnerBeat, StartHold};
 use crate::Fenced;
@@ -243,7 +244,7 @@ where
     pub(super) fn cancel_unrecorded(&self, item: &ItemId, run_id: &str, now: DateTime<Utc>) {
         let why = "the queue runner could not confirm its lease before it recorded the run";
         let cancelled = self.stores.queue.get(item).and_then(|stored| {
-            if stored.as_ref().and_then(phase_run) == Some(run_id) {
+            if stored.as_ref().and_then(StoredItem::phase_run) == Some(run_id) {
                 return Ok(false);
             }
             self.cancel_unstarted(run_id, why, now)

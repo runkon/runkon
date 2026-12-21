@@ -107,6 +107,7 @@
 //! ```
 
 pub mod after;
+pub mod cancel;
 pub mod claim;
 pub mod error;
 pub mod event;
@@ -128,6 +129,7 @@ pub mod store;
 pub mod wait;
 
 pub use after::{after_status, After, AfterEnd, AfterStatus, AfterTarget};
+pub use cancel::{CancelFinished, RunEnder};
 pub use claim::{
     claim_on, claim_with_admission, end_claim_on, expire_claim_on, holds_claim, lease_until,
     Attempt, AttemptEnd, Claim, ClaimEnd, ClaimEnded, ClaimOutcome, ClaimRefusal, Claimant,

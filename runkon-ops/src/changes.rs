@@ -1,5 +1,6 @@
 //! [`ChangeWatcher`]: which topics changed since the last look.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -9,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::OpError;
 use crate::pools::{PoolOps, PoolView};
 use crate::queue::{ItemFilter, QueueReads, QueueView};
+use crate::runs::{RunFingerprint, RunOps};
 
 /// Something a screen shows, that a [`ChangeWatcher`] can report as changed. Serialized as
 /// its [`as_str`](Self::as_str) text.
@@ -24,6 +26,9 @@ pub enum Topic {
     /// The queue, as [`QueueOps::list`](crate::QueueOps::list) shows its open items, and
     /// each open item as [`QueueOps::get`](crate::QueueOps::get) shows it.
     Queue,
+    /// The runs, as [`RunOps`] shows them, with the ids of those that changed in
+    /// [`Changes::runs`].
+    Runs,
 }
 
 impl Topic {
@@ -32,6 +37,7 @@ impl Topic {
         match self {
             Self::Pools => "pools",
             Self::Queue => "queue",
+            Self::Runs => "runs",
         }
     }
 }
@@ -49,6 +55,10 @@ impl fmt::Display for Topic {
 pub struct Changes {
     /// The topics that changed, each once.
     pub topics: Vec<Topic>,
+    /// With [`Topic::Runs`], the ids of the runs that changed: new, changed, or ended or
+    /// gone. Empty with `Runs` among the topics means any run may have changed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<String>,
 }
 
 impl Changes {
@@ -108,10 +118,20 @@ impl Changes {
 /// moves too. A runner whose lease runs out does count, since it is no longer `live`. A pause
 /// that runs out counts too: it is gone from the view, and the items it held wait for
 /// something else.
+///
+/// # The runs
+///
+/// With [`with_runs`](Self::with_runs) it also reports [`Topic::Runs`], with the ids of the
+/// runs that changed in [`Changes::runs`]. It reads each run that hasn't ended and the ids
+/// and statuses of its steps, so one read of the steps per run at each poll: fine for tens
+/// of runs. A run counts as changed when what [`RunView`](crate::RunView) shows of it moves,
+/// or a step is added or changes status; a renewed lease, or one that runs out, doesn't. A
+/// run that ends is reported once, when it leaves the runs that haven't ended.
 #[derive(Debug)]
 pub struct ChangeWatcher {
     pools: PoolOps,
     queue: Option<Arc<dyn QueueReads>>,
+    runs: Option<RunOps>,
     last: Option<Reading>,
 }
 
@@ -120,6 +140,7 @@ pub struct ChangeWatcher {
 struct Reading {
     pools: Vec<PoolView>,
     queue: Option<QueueView<serde_json::Value>>,
+    runs: Option<BTreeMap<String, RunFingerprint>>,
 }
 
 impl ChangeWatcher {
@@ -128,6 +149,7 @@ impl ChangeWatcher {
         Self {
             pools,
             queue: None,
+            runs: None,
             last: None,
         }
     }
@@ -137,6 +159,15 @@ impl ChangeWatcher {
     #[must_use]
     pub fn with_queue(mut self, queue: impl QueueReads + 'static) -> Self {
         self.queue = Some(Arc::new(queue));
+        self.last = None;
+        self
+    }
+
+    /// The watcher, watching the runs `runs` shows too, as [`Topic::Runs`]. The next poll
+    /// only records the runs.
+    #[must_use]
+    pub fn with_runs(mut self, runs: RunOps) -> Self {
+        self.runs = Some(runs);
         self.last = None;
         self
     }
@@ -157,7 +188,11 @@ impl ChangeWatcher {
             Some(queue) => Some(steady(queue.list(ItemFilter::Open, now)?)),
             None => None,
         };
-        let reading = Reading { pools, queue };
+        let runs = match &self.runs {
+            Some(runs) => Some(runs.active_fingerprints(now)?),
+            None => None,
+        };
+        let reading = Reading { pools, queue, runs };
         let mut changes = Changes::default();
         if let Some(last) = &self.last {
             if last.pools != reading.pools {
@@ -165,6 +200,12 @@ impl ChangeWatcher {
             }
             if last.queue != reading.queue {
                 changes.topics.push(Topic::Queue);
+            }
+            if let (Some(before), Some(after)) = (&last.runs, &reading.runs) {
+                changes.runs = changed_runs(before, after);
+                if !changes.runs.is_empty() {
+                    changes.topics.push(Topic::Runs);
+                }
             }
         }
         self.last = Some(reading);
@@ -178,8 +219,30 @@ impl ChangeWatcher {
         if self.queue.is_some() {
             topics.push(Topic::Queue);
         }
-        Changes { topics }
+        if self.runs.is_some() {
+            topics.push(Topic::Runs);
+        }
+        Changes {
+            topics,
+            runs: Vec::new(),
+        }
     }
+}
+
+/// The ids of the runs that are new in `after`, differ from `before`, or are gone from it,
+/// in order.
+fn changed_runs(
+    before: &BTreeMap<String, RunFingerprint>,
+    after: &BTreeMap<String, RunFingerprint>,
+) -> Vec<String> {
+    let mut ids: Vec<String> = after
+        .iter()
+        .filter(|(id, print)| before.get(*id) != Some(*print))
+        .map(|(id, _)| id.clone())
+        .chain(before.keys().filter(|id| !after.contains_key(*id)).cloned())
+        .collect();
+    ids.sort();
+    ids
 }
 
 /// `view` without what moves at every heartbeat and renewal.

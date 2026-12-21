@@ -15,9 +15,7 @@ use runkon_pool::{PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::reap::is_held;
-use super::{
-    is_waiting, item_place, live_phase, phase_run, pool_err, with_causes, Next, PollReport, Runner,
-};
+use super::{is_waiting, item_place, live_phase, pool_err, with_causes, Next, PollReport, Runner};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{QueueHost, ResumeReason, RunResume};
@@ -159,7 +157,7 @@ where
 
     /// The run of `item`'s phase, the root of its run tree, if the store still has it.
     fn gate_run(&self, item: &StoredItem) -> Result<Option<WorkflowRun>, QueueError> {
-        match phase_run(item) {
+        match item.phase_run() {
             Some(run_id) => self.get_run(run_id),
             None => Ok(None),
         }

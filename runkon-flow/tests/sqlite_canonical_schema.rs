@@ -319,6 +319,7 @@ fn manual_rejection_with_on_reject_continue_completes_the_gate_on_sqlite() {
     assert_eq!(
         persistence
             .reject_gate(
+                &run_id,
                 &gate_id,
                 "alice",
                 Some("fix the DRY finding"),

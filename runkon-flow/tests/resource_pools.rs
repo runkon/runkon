@@ -1843,7 +1843,7 @@ fn a_gate_gives_the_runs_place_back_while_it_waits() {
                 if let Some(step) = waiting {
                     let held = places(&store);
                     let answer = p
-                        .approve_gate(&step.id, "tester", None, None, chrono::Utc::now())
+                        .approve_gate(&id, &step.id, "tester", None, None, chrono::Utc::now())
                         .expect("approve");
                     assert_eq!(
                         answer,
@@ -2245,7 +2245,7 @@ impl Harness {
         let step = eventually("the run waits at its gate", || self.review_row(run_id));
         let answer = self
             .persistence
-            .approve_gate(&step, "tester", None, None, chrono::Utc::now())
+            .approve_gate(run_id, &step, "tester", None, None, chrono::Utc::now())
             .expect("approve");
         assert_eq!(answer, GateAnswer::Recorded);
     }
