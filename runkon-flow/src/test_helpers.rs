@@ -1611,7 +1611,9 @@ pub(crate) mod step_progress_contract {
     use crate::engine_error::EngineError;
     use crate::status::WorkflowStepStatus;
     use crate::test_helpers::{create_test_run, step_progress};
-    use crate::traits::persistence::{NewStep, StepProgressUpdate, StepUpdate, WorkflowPersistence};
+    use crate::traits::persistence::{
+        NewStep, StepProgressUpdate, StepUpdate, WorkflowPersistence,
+    };
     use crate::types::{StepProgress, WorkflowRunStep};
 
     /// A leased run with one running step; returns (run id, step id, generation).

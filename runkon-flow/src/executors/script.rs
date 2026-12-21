@@ -1331,8 +1331,8 @@ mod tests {
     use crate::persistence_memory::InMemoryWorkflowPersistence;
     use crate::status::WorkflowStepStatus;
 
-    use crate::traits::persistence::prelude::*;
     use crate::test_helpers::{create_test_run, step_progress as progress};
+    use crate::traits::persistence::prelude::*;
     use crate::traits::run_context::NoopRunContext;
 
     use std::collections::HashMap;
