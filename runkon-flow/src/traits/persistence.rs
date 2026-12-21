@@ -59,7 +59,7 @@ use crate::cancellation_reason::CancellationReason;
 use crate::dsl::GateKind;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
-use crate::types::{WaitingOn, WorkflowRun, WorkflowRunStep};
+use crate::types::{StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep};
 
 pub use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
@@ -683,8 +683,9 @@ pub trait StepStore: Send + Sync {
     /// A missing run is an error, not `LeaseLost`.
     fn insert_step(&self, new_step: NewStep, now: DateTime<Utc>) -> Result<String, EngineError>;
     /// Update a step, fenced by lease generation like [`insert_step`](Self::insert_step).
-    /// A `running` or `waiting` update sets `started_at = now`; a terminal one sets
-    /// `ended_at = now`.
+    /// A `running` or `waiting` update sets `started_at = now` and clears `progress` and
+    /// `last_output_at`, so a resumed step starts without progress; a terminal one sets
+    /// `ended_at = now` and keeps both.
     fn update_step(
         &self,
         step_id: &str,
@@ -692,6 +693,41 @@ pub trait StepStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<(), EngineError>;
     fn get_steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, EngineError>;
+    /// Write a running step's live state: its log path, its newest progress and the time
+    /// of its last output. The script executor calls it when an attempt starts, then at
+    /// most once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the
+    /// script runs, and once more before the attempt's terminal update.
+    ///
+    /// - **Replace:** the three values are stored as given; `None` clears a column (unlike
+    ///   [`StepUpdate::output_file`], which keeps the stored value on `None`).
+    /// - **Fenced:** compare-and-set on the run's generation, like
+    ///   [`update_step`](Self::update_step); a stale `update.generation` changes nothing and
+    ///   returns `EngineError::Cancelled(CancellationReason::LeaseLost)`.
+    /// - **Running steps only:** on a step whose status isn't `running` it changes nothing
+    ///   and returns `Ok(())`, so a late write never touches a terminal row.
+    ///
+    /// A missing step is an error. `last_output_at` is stored as RFC 3339.
+    fn set_step_progress(
+        &self,
+        step_id: &str,
+        update: StepProgressUpdate,
+    ) -> Result<(), EngineError>;
+}
+
+/// The live state of a running step, as [`StepStore::set_step_progress`] writes it.
+///
+/// Default is intentionally not derived, as for [`StepUpdate`]: a silent `generation: 0`
+/// would mask stale writes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepProgressUpdate {
+    /// Must match the run's generation at write time.
+    pub generation: i64,
+    /// The step's log path; `None` clears it.
+    pub output_file: Option<String>,
+    /// The step's newest progress; `None` clears it.
+    pub progress: Option<StepProgress>,
+    /// When the step last printed anything; `None` clears it.
+    pub last_output_at: Option<DateTime<Utc>>,
 }
 
 /// Fan-out item rows: the items a `foreach` step dispatches.

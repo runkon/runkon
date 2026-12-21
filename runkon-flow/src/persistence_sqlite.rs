@@ -26,10 +26,12 @@ use crate::traits::persistence::{
     fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
     run_not_found, waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
     FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite,
-    RunStore, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT,
+    RunStore, StepProgressUpdate, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT,
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
-use crate::types::{extract_workflow_title, GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
+use crate::types::{
+    extract_workflow_title, GateWait, StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep,
+};
 
 /// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
 /// `lease_until`. Both the stored value and the expiry check use this one format, so
@@ -87,6 +89,22 @@ static SQL_CHECK_TERMINAL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
          AND {GENERATION_FENCE_SQL} \
          AND status IN ({TERMINAL_STATUSES_SQL})"
     )
+});
+
+/// Precomputed SQL for `set_step_progress`: replaces the three live columns of a running
+/// step, fenced by generation.
+static SQL_SET_STEP_PROGRESS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "UPDATE workflow_run_steps SET output_file = :output_file, progress = :progress, \
+         last_output_at = :last_output_at \
+         WHERE id = :id AND status = 'running' AND {GENERATION_FENCE_SQL}"
+    )
+});
+
+/// Precomputed SQL for the disambiguation in `set_step_progress`: one row (whether the
+/// fence holds) when the step exists, none when it doesn't.
+static SQL_STEP_FENCE_HOLDS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!("SELECT COALESCE({GENERATION_FENCE_SQL}, 0) FROM workflow_run_steps WHERE id = :id")
 });
 
 /// Precomputed SQL for the output backfill in `update_step`. Fills output columns on a
@@ -215,7 +233,26 @@ fn row_to_step(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRunStep> {
         fan_out_failed: row.get::<_, Option<i64>>("fan_out_failed")?.unwrap_or(0),
         fan_out_skipped: row.get::<_, Option<i64>>("fan_out_skipped")?.unwrap_or(0),
         step_error: row.get("step_error")?,
+        progress: read_progress(row)?,
+        last_output_at: row.get("last_output_at")?,
     })
+}
+
+/// A step row's stored `progress`. A value that doesn't parse is logged and reads as none:
+/// progress is for display only and must never fail a read.
+fn read_progress(row: &rusqlite::Row) -> rusqlite::Result<Option<StepProgress>> {
+    let json: Option<String> = row.get("progress")?;
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    match serde_json::from_str(&json) {
+        Ok(progress) => Ok(Some(progress)),
+        Err(e) => {
+            let id: String = row.get("id")?;
+            tracing::warn!("Malformed progress JSON in step {id}: {e}");
+            Ok(None)
+        }
+    }
 }
 
 fn row_to_fan_out_item(row: &rusqlite::Row) -> rusqlite::Result<FanOutItemRow> {
@@ -373,7 +410,9 @@ CREATE TABLE IF NOT EXISTS workflow_run_steps (
     fan_out_completed INTEGER,
     fan_out_failed    INTEGER,
     fan_out_skipped   INTEGER,
-    step_error        TEXT
+    step_error        TEXT,
+    progress          TEXT,
+    last_output_at    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS workflow_run_step_fan_out_items (
@@ -485,7 +524,8 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
     conn.execute_batch(SCHEMA_HISTORY_DDL).map_err(db_err)?;
     record_version(conn, 1, "canonical schema")?;
     migrate_v2_widen_step_role_check(conn)?;
-    migrate_v3_widen_status_checks(conn)
+    migrate_v3_widen_status_checks(conn)?;
+    migrate_v4_add_step_progress_columns(conn)
 }
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
@@ -541,6 +581,40 @@ const V2_DESCRIPTION: &str = "widen workflow_run_steps.role CHECK (#169)";
 const V3_DESCRIPTION: &str =
     "widen workflow_runs.status and workflow_run_steps.status CHECKs for 'stopped' (#256) \
      and workflow_run_steps.role CHECK for 'loop' (#257)";
+
+const V4_DESCRIPTION: &str =
+    "add workflow_run_steps.progress and last_output_at for live script progress (#388)";
+
+/// The nullable columns v4 adds to `workflow_run_steps`, with their types.
+const V4_STEP_COLUMNS: [(&str, &str); 2] = [("progress", "TEXT"), ("last_output_at", "TEXT")];
+
+/// v4: add `workflow_run_steps.progress` and `last_output_at` (#388). Each column is
+/// added only when the table lacks it, so a table already at v4, or a host table that
+/// already has the columns, is left as it is. Adding a nullable column changes no
+/// existing column or row.
+fn migrate_v4_add_step_progress_columns(conn: &Connection) -> Result<(), EngineError> {
+    let existing: HashSet<String> = {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('workflow_run_steps')")
+            .map_err(db_err)?;
+        let names = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(db_err)?
+            .collect::<rusqlite::Result<HashSet<String>>>()
+            .map_err(db_err)?;
+        names
+    };
+    for (column, ty) in V4_STEP_COLUMNS {
+        if !existing.contains(column) {
+            // Fixed names and types from the const above, never user input.
+            conn.execute_batch(&format!(
+                "ALTER TABLE workflow_run_steps ADD COLUMN {column} {ty}"
+            ))
+            .map_err(db_err)?;
+        }
+    }
+    record_version(conn, 4, V4_DESCRIPTION)
+}
 
 /// v2: rebuild a legacy runkon-made `workflow_run_steps` so its role CHECK admits
 /// the roles the engine writes. Tables without the legacy CHECK are not touched.
@@ -1532,7 +1606,7 @@ impl StepStore for SqliteWorkflowPersistence {
         let affected = if update.status.is_starting() {
             conn.execute(
                 "UPDATE workflow_run_steps SET status = :status, child_run_id = :child_run_id, \
-                 started_at = :started_at WHERE id = :id \
+                 started_at = :started_at, progress = NULL, last_output_at = NULL WHERE id = :id \
                  AND (SELECT generation FROM workflow_runs \
                       WHERE id = workflow_run_steps.workflow_run_id) = :generation",
                 named_params![
@@ -1655,6 +1729,54 @@ impl StepStore for SqliteWorkflowPersistence {
             .map_err(db_err)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)
+    }
+
+    fn set_step_progress(
+        &self,
+        step_id: &str,
+        update: StepProgressUpdate,
+    ) -> Result<(), EngineError> {
+        let progress = update
+            .progress
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| {
+                EngineError::Persistence(format!("step progress serialization failed: {e}"))
+            })?;
+        let conn = self.lock()?;
+        let affected = conn
+            .execute(
+                &SQL_SET_STEP_PROGRESS,
+                named_params![
+                    ":output_file": update.output_file,
+                    ":progress": progress,
+                    ":last_output_at": update.last_output_at.map(|t| t.to_rfc3339()),
+                    ":id": step_id,
+                    ":generation": update.generation,
+                ],
+            )
+            .map_err(db_err)?;
+        if affected > 0 {
+            return Ok(());
+        }
+        // Nothing changed: tell a missing step from a lost lease from a step that isn't
+        // running (a benign no-op).
+        let fence_holds: Option<bool> = conn
+            .query_row(
+                &SQL_STEP_FENCE_HOLDS,
+                named_params![":id": step_id, ":generation": update.generation],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match fence_holds {
+            None => Err(EngineError::Persistence(format!(
+                "step {step_id} not found"
+            ))),
+            Some(false) => Err(lease_lost()),
+            Some(true) => Ok(()),
+        }
     }
 }
 
@@ -2139,7 +2261,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(violations, 0);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -2149,7 +2271,7 @@ mod tests {
         let sql = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
         assert_eq!(steps_sql(&conn), sql);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
     }
 
     /// `legacy_db()` plus a host-added column and a trigger. `ALTER TABLE ADD COLUMN`
@@ -2235,7 +2357,7 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1, "foreign_keys must be restored after the rebuild");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -2319,7 +2441,7 @@ mod tests {
                  VALUES ('s', 'r', 'script', 'stopped');",
         )
         .unwrap();
-        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -2383,7 +2505,7 @@ mod tests {
                 [],
             )
             .is_err());
-        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
     }
 
     /// A v2-era database (runkon's DDL before #256 and #257: no `'stopped'`, no
@@ -2419,7 +2541,7 @@ mod tests {
             [],
         )
         .expect("a migrated table must admit role 'loop'");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
     }
 
     /// A database already at the current v3 is not rebuilt again.
@@ -2452,7 +2574,7 @@ mod tests {
 
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
         let applied_again: String = conn
             .query_row(
                 "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
@@ -2475,7 +2597,7 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
     }
 
     #[test]
@@ -2896,7 +3018,9 @@ mod tests {
                 gate_type TEXT,
                 gate_approved_by TEXT,
                 gate_approved_at TEXT,
-                gate_feedback TEXT
+                gate_feedback TEXT,
+                progress TEXT,
+                last_output_at TEXT
             );
             INSERT INTO workflow_runs (id, generation) VALUES ('run-1', 1);
             INSERT INTO workflow_run_steps (id, workflow_run_id, status) VALUES ('step-1', 'run-1', 'running');",
@@ -3880,6 +4004,8 @@ mod tests {
         |p: &SqliteWorkflowPersistence, id: &str| p.clear_lease_owner(id, 0)
     );
 
+    crate::test_helpers::step_progress_contract_tests!(fresh_db());
+
     /// `blocked_on` values written before `WaitingOn` (the removed `BlockedOn`) read as
     /// `Person` or `Automatic`, with the run's id and start filled in.
     #[test]
@@ -4129,6 +4255,103 @@ mod tests {
         let c = conn.lock().unwrap();
         assert_eq!(steps_sql(&c), before);
         assert_eq!(history_versions(&c), vec![1]);
+    }
+
+    /// The canonical DDL as v3 left it: without the columns v4 adds.
+    fn v3_steps_ddl() -> String {
+        let v4_columns = ",\n    progress          TEXT,\n    last_output_at    TEXT";
+        assert!(CANONICAL_SCHEMA_DDL.contains(v4_columns));
+        CANONICAL_SCHEMA_DDL.replace(v4_columns, "")
+    }
+
+    fn step_columns(conn: &rusqlite::Connection) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info('workflow_run_steps')")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// A v3 database with a step row: migrating adds the two nullable columns, keeps the
+    /// row, and records v4; a second migrate changes nothing.
+    #[test]
+    fn migrate_from_v3_adds_the_progress_columns() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&v3_steps_ddl()).unwrap();
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        for v in 1..=3 {
+            record_version(&conn, v, "earlier").unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO workflow_runs (id, workflow_name) VALUES ('r1', 'wf');
+             INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role)
+                 VALUES ('s1', 'r1', 'old', 'script');",
+        )
+        .unwrap();
+        assert!(!step_columns(&conn).contains(&"progress".to_string()));
+
+        let conn = shared(conn);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        assert_eq!(p.schema_version().unwrap().stored, Some(3));
+        p.migrate().unwrap();
+        let (columns, sql) = {
+            let c = conn.lock().unwrap();
+            let columns = step_columns(&c);
+            assert!(columns.contains(&"progress".to_string()));
+            assert!(columns.contains(&"last_output_at".to_string()));
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4]);
+            (columns, steps_sql(&c))
+        };
+        let steps = p.get_steps("r1").unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].progress, None);
+        assert_eq!(steps[0].last_output_at, None);
+
+        p.migrate().unwrap();
+        let c = conn.lock().unwrap();
+        assert_eq!(step_columns(&c), columns);
+        assert_eq!(steps_sql(&c), sql);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4]);
+    }
+
+    /// A host table that already has the columns (its own migration added them) isn't
+    /// altered.
+    #[test]
+    fn migrate_leaves_a_host_table_that_has_the_progress_columns() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&v3_steps_ddl()).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE workflow_run_steps ADD COLUMN last_output_at TEXT;
+             ALTER TABLE workflow_run_steps ADD COLUMN worktree_id TEXT;
+             ALTER TABLE workflow_run_steps ADD COLUMN progress TEXT;",
+        )
+        .unwrap();
+        let before = (steps_sql(&conn), step_columns(&conn));
+        create_canonical_schema(&conn).unwrap();
+        assert_eq!((steps_sql(&conn), step_columns(&conn)), before);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+    }
+
+    /// A stored progress value that doesn't parse reads as none instead of failing.
+    #[test]
+    fn malformed_stored_progress_reads_as_none() {
+        let (p, run_id) = make_run_db();
+        p.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, progress, \
+                 last_output_at) VALUES ('s1', ?1, 'x', 'script', '{not json', '2026-01-01T00:00:00+00:00')",
+                [&run_id],
+            )
+            .unwrap();
+        let steps = p.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].progress, None);
+        assert_eq!(
+            steps[0].last_output_at.as_deref(),
+            Some("2026-01-01T00:00:00+00:00")
+        );
     }
 
     #[test]

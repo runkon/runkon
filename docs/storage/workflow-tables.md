@@ -91,7 +91,7 @@ One row per step attempt of a run.
 | `gate_approved_at` | timestamp | yes | | Set from `now` by `approve_gate` only; a gate is approved exactly when this is set. |
 | `gate_feedback` | text | yes | | |
 | `structured_output` | text | yes | | |
-| `output_file` | text | yes | | |
+| `output_file` | text | yes | | For a script step, its log path: recorded when the attempt starts, cleared by `set_step_progress` when the attempt ends with nothing to log. |
 | `gate_options` | json | yes | | An array of `{"value", "label"}` objects. |
 | `gate_selections` | json | yes | | An array of the selected option values. |
 | `fan_out_total` | integer | yes | | |
@@ -99,6 +99,10 @@ One row per step attempt of a run.
 | `fan_out_failed` | integer | yes | | Read as 0 when empty. |
 | `fan_out_skipped` | integer | yes | | Read as 0 when empty. |
 | `step_error` | text | yes | | |
+| `progress` | json | yes | | A script step's newest progress, `{"doing", "done"?, "total"?}` (`StepProgress`). Written by `set_step_progress` while the step runs; cleared by an update to `running` or `waiting`, kept by a terminal update. A value that doesn't parse reads as none. Added in schema version 4. |
+| `last_output_at` | timestamp | yes | | When a script step last printed anything, RFC 3339. Written and cleared with `progress`. Added in schema version 4. |
+
+`set_step_progress` writes `output_file`, `progress` and `last_output_at` together, replacing all three (a `NULL` clears a column), fenced by the run's generation, and only on a row whose `status` is `running`; on any other row it writes nothing and succeeds. See [`../script-steps.md`](../script-steps.md).
 
 Indexes:
 
@@ -136,5 +140,14 @@ One row per schema migration applied to the store.
 | `version` | integer | no | | Primary key. |
 | `description` | text | no | | |
 | `applied_at` | timestamp | no | | Written by the crate when the migration is recorded. Informational: no contract compares it. |
+
+Versions so far:
+
+| Version | Change |
+|---|---|
+| 1 | The canonical tables. |
+| 2 | Widen `workflow_run_steps.role` for the roles the engine writes. |
+| 3 | Admit `stopped` in both status columns and `loop` in `workflow_run_steps.role`. |
+| 4 | Add the nullable `workflow_run_steps.progress` and `last_output_at` columns. Only columns the table lacks are added; no existing column or row changes. A host that runs its own migrations on these tables adds the two columns itself (`progress TEXT NULL`, `last_output_at TEXT NULL`) before running this build: the SQLite store reads them with every step and writes them while a script step runs. |
 
 The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.

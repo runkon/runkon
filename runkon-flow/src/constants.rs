@@ -32,6 +32,29 @@ pub const TERMINAL_STATUSES_SQL: &str = "'completed','failed','skipped','timed_o
 /// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
 pub const STOP_MARKER: &str = "FLOW_STOP:";
 
+/// Start of the line a script prints to report how far it is.
+///
+/// A line on stdout or stderr that starts with this marker at its first byte, is at most
+/// [`PROGRESS_LINE_MAX_BYTES`] long, and continues with a JSON object such as
+/// `{"doing": "UI tests", "done": 43, "total": 74}` (`doing` a string; `done` and `total`
+/// optional non-negative integers) becomes the step's
+/// [`StepProgress`](crate::types::StepProgress). Such a line is left out of the step's
+/// captured output and its log. Any other line, a malformed progress line included, is
+/// ordinary output and never fails the step. Progress is for display only.
+pub const PROGRESS_MARKER: &str = "<<<PROGRESS>>>";
+
+/// The most often a running script step's progress, last output time and log path are
+/// written to its row, and `EngineEvent::StepProgress` is emitted. The last values are
+/// always written before the step's terminal update, however recent the previous write.
+pub const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How many characters of a progress line's `doing` are kept (the first).
+pub const PROGRESS_DOING_MAX_CHARS: usize = 200;
+
+/// The longest line, in bytes and without its line ending, read as a progress line.
+/// A longer line is ordinary output.
+pub const PROGRESS_LINE_MAX_BYTES: usize = 1024;
+
 /// `step_error` of a step row that ended because its run was cancelled: the row is
 /// `failed` (there is no cancelled step status) and this value tells it from a real failure.
 pub(crate) const STEP_ERROR_CANCELLED: &str = "cancelled";
@@ -51,7 +74,8 @@ pub const STEP_COLUMNS: &str =
      iteration, parallel_group_id, context_out, markers_out, retry_count, \
      gate_type, gate_prompt, gate_timeout, gate_approved_by, gate_approved_at, gate_feedback, \
      structured_output, output_file, gate_options, gate_selections, \
-     fan_out_total, fan_out_completed, fan_out_failed, fan_out_skipped, step_error";
+     fan_out_total, fan_out_completed, fan_out_failed, fan_out_skipped, step_error, \
+     progress, last_output_at";
 
 /// Canonical metadata key strings for the seven Claude-SDK metric fields.
 /// Writers (`ClaudeAgentExecutor`) and readers (`record_step_success`) must
