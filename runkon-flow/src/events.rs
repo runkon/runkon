@@ -88,6 +88,15 @@ pub enum EngineEvent {
         step_name: String,
         attempt: u32,
     },
+    /// A running script step reported new progress with a
+    /// [`PROGRESS_MARKER`](crate::constants::PROGRESS_MARKER) line. Emitted after the value
+    /// is written to the step's row, at most once per
+    /// [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) per step, and the last
+    /// progress always before the step's `StepCompleted`. For display only.
+    StepProgress {
+        step_name: String,
+        progress: crate::types::StepProgress,
+    },
     // Gate
     GateWaiting {
         gate_name: String,

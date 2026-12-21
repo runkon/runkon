@@ -481,6 +481,34 @@ pub struct WorkflowRunStep {
     pub fan_out_failed: i64,
     pub fan_out_skipped: i64,
     pub step_error: Option<String>,
+    /// The newest progress a script step reported with a
+    /// [`PROGRESS_MARKER`](crate::constants::PROGRESS_MARKER) line, written at most once per
+    /// [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the step runs.
+    /// Display only: no condition, marker, output or retry reads it. A retry's row, and a
+    /// row reopened on resume, start without one; a step that ended keeps its last value.
+    pub progress: Option<StepProgress>,
+    /// When a script step last printed anything (RFC 3339), written with `progress` at
+    /// most once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the
+    /// step runs. Cleared like `progress`.
+    pub last_output_at: Option<String>,
+}
+
+/// How far a running script step is, as it reported with a line such as
+/// `<<<PROGRESS>>> {"doing": "UI tests", "done": 43, "total": 74}`.
+///
+/// For display only. `doing` is stripped of control characters and cut to
+/// [`PROGRESS_DOING_MAX_CHARS`](crate::constants::PROGRESS_DOING_MAX_CHARS) characters.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StepProgress {
+    /// What the script is doing, as short text.
+    pub doing: String,
+    /// How many units of work are done.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<u64>,
+    /// How many units of work there are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
 }
 
 impl WorkflowRunStep {

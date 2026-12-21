@@ -200,6 +200,7 @@ pub struct CountingPersistence {
     failing_step_reads: std::sync::atomic::AtomicBool,
     failing_cancel_reads: std::sync::atomic::AtomicBool,
     wait_write_fault: std::sync::Mutex<Option<WaitWriteFault>>,
+    progress_writes: std::sync::Mutex<Vec<crate::traits::persistence::StepProgressUpdate>>,
 }
 
 impl Default for CountingPersistence {
@@ -219,7 +220,15 @@ impl CountingPersistence {
             failing_step_reads: std::sync::atomic::AtomicBool::new(false),
             failing_cancel_reads: std::sync::atomic::AtomicBool::new(false),
             wait_write_fault: Default::default(),
+            progress_writes: Default::default(),
         }
+    }
+    /// Every `set_step_progress` call made so far, in order, whether or not it changed a row.
+    pub fn progress_writes(&self) -> Vec<crate::traits::persistence::StepProgressUpdate> {
+        self.progress_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     /// Make the next `n` `approve_gate` / `reject_gate` calls return an error.
     pub fn fail_next_gate_writes(&self, n: usize) {
@@ -453,6 +462,18 @@ impl StepStore for CountingPersistence {
             ));
         }
         self.inner.get_steps(run_id)
+    }
+
+    fn set_step_progress(
+        &self,
+        step_id: &str,
+        update: crate::traits::persistence::StepProgressUpdate,
+    ) -> Result<(), crate::engine_error::EngineError> {
+        self.progress_writes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(update.clone());
+        self.inner.set_step_progress(step_id, update)
     }
 }
 
@@ -1507,5 +1528,257 @@ pub(crate) mod run_status_contract {
                 .unwrap(),
             RunStatusWrite::Applied
         );
+    }
+}
+
+/// Generate one `#[test]` per [`step_progress_contract`] check. `$fresh` builds a fresh
+/// store.
+#[cfg(test)]
+macro_rules! step_progress_contract_tests {
+    ($fresh:expr) => {
+        mod step_progress_contract_tests {
+            #[allow(unused_imports)]
+            use super::*;
+            use crate::test_helpers::step_progress_contract as c;
+
+            #[test]
+            fn progress_reads_back_while_running() {
+                c::progress_reads_back_while_running(&$fresh);
+            }
+            #[test]
+            fn newest_progress_replaces_the_previous() {
+                c::newest_progress_replaces_the_previous(&$fresh);
+            }
+            #[test]
+            fn progress_write_leaves_a_terminal_row() {
+                c::progress_write_leaves_a_terminal_row(&$fresh);
+            }
+            #[test]
+            fn stale_progress_write_is_lease_lost() {
+                c::stale_progress_write_is_lease_lost(&$fresh);
+            }
+            #[test]
+            fn progress_write_to_a_missing_step_is_an_error() {
+                c::progress_write_to_a_missing_step_is_an_error(&$fresh);
+            }
+            #[test]
+            fn starting_update_clears_progress() {
+                c::starting_update_clears_progress(&$fresh);
+            }
+            #[test]
+            fn terminal_update_keeps_progress() {
+                c::terminal_update_keeps_progress(&$fresh);
+            }
+        }
+    };
+}
+#[cfg(test)]
+pub(crate) use step_progress_contract_tests;
+
+/// Contract tests for `StepStore::set_step_progress` (#388), shared by the in-memory and
+/// SQLite backends so both behave the same.
+#[cfg(test)]
+pub(crate) mod step_progress_contract {
+    use crate::cancellation_reason::CancellationReason;
+    use crate::engine_error::EngineError;
+    use crate::status::WorkflowStepStatus;
+    use crate::traits::persistence::{
+        NewRun, NewStep, StepProgressUpdate, StepUpdate, WorkflowPersistence,
+    };
+    use crate::types::{StepProgress, WorkflowRunStep};
+
+    /// A leased run with one running step; returns (run id, step id, generation).
+    fn running_step(p: &dyn WorkflowPersistence) -> (String, String, i64) {
+        let run_id = p
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "test".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap()
+            .id;
+        let gen = p
+            .acquire_lease(&run_id, "tok", 3600, chrono::Utc::now())
+            .unwrap()
+            .unwrap();
+        let step_id = p
+            .insert_step(
+                NewStep {
+                    generation: gen,
+                    workflow_run_id: run_id.clone(),
+                    step_name: "s".to_string(),
+                    role: crate::constants::STEP_ROLE_SCRIPT.to_string(),
+                    can_commit: false,
+                    position: 0,
+                    iteration: 0,
+                    retry_count: Some(0),
+                    gate: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        (run_id, step_id, gen)
+    }
+
+    fn step(p: &dyn WorkflowPersistence, run_id: &str, step_id: &str) -> WorkflowRunStep {
+        p.get_steps(run_id)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == step_id)
+            .unwrap()
+    }
+
+    fn progress(doing: &str, done: u64) -> StepProgress {
+        StepProgress {
+            doing: doing.to_string(),
+            done: Some(done),
+            total: Some(10),
+        }
+    }
+
+    fn at(secs: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    }
+
+    fn update(gen: i64, doing: &str, done: u64, secs: i64) -> StepProgressUpdate {
+        StepProgressUpdate {
+            generation: gen,
+            output_file: Some(format!("/logs/{doing}.log")),
+            progress: Some(progress(doing, done)),
+            last_output_at: Some(at(secs)),
+        }
+    }
+
+    fn status_update(gen: i64, status: WorkflowStepStatus) -> StepUpdate {
+        StepUpdate {
+            generation: gen,
+            status,
+            child_run_id: None,
+            result_text: None,
+            context_out: None,
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        }
+    }
+
+    fn stored_time(row: &WorkflowRunStep) -> Option<chrono::DateTime<chrono::Utc>> {
+        row.last_output_at.as_deref().map(|t| {
+            chrono::DateTime::parse_from_rfc3339(t)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        })
+    }
+
+    pub(crate) fn progress_reads_back_while_running(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        assert_eq!(step(p, &run_id, &step_id).progress, None);
+        assert_eq!(step(p, &run_id, &step_id).last_output_at, None);
+        p.set_step_progress(&step_id, update(gen, "build", 3, 1))
+            .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(row.progress, Some(progress("build", 3)));
+        assert_eq!(stored_time(&row), Some(at(1)));
+        assert_eq!(row.output_file.as_deref(), Some("/logs/build.log"));
+    }
+
+    pub(crate) fn newest_progress_replaces_the_previous(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        p.set_step_progress(&step_id, update(gen, "build", 3, 1))
+            .unwrap();
+        p.set_step_progress(&step_id, update(gen, "test", 7, 2))
+            .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(row.progress, Some(progress("test", 7)));
+        assert_eq!(stored_time(&row), Some(at(2)));
+        assert_eq!(row.output_file.as_deref(), Some("/logs/test.log"));
+        // `None` clears, unlike `StepUpdate::output_file`.
+        p.set_step_progress(
+            &step_id,
+            StepProgressUpdate {
+                generation: gen,
+                output_file: None,
+                progress: None,
+                last_output_at: None,
+            },
+        )
+        .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(row.progress, None);
+        assert_eq!(row.last_output_at, None);
+        assert_eq!(row.output_file, None);
+    }
+
+    pub(crate) fn progress_write_leaves_a_terminal_row(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        p.set_step_progress(&step_id, update(gen, "build", 3, 1))
+            .unwrap();
+        p.update_step(
+            &step_id,
+            status_update(gen, WorkflowStepStatus::Failed),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        p.set_step_progress(&step_id, update(gen, "late", 9, 5))
+            .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(row.progress, Some(progress("build", 3)));
+        assert_eq!(stored_time(&row), Some(at(1)));
+        assert_eq!(row.output_file.as_deref(), Some("/logs/build.log"));
+    }
+
+    pub(crate) fn stale_progress_write_is_lease_lost(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        let r = p.set_step_progress(&step_id, update(gen - 1, "stale", 1, 1));
+        assert!(
+            matches!(r, Err(EngineError::Cancelled(CancellationReason::LeaseLost))),
+            "{r:?}"
+        );
+        assert_eq!(step(p, &run_id, &step_id).progress, None);
+    }
+
+    pub(crate) fn progress_write_to_a_missing_step_is_an_error(p: &dyn WorkflowPersistence) {
+        let (_, _, gen) = running_step(p);
+        let r = p.set_step_progress("no-such-step", update(gen, "x", 1, 1));
+        assert!(matches!(r, Err(EngineError::Persistence(_))), "{r:?}");
+    }
+
+    pub(crate) fn starting_update_clears_progress(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        p.set_step_progress(&step_id, update(gen, "build", 3, 1))
+            .unwrap();
+        p.update_step(
+            &step_id,
+            status_update(gen, WorkflowStepStatus::Running),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(row.progress, None);
+        assert_eq!(row.last_output_at, None);
+    }
+
+    pub(crate) fn terminal_update_keeps_progress(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        p.set_step_progress(&step_id, update(gen, "build", 3, 1))
+            .unwrap();
+        p.update_step(
+            &step_id,
+            status_update(gen, WorkflowStepStatus::Completed),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(row.status, WorkflowStepStatus::Completed);
+        assert_eq!(row.progress, Some(progress("build", 3)));
+        assert_eq!(stored_time(&row), Some(at(1)));
     }
 }

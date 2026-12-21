@@ -34,18 +34,33 @@ pub trait ScriptEnvProvider: Send + Sync {
     /// Where to write a script step's log, or `None` (the default) to keep none.
     ///
     /// Called once per attempt, since every attempt has its own step row and
-    /// `step_id`. When it returns a path, the executor writes a log there on
-    /// every outcome (success, non-zero exit, timeout, FLOW_OUTPUT parse
-    /// failure): a `--- stderr ---` section and a `--- stdout (outside
-    /// FLOW_OUTPUT) ---` section, only the non-empty ones. The log is capped at
-    /// about 64 KiB; the oldest bytes are dropped and the section starts with
-    /// `… [truncated N bytes]`. The executor creates parent directories and
+    /// `step_id`. When it returns a path, the path is recorded in the step row's
+    /// `output_file` column as the attempt starts, before the script runs, and the
+    /// log is written while the script runs:
+    ///
+    /// - **While it runs** the log is chronological. The file is created on the
+    ///   script's first output, and each run of one stream's lines starts with a
+    ///   `--- stdout ---` or `--- stderr ---` header. When it would pass about
+    ///   64 KiB it is rewritten from its newest half, after a
+    ///   `… [truncated N bytes]` line, so a script that prints without end keeps a
+    ///   bounded file. A script killed by its timeout, or whose engine stops,
+    ///   leaves what it printed until then.
+    /// - **When the attempt ends**, on every outcome (success, non-zero exit,
+    ///   timeout, FLOW_OUTPUT parse failure, stop), the file is rewritten as a
+    ///   `--- stderr ---` section and a `--- stdout (outside FLOW_OUTPUT) ---`
+    ///   section, only the non-empty ones. This log is capped at about 64 KiB; the
+    ///   oldest bytes are dropped and the section starts with
+    ///   `… [truncated N bytes]`.
+    ///
+    /// Neither form holds the `<<<FLOW_OUTPUT>>>` block or valid
+    /// [`PROGRESS_MARKER`](crate::constants::PROGRESS_MARKER) lines. The executor
+    /// creates parent directories (0700 on unix) and the file (0600), and
     /// overwrites an existing file.
     ///
-    /// The path is recorded in the step row's `output_file` column, not in the
-    /// step's context, so `{{prior_output_file}}` is unaffected. Nothing is
-    /// written, and no path is recorded, when both sections are empty or the
-    /// write fails.
+    /// The path is not put in the step's context, so `{{prior_output_file}}` is
+    /// unaffected. When the attempt ends with nothing to log (both sections
+    /// empty), no file is left and the recorded path is cleared again. A failed
+    /// final write keeps the live log and its path when one was written.
     fn script_log_path(
         &self,
         _ctx: &dyn RunContext,

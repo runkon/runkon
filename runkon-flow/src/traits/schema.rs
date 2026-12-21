@@ -8,7 +8,7 @@ use crate::engine_error::EngineError;
 
 /// The workflow schema version this build of runkon-flow expects: the highest version
 /// [`migrate`](SchemaStore::migrate) records in `runkon_flow_schema_versions`.
-pub const FLOW_SCHEMA_VERSION: i64 = 3;
+pub const FLOW_SCHEMA_VERSION: i64 = 4;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

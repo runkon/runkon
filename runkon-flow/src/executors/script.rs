@@ -6,9 +6,11 @@ use crate::dsl::{InputDecl, ScriptNode, WorkflowDef};
 use crate::engine::{handle_on_fail, record_step_stopped, record_step_success, ExecutionState};
 use crate::engine_error::Result;
 use crate::prompt_builder::build_variable_map;
-use crate::traits::persistence::StepUpdate;
+use crate::traits::persistence::{StepProgressUpdate, StepUpdate};
 
-use wait_timeout::ChildExt;
+use super::script_live::{LiveOutput, LiveSnapshot, StreamFilter, StreamKind};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Variables that neither workflow inputs nor the `env = { ... }` block may
 /// set: overriding them would change what the script loads or who it acts as.
@@ -101,12 +103,16 @@ const STDERR_CAPTURE_CAP: usize = 64 * 1024;
 /// than stderr's because it carries the FLOW_OUTPUT block, whose `context` and
 /// extras can legitimately pass 64 KiB. A block cut by this cap fails to parse.
 const STDOUT_CAPTURE_CAP: usize = 1024 * 1024;
-/// Cap on a script log file (both sections together), in bytes.
-const LOG_CAP: usize = 64 * 1024;
+/// Cap on a script log file (both sections together), in bytes. The live log keeps to it
+/// as well.
+pub(super) const LOG_CAP: usize = 64 * 1024;
 /// Share of [`LOG_CAP`] the stderr section may take when stdout needs room too.
 const LOG_STDERR_BUDGET: usize = 48 * 1024;
 /// How many characters of stderr a failed step's `step_error` keeps (the last).
 const STEP_ERROR_STDERR_CHARS: usize = 2000;
+/// The longest the monitor waits before it checks the script again when no output wakes
+/// it, and so the most a script's exit is noticed late.
+const MONITOR_POLL: Duration = Duration::from_millis(100);
 
 /// What a script printed, as kept for its log.
 struct CapturedOutput {
@@ -242,19 +248,31 @@ fn join_pipe(
 /// Spawn a reader thread BEFORE waiting for the child to avoid pipe deadlock.
 /// If the child writes more than the OS pipe buffer size to either stream
 /// while the parent is blocked in wait(), the child would hang forever. The
-/// thread reads to EOF but keeps only the newest `cap` bytes.
+/// thread reads to EOF but keeps only the newest `cap` bytes. Each chunk goes
+/// through a [`StreamFilter`], which takes progress lines out, and what is left
+/// for the log goes to `live` as it is read.
 fn spawn_reader_thread<R: Read + Send + 'static>(
     mut pipe: R,
-    stream_name: &'static str,
+    stream: StreamKind,
     cap: usize,
+    live: Arc<LiveOutput>,
 ) -> std::thread::JoinHandle<Captured> {
+    let stream_name = match stream {
+        StreamKind::Stdout => "stdout",
+        StreamKind::Stderr => "stderr",
+    };
     std::thread::spawn(move || {
         let mut tail = TailBuffer::new(cap);
+        let mut filter = StreamFilter::new(stream, STDOUT_CAPTURE_CAP);
         let mut chunk = [0u8; 8192];
         loop {
             match pipe.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => tail.push(&chunk[..n]),
+                Ok(n) => {
+                    let filtered = filter.feed(&chunk[..n]);
+                    tail.push(&filtered.tail);
+                    live.record(stream, true, filtered);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     tracing::warn!("script: failed to read {stream_name} pipe: {e}");
@@ -262,6 +280,10 @@ fn spawn_reader_thread<R: Read + Send + 'static>(
                 }
             }
         }
+        let filtered = filter.finish();
+        tail.push(&filtered.tail);
+        live.record(stream, false, filtered);
+        live.stream_closed();
         let dropped = tail.dropped;
         Captured {
             bytes: Vec::from(tail.buf),
@@ -373,7 +395,7 @@ fn write_script_log(path: &Path, out: &CapturedOutput) -> std::io::Result<bool> 
 }
 
 /// `create_dir_all` with mode 0o700 for newly created directories on unix.
-fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+pub(super) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
@@ -404,30 +426,203 @@ fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     file.write_all(data)
 }
 
-/// Write the log for one attempt when the host asked for one. Returns the path
-/// to record on the step row: only a file that was written. A write failure is
-/// logged and never fails the step.
+/// Write the final log for one attempt when the host asked for one, over the live
+/// log. Returns the path to record on the step row: only a file that exists. When
+/// there is nothing to log, a live log left behind is removed. A write failure is
+/// logged and never fails the step; the live log, if any, is then kept.
 fn write_attempt_log(path: Option<&Path>, output: Option<&CapturedOutput>) -> Option<String> {
-    let (path, output) = (path?, output?);
+    let path = path?;
+    let Some(output) = output else {
+        remove_stale_log(path);
+        return None;
+    };
     match write_script_log(path, output) {
         Ok(true) => Some(path.to_string_lossy().into_owned()),
-        Ok(false) => None,
+        Ok(false) => {
+            remove_stale_log(path);
+            None
+        }
         Err(e) => {
             tracing::warn!(
                 "script: failed to write log {}: {e}",
                 path.to_string_lossy()
             );
-            None
+            path.exists().then(|| path.to_string_lossy().into_owned())
         }
     }
 }
 
-/// Run the script once. Persists nothing and leaves `step_results` alone.
+/// Remove a live log whose attempt ended with nothing to log.
+fn remove_stale_log(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(
+            "script: failed to remove empty log {}: {e}",
+            path.to_string_lossy()
+        ),
+    }
+}
+
+/// End an attempt's output: write its final log over the live one, then its last live
+/// state to the step row (the log path, cleared when nothing was logged), emitting the
+/// last progress that wasn't sent yet. Runs before the attempt's terminal update.
+fn finish_attempt_output(
+    log_path: Option<&Path>,
+    output: Option<&CapturedOutput>,
+    live: &LiveOutput,
+    reporter: LiveReporter<'_>,
+) -> Option<String> {
+    live.close_log();
+    let log_file = write_attempt_log(log_path, output);
+    reporter.finish(&live.snapshot(), log_file.clone());
+    log_file
+}
+
+/// How often a running attempt's live state is written. Tests may shorten it.
+fn progress_interval() -> Duration {
+    #[cfg(test)]
+    if let Some(interval) = tests::TEST_PROGRESS_INTERVAL.with(std::cell::Cell::get) {
+        return interval;
+    }
+    crate::constants::PROGRESS_INTERVAL
+}
+
+/// Writes a running attempt's live state (log path, progress, last output time) to its
+/// step row with [`StepStore::set_step_progress`](crate::traits::persistence::StepStore::set_step_progress),
+/// at most once per [`progress_interval`], and emits `EngineEvent::StepProgress` after a
+/// write that carries new progress. A failed write is logged and never fails the step.
+struct LiveReporter<'a> {
+    state: &'a ExecutionState,
+    step_id: &'a str,
+    step_name: &'a str,
+    generation: i64,
+    output_file: Option<String>,
+    interval: Duration,
+    /// When the last write during the run was made; the first change writes at once.
+    last_write: Option<Instant>,
+    written_output_seq: u64,
+    written_progress_seq: u64,
+    emitted_progress_seq: u64,
+    /// Whether any write reached the store.
+    wrote: bool,
+    /// Set when the lease was lost: later writes would fail the same way.
+    lease_lost: bool,
+}
+
+impl<'a> LiveReporter<'a> {
+    fn new(
+        state: &'a ExecutionState,
+        step_id: &'a str,
+        step_name: &'a str,
+        output_file: Option<String>,
+    ) -> Self {
+        Self {
+            state,
+            step_id,
+            step_name,
+            generation: state.expect_lease_generation(),
+            output_file,
+            interval: progress_interval(),
+            last_write: None,
+            written_output_seq: 0,
+            written_progress_seq: 0,
+            emitted_progress_seq: 0,
+            wrote: false,
+            lease_lost: false,
+        }
+    }
+
+    /// Record the log path on the row when the attempt starts, before the script runs.
+    fn record_start(&mut self) {
+        if self.output_file.is_some() {
+            self.write(&LiveSnapshot::default());
+        }
+    }
+
+    /// Write the live state when it changed and the interval has passed since the last
+    /// write.
+    fn tick(&mut self, snap: &LiveSnapshot) {
+        let changed = snap.output_seq != self.written_output_seq
+            || snap.progress_seq != self.written_progress_seq;
+        let due = self
+            .last_write
+            .is_none_or(|at| at.elapsed() >= self.interval);
+        if changed && due {
+            self.write(snap);
+            self.last_write = Some(Instant::now());
+        }
+    }
+
+    /// The last write of the attempt, whatever the interval, with the final log path.
+    fn finish(mut self, snap: &LiveSnapshot, output_file: Option<String>) {
+        let nothing_to_write = !self.wrote
+            && output_file.is_none()
+            && snap.last_output_at.is_none()
+            && snap.progress.is_none();
+        self.output_file = output_file;
+        if !nothing_to_write {
+            self.write(snap);
+        }
+    }
+
+    fn write(&mut self, snap: &LiveSnapshot) {
+        if self.lease_lost {
+            return;
+        }
+        let update = StepProgressUpdate {
+            generation: self.generation,
+            output_file: self.output_file.clone(),
+            progress: snap.progress.clone(),
+            last_output_at: snap.last_output_at,
+        };
+        match self
+            .state
+            .persistence
+            .set_step_progress(self.step_id, update)
+        {
+            Ok(()) => {
+                self.wrote = true;
+                self.written_output_seq = snap.output_seq;
+                self.written_progress_seq = snap.progress_seq;
+                if snap.progress_seq != self.emitted_progress_seq {
+                    self.emitted_progress_seq = snap.progress_seq;
+                    if let Some(progress) = &snap.progress {
+                        crate::engine::emit_event(
+                            self.state,
+                            crate::events::EngineEvent::StepProgress {
+                                step_name: self.step_name.to_string(),
+                                progress: progress.clone(),
+                            },
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                self.lease_lost = matches!(
+                    e,
+                    crate::engine_error::EngineError::Cancelled(
+                        crate::cancellation_reason::CancellationReason::LeaseLost
+                    )
+                );
+                tracing::warn!(
+                    "script '{}': failed to write the step's progress: {e}",
+                    self.step_name
+                );
+            }
+        }
+    }
+}
+
+/// Run the script once. Its output goes to `live` as it is read; `reporter` writes the
+/// live state to the step row while the script runs. Leaves `step_results` alone.
 fn run_script_once(
     node: &ScriptNode,
     script_cmd: &str,
     env_vars: &std::collections::HashMap<String, String>,
     working_dir: &str,
+    live: &Arc<LiveOutput>,
+    reporter: &mut LiveReporter<'_>,
 ) -> ScriptAttempt {
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c").arg(script_cmd);
@@ -448,7 +643,12 @@ fn run_script_once(
     };
 
     let stdout_handle = match child.stdout.take() {
-        Some(p) => spawn_reader_thread(p, "stdout", STDOUT_CAPTURE_CAP),
+        Some(p) => spawn_reader_thread(
+            p,
+            StreamKind::Stdout,
+            STDOUT_CAPTURE_CAP,
+            Arc::clone(live),
+        ),
         None => {
             let _ = child.kill();
             let _ = child.wait();
@@ -459,7 +659,12 @@ fn run_script_once(
         }
     };
     let stderr_handle = match child.stderr.take() {
-        Some(p) => spawn_reader_thread(p, "stderr", STDERR_CAPTURE_CAP),
+        Some(p) => spawn_reader_thread(
+            p,
+            StreamKind::Stderr,
+            STDERR_CAPTURE_CAP,
+            Arc::clone(live),
+        ),
         None => {
             let _ = child.kill();
             let _ = child.wait();
@@ -471,13 +676,32 @@ fn run_script_once(
         }
     };
 
-    let start = std::time::Instant::now();
+    let start = Instant::now();
+    let deadline = node
+        .timeout
+        .map(|secs| (secs, start + Duration::from_secs(secs)));
 
-    let status = if let Some(timeout_secs) = node.timeout {
-        let timeout = std::time::Duration::from_secs(timeout_secs);
-        match child.wait_timeout(timeout) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
+    // Poll the child instead of blocking in `wait`, so the live state can be written
+    // while the script runs. A reader's output wakes the loop early.
+    let mut idle_wait = Duration::from_millis(1);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let (_, output) = join_output(stdout_handle, stderr_handle);
+                return ScriptAttempt::Failed {
+                    error: format!("Script '{}' wait failed: {e}", node.name),
+                    output: Some(output),
+                };
+            }
+        }
+        let now = Instant::now();
+        let mut wait = MONITOR_POLL;
+        if let Some((timeout_secs, deadline)) = deadline {
+            if now >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
                 let (_, output) = join_output(stdout_handle, stderr_handle);
@@ -486,25 +710,17 @@ fn run_script_once(
                     output: Some(output),
                 };
             }
-            Err(e) => {
-                let (_, output) = join_output(stdout_handle, stderr_handle);
-                return ScriptAttempt::Failed {
-                    error: format!("Script '{}' wait failed: {e}", node.name),
-                    output: Some(output),
-                };
-            }
+            wait = wait.min(deadline - now);
         }
-    } else {
-        match child.wait() {
-            Ok(s) => s,
-            Err(e) => {
-                let (_, output) = join_output(stdout_handle, stderr_handle);
-                return ScriptAttempt::Failed {
-                    error: format!("Script '{}' wait failed: {e}", node.name),
-                    output: Some(output),
-                };
-            }
+        if live.streams_closed() {
+            // Both pipes are at EOF, so no output will wake the loop: only the exit is
+            // left to see. Back off from a short sleep so a quick exit returns at once.
+            std::thread::sleep(wait.min(idle_wait));
+            idle_wait = (idle_wait * 2).min(MONITOR_POLL);
+        } else {
+            live.wait(wait);
         }
+        reporter.tick(&live.snapshot());
     };
     let duration_ms = start.elapsed().as_millis() as i64;
 
@@ -878,7 +1094,24 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             iteration,
         );
 
-        let attempt_result = run_script_once(node, &script_cmd, &env_vars, &working_dir);
+        // The log path goes on the row before the script runs; the file is created on
+        // the script's first output.
+        let mut reporter = LiveReporter::new(
+            state,
+            &step_id,
+            &node.name,
+            log_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        );
+        reporter.record_start();
+        let live = Arc::new(LiveOutput::new(log_path.clone(), 2));
+        let attempt_result = run_script_once(
+            node,
+            &script_cmd,
+            &env_vars,
+            &working_dir,
+            &live,
+            &mut reporter,
+        );
 
         // A cancelled run starts no retry and no `on_fail`, and an attempt that finished
         // after the cancel isn't recorded `completed`. A run cancel doesn't kill a running
@@ -894,7 +1127,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         };
         if let Some((result_text, output)) = cancel_view {
             if let Some(reason) = super::run_cancel_reason(state) {
-                let log_file = write_attempt_log(log_path.as_deref(), output);
+                let log_file = finish_attempt_output(log_path.as_deref(), output, &live, reporter);
                 return super::stop_attempt_for_cancel(
                     state,
                     super::StepRef {
@@ -922,7 +1155,8 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                 duration_ms,
                 output,
             } => {
-                let log_file = write_attempt_log(log_path.as_deref(), Some(&output));
+                let log_file =
+                    finish_attempt_output(log_path.as_deref(), Some(&output), &live, reporter);
                 let markers_json = crate::helpers::serialize_or_empty_array(
                     &markers,
                     &format!("script '{}'", node.name),
@@ -969,7 +1203,8 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                 error: err_msg,
                 output,
             } => {
-                let log_file = write_attempt_log(log_path.as_deref(), output.as_ref());
+                let log_file =
+                    finish_attempt_output(log_path.as_deref(), output.as_ref(), &live, reporter);
                 tracing::warn!(
                     "script '{}' (attempt {}/{}): {}",
                     node.name,
@@ -982,7 +1217,8 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             }
             ScriptAttempt::Stopped { reason, output } => {
                 // A deliberate stop: no retry and no on_fail.
-                let log_file = write_attempt_log(log_path.as_deref(), Some(&output));
+                let log_file =
+                    finish_attempt_output(log_path.as_deref(), Some(&output), &live, reporter);
                 let generation = state.expect_lease_generation();
                 super::finish_step(
                     state,
@@ -1994,6 +2230,413 @@ mod tests {
         let mut state = make_state(Arc::clone(&persistence), run_id.clone());
         state.script_env_provider = Arc::new(LogPathProvider(dir.path().to_path_buf()));
         (persistence, run_id, state)
+    }
+
+    thread_local! {
+        /// Overrides [`progress_interval`] on the test's thread.
+        pub(super) static TEST_PROGRESS_INTERVAL: std::cell::Cell<Option<Duration>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    /// A state over a [`CountingPersistence`] with a log directory and an event sink.
+    fn counting_state(
+        dir: &tempfile::TempDir,
+    ) -> (
+        Arc<crate::test_helpers::CountingPersistence>,
+        String,
+        ExecutionState,
+        Arc<crate::test_helpers::VecSink>,
+    ) {
+        let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
+        let run_id = cp
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap()
+            .id;
+        let mut state = crate::test_helpers::make_test_execution_state(
+            Arc::clone(&cp) as Arc<dyn crate::traits::persistence::WorkflowPersistence>,
+            run_id.clone(),
+        );
+        state.run_ctx = Arc::new(NoopRunContext::default().with_working_dir(std::env::temp_dir()))
+            as Arc<dyn crate::traits::run_context::RunContext>;
+        state.script_env_provider = Arc::new(LogPathProvider(dir.path().to_path_buf()));
+        let sink = crate::test_helpers::VecSink::new();
+        state.event_sinks = Arc::from(vec![
+            Arc::clone(&sink) as Arc<dyn crate::events::EventSink>
+        ]);
+        (cp, run_id, state, sink)
+    }
+
+    /// Calls `check` on another thread every 20 ms until it returns true or the poller is
+    /// stopped; `stop` reports whether `check` ever returned true.
+    struct Poller {
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: std::thread::JoinHandle<bool>,
+    }
+
+    impl Poller {
+        fn spawn(mut check: impl FnMut() -> bool + Send + 'static) -> Self {
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stopped = Arc::clone(&stop);
+            let handle = std::thread::spawn(move || loop {
+                if check() {
+                    return true;
+                }
+                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            });
+            Self { stop, handle }
+        }
+
+        fn stop(self) -> bool {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.handle.join().unwrap()
+        }
+    }
+
+    /// The text of every file in `dir`, joined.
+    fn logs_in(dir: &Path) -> String {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return String::new();
+        };
+        entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| std::fs::read(e.path()).ok())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect()
+    }
+
+    fn progress(doing: &str, done: Option<u64>, total: Option<u64>) -> crate::types::StepProgress {
+        crate::types::StepProgress {
+            doing: doing.to_string(),
+            done,
+            total,
+        }
+    }
+
+    fn progress_events(sink: &crate::test_helpers::VecSink) -> Vec<crate::types::StepProgress> {
+        sink.collected()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                crate::events::EngineEvent::StepProgress { progress, .. } => Some(progress),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn log_holds_the_first_line_while_the_script_sleeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (persistence, run_id, mut state) = state_with_log_dir(&dir);
+        let log_dir = dir.path().to_path_buf();
+        let seen_log = Poller::spawn(move || {
+            let log = logs_in(&log_dir);
+            log.contains("first") && !log.contains("second")
+        });
+        let p = Arc::clone(&persistence);
+        let rid = run_id.clone();
+        let seen_path = Poller::spawn(move || {
+            p.get_steps(&rid).unwrap().iter().any(|s| {
+                s.status == WorkflowStepStatus::Running && s.output_file.is_some()
+            })
+        });
+        execute_script(
+            &mut state,
+            &make_node("live", "echo first; sleep 2; echo second"),
+            0,
+        )
+        .unwrap();
+        assert!(seen_log.stop(), "the first line must be in the log while the script sleeps");
+        assert!(seen_path.stop(), "the log path must be on the row while the script runs");
+
+        let steps = persistence.get_steps(&run_id).unwrap();
+        let log = std::fs::read_to_string(steps[0].output_file.as_ref().unwrap()).unwrap();
+        assert_eq!(log, "--- stdout (outside FLOW_OUTPUT) ---\nfirst\nsecond\n");
+    }
+
+    #[test]
+    fn a_timed_out_script_keeps_what_it_printed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (persistence, run_id, mut state) = state_with_log_dir(&dir);
+        let log_dir = dir.path().to_path_buf();
+        let seen_live = Poller::spawn(move || logs_in(&log_dir).contains("--- stdout ---\nbefore"));
+        let mut node = make_node("slow", "echo before; sleep 5");
+        node.timeout = Some(2);
+        assert!(execute_script(&mut state, &node, 0).is_err());
+        assert!(seen_live.stop(), "the live log must hold the output before the timeout");
+
+        let steps = persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+        let log = std::fs::read_to_string(steps[0].output_file.as_ref().unwrap()).unwrap();
+        assert!(log.contains("before"), "{log}");
+    }
+
+    #[test]
+    fn endless_output_keeps_the_live_log_within_its_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (persistence, run_id, mut state) = state_with_log_dir(&dir);
+        let log_dir = dir.path().to_path_buf();
+        let largest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let largest_seen = Arc::clone(&largest);
+        let poller = Poller::spawn(move || {
+            for e in std::fs::read_dir(&log_dir).into_iter().flatten().flatten() {
+                if let Ok(m) = e.metadata() {
+                    largest_seen.fetch_max(m.len(), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            false
+        });
+        let script = "yes 0123456789abcdefghijklmnopqrstuvwxyz | head -c 6000000; echo; echo LAST_LINE";
+        execute_script(&mut state, &make_node("endless", script), 0).unwrap();
+        poller.stop();
+
+        let largest = largest.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        assert!(largest > 0, "the live log was written while the script ran");
+        assert!(largest <= LOG_CAP, "the live log reached {largest} bytes");
+        let steps = persistence.get_steps(&run_id).unwrap();
+        let log = std::fs::read_to_string(steps[0].output_file.as_ref().unwrap()).unwrap();
+        assert!(log.len() <= LOG_CAP + 100, "log is {} bytes", log.len());
+        assert!(log.contains("… [truncated "), "{}", &log[..60]);
+        assert!(log.ends_with("LAST_LINE\n"));
+    }
+
+    #[test]
+    fn last_output_time_moves_while_the_script_prints_and_stands_still_after() {
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(Some(Duration::from_millis(100))));
+        let dir = tempfile::tempdir().unwrap();
+        let (cp, run_id, mut state, _) = counting_state(&dir);
+        execute_script(
+            &mut state,
+            &make_node("ticks", "echo a; sleep 1; echo b; sleep 2"),
+            0,
+        )
+        .unwrap();
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(None));
+
+        let times: Vec<_> = cp
+            .progress_writes()
+            .iter()
+            .filter_map(|w| w.last_output_at)
+            .collect();
+        let (first, last) = (times[0], *times.last().unwrap());
+        assert!(
+            last - first >= chrono::Duration::milliseconds(800),
+            "last_output_at must move with the second line: {times:?}"
+        );
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        let stored = chrono::DateTime::parse_from_rfc3339(step.last_output_at.as_deref().unwrap())
+            .unwrap();
+        assert_eq!(stored, last);
+        let ended = chrono::DateTime::parse_from_rfc3339(step.ended_at.as_deref().unwrap()).unwrap();
+        assert!(
+            ended - stored >= chrono::Duration::milliseconds(1500),
+            "last_output_at must stand still while the script is quiet: {stored} vs {ended}"
+        );
+    }
+
+    /// Run a script that reports progress and sleeps, and return whether `steps` showed
+    /// the progress on the running row while it slept.
+    fn progress_seen_while_running(
+        persistence: Arc<dyn crate::traits::persistence::WorkflowPersistence>,
+        run_id: String,
+        mut state: ExecutionState,
+    ) -> bool {
+        let want = progress("x", Some(1), Some(2));
+        let expected = want.clone();
+        let p = Arc::clone(&persistence);
+        let rid = run_id.clone();
+        let poller = Poller::spawn(move || {
+            p.get_steps(&rid).unwrap().iter().any(|s| {
+                s.status == WorkflowStepStatus::Running
+                    && s.progress.as_ref() == Some(&expected)
+                    && s.last_output_at.is_some()
+            })
+        });
+        let script = "printf '<<<PROGRESS>>> {\"doing\":\"x\",\"done\":1,\"total\":2}\\n'; sleep 2";
+        execute_script(&mut state, &make_node("reports", script), 0).unwrap();
+        let seen = poller.stop();
+        let step = &persistence.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.status, WorkflowStepStatus::Completed);
+        assert_eq!(step.progress.as_ref(), Some(&want), "an ended step keeps its progress");
+        seen
+    }
+
+    #[test]
+    fn progress_is_readable_while_the_step_runs() {
+        let (persistence, run_id) = make_persistence();
+        let state = make_state(Arc::clone(&persistence), run_id.clone());
+        assert!(progress_seen_while_running(persistence, run_id, state));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn progress_is_readable_while_the_step_runs_in_sqlite() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::persistence_sqlite::create_canonical_schema(&conn).unwrap();
+        let persistence = Arc::new(
+            crate::persistence_sqlite::SqliteWorkflowPersistence::from_shared_connection(Arc::new(
+                std::sync::Mutex::new(conn),
+            )),
+        );
+        let run_id = persistence
+            .create_run(
+                NewRun {
+                    workflow_name: "wf".to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap()
+            .id;
+        let mut state = crate::test_helpers::make_test_execution_state(
+            Arc::clone(&persistence) as Arc<dyn crate::traits::persistence::WorkflowPersistence>,
+            run_id.clone(),
+        );
+        state.run_ctx = Arc::new(NoopRunContext::default().with_working_dir(std::env::temp_dir()))
+            as Arc<dyn crate::traits::run_context::RunContext>;
+        assert!(progress_seen_while_running(persistence, run_id, state));
+    }
+
+    #[test]
+    fn many_progress_lines_cause_few_writes_and_the_last_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cp, run_id, mut state, sink) = counting_state(&dir);
+        let script = "awk 'BEGIN { for (i = 1; i <= 10000; i++) \
+             printf \"<<<PROGRESS>>> {\\\"doing\\\": \\\"step %d\\\", \\\"done\\\": %d, \\\"total\\\": 10000}\\n\", i, i }'";
+        let started = Instant::now();
+        execute_script(&mut state, &make_node("busy", script), 0).unwrap();
+        let elapsed = started.elapsed();
+
+        let last = progress("step 10000", Some(10000), Some(10000));
+        // The write that records the log path when the attempt starts carries no
+        // progress; only writes with progress count.
+        let writes: Vec<_> = cp
+            .progress_writes()
+            .into_iter()
+            .filter(|w| w.progress.is_some())
+            .collect();
+        if elapsed < Duration::from_secs(2) {
+            assert!(writes.len() <= 3, "{} progress writes", writes.len());
+        }
+        assert_eq!(writes.last().unwrap().progress.as_ref(), Some(&last));
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.progress.as_ref(), Some(&last));
+        assert_eq!(step.context_out.as_deref(), Some(""));
+        let events = progress_events(&sink);
+        assert!(!events.is_empty() && events.len() <= writes.len(), "{events:?}");
+        assert_eq!(events.last(), Some(&last));
+    }
+
+    /// Lines that look like progress but aren't valid stay ordinary output; a valid one
+    /// changes nothing but the stored progress.
+    #[test]
+    fn invalid_progress_never_fails_the_step_or_changes_its_output() {
+        let oversized = format!(
+            "<<<PROGRESS>>> {{\"doing\": \"{}\"}}",
+            "a".repeat(crate::constants::PROGRESS_LINE_MAX_BYTES)
+        );
+        let base = format!(
+            "echo start; echo '<<<PROGRESS>>> {{bad json'; echo '{oversized}'; \
+             printf '<<<PROGRESS>>> {{\"doing\":\\n \"multi\"}}\\n'; echo end"
+        );
+        let with_valid = format!(
+            "{base}; printf '%s\\n' '<<<PROGRESS>>> {{\"doing\": \"ctl\\u0007x\"}}' >&2; \
+             printf '%s\\n' '<<<PROGRESS>>> {{\"doing\": \"ctl\\u0007x\"}}'"
+        );
+        let run = |script: &str| {
+            let (persistence, run_id) = make_persistence();
+            let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+            execute_script(&mut state, &make_node("odd", script), 0).unwrap();
+            persistence.get_steps(&run_id).unwrap().remove(0)
+        };
+        let plain = run(&base);
+        let reported = run(&with_valid);
+        for step in [&plain, &reported] {
+            assert_eq!(step.status, WorkflowStepStatus::Completed);
+        }
+        assert_eq!(reported.context_out, plain.context_out);
+        assert_eq!(reported.markers_out, plain.markers_out);
+        let ctx = plain.context_out.as_deref().unwrap();
+        for part in ["start", "{bad json", "\"multi\"", "aaaa", "end"] {
+            assert!(ctx.contains(part), "{part} must stay in the output: {ctx}");
+        }
+        assert_eq!(plain.progress, None);
+        assert_eq!(reported.progress, Some(progress("ctlx", None, None)));
+    }
+
+    #[test]
+    fn progress_lines_leave_flow_output_and_stop_unchanged() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let script = concat!(
+            "echo '<<<PROGRESS>>> {\"doing\": \"a\"}'; ",
+            "printf '<<<FLOW_OUTPUT>>>\\n{\"markers\":[\"m\"],\"context\":\"c\"}\\n<<<END_FLOW_OUTPUT>>>\\n'; ",
+            "echo '<<<PROGRESS>>> {\"doing\": \"b\"}'"
+        );
+        execute_script(&mut state, &make_node("out", script), 0).unwrap();
+        let step = &persistence.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.status, WorkflowStepStatus::Completed);
+        assert_eq!(step.markers_out.as_deref(), Some("[\"m\"]"));
+        assert_eq!(step.context_out.as_deref(), Some("c"));
+        assert_eq!(step.progress, Some(progress("b", None, None)));
+
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let script = "echo 'FLOW_STOP: enough' >&2; \
+                      echo '<<<PROGRESS>>> {\"doing\": \"late\"}'; \
+                      echo '<<<PROGRESS>>> {\"doing\": \"later\"}' >&2; exit 3";
+        let err = execute_script(&mut state, &make_node("halt", script), 0).unwrap_err();
+        assert!(matches!(err, EngineError::Stopped(_)), "{err:?}");
+        let step = &persistence.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.status, WorkflowStepStatus::Stopped);
+        assert_eq!(step.step_error.as_deref(), Some("enough"));
+    }
+
+    #[test]
+    fn a_retry_starts_without_progress() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let marker = marker_path("progress");
+        let _ = std::fs::remove_file(&marker);
+        let script = format!(
+            "if [ -f '{marker}' ]; then exit 1; else touch '{marker}'; \
+             echo '<<<PROGRESS>>> {{\"doing\": \"first try\"}}'; exit 1; fi"
+        );
+        let mut node = make_node("again", &script);
+        node.retries = 1;
+        assert!(execute_script(&mut state, &node, 0).is_err());
+        let _ = std::fs::remove_file(&marker);
+
+        let steps = attempts(&persistence, &run_id);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].progress, Some(progress("first try", None, None)));
+        assert_eq!(steps[1].progress, None);
+        assert_eq!(steps[1].last_output_at, None);
+    }
+
+    #[test]
+    fn a_script_that_prints_only_whitespace_leaves_no_log_and_no_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let (persistence, run_id, mut state) = state_with_log_dir(&dir);
+        execute_script(&mut state, &make_node("blank", "echo; echo"), 0).unwrap();
+        let steps = persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].output_file, None);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]
