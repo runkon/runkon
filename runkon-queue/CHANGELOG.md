@@ -1,5 +1,21 @@
 # Changelog — runkon-queue
 
+## 0.22.0 — Breaking
+
+- **Added:** `queue_busy_in(items, runs, now)`, which answers as `queue_busy` does from open items the caller has already read with `QueueStore::list_open`, so a caller that needs the items anyway reads them once.
+- **Added:** `holds_or_waits(status, item, phase)`, whether an item holds a place in a pool or waits for one, for one phase or any.
+- **Changed:** `queue_busy` and `queue_busy_in` read a run the list of active runs leaves out only when that list is as long as the store's `ACTIVE_RUNS_LIMIT` (500), so their reads no longer grow with the items; a run missing from a shorter list has ended and doesn't count.
+
+- **Added:** the `cancel` module, the runner's code that finishes a `cancelling` run, now public so a host's own cancel ends runs the same way when no runner is live. `RunEnder::new(runs, pools).finish_cancelled(run, now)` ends the runs under the run that no engine holds, then the run itself, each by taking its lease so that an engine about to take it and the ender can't both act, and gives back their pool places and places in line. It returns a `CancelFinished` (`ended`, and the `nested` runs ended). A run a live engine holds is left alone. `cancel::is_held(run, now)` says whether an engine holds a run, and `cancel::root_of(runs, run)` finds the root of its run tree. The runner calls the same code, so its behaviour is unchanged.
+- **Added:** `StoredItem::phase_run`, the run of an item's current phase; `cancel::is_summary_held`, `is_held` for a listed `RunSummary`; `cancel::UNENDED_STATUSES`, the statuses of a run that hasn't ended; and `cancel::roots_of`, the roots of several runs, reading each shared ancestor once.
+
+- **Changed (breaking):** `RunnerConfig` has three new fields: `wake_check` (250 ms, never under 10 ms), `min_poll_gap` (1 s) and `max_rounds` (10). Struct literals add them or use `..RunnerConfig::default()`.
+- **Changed (breaking):** queue schema version 9 (`QUEUE_SCHEMA_VERSION = 9`) adds `runkon_wake`, the wake counter it shares with the pool and workflow tables. Run `SchemaStore::migrate`; a build older than this one refuses the migrated database.
+- **Changed:** a poll repeats grant and advance while advance moved an item, up to `max_rounds`, so the place an ended run gave back and its item's next phase are granted in the same poll instead of the next one. Set `max_rounds: 1` for one round per poll, as before.
+- **Added:** `Runner::watch(signal)`: `Runner::run` then polls as soon as the signal goes up (a place given back, a pool made larger, an item added, moved, retried or released from a hold, a pause ended, a run ended or suspended, a gate answered), and at `poll_interval` otherwise, with polls at least `min_poll_gap` apart. A host with its own loop waits with `Runner::wake_mark` and `Runner::wait_for_next_poll`. `WakeCounter`, `WakeMark` and `WakeSignal` are re-exported. See `docs/queue-runner.md`, "Waking the runner".
+- **Added:** `InMemoryQueueStore::with_wake(counter)`, raising a shared `WakeCounter`.
+- **Changed:** the SQLite store raises `runkon_wake`, and the in-memory store its `WakeCounter`, in the same write as an `enqueue` or `enqueue_at` that stored or moved an item, a `reposition` that moved one, an `update` that clears a park, clears or changes an `after` hold, reopens a done item or changes the dependencies or position, a `remove` or `remove_unchanged` that removed one, a `set_paused` that changed the pause, and a `drop_holds` that applied. The `sqlite` feature now enables `runkon-pool/sqlite`.
+
 ## 0.21.0 — Breaking
 
 - **Added:** `QueueStore::remembered_many(subjects, phase)`, which reads the remembered results of many subjects for one phase in one call and returns them in a map by subject. A subject with nothing stored has no entry, and one given twice has one entry. A stored result that can't be read is an `Err` in its own subject's entry, so the others stay usable; the call itself fails only when the whole read does. `InMemoryQueueStore` reads under one lock and `SqliteQueueStore` with one query, for a list of any length. An outside `QueueStore` still compiles: the default method calls `remembered` once per distinct subject and puts every error in the entries. Override it to answer with one read.

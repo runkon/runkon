@@ -1,5 +1,13 @@
 # Changelog — runkon-pool
 
+## 0.22.0 — Breaking
+
+- **Changed (breaking):** pool schema version 4 (`POOL_SCHEMA_VERSION = 4`) adds `runkon_wake`, a one-row wake counter. Run `SchemaStore::migrate`; a build older than this one refuses the migrated database, so upgrade every process that opens it.
+- **Added:** a stored wake-up signal (module `wake`): the `WakeSignal` trait, `WakeCounter` for the in-memory stores, and `WakeWatch` with `WakeMark` and `Woke`, which waits for a change of any of its signals, a deadline or a stop. With `sqlite`: `SqliteWakeSignal` (`open(path)` on a connection of its own, or `open_checked(conn)`), which reads the counter without taking the write lock (`open` fails on a missing file), and `raise_wake`, `create_wake_table` and `WAKE_TABLE_DDL` for hosts that write the tables themselves. See `docs/queue-runner.md`, "Waking the runner".
+- **Added:** `wake::raise(counter)`, raising an optional `WakeCounter`, for a store of the host's own.
+- **Added:** `InMemoryPoolStore::with_wake(counter)`, raising a shared `WakeCounter`; `reopen` keeps it.
+- **Changed:** the SQLite store raises `runkon_wake`, and the in-memory store its `WakeCounter`, in the same write as a `release` that applied, a `reap_expired` that removed places, a `set_capacity`, and a `reset_capacity` that cleared an override in force. On a database not yet migrated to version 4 they raise nothing.
+
 ## 0.21.0 — Breaking
 
 - **Added:** `PoolId`, an id for a pool that fits in a URL path, worked out from its `PoolKey` (`PoolKey::id`) and turned back into it (`PoolId::key`). ASCII letters, digits and `:`, `.`, `_`, `-`, `*` stay, and every other byte becomes `~` and two upper-case hex digits, so `merge:shop/main` is `merge:shop~2Fmain`. Each key has exactly one id; `PoolId::parse` and deserializing refuse anything else with the new `PoolError::InvalidPoolId`.

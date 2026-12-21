@@ -106,7 +106,7 @@ A refusal of the operation is a 404, 409 or 422. A failure is a 500 with the cod
 
 ```toml
 [dependencies]
-runkon-http = "0.21.0-alpha"
+runkon-http = "0.22.0-alpha"
 ```
 
 It works with axum 0.8, whose `Router` and request types are part of its API. The router must run on a tokio runtime: operations block on the store, so they run on tokio's blocking threads, at most 8 at once unless `HttpConfig::with_max_blocking` says otherwise. The readings for the live updates come on top, one at a time.
