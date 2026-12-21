@@ -63,6 +63,19 @@
 //! | `DELETE /pools/{pool}/capacity` | [`PoolOps::reset_capacity`] | [`CapacityReset`] |
 //! | `GET /queue` | [`QueueOps::list`], `?items=open` (the default) or `?items=all` | [`QueueView`] |
 //! | `GET /queue/{item}` | [`QueueOps::get`] | [`ItemView`] |
+//! | `POST /queue` | [`QueueOps::add`] with an [`AddItems`] | [`Added`] |
+//! | `POST /queue/move` | [`QueueOps::move_items`] with a [`MoveItems`] | [`Moved`] |
+//! | `POST /queue/remove` | [`QueueOps::remove`] with a [`RemoveItems`] | [`Removed`] |
+//! | `POST /queue/{item}/retry` | [`QueueOps::retry`] with a [`RetryItem`] | [`ItemChanged`] |
+//! | `POST /queue/{item}/after` | [`QueueOps::set_after`] with a [`SetAfter`] | [`ItemChanged`] |
+//! | `DELETE /queue/{item}/after` | [`QueueOps::release_after`] | [`ItemChanged`] |
+//! | `POST /queue/{item}/fixing` | [`QueueOps::mark_being_fixed`] with a [`MarkBeingFixed`], by the [`Actor`] | [`ItemChanged`] |
+//! | `DELETE /queue/{item}/fixing` | [`QueueOps::clear_being_fixed`] | [`BeingFixedCleared`] |
+//! | `PUT /queue/pause` | [`QueueOps::pause`] with a [`PauseRequest`] | [`Paused`] |
+//! | `DELETE /queue/pause` | [`QueueOps::resume`] | [`Resumed`] |
+//! | `POST /queue/runner/stop` | [`QueueOps::stop_runner`] | [`StopAsked`] |
+//! | `POST /queue/runner/cancel-stop` | [`QueueOps::cancel_stop`] | [`StopCancelled`] |
+//! | `POST /queue/runner/drop-holds` | [`QueueOps::drop_holds`] | [`HoldsDropped`] |
 //! | `GET /events` | [live updates](#live-updates) | a stream of [`Changes`] |
 //!
 //! `{pool}` is the pool's id, which every view has as `id`, and not its key:
@@ -83,7 +96,7 @@
 //!
 //! use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 //! use runkon_http::{HttpConfig, Ops};
-//! use runkon_ops::{ItemText, OpsHost, PoolOps, QueueOps};
+//! use runkon_ops::{ItemText, NoAdd, OpsHost, PoolOps, QueueOps};
 //! use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
 //! use runkon_queue::{InMemoryQueueStore, PhaseDef, Phases, QueueItem, RunnerStores};
 //!
@@ -92,6 +105,7 @@
 //!
 //! impl OpsHost<serde_json::Value> for Plain {
 //!     type ItemDetail = String;
+//!     type AddRequest = NoAdd;
 //!
 //!     fn item(&self, item: &QueueItem<serde_json::Value>) -> ItemText<String> {
 //!         ItemText::new(item.payload.to_string(), String::new())
@@ -114,6 +128,20 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! Changing the queue:
+//!
+//! - **The changes** are in [`with_changes`] only. Each result has `runner_live`, whether a
+//!   runner is live to act on it: with none, the change is stored, but nothing starts.
+//! - **`POST /queue`** takes the host's [`AddRequest`](runkon_ops::OpsHost::AddRequest)s as
+//!   `items`. One it can't read is `invalid_request`, and nothing is added. A host whose
+//!   request is [`NoAdd`](runkon_ops::NoAdd) adds nothing this way.
+//! - **`POST /queue/remove`** removes all the items or none, and refuses one whose run
+//!   hasn't ended (`item_in_flight`, 409, naming the run).
+//! - **Who is fixing an item** is the [`Actor`] the authorizer named. The body has no field
+//!   for it.
+//! - **The items of `POST /queue/move` and `/remove` are in the body,** which the authorizer
+//!   doesn't see: [`Action::item`] is `None` for them.
 //!
 //! # Live updates
 //!
@@ -181,7 +209,7 @@
 //! | 500 | `failed` |
 //!
 //! A 500 says nothing about the cause. That goes to the log, through `tracing`. So does each
-//! change, at `info`, with the [`Actor`], the operation and the pool.
+//! change, at `info`, with the [`Actor`], the operation, and the pool or item from the path.
 //!
 //! # Blocking
 //!
@@ -193,7 +221,7 @@
 //! # Features
 //!
 //! - `utoipa`: the module `openapi` with the OpenAPI description of both routers. The host's
-//!   item detail must then have a schema too ([`DetailSchema`]).
+//!   item detail and add request must then have a schema too ([`DetailSchema`]).
 //!
 //! [`PoolOps::list`]: runkon_ops::PoolOps::list
 //! [`PoolOps::get`]: runkon_ops::PoolOps::get
@@ -210,6 +238,35 @@
 //! [`QueueOps::get`]: runkon_ops::QueueOps::get
 //! [`QueueView`]: runkon_ops::QueueView
 //! [`ItemView`]: runkon_ops::ItemView
+//! [`QueueOps::add`]: runkon_ops::QueueOps::add
+//! [`QueueOps::move_items`]: runkon_ops::QueueOps::move_items
+//! [`QueueOps::remove`]: runkon_ops::QueueOps::remove
+//! [`QueueOps::retry`]: runkon_ops::QueueOps::retry
+//! [`QueueOps::set_after`]: runkon_ops::QueueOps::set_after
+//! [`QueueOps::release_after`]: runkon_ops::QueueOps::release_after
+//! [`QueueOps::mark_being_fixed`]: runkon_ops::QueueOps::mark_being_fixed
+//! [`QueueOps::clear_being_fixed`]: runkon_ops::QueueOps::clear_being_fixed
+//! [`QueueOps::pause`]: runkon_ops::QueueOps::pause
+//! [`QueueOps::resume`]: runkon_ops::QueueOps::resume
+//! [`QueueOps::stop_runner`]: runkon_ops::QueueOps::stop_runner
+//! [`QueueOps::cancel_stop`]: runkon_ops::QueueOps::cancel_stop
+//! [`QueueOps::drop_holds`]: runkon_ops::QueueOps::drop_holds
+//! [`Added`]: runkon_ops::Added
+//! [`MoveItems`]: runkon_ops::MoveItems
+//! [`Moved`]: runkon_ops::Moved
+//! [`RemoveItems`]: runkon_ops::RemoveItems
+//! [`Removed`]: runkon_ops::Removed
+//! [`RetryItem`]: runkon_ops::RetryItem
+//! [`SetAfter`]: runkon_ops::SetAfter
+//! [`ItemChanged`]: runkon_ops::ItemChanged
+//! [`MarkBeingFixed`]: runkon_ops::MarkBeingFixed
+//! [`BeingFixedCleared`]: runkon_ops::BeingFixedCleared
+//! [`PauseRequest`]: runkon_ops::PauseRequest
+//! [`Paused`]: runkon_ops::Paused
+//! [`Resumed`]: runkon_ops::Resumed
+//! [`StopAsked`]: runkon_ops::StopAsked
+//! [`StopCancelled`]: runkon_ops::StopCancelled
+//! [`HoldsDropped`]: runkon_ops::HoldsDropped
 
 mod auth;
 mod config;
@@ -225,14 +282,15 @@ use std::fmt;
 use std::sync::Arc;
 
 use axum::Router;
-use runkon_ops::{ChangeWatcher, OpError, OpsHost, PoolOps, QueueOps, QueueReads};
+use runkon_ops::{ChangeWatcher, OpError, OpsHost, PoolOps, QueueChanges, QueueOps};
 use serde::de::DeserializeOwned;
+use serde::Serialize;
 
 pub use auth::{Action, Actor, Authorizer, Denied, Operation};
 pub use config::{ConfigError, HttpConfig, LOOPBACK_HOSTS};
 pub use error::ErrorBody;
 pub use live::{LiveUpdates, Subscription};
-pub use routes::PoolList;
+pub use routes::{AddItems, PoolList};
 
 /// The operations behind the routes. Made from a [`PoolOps`], with the queue's added by
 /// [`with_queue`](Self::with_queue).
@@ -249,23 +307,26 @@ impl From<PoolOps> for Ops {
 }
 
 impl Ops {
-    /// The operations, with the queue's too: `GET /queue` and `GET /queue/{item}`, and the
-    /// `queue` topic of the live updates. Without this there are no queue routes.
+    /// The operations, with the queue's too: `GET /queue` and `GET /queue/{item}`, the
+    /// queue's changes (see [Routes](crate#routes)), and the `queue` topic of the live
+    /// updates. Without this there are no queue routes.
     ///
-    /// The host's [`ItemDetail`](OpsHost::ItemDetail) is each item's `detail` in the JSON.
-    /// With this crate's `utoipa` feature it must have a schema too ([`DetailSchema`]), which
-    /// the OpenAPI description shows.
+    /// The host's [`ItemDetail`](OpsHost::ItemDetail) is each item's `detail` in the JSON,
+    /// and its [`AddRequest`](OpsHost::AddRequest) each item of the body of `POST /queue`.
+    /// With this crate's `utoipa` feature both must have a schema too ([`DetailSchema`]),
+    /// which the OpenAPI description shows.
     #[must_use]
     pub fn with_queue<P, H>(mut self, queue: QueueOps<P, H>) -> Self
     where
-        P: DeserializeOwned + 'static,
+        P: Serialize + DeserializeOwned + 'static,
         H: OpsHost<P> + 'static,
         H::ItemDetail: DetailSchema,
+        H::AddRequest: DetailSchema,
     {
         self.queue = Some(QueueRoutes {
-            reads: Arc::new(queue),
+            ops: Arc::new(queue),
             #[cfg(feature = "utoipa")]
-            schemas: openapi::QueueSchemas::of::<H::ItemDetail>(),
+            schemas: openapi::QueueSchemas::of::<H::ItemDetail, H::AddRequest>(),
         });
         self
     }
@@ -276,24 +337,24 @@ impl Ops {
     pub fn watcher(&self) -> ChangeWatcher {
         let watcher = ChangeWatcher::new(self.pools.clone());
         match &self.queue {
-            Some(queue) => watcher.with_queue(Arc::clone(&queue.reads)),
+            Some(queue) => watcher.with_queue(Arc::clone(&queue.ops)),
             None => watcher,
         }
     }
 
-    /// The queue's reads. The queue routes are mounted only when there are some.
-    pub(crate) fn queue(&self) -> Result<&dyn QueueReads, OpError> {
+    /// The queue's reads and changes. The queue routes are mounted only when there are some.
+    pub(crate) fn queue(&self) -> Result<&dyn QueueChanges, OpError> {
         match &self.queue {
-            Some(queue) => Ok(queue.reads.as_ref()),
+            Some(queue) => Ok(queue.ops.as_ref()),
             None => Err(OpError::failed("these operations have no queue")),
         }
     }
 }
 
-/// The queue's reads, and what the description says of them.
+/// The queue's reads and changes, and what the description says of them.
 #[derive(Clone)]
 pub(crate) struct QueueRoutes {
-    reads: Arc<dyn QueueReads>,
+    ops: Arc<dyn QueueChanges>,
     #[cfg(feature = "utoipa")]
     pub(crate) schemas: openapi::QueueSchemas,
 }
@@ -301,29 +362,31 @@ pub(crate) struct QueueRoutes {
 impl fmt::Debug for QueueRoutes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QueueRoutes")
-            .field("reads", &self.reads)
+            .field("ops", &self.ops)
             .finish_non_exhaustive()
     }
 }
 
-/// What the host's item detail needs, beyond `Serialize`, to be shown by the routes: with the
-/// `utoipa` feature, a schema (`utoipa::ToSchema`), for the OpenAPI description; without it,
-/// nothing. Every type that has what it needs has it.
+/// What the host's item detail and add request need, beyond serde, to be used by the routes:
+/// with the `utoipa` feature, a schema (`utoipa::ToSchema`), for the OpenAPI description;
+/// without it, nothing. Every type that has what it needs has it, and
+/// [`NoAdd`](runkon_ops::NoAdd) has one.
 ///
-/// So turning the feature on asks a schema of the host's detail type. Only the host builds
-/// this crate, so it is the host's choice.
+/// So turning the feature on asks a schema of the host's detail and add request types. Only
+/// the host builds this crate, so it is the host's choice.
 #[cfg(feature = "utoipa")]
 pub trait DetailSchema: utoipa::ToSchema {}
 
 #[cfg(feature = "utoipa")]
 impl<T: utoipa::ToSchema> DetailSchema for T {}
 
-/// What the host's item detail needs, beyond `Serialize`, to be shown by the routes: with the
-/// `utoipa` feature, a schema (`utoipa::ToSchema`), for the OpenAPI description; without it,
-/// nothing. Every type that has what it needs has it.
+/// What the host's item detail and add request need, beyond serde, to be used by the routes:
+/// with the `utoipa` feature, a schema (`utoipa::ToSchema`), for the OpenAPI description;
+/// without it, nothing. Every type that has what it needs has it, and
+/// [`NoAdd`](runkon_ops::NoAdd) has one.
 ///
-/// So turning the feature on asks a schema of the host's detail type. Only the host builds
-/// this crate, so it is the host's choice.
+/// So turning the feature on asks a schema of the host's detail and add request types. Only
+/// the host builds this crate, so it is the host's choice.
 #[cfg(not(feature = "utoipa"))]
 pub trait DetailSchema {}
 

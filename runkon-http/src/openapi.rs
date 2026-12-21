@@ -10,7 +10,10 @@ use std::collections::BTreeMap;
 
 use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::StatusCode;
-use runkon_ops::{ItemView, QueueView, RefusalCode};
+use runkon_ops::{
+    Added, BeingFixedCleared, ItemChanged, ItemView, QueueView, RefusalCode, Removed,
+};
+use runkon_queue::Placement;
 use serde_json::json;
 use utoipa::openapi::content::ContentBuilder;
 use utoipa::openapi::example::ExampleBuilder;
@@ -18,9 +21,11 @@ use utoipa::openapi::header::HeaderBuilder;
 use utoipa::openapi::path::{HttpMethod, OperationBuilder, ParameterBuilder, ParameterIn};
 use utoipa::openapi::request_body::RequestBodyBuilder;
 use utoipa::openapi::response::{Response, ResponseBuilder};
-use utoipa::openapi::schema::{ComponentsBuilder, Object, ObjectBuilder, Schema, Type};
+use utoipa::openapi::schema::{
+    ArrayBuilder, ComponentsBuilder, Object, ObjectBuilder, Schema, Type,
+};
 use utoipa::openapi::{InfoBuilder, OpenApi, OpenApiBuilder, Paths, Ref, RefOr, Required};
-use utoipa::ToSchema;
+use utoipa::{PartialSchema, ToSchema};
 
 use crate::error::{refusal_status, ApiCode, ErrorBody};
 use crate::routes::{mounted, Route, Verb};
@@ -41,7 +46,7 @@ pub fn with_changes(ops: &Ops) -> OpenApi {
 pub(crate) struct Docs {
     pub(crate) summary: &'static str,
     /// The body it takes, if any.
-    pub(crate) request: Option<SchemaOf>,
+    pub(crate) request: Option<Body>,
     pub(crate) success: Success,
     /// The refusals of its operation.
     pub(crate) refusals: &'static [RefusalCode],
@@ -57,6 +62,23 @@ pub(crate) struct QueryDocs {
     pub(crate) default: &'static str,
 }
 
+/// The body of a request.
+pub(crate) enum Body {
+    Json(SchemaOf),
+    /// The items to add, each the host's add request.
+    AddItems,
+}
+
+impl Body {
+    /// The schema, which for the items to add comes from `ops`.
+    fn schema<'a>(&'a self, ops: &'a Ops) -> Option<&'a SchemaOf> {
+        match self {
+            Self::Json(schema) => Some(schema),
+            Self::AddItems => ops.queue.as_ref().map(|queue| &queue.schemas.add_items),
+        }
+    }
+}
+
 /// The body of a 200.
 pub(crate) enum Success {
     Json(SchemaOf),
@@ -66,6 +88,14 @@ pub(crate) enum Success {
     QueueView,
     /// An item's view, with the host's detail.
     ItemView,
+    /// The items added, with the host's detail.
+    Added,
+    /// The items removed, with the host's detail.
+    Removed,
+    /// An item changed, with the host's detail.
+    ItemChanged,
+    /// An item whose being-fixed mark was cleared, with the host's detail.
+    BeingFixedCleared,
 }
 
 impl Success {
@@ -76,13 +106,23 @@ impl Success {
             Self::Json(schema) | Self::Events(schema) => Some(schema),
             Self::QueueView => queue.map(|schemas| &schemas.queue),
             Self::ItemView => queue.map(|schemas| &schemas.item),
+            Self::Added => queue.map(|schemas| &schemas.added),
+            Self::Removed => queue.map(|schemas| &schemas.removed),
+            Self::ItemChanged => queue.map(|schemas| &schemas.item_changed),
+            Self::BeingFixedCleared => queue.map(|schemas| &schemas.being_fixed_cleared),
         }
     }
 
     fn response(&self, schema: &SchemaOf) -> Response {
         let (description, media) = match self {
-            Self::Json(_) | Self::QueueView | Self::ItemView => ("Done", "application/json"),
             Self::Events(_) => (EVENTS, "text/event-stream"),
+            Self::Json(_)
+            | Self::QueueView
+            | Self::ItemView
+            | Self::Added
+            | Self::Removed
+            | Self::ItemChanged
+            | Self::BeingFixedCleared => ("Done", "application/json"),
         };
         let content = ContentBuilder::new()
             .schema(Some(schema.reference()))
@@ -128,20 +168,65 @@ fn collect<T: ToSchema>(schemas: &mut Schemas) {
     T::schemas(schemas);
 }
 
-/// The schemas of the queue's views, with the host's item detail, which
-/// [`Ops::with_queue`](crate::Ops::with_queue) keeps.
+/// The schemas of the queue's views and results, with the host's item detail, and of the
+/// items to add, with the host's add request, which [`Ops::with_queue`](crate::Ops::with_queue)
+/// keeps.
 #[derive(Clone, Copy)]
 pub(crate) struct QueueSchemas {
     queue: SchemaOf,
     item: SchemaOf,
+    added: SchemaOf,
+    removed: SchemaOf,
+    item_changed: SchemaOf,
+    being_fixed_cleared: SchemaOf,
+    add_items: SchemaOf,
 }
 
 impl QueueSchemas {
-    pub(crate) fn of<D: ToSchema>() -> Self {
+    /// With `D` the host's item detail and `R` its add request.
+    pub(crate) fn of<D: ToSchema, R: ToSchema>() -> Self {
         Self {
             queue: SchemaOf::of::<QueueView<D>>(),
             item: SchemaOf::of::<ItemView<D>>(),
+            added: SchemaOf::of::<Added<D>>(),
+            removed: SchemaOf::of::<Removed<D>>(),
+            item_changed: SchemaOf::of::<ItemChanged<D>>(),
+            being_fixed_cleared: SchemaOf::of::<BeingFixedCleared<D>>(),
+            add_items: SchemaOf::of::<AddItemsOf<R>>(),
         }
+    }
+}
+
+/// The schema of [`AddItems`](crate::AddItems), whose items are the host's add request `R`.
+// Only its type is used, for the schema.
+#[allow(dead_code)]
+struct AddItemsOf<R>(std::marker::PhantomData<R>);
+
+impl<R: ToSchema> PartialSchema for AddItemsOf<R> {
+    fn schema() -> RefOr<Schema> {
+        let items = ArrayBuilder::new().items(Ref::from_schema_name(R::name()));
+        let place: RefOr<Schema> = RefOr::Ref(Ref::from_schema_name(Placement::name()));
+        ObjectBuilder::new()
+            .schema_type(Type::Object)
+            .description(Some(
+                "The items to add, each one of the host's add requests, and where they go: \
+                 by default behind every item.",
+            ))
+            .property("items", items)
+            .required("items")
+            .property("place", place)
+            .into()
+    }
+}
+
+impl<R: ToSchema> ToSchema for AddItemsOf<R> {
+    fn name() -> Cow<'static, str> {
+        Cow::Borrowed("AddItems")
+    }
+
+    fn schemas(schemas: &mut Schemas) {
+        collect::<R>(schemas);
+        collect::<Placement>(schemas);
     }
 }
 
@@ -156,15 +241,21 @@ fn describe(ops: &Ops, with_changes: bool) -> OpenApi {
             continue;
         };
         (success.collect)(&mut schemas);
-        if let Some(request) = &route.docs.request {
+        let request = route
+            .docs
+            .request
+            .as_ref()
+            .and_then(|body| body.schema(ops));
+        if let Some(request) = request {
             (request.collect)(&mut schemas);
         }
         let method = match route.method {
             Verb::Get => HttpMethod::Get,
+            Verb::Post => HttpMethod::Post,
             Verb::Put => HttpMethod::Put,
             Verb::Delete => HttpMethod::Delete,
         };
-        let operation = operation(route, success, with_changes);
+        let operation = operation(route, success, request, with_changes);
         paths.add_path_operation(route.path, vec![method], operation);
     }
     OpenApiBuilder::new()
@@ -183,7 +274,12 @@ fn describe(ops: &Ops, with_changes: bool) -> OpenApi {
         .build()
 }
 
-fn operation(route: &Route, success: &SchemaOf, with_authorizer: bool) -> OperationBuilder {
+fn operation(
+    route: &Route,
+    success: &SchemaOf,
+    request: Option<&SchemaOf>,
+    with_authorizer: bool,
+) -> OperationBuilder {
     let docs = &route.docs;
     let mut operation = OperationBuilder::new()
         .operation_id(Some(route.operation.as_str()))
@@ -217,7 +313,7 @@ fn operation(route: &Route, success: &SchemaOf, with_authorizer: bool) -> Operat
                 .schema(Some(values)),
         );
     }
-    if let Some(request) = &docs.request {
+    if let Some(request) = request {
         let content = ContentBuilder::new()
             .schema(Some(request.reference()))
             .build();

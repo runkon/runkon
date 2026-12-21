@@ -11,15 +11,16 @@ categories = ["web-programming::http-server"]
 
 [features]
 # The OpenAPI description of the routes (`runkon_http::openapi`).
-utoipa = ["dep:utoipa", "dep:serde_json", "runkon-ops/utoipa"]
+utoipa = ["dep:utoipa", "runkon-ops/utoipa"]
 
 [dependencies]
 runkon-ops = { workspace = true }
+runkon-queue = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["json", "query"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = { version = "0.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", optional = true }
+serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tracing = "0.1"
@@ -28,7 +29,6 @@ utoipa = { version = "5", optional = true }
 [dev-dependencies]
 runkon-flow = { workspace = true }
 runkon-pool = { workspace = true }
-runkon-queue = { workspace = true }
 # With its default features, for the server in the example and the docs.
 axum = "0.8"
 serde_json = "1"
