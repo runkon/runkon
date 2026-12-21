@@ -167,6 +167,7 @@ fn the_schemas_match_the_json() {
             "gate_not_found",
             "gate_not_waiting",
             "gate_of_other_run",
+            "gate_not_for_person",
             "step_id_missing",
             "unknown_selection"
         ])
