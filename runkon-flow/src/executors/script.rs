@@ -854,8 +854,8 @@ fn layered_script_cmd(
         ctx.config_dir(),
         None,
     );
-    let Some(found) = crate::dsl::resolve_run(&node.run, working_dir, &layers)
-        .map_err(|e| e.to_string())?
+    let Some(found) =
+        crate::dsl::resolve_run(&node.run, working_dir, &layers).map_err(|e| e.to_string())?
     else {
         tracing::debug!(
             "script '{}': '{}' is left to the shell; running as written",
