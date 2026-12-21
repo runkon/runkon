@@ -23,14 +23,16 @@ use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateDecisionStore,
 };
 use crate::traits::persistence::{
-    fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits, refuse_waiting_status,
-    run_not_found, waiting_on_json, AncestorState, AncestorWait, AncestorWaitStore, FanOutItemRow,
-    FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunStatusWrite,
-    RunStore, StepProgressUpdate, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT,
+    check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
+    refuse_waiting_status, run_not_found, waiting_on_json, AncestorState, AncestorWait,
+    AncestorWaitStore, FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore,
+    NewRun, NewStep, RunFilter, RunParent, RunStatusWrite, RunStore, StepProgressUpdate, StepStore,
+    StepUpdate, ACTIVE_RUNS_LIMIT,
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
-    extract_workflow_title, GateWait, StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep,
+    extract_workflow_title, GateWait, RunSummary, StepProgress, WaitingOn, WorkflowRun,
+    WorkflowRunStep,
 };
 
 /// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
@@ -51,6 +53,87 @@ static STEP_COLUMNS_WITH_PREFIX: std::sync::LazyLock<String> = std::sync::LazyLo
         .collect::<Vec<_>>()
         .join(", ")
 });
+
+/// The run columns [`RunStore::list_runs`] reads: [`RUN_COLUMNS`] without
+/// `definition_snapshot`, plus whether the run has one. Computed once at first access.
+static RUN_SUMMARY_COLUMNS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    let columns = RUN_COLUMNS
+        .split(", ")
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && *c != "definition_snapshot")
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{columns}, definition_snapshot IS NOT NULL AS has_definition_snapshot")
+});
+
+/// The `SELECT` [`RunStore::list_runs`] runs, with its bound values in order. `after` is
+/// the cursor already checked and in canonical form. Shared with the test that checks
+/// the query's plan, so the test checks the query the method runs.
+///
+/// Several statuses run one `status = ?` branch each, joined by `UNION ALL`: a single
+/// `status IN (...)` would read and sort every matching run to find the newest ids.
+/// Each branch stops at `limit`, so the outer sort sees at most `limit` rows per status.
+fn list_runs_query(
+    filter: &RunFilter,
+    after: Option<&str>,
+    limit: usize,
+) -> (String, Vec<rusqlite::types::Value>) {
+    use rusqlite::types::Value;
+    // `limit` is at most LIST_RUNS_LIMIT, checked by the caller, so it fits an i64.
+    let limit = Value::Integer(limit as i64);
+    let mut params: Vec<Value> = Vec::new();
+    let mut select = |status: Option<&str>| {
+        let mut conditions: Vec<&str> = Vec::new();
+        if !filter.include_dismissed {
+            conditions.push("dismissed = 0");
+        }
+        if let Some(status) = status {
+            conditions.push("status = ?");
+            params.push(Value::Text(status.to_string()));
+        }
+        if let Some(name) = &filter.workflow_name {
+            conditions.push("workflow_name = ?");
+            params.push(Value::Text(name.clone()));
+        }
+        match &filter.parent {
+            RunParent::Any => {}
+            RunParent::RootsOnly => conditions.push("parent_workflow_run_id IS NULL"),
+            RunParent::ChildrenOf(parent) => {
+                conditions.push("parent_workflow_run_id = ?");
+                params.push(Value::Text(parent.clone()));
+            }
+        }
+        if let Some(after) = after {
+            conditions.push("id < ?");
+            params.push(Value::Text(after.to_string()));
+        }
+        let where_clause = if conditions.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", conditions.join(" AND "))
+        };
+        params.push(limit.clone());
+        format!(
+            "SELECT {} FROM workflow_runs{where_clause} ORDER BY id DESC LIMIT ?",
+            *RUN_SUMMARY_COLUMNS
+        )
+    };
+    // A status named twice would list its runs twice.
+    let mut statuses: Vec<String> = filter.statuses.iter().map(|s| s.to_string()).collect();
+    statuses.sort();
+    statuses.dedup();
+    let sql = if statuses.len() <= 1 {
+        select(statuses.first().map(String::as_str))
+    } else {
+        let branches: Vec<String> = statuses
+            .iter()
+            .map(|status| format!("SELECT * FROM ({})", select(Some(status))))
+            .collect();
+        params.push(limit.clone());
+        format!("{} ORDER BY id DESC LIMIT ?", branches.join(" UNION ALL "))
+    };
+    (sql, params)
+}
 
 /// Lease fence shared by the terminal update, the already-terminal check and the output
 /// backfill: the write only applies while the run's generation matches the caller's.
@@ -155,7 +238,25 @@ fn read_waiting_on(json: Option<&str>, run_id: &str, started_at: &str) -> Option
     }
 }
 
+/// A run row read with [`RUN_COLUMNS`].
 fn row_to_run(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRun> {
+    let definition_snapshot: Option<String> = row.get("definition_snapshot")?;
+    let summary = row_to_summary(row, definition_snapshot.is_some())?;
+    Ok(summary.into_run(definition_snapshot))
+}
+
+/// A run row read with [`RUN_SUMMARY_COLUMNS`], for [`RunStore::list_runs`].
+fn row_to_listed_run(row: &rusqlite::Row) -> rusqlite::Result<RunSummary> {
+    let has_definition_snapshot: bool = row.get("has_definition_snapshot")?;
+    row_to_summary(row, has_definition_snapshot)
+}
+
+/// The columns [`row_to_run`] and [`row_to_listed_run`] share: every run column but
+/// `definition_snapshot`.
+fn row_to_summary(
+    row: &rusqlite::Row,
+    has_definition_snapshot: bool,
+) -> rusqlite::Result<RunSummary> {
     let id: String = row.get("id")?;
     let dry_run_int: i64 = row.get("dry_run")?;
     let inputs_json: Option<String> = row.get("inputs")?;
@@ -168,9 +269,8 @@ fn row_to_run(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRun> {
     let blocked_on_json: Option<String> = row.get("blocked_on")?;
     let waiting_on = read_waiting_on(blocked_on_json.as_deref(), &id, &started_at);
     let dismissed_int: i64 = row.get("dismissed")?;
-    let definition_snapshot: Option<String> = row.get("definition_snapshot")?;
     let workflow_title: Option<String> = row.get("workflow_title")?;
-    Ok(WorkflowRun {
+    Ok(RunSummary {
         id,
         workflow_name: row.get("workflow_name")?,
         parent_run_id: row.get("parent_run_id")?,
@@ -181,7 +281,7 @@ fn row_to_run(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRun> {
         ended_at: row.get("ended_at")?,
         result_summary: row.get("result_summary")?,
         error: row.get("error")?,
-        definition_snapshot,
+        has_definition_snapshot,
         inputs,
         parent_workflow_run_id: row.get("parent_workflow_run_id")?,
         iteration: row.get("iteration")?,
@@ -435,6 +535,15 @@ CREATE INDEX IF NOT EXISTS idx_workflow_runs_status
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent_workflow_run_id
     ON workflow_runs(parent_workflow_run_id);
 
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_workflow_name_id
+    ON workflow_runs(workflow_name, id);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_parent_id
+    ON workflow_runs(parent_workflow_run_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_status_id
+    ON workflow_runs(status, id);
+
 CREATE INDEX IF NOT EXISTS idx_workflow_run_steps_run
     ON workflow_run_steps(workflow_run_id);
 
@@ -525,7 +634,8 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
     record_version(conn, 1, "canonical schema")?;
     migrate_v2_widen_step_role_check(conn)?;
     migrate_v3_widen_status_checks(conn)?;
-    migrate_v4_add_step_progress_columns(conn)
+    migrate_v4_add_step_progress_columns(conn)?;
+    migrate_v5_list_runs_indexes(conn)
 }
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
@@ -660,6 +770,16 @@ fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> 
         widen_table_check(conn, table, old_check, new_check, what)?;
     }
     record_version(conn, 3, V3_DESCRIPTION)
+}
+
+const V5_DESCRIPTION: &str = "indexes for list_runs (#374)";
+
+/// v5: the `workflow_runs` indexes [`RunStore::list_runs`] reads by, one per filter and
+/// ordered by id: `(workflow_name, id)`, `(parent_workflow_run_id, id)` and
+/// `(status, id)`. [`CANONICAL_SCHEMA_DDL`] creates them, also on an existing database
+/// (`IF NOT EXISTS`); this step records the version.
+fn migrate_v5_list_runs_indexes(conn: &Connection) -> Result<(), EngineError> {
+    record_version(conn, 5, V5_DESCRIPTION)
 }
 
 /// Rebuild `table` with `old_check` replaced by `new_check` when its stored CREATE SQL
@@ -873,6 +993,19 @@ impl SqliteWorkflowPersistence {
         self.conn.lock().map_err(|_| {
             EngineError::Persistence("SqliteWorkflowPersistence: mutex poisoned".into())
         })
+    }
+
+    /// Test helper: set the `dismissed` flag of `run_id`, as a host does. Nothing in
+    /// runkon writes it. Mirrors `InMemoryWorkflowPersistence::set_run_dismissed`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_run_dismissed(&self, run_id: &str, dismissed: bool) {
+        self.lock()
+            .expect("test helper: connection mutex is not poisoned")
+            .execute(
+                "UPDATE workflow_runs SET dismissed = ?2 WHERE id = ?1",
+                rusqlite::params![run_id, dismissed as i64],
+            )
+            .expect("test helper: setting dismissed succeeds");
     }
 
     /// Test helper: clear the lease owner for `run_id` and keep a `grace_secs` lease, as a
@@ -1409,6 +1542,23 @@ impl RunStore for SqliteWorkflowPersistence {
                 rusqlite::params_from_iter(status_strings.iter()),
                 row_to_run,
             )
+            .map_err(db_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
+    }
+
+    fn list_runs(
+        &self,
+        filter: &RunFilter,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunSummary>, EngineError> {
+        let after = check_list_args(after, limit)?;
+        let (sql, params) = list_runs_query(filter, after.as_deref(), limit);
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(params), row_to_listed_run)
             .map_err(db_err)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)
@@ -2261,7 +2411,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(violations, 0);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -2271,7 +2421,7 @@ mod tests {
         let sql = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
         assert_eq!(steps_sql(&conn), sql);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
     }
 
     /// `legacy_db()` plus a host-added column and a trigger. `ALTER TABLE ADD COLUMN`
@@ -2357,7 +2507,7 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1, "foreign_keys must be restored after the rebuild");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -2441,7 +2591,7 @@ mod tests {
                  VALUES ('s', 'r', 'script', 'stopped');",
         )
         .unwrap();
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -2505,7 +2655,7 @@ mod tests {
                 [],
             )
             .is_err());
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
     }
 
     /// A v2-era database (runkon's DDL before #256 and #257: no `'stopped'`, no
@@ -2541,7 +2691,7 @@ mod tests {
             [],
         )
         .expect("a migrated table must admit role 'loop'");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
     }
 
     /// A database already at the current v3 is not rebuilt again.
@@ -2574,7 +2724,7 @@ mod tests {
 
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
         let applied_again: String = conn
             .query_row(
                 "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
@@ -2597,7 +2747,7 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -2684,8 +2834,11 @@ mod tests {
             "idx_steps_status_gate",
             "idx_workflow_run_steps_child_run_id",
             "idx_workflow_run_steps_run",
+            "idx_workflow_runs_parent_id",
             "idx_workflow_runs_parent_workflow_run_id",
             "idx_workflow_runs_status",
+            "idx_workflow_runs_status_id",
+            "idx_workflow_runs_workflow_name_id",
         ] {
             assert!(
                 indexes.contains(&(*expected).to_string()),
@@ -4301,7 +4454,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"progress".to_string()));
             assert!(columns.contains(&"last_output_at".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -4313,7 +4466,7 @@ mod tests {
         let c = conn.lock().unwrap();
         assert_eq!(step_columns(&c), columns);
         assert_eq!(steps_sql(&c), sql);
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5]);
     }
 
     /// A host table that already has the columns (its own migration added them) isn't
@@ -4331,7 +4484,62 @@ mod tests {
         let before = (steps_sql(&conn), step_columns(&conn));
         create_canonical_schema(&conn).unwrap();
         assert_eq!((steps_sql(&conn), step_columns(&conn)), before);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5]);
+    }
+
+    /// A v4 database without the `list_runs` indexes: migrating creates them, keeps the
+    /// row and a host column, and records v5.
+    #[test]
+    fn migrate_from_v4_adds_the_list_runs_indexes() {
+        let indexes = [
+            "idx_workflow_runs_workflow_name_id",
+            "idx_workflow_runs_parent_id",
+            "idx_workflow_runs_status_id",
+        ];
+        let existing = |conn: &rusqlite::Connection| -> Vec<&str> {
+            indexes
+                .into_iter()
+                .filter(|name| {
+                    conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' \
+                         AND tbl_name = 'workflow_runs' AND name = ?1)",
+                        [name],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(CANONICAL_SCHEMA_DDL).unwrap();
+        for name in indexes {
+            conn.execute_batch(&format!("DROP INDEX {name}")).unwrap();
+        }
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        for v in 1..=4 {
+            record_version(&conn, v, "earlier").unwrap();
+        }
+        conn.execute_batch(
+            "ALTER TABLE workflow_runs ADD COLUMN worktree_id TEXT;
+             INSERT INTO workflow_runs (id, workflow_name, worktree_id)
+                 VALUES ('r1', 'wf', 'wt1');",
+        )
+        .unwrap();
+        assert!(existing(&conn).is_empty());
+
+        let conn = shared(conn);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        p.migrate().unwrap();
+        let c = conn.lock().unwrap();
+        assert_eq!(existing(&c), indexes);
+        let row: (String, String) = c
+            .query_row("SELECT id, worktree_id FROM workflow_runs", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(row, ("r1".to_string(), "wt1".to_string()));
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5]);
     }
 
     /// A stored progress value that doesn't parse reads as none instead of failing.
@@ -4375,5 +4583,138 @@ mod tests {
             p.get_run(&id).unwrap().unwrap().status,
             WorkflowRunStatus::Cancelled
         );
+    }
+
+    /// The plan SQLite picks for the query `list_runs` runs: each step's parent step
+    /// and its description.
+    fn list_runs_plan(
+        conn: &rusqlite::Connection,
+        filter: &crate::traits::persistence::RunFilter,
+        after: Option<&str>,
+    ) -> Vec<(i64, String)> {
+        let (sql, params) = super::list_runs_query(filter, after, 50);
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(rusqlite::params_from_iter(params), |r| {
+            Ok((r.get::<_, i64>(1)?, r.get::<_, String>(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap()
+    }
+
+    /// Whether the plan sorts rows straight from `workflow_runs`, which reads every
+    /// match before `LIMIT` applies: a sort step beside the step that reads the table.
+    fn sorts_all_matches(plan: &[(i64, String)]) -> bool {
+        plan.iter().any(|(parent, line)| {
+            line.starts_with("SEARCH workflow_runs")
+                && plan
+                    .iter()
+                    .any(|(p, l)| p == parent && l.contains("TEMP B-TREE FOR ORDER BY"))
+        })
+    }
+
+    /// Whether a plan line reads every row of `workflow_runs` with no index.
+    fn is_full_scan(line: &str) -> bool {
+        let line = line.replace("SCAN TABLE ", "SCAN ");
+        line.starts_with("SCAN workflow_runs") && !line.contains(" USING ")
+    }
+
+    #[test]
+    fn list_runs_uses_an_index_for_each_common_filter() {
+        use crate::status::WorkflowRunStatus;
+        use crate::traits::persistence::RunFilter;
+
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_canonical_schema(&conn).unwrap();
+        // Several thousand runs, with no ANALYZE: hosts don't run it.
+        let statuses = ["pending", "running", "completed", "failed", "cancelled"];
+        let tx = conn.transaction().unwrap();
+        let mut ids: Vec<String> = Vec::new();
+        for i in 0..5000usize {
+            let id = ulid::Ulid::new().to_string();
+            let parent = (i % 3 == 0).then(|| ids.last().cloned()).flatten();
+            tx.execute(
+                "INSERT INTO workflow_runs \
+                 (id, workflow_name, parent_run_id, status, started_at, \
+                  parent_workflow_run_id, dismissed) \
+                 VALUES (?1, ?2, '', ?3, '2026-01-01T00:00:00Z', ?4, ?5)",
+                rusqlite::params![
+                    id,
+                    format!("wf-{}", i % 40),
+                    statuses[i % statuses.len()],
+                    parent,
+                    (i % 10 == 0) as i64,
+                ],
+            )
+            .unwrap();
+            ids.push(id);
+        }
+        tx.commit().unwrap();
+        let cursor = ids[2500].clone();
+
+        // No filter: the walk of the primary key in id order, which LIMIT bounds, and a
+        // search on the id with a cursor.
+        for filter in [RunFilter::new(), RunFilter::new().include_dismissed(true)] {
+            let plan = list_runs_plan(&conn, &filter, None);
+            assert!(
+                !plan.iter().any(|(_, l)| is_full_scan(l)),
+                "{filter:?}: {plan:?}"
+            );
+            let plan = list_runs_plan(&conn, &filter, Some(&cursor));
+            assert!(
+                plan.iter()
+                    .any(|(_, l)| l.starts_with("SEARCH workflow_runs") && l.contains("id<?")),
+                "{filter:?} with a cursor: {plan:?}"
+            );
+        }
+
+        // Each selective filter: a search on an index led by its own column.
+        let selective = [
+            (RunFilter::new().workflow_name("wf-7"), "(workflow_name=?"),
+            (
+                RunFilter::new().children_of(ids[10].clone()),
+                "(parent_workflow_run_id=?",
+            ),
+            (RunFilter::new().roots_only(), "(parent_workflow_run_id=?"),
+            (
+                RunFilter::new().statuses([WorkflowRunStatus::Failed]),
+                "(status=?",
+            ),
+            (
+                RunFilter::new()
+                    .statuses([WorkflowRunStatus::Completed, WorkflowRunStatus::Failed]),
+                "(status=?",
+            ),
+        ];
+        for (filter, search) in selective {
+            // One search per status, each on the index that keeps its ids in order.
+            let by_status = !filter.statuses.is_empty();
+            for after in [None, Some(cursor.as_str())] {
+                let plan = list_runs_plan(&conn, &filter, after);
+                assert!(
+                    !plan.iter().any(|(_, l)| is_full_scan(l)),
+                    "{filter:?}: {plan:?}"
+                );
+                let searches: Vec<&str> = plan
+                    .iter()
+                    .map(|(_, l)| l.as_str())
+                    .filter(|l| l.starts_with("SEARCH workflow_runs"))
+                    .collect();
+                assert_eq!(
+                    searches.len(),
+                    filter.statuses.len().max(1),
+                    "{filter:?}, cursor {after:?}: {plan:?}"
+                );
+                assert!(
+                    searches.iter().all(|l| l.contains(search)
+                        && (!by_status || l.contains("idx_workflow_runs_status_id "))),
+                    "{filter:?}, cursor {after:?}: expected a search on {search}: {plan:?}"
+                );
+                assert!(
+                    !sorts_all_matches(&plan),
+                    "{filter:?}, cursor {after:?}: {plan:?}"
+                );
+            }
+        }
     }
 }
