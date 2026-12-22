@@ -5,6 +5,15 @@
 # test-utils) is linted in verify too.
 clippy_args = ["--all-features"]
 
+# The DB Migrations detect script's fixture test, as CI's pipeline-scripts job runs it:
+# verify runs it when the script or its tests change (`**` crosses folders, #414).
+[[test_when]]
+paths = [".conductor/scripts/detect-db-migrations.sh", ".conductor/scripts/tests/**"]
+run = ".conductor/scripts/tests/detect-db-migrations.test.sh"
+
+# No [path_crates] or [path_tests]: no crate test reads a file outside its crate, so
+# neither has a path to map to a crate's tests.
+
 # The features each crate's tests need, as in CI's test job. runkon-flow's sqlite
 # feature gates the SQLite persistence backend and its tests (#128); runkon-pool's
 # gates the SQLite pool store and its half of the conformance suite (#283); runkon-queue's
