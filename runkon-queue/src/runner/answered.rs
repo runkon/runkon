@@ -202,6 +202,10 @@ where
 
     /// [`grant_and_resume`](Self::grant_and_resume) `item`'s suspended `run` with the place
     /// it gave back at `gate`.
+    ///
+    /// The run resumes with its item's position, and the host's
+    /// [`pool_priority`](QueueHost::pool_priority) isn't asked: a run whose gate was answered
+    /// keeps the gate priority, ahead of every answer the host can give.
     fn resume_with_place(
         &self,
         item: &StoredItem,

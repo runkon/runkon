@@ -22,8 +22,10 @@ set -euo pipefail
 # one reviewer run. A miss is possible when a changed line inside a multi-line
 # SQL string carries no keyword and its hunk header is an `impl` line.
 #
-# BASE_BRANCH, SCOPE and SINCE are injected by the workflow (see
-# detect-workflow-changes.sh).
+# BASE_BRANCH, SCOPE, SINCE and SCOPE_PATHS are injected by the workflow (see
+# detect-workflow-changes.sh). lib-diff-range.sh's resolve_diff_range and
+# changed_files_to read SCOPE_PATHS: a conflict-resolution re-review limits the
+# changed files to it (#4211), and the per-file diffs below follow that list.
 # lib-diff-range.sh comes from the pipeline base; lib_path finds it (conductor 0.25.0+).
 # shellcheck source=lib-path.sh
 source "$(d=$(dirname "${BASH_SOURCE[0]}"); [ -f "$d/lib-path.sh" ] && echo "$d/lib-path.sh" \
