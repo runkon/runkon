@@ -21,6 +21,7 @@ The guarantees every backend gives (atomic methods, compare-and-set on owner tok
 | timestamp | A UTC time. The crate writes it from the caller's `now` on every insert and update, so no column needs a time default, and a backend never fills one from its own clock. The SQLite backend stores RFC 3339 text, and `lease_until` as `YYYY-MM-DD HH:MM:SS`. |
 | text | Free text. |
 | integer | A 64-bit signed integer. |
+| real | A 64-bit floating-point number. |
 | boolean | True or false (SQLite: `0`/`1`). |
 | json | Text holding JSON in the shape given. |
 | enum | Text from a fixed set of values, given per column. A backend may enforce the set (SQLite uses a `CHECK`). |
@@ -72,6 +73,8 @@ The primary key on `id` serves `list_runs` with no other filter: it reads the ne
 The filter holds statuses (any, when empty), an exact workflow name, roots only or the children of one run (by `parent_workflow_run_id`), and whether dismissed runs count: runs with `dismissed` set are left out unless the filter asks for them. A list leaves `definition_snapshot` out of each row and returns whether the run has one instead; `get_run` reads it.
 
 A backend for another database needs an index for each filter, ordered by `id`, as the ones above are, so a page of a filtered list doesn't read the whole table.
+
+Each listed run also carries its own usage totals (`RunSummary::cost_usd`, `input_tokens`, `output_tokens`, `cache_read_tokens` and `cache_write_tokens`): the sums of its `workflow_step_usage` rows, its child runs' not included. A run with no rows has none (null, not 0). They are read for the whole page at once, not once per run: the SQLite backend joins the page to one grouped read of `workflow_step_usage` restricted to the page's ids, which uses the table's `run_id` index, and a backend for another database needs that index too.
 
 ## `workflow_run_steps`
 
@@ -146,6 +149,32 @@ Uniqueness: `(step_run_id, item_type, item_id)`. Inserting an item that already 
 
 Index: `(step_run_id, status)`, for a step's items, optionally by status (`get_fan_out_items`).
 
+## `workflow_step_usage`
+
+One row per agent step attempt that completed with a token or cost metric: what the attempt used, as its executor reported it. Added in schema version 8.
+
+| Column | Type | Null | Default | Meaning |
+|---|---|---|---|---|
+| `id` | id | no | | Primary key. |
+| `run_id` | id | no | | References `workflow_runs.id` with `ON DELETE CASCADE`: deleting a run deletes its usage rows, so a host that deletes runs needn't clear them first. A write for a run that doesn't exist is refused. |
+| `step_id` | id | no | | The `workflow_run_steps.id` of the attempt's step row. Not a foreign key. |
+| `attempt` | integer | no | | The attempt, counted from 0. |
+| `model` | text | yes | | The model the step asked for: the workflow's override, or else the agent's own `model:`. Not a model a runtime reported back. Null when neither names one. |
+| `input_tokens` | integer | yes | | |
+| `output_tokens` | integer | yes | | |
+| `cache_read_tokens` | integer | yes | | |
+| `cache_write_tokens` | integer | yes | | Tokens written to the prompt cache. |
+| `cost_usd` | real | yes | | The cost in US dollars, as the executor priced it. Null when the executor reports tokens but no price: runkon keeps no price table. |
+| `recorded_at` | timestamp | no | | Set from the caller's `now` when the row is written. |
+
+Index: `run_id`, for a run's rows (`StepStore::step_usage`), a run tree's sums (`run_usage`), and the totals `list_runs` reads.
+
+When rows are written: the engine writes one after an agent step attempt's terminal update (a `call` agent, an `on_fail` agent, a `parallel` branch), from the executor's metric metadata, when the attempt reports any token or cost value. A failed attempt writes none; a retried step that then completes writes one row, with the number of its completed attempt. Script, gate and `foreach` steps write none, and neither does a `call workflow` step: its child run's own agent steps write theirs in the child run. Usage is reporting data: the write isn't fenced by the lease, and a failed write is logged and never fails the step or the run.
+
+Reading it back: `StepStore::step_usage(run_id)` gives a run's rows in order of `recorded_at`, then `id`. `run_usage(run_id, include_children)` sums a run's rows and, with `include_children`, its descendants' by `parent_workflow_run_id`, walked breadth-first at most 64 levels down; deeper runs are left out with a warning. Each sum is of the non-null values, null when every value is null; a run (or tree) with no rows has no usage at all. The three methods have defaults on `StepStore` (the write does nothing; the reads give nothing), so a host's own store compiles unchanged.
+
+A host that runs its own migrations on these tables (`from_shared_connection`) adds the table and its index from `CANONICAL_SCHEMA_DDL`. Until it does, the SQLite store lists runs with no totals, reads no usage, and the engine logs a warning for each usage write it can't make.
+
 ## The wake counter
 
 The workflow store raises the database's wake counter, `runkon_wake` (described in `storage/pool-tables.md`), in the same transaction as each write that can let something start, and only when the write changed a row: a terminal status written to a run (it ended), `set_run_waiting` (it suspended), and a recorded `approve_gate` or `reject_gate`. A host that owns these tables (`from_shared_connection`) or writes run state itself creates the table (`runkon_pool::create_wake_table`) and calls `runkon_pool::raise_wake` in the same transaction as those writes; without it, the queue runner learns of them at its next interval.
@@ -171,5 +200,6 @@ Versions so far:
 | 5 | Add the `workflow_runs` indexes `list_runs` reads by: `(workflow_name, id)`, `(parent_workflow_run_id, id)` and `(status, id)`. Only indexes the table lacks are created (`IF NOT EXISTS`); no column or row changes. |
 | 6 | Add the nullable `workflow_run_steps.script_file` and `script_layer` columns. Only columns the table lacks are added; no existing column or row changes. A host that runs its own migrations on these tables adds the two columns itself (`script_file TEXT NULL`, `script_layer TEXT NULL`) before running this build: the SQLite store reads them with every step and writes them when a script step's attempt starts. |
 | 7 | Create `runkon_wake`, the wake counter, with its one row at 0, unless the pool or queue migration created it already. |
+| 8 | Create `workflow_step_usage` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
 
 The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.

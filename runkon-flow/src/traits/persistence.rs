@@ -59,7 +59,10 @@ use crate::cancellation_reason::CancellationReason;
 use crate::dsl::GateKind;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
-use crate::types::{RunSummary, StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep};
+use crate::types::{
+    RunSummary, StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun,
+    WorkflowRunStep,
+};
 
 pub use crate::traits::gate_approval_store::{
     gate_approval_state_from_fields, GateAnswer, GateApprovalState, GateApprovalStore,
@@ -129,8 +132,47 @@ pub(crate) fn refuse_waiting_status(status: &WorkflowRunStatus) -> Result<(), En
     Ok(())
 }
 
-/// How many ancestors [`walk_ancestors`] visits before it stops.
-const MAX_ANCESTOR_DEPTH: usize = 64;
+/// How many ancestors [`walk_ancestors`] visits before it stops, and how many levels of
+/// descendants [`walk_descendants`] goes down.
+pub(crate) const MAX_ANCESTOR_DEPTH: usize = 64;
+
+/// `run_id` and its descendants, breadth-first by `parent_workflow_run_id`, each once.
+/// `children_of` returns the direct children of a level's runs.
+///
+/// The walk goes [`MAX_ANCESTOR_DEPTH`] levels down. Runs deeper than that are left out,
+/// with a warning; a run seen before (a `parent_workflow_run_id` cycle) is not visited
+/// again.
+pub(crate) fn walk_descendants(
+    run_id: &str,
+    mut children_of: impl FnMut(&[String]) -> Result<Vec<String>, EngineError>,
+) -> Result<Vec<String>, EngineError> {
+    let mut visited = std::collections::HashSet::from([run_id.to_string()]);
+    let mut all = vec![run_id.to_string()];
+    let mut level = vec![run_id.to_string()];
+    let mut depth = 0;
+    while !level.is_empty() {
+        let next: Vec<String> = children_of(&level)?
+            .into_iter()
+            .filter(|id| visited.insert(id.clone()))
+            .collect();
+        if next.is_empty() {
+            break;
+        }
+        if depth == MAX_ANCESTOR_DEPTH {
+            tracing::warn!(
+                run_id,
+                depth,
+                left_out = next.len(),
+                "descendant walk stopped at its depth limit; deeper runs are left out"
+            );
+            break;
+        }
+        depth += 1;
+        all.extend(next.iter().cloned());
+        level = next;
+    }
+    Ok(all)
+}
 
 /// Visit the ancestors of `run_id`, from its direct parent `parent` up. `visit` returns
 /// the ancestor's own parent to go on, or a value to stop with.
@@ -699,6 +741,11 @@ pub trait RunStore: Send + Sync {
     ///
     /// A backend needs an index for each filter, ordered by id, to answer a page without
     /// reading the whole table: `docs/storage/workflow-tables.md` lists SQLite's.
+    ///
+    /// **Usage totals.** Each summary carries the run's own summed usage
+    /// ([`RunSummary::cost_usd`] and the token totals), its children's not included, read
+    /// for the whole page at once rather than once per run. A run with no usage rows has
+    /// `None`, not 0.
     fn list_runs(
         &self,
         filter: &RunFilter,
@@ -867,6 +914,49 @@ pub trait StepStore: Send + Sync {
         step_id: &str,
         update: StepProgressUpdate,
     ) -> Result<(), EngineError>;
+
+    /// Record the tokens and cost of one agent step attempt: a row of
+    /// `workflow_step_usage` with a new ULID id and `recorded_at = now`. `step_id` is the
+    /// step's row id and `attempt` its attempt, counted from 0.
+    ///
+    /// - **Not fenced:** usage is reporting data, written after the step's terminal update.
+    /// - A missing run is an `EngineError::Persistence`; the step row isn't checked.
+    /// - The engine writes a row for each agent step attempt that completed with a token
+    ///   or cost metric, and logs a failed write without failing the step.
+    ///
+    /// The default writes nothing, so a host store without the table compiles unchanged.
+    fn record_step_usage(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        attempt: u32,
+        usage: &StepUsage,
+        now: DateTime<Utc>,
+    ) -> Result<(), EngineError> {
+        let _ = (run_id, step_id, attempt, usage, now);
+        Ok(())
+    }
+
+    /// The usage rows of a run (not its children), in order of `recorded_at`, then `id`.
+    /// Empty for an unknown run or a run with no rows. The default returns none.
+    fn step_usage(&self, run_id: &str) -> Result<Vec<StepUsageRow>, EngineError> {
+        let _ = run_id;
+        Ok(Vec::new())
+    }
+
+    /// The summed usage of a run and, with `include_children`, of its descendants by
+    /// `parent_workflow_run_id`, walked breadth-first and at most 64 levels down (deeper
+    /// runs are left out, with a warning). `None` for an unknown run or when the run (or
+    /// the tree) has no rows; a total is `None` when every row's value is null. The
+    /// default returns `None`.
+    fn run_usage(
+        &self,
+        run_id: &str,
+        include_children: bool,
+    ) -> Result<Option<UsageTotals>, EngineError> {
+        let _ = (run_id, include_children);
+        Ok(None)
+    }
 }
 
 /// The live state of a running step, as [`StepStore::set_step_progress`] writes it.
@@ -1112,6 +1202,61 @@ mod tests {
             Some((id.parse::<usize>().expect("number") + 1).to_string())
         });
         assert_eq!(seen.len(), MAX_ANCESTOR_DEPTH - 1);
+    }
+
+    /// The descendants a walk finds when run `n` has the single child `n + 1`, up to `last`.
+    fn chain_descendants(last: usize) -> Vec<String> {
+        walk_descendants("0", |level| {
+            Ok(level
+                .iter()
+                .map(|id| id.parse::<usize>().expect("number") + 1)
+                .filter(|child| *child <= last)
+                .map(|child| child.to_string())
+                .collect())
+        })
+        .expect("walk")
+    }
+
+    #[test]
+    fn a_descendant_walk_returns_the_run_and_its_tree_breadth_first() {
+        let tree: HashMap<&str, Vec<&str>> = HashMap::from([
+            ("root", vec!["a", "b"]),
+            ("a", vec!["a1"]),
+            ("b", vec!["b1", "b2"]),
+        ]);
+        let seen = walk_descendants("root", |level| {
+            Ok(level
+                .iter()
+                .flat_map(|id| tree.get(id.as_str()).cloned().unwrap_or_default())
+                .map(String::from)
+                .collect())
+        })
+        .expect("walk");
+        assert_eq!(seen, ["root", "a", "b", "a1", "b1", "b2"]);
+    }
+
+    #[test]
+    fn a_descendant_walk_stops_at_the_depth_limit() {
+        assert_eq!(chain_descendants(10).len(), 11);
+        assert_eq!(
+            chain_descendants(MAX_ANCESTOR_DEPTH).len(),
+            MAX_ANCESTOR_DEPTH + 1
+        );
+        let capped = chain_descendants(MAX_ANCESTOR_DEPTH + 5);
+        assert_eq!(capped.len(), MAX_ANCESTOR_DEPTH + 1);
+        assert_eq!(capped.last().map(String::as_str), Some("64"));
+    }
+
+    #[test]
+    fn a_descendant_walk_survives_a_cycle() {
+        let seen = walk_descendants("a", |level| {
+            Ok(level
+                .iter()
+                .map(|id| if id == "a" { "b" } else { "a" }.to_string())
+                .collect())
+        })
+        .expect("walk");
+        assert_eq!(seen, ["a", "b"]);
     }
 
     #[test]
