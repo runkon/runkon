@@ -811,6 +811,7 @@ fn an_answered_run_goes_before_items_the_host_ranks_at_i64_min_and_is_not_ranked
         w.until(&runner, "b works", || w.has_run(b, "work"));
         let c = w.enqueue("work", position);
 
+        w.until(&runner, "a waits at its gate", || w.gate_row(a).is_some());
         w.approve(a);
         let asked_before = asked(a);
         w.until(&runner, "a waits for the place", || w.is_suspended(a));

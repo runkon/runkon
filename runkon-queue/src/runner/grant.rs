@@ -87,7 +87,7 @@ enum Launch {
 /// How the per-poll re-rank ranks one item's waiters, worked out once per poll.
 enum Ranking<P> {
     /// Ask the host, about the item as decoded and the phase it is in.
-    Host(QueueItem<P>, PhaseDef),
+    Host(Box<QueueItem<P>>, PhaseDef),
     /// The item's payload can't be read: its position.
     Position,
     /// The item is in no phase the runner knows: its waiters keep their priority.
@@ -391,7 +391,7 @@ where
             }
         };
         match self.decode(item) {
-            Ok(decoded) => Ranking::Host(decoded, def),
+            Ok(decoded) => Ranking::Host(Box::new(decoded), def),
             Err(e) => {
                 tracing::warn!(
                     "runner: could not ask the host for item {}'s pool priority in phase {}; \
