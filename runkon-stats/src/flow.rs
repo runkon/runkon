@@ -5,9 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::traits::persistence::{
-    RunFilter, RunStore as _, StepStore as _, WorkflowPersistence, LIST_RUNS_LIMIT,
-};
+use runkon_flow::traits::persistence::{RunFilter, WorkflowPersistence, LIST_RUNS_LIMIT};
 use runkon_flow::types::{RunSummary, RunWaitKind, RunWaitRow, WorkflowRun, WorkflowRunStep};
 use runkon_pool::PoolKey;
 
