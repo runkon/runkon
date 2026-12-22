@@ -10,6 +10,7 @@ use axum::routing::get;
 use axum::Router;
 use common::{empty, send, working_ops, Fixed, Reply};
 use runkon_http::{read_only, with_changes, HttpConfig, RequestChecks};
+use runkon_ops::PoolOps;
 
 const RESET: (&str, &str) = ("DELETE", "/pools/agent/capacity");
 
@@ -41,9 +42,13 @@ fn host_route(config: &HttpConfig) -> (Router, Arc<AtomicUsize>) {
 
 /// The host's route and runkon's routes under `/api`, behind the checks of `outer`.
 fn host_with_api(outer: &HttpConfig, inner: HttpConfig) -> Router {
+    host_with_api_over(working_ops(), outer, inner)
+}
+
+fn host_with_api_over(ops: PoolOps, outer: &HttpConfig, inner: HttpConfig) -> Router {
     Router::new()
         .route("/mine", get(|| async { "mine" }))
-        .nest("/api", with_changes(working_ops(), inner, Fixed::yes()))
+        .nest("/api", with_changes(ops, inner, Fixed::yes()))
         .layer(RequestChecks::new(outer))
 }
 
@@ -137,8 +142,10 @@ async fn an_allowed_request_reaches_the_host_route_once() {
 #[tokio::test]
 async fn a_mounted_router_answers_an_allowed_request_as_it_does_alone() {
     let config = HttpConfig::default();
-    let bare = with_changes(working_ops(), config.clone(), Fixed::yes());
-    let app = host_with_api(&config, config.clone());
+    // One set of pools behind both, so the `since` times in the answers are the same.
+    let ops = working_ops();
+    let bare = with_changes(ops.clone(), config.clone(), Fixed::yes());
+    let app = host_with_api_over(ops, &config, config.clone());
     let headers = [("host", "localhost")];
     let expected = call(&bare, ("GET", "/pools"), &headers).await;
     assert_eq!(expected.status, 200, "{}", expected.body);
