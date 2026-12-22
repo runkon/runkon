@@ -41,7 +41,11 @@ fn render_checked(graph: &WorkflowGraph) -> String {
     out
 }
 
-fn draw_with(def: &WorkflowDef, options: &GraphOptions, resolver: Option<&dyn WorkflowResolver>) -> String {
+fn draw_with(
+    def: &WorkflowDef,
+    options: &GraphOptions,
+    resolver: Option<&dyn WorkflowResolver>,
+) -> String {
     let graph = WorkflowGraph::from_def(def, options, resolver).expect("graph must build");
     render_checked(&graph)
 }
@@ -62,7 +66,10 @@ fn diagram(lines: &[&str]) -> String {
 
 fn assert_diagram(actual: &str, expected: &[&str]) {
     let expected = diagram(expected);
-    assert_eq!(actual, expected, "\n--- actual ---\n{actual}\n--- expected ---\n{expected}");
+    assert_eq!(
+        actual, expected,
+        "\n--- actual ---\n{actual}\n--- expected ---\n{expected}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -424,7 +431,8 @@ fn workflow_always_block_is_joined_by_a_dotted_edge() {
 fn always_node_in_a_body() {
     let mut def = parse("workflow nested {\n  call a\n}");
     let inner = parse("workflow inner {\n  call b\n}").body;
-    def.body.push(WorkflowNode::Always(AlwaysNode { body: inner }));
+    def.body
+        .push(WorkflowNode::Always(AlwaysNode { body: inner }));
     assert_diagram(
         &draw_with(&def, &GraphOptions::default(), None),
         &[
@@ -514,7 +522,11 @@ fn child_resolver() -> InMemoryWorkflowResolver {
 #[test]
 fn combined_workflow_at_depth_zero() {
     let resolver = child_resolver();
-    let out = draw_with(&parse(COMBINED_SRC), &GraphOptions::default(), Some(&resolver));
+    let out = draw_with(
+        &parse(COMBINED_SRC),
+        &GraphOptions::default(),
+        Some(&resolver),
+    );
     assert_diagram(
         &out,
         &[
@@ -712,10 +724,7 @@ fn every_label_is_escaped() {
     assert!(out.contains(&format!("{{\"if {cond}\"}}")), "{out}");
     assert!(out.contains(&format!("-->|\"{cond}\"|")), "{out}");
     // The ids keep only letters, digits and `_`.
-    assert!(
-        out.contains("  say__hi___a___b___c___d___e[\""),
-        "{out}"
-    );
+    assert!(out.contains("  say__hi___a___b___c___d___e[\""), "{out}");
 }
 
 // ---------------------------------------------------------------------------
@@ -756,7 +765,11 @@ fn a_step_with_a_validation_error_is_in_the_error_class() {
         .unwrap()
         .with_validation(&report);
     let gate = graph.nodes.iter().find(|n| n.id == "quality_gate").unwrap();
-    assert!(gate.errors[0].contains("missing required"), "{:?}", gate.errors);
+    assert!(
+        gate.errors[0].contains("missing required"),
+        "{:?}",
+        gate.errors
+    );
     assert_diagram(
         &render_checked(&graph),
         &[
@@ -801,7 +814,8 @@ fn a_workflow_level_error_goes_in_a_note() {
     let out = render_checked(&graph);
     let lines: Vec<&str> = out.lines().collect();
     assert!(
-        lines[4].starts_with(r#"  workflow_errors>"Unknown target 'nowhere' in workflow 'targeted'"#),
+        lines[4]
+            .starts_with(r#"  workflow_errors>"Unknown target 'nowhere' in workflow 'targeted'"#),
         "{out}"
     );
     assert_eq!(lines[5], "  class workflow_errors error", "{out}");
@@ -947,8 +961,7 @@ fn a_cycle_is_drawn_once_and_marked() {
 #[test]
 fn the_graph_serializes_with_snake_case_kinds() {
     let resolver = child_resolver();
-    let graph =
-        WorkflowGraph::from_def(&parse(COMBINED_SRC), &depth(1), Some(&resolver)).unwrap();
+    let graph = WorkflowGraph::from_def(&parse(COMBINED_SRC), &depth(1), Some(&resolver)).unwrap();
     let value = serde_json::to_value(&graph).unwrap();
     assert_eq!(value["name"], "ship");
     let kinds = |key: &str| -> Vec<String> {
@@ -966,7 +979,10 @@ fn the_graph_serializes_with_snake_case_kinds() {
     assert!(edges.contains(&"loop_back".to_string()), "{edges:?}");
     assert!(edges.contains(&"condition_true".to_string()), "{edges:?}");
     let subgraphs = kinds("subgraphs");
-    assert!(subgraphs.contains(&"call_workflow".to_string()), "{subgraphs:?}");
+    assert!(
+        subgraphs.contains(&"call_workflow".to_string()),
+        "{subgraphs:?}"
+    );
     assert!(subgraphs.contains(&"parallel".to_string()), "{subgraphs:?}");
 }
 
@@ -981,7 +997,10 @@ const MERMAID_END: &str = "<!-- /graph-example:mermaid -->";
 
 /// The byte range between `start` and `end` in `text`.
 fn section(text: &str, start: &str, end: &str) -> std::ops::Range<usize> {
-    let from = text.find(start).unwrap_or_else(|| panic!("README has no {start:?}")) + start.len();
+    let from = text
+        .find(start)
+        .unwrap_or_else(|| panic!("README has no {start:?}"))
+        + start.len();
     let to = from
         + text[from..]
             .find(end)
@@ -1012,8 +1031,7 @@ fn readme_example_matches_the_renderer() {
         return;
     }
     assert_eq!(
-        &readme[range],
-        rendered,
+        &readme[range], rendered,
         "the README's diagram is stale; run with RUNKON_UPDATE_README=1 to rewrite it"
     );
 }

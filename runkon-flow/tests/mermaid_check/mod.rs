@@ -175,9 +175,13 @@ fn check_edge(from: &str, rest: &str, ids: &HashSet<String>) -> Result<(), Strin
         Some(r) => {
             let (text, after) = quoted(r).ok_or("edge label must be quoted")?;
             check_text(text)?;
-            after.strip_prefix("| ").ok_or("edge label must end with `| `")?
+            after
+                .strip_prefix("| ")
+                .ok_or("edge label must end with `| `")?
         }
-        None => rest.strip_prefix(' ').ok_or("arrow must be followed by a space")?,
+        None => rest
+            .strip_prefix(' ')
+            .ok_or("arrow must be followed by a space")?,
     };
     if !ids.contains(target) {
         return Err(format!("edge to undeclared id `{target}`"));
@@ -186,10 +190,12 @@ fn check_edge(from: &str, rest: &str, ids: &HashSet<String>) -> Result<(), Strin
 }
 
 fn check_text(text: &str) -> Result<(), String> {
-    if let Some(c) = text
-        .chars()
-        .find(|c| matches!(c, '"' | '[' | ']' | '{' | '}' | '|' | '<' | '>' | '`' | '\n'))
-    {
+    if let Some(c) = text.chars().find(|c| {
+        matches!(
+            c,
+            '"' | '[' | ']' | '{' | '}' | '|' | '<' | '>' | '`' | '\n'
+        )
+    }) {
         return Err(format!("unescaped `{c}` in text"));
     }
     let mut rest = text;

@@ -241,7 +241,12 @@ impl WorkflowGraph {
             depth: options.depth,
         };
 
-        b.push_node(&root, START_ID.to_string(), NodeKind::Start, "start".to_string());
+        b.push_node(
+            &root,
+            START_ID.to_string(),
+            NodeKind::Start,
+            "start".to_string(),
+        );
         let flow = b.seq(body, &root, vec![Exit::next(START_ID)]);
         b.push_node(&root, DONE_ID.to_string(), NodeKind::End, "end".to_string());
         b.connect(&flow.exits, &[Entry::next(DONE_ID)]);
@@ -491,7 +496,13 @@ impl Builder<'_> {
         });
     }
 
-    fn open_subgraph(&mut self, scope: &Scope, raw_id: &str, kind: SubgraphKind, title: String) -> String {
+    fn open_subgraph(
+        &mut self,
+        scope: &Scope,
+        raw_id: &str,
+        kind: SubgraphKind,
+        title: String,
+    ) -> String {
         let id = self.alloc(scope, raw_id);
         self.subgraphs.push(Subgraph {
             id: id.clone(),
@@ -537,9 +548,14 @@ impl Builder<'_> {
                     incoming,
                 )
             }
-            WorkflowNode::Script(n) => {
-                self.step(scope, &n.name, NodeKind::Script, n.name.clone(), false, incoming)
-            }
+            WorkflowNode::Script(n) => self.step(
+                scope,
+                &n.name,
+                NodeKind::Script,
+                n.name.clone(),
+                false,
+                incoming,
+            ),
             WorkflowNode::Gate(n) => {
                 let label = if n.name == n.gate_type.as_str() {
                     n.name.clone()
@@ -557,7 +573,12 @@ impl Builder<'_> {
             }
             WorkflowNode::Stop(n) => {
                 let id = self.alloc(scope, "stop");
-                self.push_node(scope, id.clone(), NodeKind::Stop, format!("stop: {}", n.reason));
+                self.push_node(
+                    scope,
+                    id.clone(),
+                    NodeKind::Stop,
+                    format!("stop: {}", n.reason),
+                );
                 let mut flow = self.single(id, incoming);
                 // A stop ends the run: nothing follows it.
                 flow.exits.clear();
@@ -619,7 +640,12 @@ impl Builder<'_> {
                 let back = loop_label(&cond, n.max_iterations, n.max_cost_usd.as_deref());
                 for exit in &body.exits {
                     for entry in &body.entries {
-                        self.edge(&exit.from, &entry.to, Some(back.clone()), EdgeKind::LoopBack);
+                        self.edge(
+                            &exit.from,
+                            &entry.to,
+                            Some(back.clone()),
+                            EdgeKind::LoopBack,
+                        );
                     }
                 }
                 body
@@ -633,7 +659,14 @@ impl Builder<'_> {
                     self.push_node(scope, id.clone(), NodeKind::Do, label);
                     return self.single(id, incoming);
                 }
-                self.block(scope, &raw, SubgraphKind::Do, "do".to_string(), &n.body, incoming)
+                self.block(
+                    scope,
+                    &raw,
+                    SubgraphKind::Do,
+                    "do".to_string(),
+                    &n.body,
+                    incoming,
+                )
             }
             WorkflowNode::Always(n) => {
                 let raw = format!("always_{}", first_name(&n.body).unwrap_or("block"));
@@ -712,7 +745,12 @@ impl Builder<'_> {
         incoming: Vec<Exit>,
     ) -> Flow {
         let id = self.alloc(scope, &format!("{keyword}_{cond}"));
-        self.push_node(scope, id.clone(), NodeKind::Decision, format!("{keyword} {cond}"));
+        self.push_node(
+            scope,
+            id.clone(),
+            NodeKind::Decision,
+            format!("{keyword} {cond}"),
+        );
         self.connect(&incoming, &[Entry::next(&id)]);
         let (into_label, into_kind, past_label, past_kind) = if negated {
             (
@@ -967,7 +1005,13 @@ fn find_focus<'n>(nodes: &'n [WorkflowNode], name: &str) -> Option<&'n WorkflowN
 /// `raw` with every character other than an ASCII letter, digit or `_` replaced by `_`.
 fn sanitize(raw: &str) -> String {
     raw.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 

@@ -43,11 +43,7 @@ pub fn mermaid(graph: &WorkflowGraph) -> String {
     let mut open: Vec<&str> = Vec::new();
     for node in &graph.nodes {
         let chain = ancestors(node.subgraph.as_deref(), &subgraphs);
-        let common = open
-            .iter()
-            .zip(&chain)
-            .take_while(|(a, b)| a == b)
-            .count();
+        let common = open.iter().zip(&chain).take_while(|(a, b)| a == b).count();
         while open.len() > common {
             open.pop();
             let _ = writeln!(out, "{}end", indent(open.len()));

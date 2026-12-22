@@ -201,17 +201,19 @@ where
     if !ctx.valid_targets.is_empty() {
         for target in &def.targets {
             if !ctx.valid_targets.contains(&target.as_str()) {
-                report.errors.push(ValidationError::new(format!(
-                    "Unknown target '{}' in workflow '{}'. Valid targets: {}",
-                    target,
-                    def.name,
-                    ctx.valid_targets.join(", ")
-                ))
+                report.errors.push(
+                    ValidationError::new(format!(
+                        "Unknown target '{}' in workflow '{}'. Valid targets: {}",
+                        target,
+                        def.name,
+                        ctx.valid_targets.join(", ")
+                    ))
                     .with_hint(format!(
-                    "Change '{}' to one of: {}",
-                    target,
-                    ctx.valid_targets.join(", ")
-                )));
+                        "Change '{}' to one of: {}",
+                        target,
+                        ctx.valid_targets.join(", ")
+                    )),
+                );
             }
         }
     }
@@ -244,14 +246,18 @@ fn validate_nodes<F>(
                                 CallTarget::Agent,
                                 name,
                                 n.optional,
-                                || ValidationError::new(format!("Agent '{name}' not found"))
-                                    .at_step(n.agent.step_key()),
+                                || {
+                                    ValidationError::new(format!("Agent '{name}' not found"))
+                                        .at_step(n.agent.step_key())
+                                },
                             ),
-                            Err(e) => report.errors.push(ValidationError::new(format!(
-                                "Could not check optional agent '{}': {e}",
-                                n.agent.label()
-                            ))
-                                .at_step(n.agent.step_key())),
+                            Err(e) => report.errors.push(
+                                ValidationError::new(format!(
+                                    "Could not check optional agent '{}': {e}",
+                                    n.agent.label()
+                                ))
+                                .at_step(n.agent.step_key()),
+                            ),
                         }
                     }
                 }
@@ -277,11 +283,13 @@ fn validate_nodes<F>(
                         }
                     }
                     Err(e) => {
-                        let load_error = || ValidationError::new(format!(
-                            "Sub-workflow '{}' could not be loaded: {}",
-                            n.workflow, e
-                        ))
-                            .at_step(&n.workflow);
+                        let load_error = || {
+                            ValidationError::new(format!(
+                                "Sub-workflow '{}' could not be loaded: {}",
+                                n.workflow, e
+                            ))
+                            .at_step(&n.workflow)
+                        };
                         if matches!(e, WorkflowLoadError::NotFound(_)) {
                             report_missing_target(
                                 report,
@@ -415,44 +423,49 @@ fn validate_foreach_node<F>(
         Ok(child_def) => {
             for input_decl in &child_def.inputs {
                 if input_decl.required && !n.inputs.contains_key(&input_decl.name) {
-                    errors.push(ValidationError::new(format!(
-                        "foreach '{}': child workflow '{}' requires input '{}' \
+                    errors.push(
+                        ValidationError::new(format!(
+                            "foreach '{}': child workflow '{}' requires input '{}' \
                          but it is not in the inputs map",
-                        n.name, n.workflow, input_decl.name
-                    ))
+                            n.name, n.workflow, input_decl.name
+                        ))
                         .with_hint(format!(
-                        "Add `{} = \"{{{{item.*}}}}\"` or a literal value to the inputs block",
-                        input_decl.name
-                    ))
-                        .at_step(&n.name));
+                            "Add `{} = \"{{{{item.*}}}}\"` or a literal value to the inputs block",
+                            input_decl.name
+                        ))
+                        .at_step(&n.name),
+                    );
                 }
             }
         }
         Err(e) => {
-            errors.push(ValidationError::new(format!(
-                "foreach '{}': child workflow '{}' could not be loaded: {}",
-                n.name, n.workflow, e
-            ))
-                .at_step(&n.name));
+            errors.push(
+                ValidationError::new(format!(
+                    "foreach '{}': child workflow '{}' could not be loaded: {}",
+                    n.name, n.workflow, e
+                ))
+                .at_step(&n.name),
+            );
         }
     }
 
     let provider = match ctx.registry.get(&n.over) {
         Some(p) => p,
         None => {
-            errors.push(ValidationError::new(format!(
+            errors.push(
+                ValidationError::new(format!(
                 "foreach '{}': unknown provider '{}' — no ItemProvider registered for this name",
                 n.name, n.over
             ))
-                .at_step(&n.name));
+                .at_step(&n.name),
+            );
             return;
         }
     };
 
     // Scope validation
     if let Err(e) = provider.parse_scope(n.scope.as_ref()) {
-        errors.push(ValidationError::new(format!("foreach '{}': {e}", n.name))
-            .at_step(&n.name));
+        errors.push(ValidationError::new(format!("foreach '{}': {e}", n.name)).at_step(&n.name));
     }
 
     // Scope warnings (e.g. worktrees with no scope falls back to context)
@@ -476,37 +489,43 @@ fn validate_foreach_node<F>(
                 ordered_names.join(", ")
             )
         };
-        errors.push(ValidationError::new(format!(
-            "foreach '{}': ordered = true is not supported by provider '{}'",
-            n.name, n.over
-        ))
+        errors.push(
+            ValidationError::new(format!(
+                "foreach '{}': ordered = true is not supported by provider '{}'",
+                n.name, n.over
+            ))
             .with_hint(hint)
-            .at_step(&n.name));
+            .at_step(&n.name),
+        );
     }
 
     if n.on_child_fail == OnChildFail::SkipDependents && !n.ordered {
-        errors.push(ValidationError::new(format!(
+        errors.push(
+            ValidationError::new(format!(
             "foreach '{}': on_child_fail = skip_dependents has no effect without ordered = true",
             n.name
         ))
             .with_hint("Add `ordered = true` or change on_child_fail to `continue` or `halt`")
-            .at_step(&n.name));
+            .at_step(&n.name),
+        );
     }
 
     // Filter requirements
     if provider.requires_filter() && n.filter.is_empty() {
-        errors.push(ValidationError::new(format!(
-            "foreach '{}': `filter` is required when over = {}",
-            n.name, n.over
-        ))
+        errors.push(
+            ValidationError::new(format!(
+                "foreach '{}': `filter` is required when over = {}",
+                n.name, n.over
+            ))
             .with_hint("Add `filter = { status = \"failed\" }` (or another terminal status)")
-            .at_step(&n.name));
+            .at_step(&n.name),
+        );
     }
 
     if !n.filter.is_empty() {
         if let Err(e) = provider.validate_filter(&n.filter) {
-            errors.push(ValidationError::new(format!("foreach '{}': {e}", n.name))
-                .at_step(&n.name));
+            errors
+                .push(ValidationError::new(format!("foreach '{}': {e}", n.name)).at_step(&n.name));
         }
     }
 }
@@ -530,8 +549,10 @@ fn validate_stop_nodes(nodes: &[WorkflowNode], in_always: bool, errors: &mut Vec
                     );
                 }
                 if n.reason.trim().is_empty() {
-                    errors.push(ValidationError::new("`stop` has an empty reason")
-                        .with_hint("give the reason the run stops, e.g. stop \"PR not ready\""));
+                    errors.push(
+                        ValidationError::new("`stop` has an empty reason")
+                            .with_hint("give the reason the run stops, e.g. stop \"PR not ready\""),
+                    );
                 }
             }
             WorkflowNode::Always(n) => validate_stop_nodes(&n.body, true, errors),
@@ -564,17 +585,23 @@ fn validate_loop_cost_ceilings(
             }
         };
         match ceiling.as_deref() {
-            None if on_max_cost.is_some() => errors.push(ValidationError::new(format!("Loop {step}.{marker} has `on_max_cost` but no `max_cost_usd`"))
-                .with_hint("Add `max_cost_usd`, or remove `on_max_cost`")),
+            None if on_max_cost.is_some() => errors.push(
+                ValidationError::new(format!(
+                    "Loop {step}.{marker} has `on_max_cost` but no `max_cost_usd`"
+                ))
+                .with_hint("Add `max_cost_usd`, or remove `on_max_cost`"),
+            ),
             None => {}
             Some(raw) if super::types::is_cost_template(raw) => {
                 for var in crate::prompt_builder::placeholder_names(raw) {
                     if !declared_inputs.contains(var) {
-                        errors.push(ValidationError::new(format!(
-                            "Loop {step}.{marker}: `max_cost_usd` references '{{{{{var}}}}}', \
+                        errors.push(
+                            ValidationError::new(format!(
+                                "Loop {step}.{marker}: `max_cost_usd` references '{{{{{var}}}}}', \
                              which is not a declared input"
-                        ))
-                            .with_hint(format!("Declare it in the workflow inputs block: `{var}`")));
+                            ))
+                            .with_hint(format!("Declare it in the workflow inputs block: `{var}`")),
+                        );
                     }
                 }
             }
@@ -620,14 +647,16 @@ fn check_bool_input_declared(
     errors: &mut Vec<ValidationError>,
 ) {
     if !bool_inputs.contains(input) {
-        errors.push(ValidationError::new(format!(
-            "Condition references '{}' which is not a declared boolean input",
-            input
-        ))
+        errors.push(
+            ValidationError::new(format!(
+                "Condition references '{}' which is not a declared boolean input",
+                input
+            ))
             .with_hint(format!(
-            "Declare it in the workflow inputs block: `{} boolean`",
-            input
-        )));
+                "Declare it in the workflow inputs block: `{} boolean`",
+                input
+            )),
+        );
     }
 }
 
@@ -685,8 +714,10 @@ where
 
         match path_resolver(run) {
             Err(message) => {
-                errors.push(ValidationError::new(format!("Script step '{}': {message}", node.name))
-                    .at_step(&node.name));
+                errors.push(
+                    ValidationError::new(format!("Script step '{}': {message}", node.name))
+                        .at_step(&node.name),
+                );
             }
             Ok(resolved) => {
                 #[cfg(unix)]
@@ -757,8 +788,10 @@ where
             continue;
         }
         match lookup(run) {
-            Err(e) => report.errors.push(ValidationError::new(format!("Script step '{}': {e}", node.name))
-                .at_step(&node.name)),
+            Err(e) => report.errors.push(
+                ValidationError::new(format!("Script step '{}': {e}", node.name))
+                    .at_step(&node.name),
+            ),
             Ok(None) => {}
             Ok(Some(resolved)) => {
                 #[cfg(unix)]
@@ -785,24 +818,28 @@ fn check_script_unix_permissions(
 ) -> Option<ValidationError> {
     use std::os::unix::fs::PermissionsExt;
     match std::fs::metadata(resolved) {
-        Err(e) => Some(ValidationError::new(format!(
-            "Script step '{}': could not read metadata for '{}': {}",
-            step_name,
-            resolved.display(),
-            e,
-        ))
-            .at_step(step_name)),
+        Err(e) => Some(
+            ValidationError::new(format!(
+                "Script step '{}': could not read metadata for '{}': {}",
+                step_name,
+                resolved.display(),
+                e,
+            ))
+            .at_step(step_name),
+        ),
         Ok(meta) => {
             let mode = meta.permissions().mode();
             if mode & 0o111 == 0 {
-                Some(ValidationError::new(format!(
-                    "Script step '{}': '{}' is not executable (mode {:04o})",
-                    step_name,
-                    resolved.display(),
-                    mode & 0o777,
-                ))
+                Some(
+                    ValidationError::new(format!(
+                        "Script step '{}': '{}' is not executable (mode {:04o})",
+                        step_name,
+                        resolved.display(),
+                        mode & 0o777,
+                    ))
                     .with_hint(format!("Run: chmod +x {}", resolved.display()))
-                    .at_step(step_name))
+                    .at_step(step_name),
+                )
             } else {
                 None
             }
