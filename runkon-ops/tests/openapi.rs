@@ -1,12 +1,12 @@
 //! The types a web API shows or takes have OpenAPI schemas (`utoipa` feature).
 
 use runkon_ops::{
-    Added, AnswerGate, BaseConflictCleared, BeingFixedCleared, CancelRun, Cancelled, CapacityReset, CapacitySet,
-    Changes, ClaimView, GateAnswered, GateView, HolderView, HoldsDropped, IdKind, ItemChanged,
-    ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved, NeedsPerson, NoAdd, PauseRequest,
-    Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId, RemoveItems, Removed,
-    ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunnerView, SetAfter, SetCapacity,
-    StopAsked, StopCancelled, Topic,
+    Added, AnswerGate, BaseConflictCleared, BeingFixedCleared, CancelRun, Cancelled, CapacityReset,
+    CapacitySet, Changes, ClaimView, GateAnswered, GateView, HolderView, HoldsDropped, IdKind,
+    ItemChanged, ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved, NeedsPerson, NoAdd,
+    PauseRequest, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId,
+    RemoveItems, Removed, ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunnerView, SetAfter,
+    SetCapacity, StopAsked, StopCancelled, Topic,
 };
 use utoipa::openapi::schema::Schema;
 use utoipa::openapi::RefOr;
@@ -211,7 +211,12 @@ fn the_change_results_have_schemas_with_the_hosts_detail() {
         ),
         (
             &unmarked,
-            &["BaseConflictCleared", "ItemView", "BaseConflict", "TicketDetail"][..],
+            &[
+                "BaseConflictCleared",
+                "ItemView",
+                "BaseConflict",
+                "TicketDetail",
+            ][..],
         ),
     ] {
         for name in names {

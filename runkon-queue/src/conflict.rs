@@ -71,7 +71,8 @@ mod tests {
         let mut it = item();
         it.advance(t0()).unwrap();
         let before = it.clone();
-        it.set_base_conflict(files(&["a.rs", "b.rs"]), t0()).unwrap();
+        it.set_base_conflict(files(&["a.rs", "b.rs"]), t0())
+            .unwrap();
         assert_eq!(
             it.base_conflict,
             Some(BaseConflict {
@@ -129,7 +130,10 @@ mod tests {
         let mut done = item();
         done.set_base_conflict(files(&["a.rs"]), t0()).unwrap();
         done.close_as_done(t0()).unwrap();
-        assert!(done.base_conflict.is_some(), "no transition clears the mark");
+        assert!(
+            done.base_conflict.is_some(),
+            "no transition clears the mark"
+        );
         assert!(done.clear_base_conflict());
     }
 

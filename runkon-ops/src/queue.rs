@@ -9,10 +9,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use runkon_pool::PoolStatus;
 use runkon_queue::{
-    after_status, holds_or_waits, pool_line, queue_busy_in, wait_for, After, Attempt,
-    BaseConflict, Blocker, BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause,
-    PhaseName, PhaseState, Phases, PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState,
-    RunnerStores, StartHold, StoredItem, Wait, WaitFacts,
+    after_status, holds_or_waits, pool_line, queue_busy_in, wait_for, After, Attempt, BaseConflict,
+    Blocker, BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause, PhaseName, PhaseState,
+    Phases, PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState, RunnerStores, StartHold,
+    StoredItem, Wait, WaitFacts,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -754,7 +754,11 @@ pub(crate) mod schema {
                 ("depends_on", array(reference::<ItemRef>()), true),
                 ("after", nullable(reference::<After>()), false),
                 ("park", nullable(reference::<Park>()), false),
-                ("base_conflict", nullable(reference::<BaseConflict>()), false),
+                (
+                    "base_conflict",
+                    nullable(reference::<BaseConflict>()),
+                    false,
+                ),
                 ("claim", nullable(reference::<ClaimView>()), false),
                 ("attempts", array(reference::<Attempt>()), true),
                 ("max_attempts", u32::schema(), true),

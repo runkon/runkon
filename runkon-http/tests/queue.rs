@@ -8,9 +8,9 @@ use std::sync::Arc;
 use axum::Router;
 use chrono::{Duration, Utc};
 use common::{
-    disk_error, empty, full_queue_ops, json_request, phases, queue_ops, request, send,
-    working_ops, working_queue_ops, Fixed, Reply, Ticket, Tickets, BUSY_ITEM, DONE_ITEM, NO_ITEM,
-    OPEN_ITEM, PARKED_ITEM,
+    disk_error, empty, full_queue_ops, json_request, phases, queue_ops, request, send, working_ops,
+    working_queue_ops, Fixed, Reply, Ticket, Tickets, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM,
+    PARKED_ITEM,
 };
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::traits::persistence::WorkflowPersistence;
@@ -481,8 +481,7 @@ async fn read_only_has_no_changes_of_the_queue() {
 async fn an_item_with_a_base_conflict_shows_it_and_needs_no_person() {
     let queue = Arc::new(InMemoryQueueStore::new());
     let specs = vec![PoolSpec::new("agent", 1), PoolSpec::new("merge:*", 1)];
-    let pools: Arc<dyn PoolStore> =
-        Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"));
+    let pools: Arc<dyn PoolStore> = Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"));
     let runs: Arc<dyn WorkflowPersistence> = Arc::new(InMemoryWorkflowPersistence::new());
     let stores = RunnerStores {
         queue: queue.clone(),
@@ -502,8 +501,11 @@ async fn an_item_with_a_base_conflict_shows_it_and_needs_no_person() {
         .set_base_conflict(OPEN_ITEM, files, now)
         .expect("set_base_conflict");
 
-    let run_ops = RunOps::new(Arc::clone(&runs), Arc::clone(&pools))
-        .with_queue(QueueOps::new(stores.clone(), phases(), Tickets));
+    let run_ops = RunOps::new(Arc::clone(&runs), Arc::clone(&pools)).with_queue(QueueOps::new(
+        stores.clone(),
+        phases(),
+        Tickets,
+    ));
     let ops = Ops::from(PoolOps::new(Arc::clone(&pools)))
         .with_queue(QueueOps::new(stores, phases(), Tickets))
         .with_runs(run_ops);
