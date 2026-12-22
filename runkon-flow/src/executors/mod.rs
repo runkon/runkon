@@ -925,12 +925,7 @@ fn usage_from_metadata(
         cache_write_tokens: parse_metric_i64(metadata, metadata_keys::CACHE_CREATION_INPUT_TOKENS),
         cost_usd: parse_metric_f64(metadata, metadata_keys::COST_USD),
     };
-    let reported = usage.cost_usd.is_some()
-        || usage.input_tokens.is_some()
-        || usage.output_tokens.is_some()
-        || usage.cache_read_tokens.is_some()
-        || usage.cache_write_tokens.is_some();
-    reported.then_some(usage)
+    usage.has_values().then_some(usage)
 }
 
 /// Store the tokens and cost of a completed agent attempt, after its terminal update.

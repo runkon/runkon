@@ -1066,6 +1066,17 @@ pub struct StepUsage {
     pub cost_usd: Option<f64>,
 }
 
+impl StepUsage {
+    /// Whether any token or cost value is set. The model alone is not usage.
+    pub fn has_values(&self) -> bool {
+        self.cost_usd.is_some()
+            || self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_write_tokens.is_some()
+    }
+}
+
 /// One row of the `workflow_step_usage` table, as
 /// [`StepStore::step_usage`](crate::traits::persistence::StepStore::step_usage) reads it.
 #[derive(Debug, Clone, PartialEq, Default, Serialize)]
@@ -1100,18 +1111,29 @@ pub struct UsageTotals {
 impl UsageTotals {
     /// Add one row's values: a `None` value leaves its total as it was.
     pub(crate) fn add(&mut self, usage: &StepUsage) {
+        self.merge(&UsageTotals {
+            cost_usd: usage.cost_usd,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+        });
+    }
+
+    /// Add another set of totals: a `None` value leaves its total as it was.
+    pub(crate) fn merge(&mut self, other: &UsageTotals) {
         fn sum_i64(total: &mut Option<i64>, value: Option<i64>) {
             if let Some(v) = value {
                 *total = Some(total.unwrap_or(0).saturating_add(v));
             }
         }
-        if let Some(v) = usage.cost_usd {
+        if let Some(v) = other.cost_usd {
             self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + v);
         }
-        sum_i64(&mut self.input_tokens, usage.input_tokens);
-        sum_i64(&mut self.output_tokens, usage.output_tokens);
-        sum_i64(&mut self.cache_read_tokens, usage.cache_read_tokens);
-        sum_i64(&mut self.cache_write_tokens, usage.cache_write_tokens);
+        sum_i64(&mut self.input_tokens, other.input_tokens);
+        sum_i64(&mut self.output_tokens, other.output_tokens);
+        sum_i64(&mut self.cache_read_tokens, other.cache_read_tokens);
+        sum_i64(&mut self.cache_write_tokens, other.cache_write_tokens);
     }
 
     /// The totals of `rows`, or `None` when there are no rows.

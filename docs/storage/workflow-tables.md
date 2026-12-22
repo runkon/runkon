@@ -156,7 +156,7 @@ One row per agent step attempt that completed with a token or cost metric: what 
 | Column | Type | Null | Default | Meaning |
 |---|---|---|---|---|
 | `id` | id | no | | Primary key. |
-| `run_id` | id | no | | References `workflow_runs.id`. A write for a run that doesn't exist is refused. |
+| `run_id` | id | no | | References `workflow_runs.id` with `ON DELETE CASCADE`: deleting a run deletes its usage rows, so a host that deletes runs needn't clear them first. A write for a run that doesn't exist is refused. |
 | `step_id` | id | no | | The `workflow_run_steps.id` of the attempt's step row. Not a foreign key. |
 | `attempt` | integer | no | | The attempt, counted from 0. |
 | `model` | text | yes | | The model the step asked for: the workflow's override, or else the agent's own `model:`. Not a model a runtime reported back. Null when neither names one. |

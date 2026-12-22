@@ -609,7 +609,7 @@ CREATE TABLE IF NOT EXISTS workflow_run_step_fan_out_items (
 
 CREATE TABLE IF NOT EXISTS workflow_step_usage (
     id                 TEXT    PRIMARY KEY,
-    run_id             TEXT    NOT NULL REFERENCES workflow_runs(id),
+    run_id             TEXT    NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
     step_id            TEXT    NOT NULL,
     attempt            INTEGER NOT NULL,
     model              TEXT,
@@ -2298,14 +2298,7 @@ impl StepStore for SqliteWorkflowPersistence {
                 .map_err(db_err)?;
             if count > 0 {
                 found = true;
-                totals.add(&StepUsage {
-                    model: None,
-                    input_tokens: chunk_totals.input_tokens,
-                    output_tokens: chunk_totals.output_tokens,
-                    cache_read_tokens: chunk_totals.cache_read_tokens,
-                    cache_write_tokens: chunk_totals.cache_write_tokens,
-                    cost_usd: chunk_totals.cost_usd,
-                });
+                totals.merge(&chunk_totals);
             }
         }
         Ok(found.then_some(totals))
@@ -5407,6 +5400,25 @@ mod tests {
             .record_step_usage(&run_id, "s1", 0, &usage(1, None), chrono::Utc::now())
             .unwrap_err();
         assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
+    }
+
+    /// Deleting a run deletes its usage rows with it, with foreign keys on.
+    #[test]
+    fn deleting_a_run_deletes_its_usage_rows() {
+        let (p, run_id) = make_run_db();
+        p.record_step_usage(&run_id, "s1", 0, &usage(5, Some(0.5)), chrono::Utc::now())
+            .unwrap();
+        assert_eq!(p.step_usage(&run_id).unwrap().len(), 1);
+        {
+            let c = p.lock().unwrap();
+            c.pragma_update(None, "foreign_keys", true).unwrap();
+            c.execute("DELETE FROM workflow_runs WHERE id = ?1", [&run_id])
+                .unwrap();
+            let left: i64 = c
+                .query_row("SELECT COUNT(*) FROM workflow_step_usage", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(left, 0);
+        }
     }
 
     /// A write for a run that doesn't exist is refused even with foreign keys off.
