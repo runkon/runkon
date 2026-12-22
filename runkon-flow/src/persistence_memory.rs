@@ -355,9 +355,11 @@ impl InMemoryStore {
 
     /// Close every open `pool` wait of `run_id` at `now`.
     fn close_pool_waits(&mut self, run_id: &str, now: &str) {
-        for wait in self.waits.iter_mut().filter(|w| {
-            w.run_id == run_id && w.kind == RunWaitKind::Pool && w.ended_at.is_none()
-        }) {
+        for wait in self
+            .waits
+            .iter_mut()
+            .filter(|w| w.run_id == run_id && w.kind == RunWaitKind::Pool && w.ended_at.is_none())
+        {
             wait.ended_at = Some(now.to_string());
         }
     }
@@ -374,9 +376,10 @@ impl InMemoryStore {
         else {
             return;
         };
-        let open = self.waits.iter().any(|w| {
-            w.run_id == run_id && w.kind == RunWaitKind::Pool && w.ended_at.is_none()
-        });
+        let open = self
+            .waits
+            .iter()
+            .any(|w| w.run_id == run_id && w.kind == RunWaitKind::Pool && w.ended_at.is_none());
         if waiting_run != run_id || open {
             return;
         }
@@ -816,7 +819,8 @@ impl RunStore for InMemoryWorkflowPersistence {
         generation: i64,
         now: DateTime<Utc>,
     ) -> Result<bool, EngineError> {
-        self.lock()?.reopen_run(run_id, token, generation, Some(now))
+        self.lock()?
+            .reopen_run(run_id, token, generation, Some(now))
     }
 }
 

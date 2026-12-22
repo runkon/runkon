@@ -70,7 +70,15 @@ pub fn time_left(
         .unwrap_or_else(Duration::zero);
     let spent_ms = millis(spent);
 
-    let samples = samples(src, &workflow, scope, opts.max_runs, Some(run_id), opts, now)?;
+    let samples = samples(
+        src,
+        &workflow,
+        scope,
+        opts.max_runs,
+        Some(run_id),
+        opts,
+        now,
+    )?;
     let left: Vec<i64> = samples
         .iter()
         .filter_map(|s| {

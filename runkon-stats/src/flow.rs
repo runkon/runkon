@@ -178,9 +178,7 @@ impl HistorySource for FlowHistory {
     }
 
     fn children(&self, run_id: &str) -> Result<Vec<RunSummary>, StatsError> {
-        let filter = RunFilter::new()
-            .children_of(run_id)
-            .include_dismissed(true);
+        let filter = RunFilter::new().children_of(run_id).include_dismissed(true);
         let mut out = Vec::new();
         let mut after: Option<String> = None;
         loop {

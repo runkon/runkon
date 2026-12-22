@@ -121,7 +121,11 @@ mod tests {
         // n = 20: p95 is rank 19, not the maximum.
         let twenty: Vec<i64> = (1..=20).collect();
         assert_eq!(percentile(&twenty, 95), Some(19));
-        assert_eq!(percentile(&twenty, 200), Some(20), "above 100 counts as 100");
+        assert_eq!(
+            percentile(&twenty, 200),
+            Some(20),
+            "above 100 counts as 100"
+        );
     }
 
     #[test]
@@ -140,7 +144,10 @@ mod tests {
         // (1 + 0.5·1) / 8 = 18.75% → 19.
         assert_eq!(rank_percent(&2, &[1, 2, 3, 4, 5, 6, 7, 8]), Some(19));
         // 1 below of 8: 12.5% → 13 (half up).
-        assert_eq!(rank_percent(&1.5, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]), Some(13));
+        assert_eq!(
+            rank_percent(&1.5, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]),
+            Some(13)
+        );
         assert_eq!(rank_percent(&f64::NAN, &[1.0, 2.0]), Some(0));
     }
 

@@ -165,7 +165,11 @@ mod tests {
 
     #[test]
     fn union_merges_overlapping_touching_and_nested_intervals() {
-        assert_eq!(union([iv(0, 10), iv(5, 15)]), vec![iv(0, 15)], "overlapping");
+        assert_eq!(
+            union([iv(0, 10), iv(5, 15)]),
+            vec![iv(0, 15)],
+            "overlapping"
+        );
         assert_eq!(union([iv(10, 20), iv(0, 10)]), vec![iv(0, 20)], "touching");
         assert_eq!(union([iv(0, 30), iv(5, 10)]), vec![iv(0, 30)], "nested");
         assert_eq!(
@@ -173,15 +177,25 @@ mod tests {
             vec![iv(0, 10), iv(20, 30)],
             "disjoint, sorted"
         );
-        assert_eq!(union([iv(3, 3), iv(5, 1)]), NONE, "empty intervals are left out");
+        assert_eq!(
+            union([iv(3, 3), iv(5, 1)]),
+            NONE,
+            "empty intervals are left out"
+        );
         assert_eq!(union([]), NONE);
     }
 
     #[test]
     fn subtract_cuts_holes_and_ends() {
-        assert_eq!(subtract(&[iv(0, 60)], &[iv(10, 20)]), vec![iv(0, 10), iv(20, 60)]);
+        assert_eq!(
+            subtract(&[iv(0, 60)], &[iv(10, 20)]),
+            vec![iv(0, 10), iv(20, 60)]
+        );
         assert_eq!(subtract(&[iv(0, 60)], &[iv(0, 60)]), NONE);
-        assert_eq!(subtract(&[iv(0, 60)], &[iv(-10, 5), iv(50, 70)]), vec![iv(5, 50)]);
+        assert_eq!(
+            subtract(&[iv(0, 60)], &[iv(-10, 5), iv(50, 70)]),
+            vec![iv(5, 50)]
+        );
         assert_eq!(
             subtract(&[iv(0, 10), iv(20, 30)], &[iv(5, 25)]),
             vec![iv(0, 5), iv(25, 30)],
@@ -202,13 +216,23 @@ mod tests {
             intersect(&[iv(0, 10), iv(20, 30)], &[iv(5, 25)]),
             vec![iv(5, 10), iv(20, 25)]
         );
-        assert_eq!(intersect(&[iv(0, 10)], &[iv(10, 20)]), NONE, "touching shares none");
-        assert_eq!(clip(&[iv(-5, 5), iv(8, 100)], iv(0, 10)), vec![iv(0, 5), iv(8, 10)]);
+        assert_eq!(
+            intersect(&[iv(0, 10)], &[iv(10, 20)]),
+            NONE,
+            "touching shares none"
+        );
+        assert_eq!(
+            clip(&[iv(-5, 5), iv(8, 100)], iv(0, 10)),
+            vec![iv(0, 5), iv(8, 10)]
+        );
     }
 
     #[test]
     fn total_counts_each_moment_once() {
-        assert_eq!(total(&[iv(0, 10), iv(5, 15), iv(30, 40)]), Duration::minutes(25));
+        assert_eq!(
+            total(&[iv(0, 10), iv(5, 15), iv(30, 40)]),
+            Duration::minutes(25)
+        );
         assert_eq!(total(&[]), Duration::zero());
     }
 

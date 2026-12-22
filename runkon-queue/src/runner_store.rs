@@ -749,12 +749,19 @@ mod tests {
     #[test]
     fn the_hold_log_opens_entered_pools_and_closes_left_ones() {
         let before = [hold("a", "limit"), hold("b", "limit")];
-        let after = [hold("b", "another reason"), hold("c", "limit"), hold("c", "twice")];
+        let after = [
+            hold("b", "another reason"),
+            hold("c", "limit"),
+            hold("c", "twice"),
+        ];
         let (opened, closed) = hold_log_change(&before, &after);
         assert_eq!(opened, vec![&after[1]], "c entered, once; b kept its entry");
         assert_eq!(closed, vec![PoolKey::new("a")]);
         let (opened, closed) = hold_log_change(&after, &after);
-        assert!(opened.is_empty() && closed.is_empty(), "unchanged holds write nothing");
+        assert!(
+            opened.is_empty() && closed.is_empty(),
+            "unchanged holds write nothing"
+        );
     }
 
     #[test]
@@ -767,7 +774,10 @@ mod tests {
             ended_at: Some(t0() + Duration::seconds(20)),
         };
         assert!(entry.overlaps(t0(), t0() + Duration::seconds(11)));
-        assert!(!entry.overlaps(t0(), t0() + Duration::seconds(10)), "until is exclusive");
+        assert!(
+            !entry.overlaps(t0(), t0() + Duration::seconds(10)),
+            "until is exclusive"
+        );
         assert!(!entry.overlaps(t0() + Duration::seconds(20), t0() + Duration::seconds(30)));
         let open = HoldLogEntry {
             ended_at: None,

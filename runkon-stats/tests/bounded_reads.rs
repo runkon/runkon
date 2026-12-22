@@ -7,8 +7,8 @@ use std::collections::HashMap;
 
 use common::*;
 use runkon_stats::{
-    rank_run, run_set_times, slow_steps, time_left, usual_run_time, usual_step_times,
-    HistoryQuery, HistorySource, Scope, StatsError, StatsOptions,
+    rank_run, run_set_times, slow_steps, time_left, usual_run_time, usual_step_times, HistoryQuery,
+    HistorySource, Scope, StatsError, StatsOptions,
 };
 
 fn count(c: &std::sync::atomic::AtomicUsize) -> usize {
@@ -20,7 +20,11 @@ fn sixty_runs(fx: &Fx) -> Vec<String> {
     (0..60)
         .map(|i| {
             let s = i * 20;
-            fx.write(run(s, s + 10).input("project", "a").step(agent("work", s, s + 10)))
+            fx.write(
+                run(s, s + 10)
+                    .input("project", "a")
+                    .step(agent("work", s, s + 10)),
+            )
         })
         .collect()
 }
@@ -32,7 +36,11 @@ fn a_usual_time_reads_the_window_once() {
     let src = Counting::new(fx.src());
     usual_run_time(&src, WORKFLOW, None, &StatsOptions::default(), fx.now()).unwrap();
     assert_eq!(count(&src.ended_runs), 1);
-    assert_eq!(count(&src.runs_returned), 50, "the default window is 50 runs");
+    assert_eq!(
+        count(&src.runs_returned),
+        50,
+        "the default window is 50 runs"
+    );
     assert_eq!(count(&src.steps), 50);
     assert_eq!(count(&src.waits), 50, "one waits read per run tree");
     assert_eq!(count(&src.costs), 0);
@@ -48,7 +56,11 @@ fn a_usual_time_reads_the_window_once() {
 fn answers_about_a_run_read_its_tree_and_the_window() {
     let fx = memory();
     let ids = sixty_runs(&fx);
-    let current = fx.write(run(2000, 0).running().step(agent("work", 2000, 0).running()));
+    let current = fx.write(
+        run(2000, 0)
+            .running()
+            .step(agent("work", 2000, 0).running()),
+    );
     let now = fx.at(2005);
     let opts = StatsOptions::default().with_max_runs(20).with_rank_runs(20);
 
@@ -64,7 +76,10 @@ fn answers_about_a_run_read_its_tree_and_the_window() {
     let src = Counting::new(fx.src());
     rank_run(&src, &ids[59], None, &opts, now).unwrap();
     assert_eq!(count(&src.ended_runs), 1);
-    assert!(count(&src.runs_returned) <= 21, "rank_runs and the run itself");
+    assert!(
+        count(&src.runs_returned) <= 21,
+        "rank_runs and the run itself"
+    );
     assert_eq!(count(&src.steps), 1 + 20);
     assert_eq!(count(&src.costs), 1, "every cost in one read");
 }
@@ -111,7 +126,11 @@ fn a_run_set_over_the_limits_is_refused_before_reading_runs() {
     let opts = StatsOptions::default().with_max_set_roots(10);
     assert!(matches!(
         run_set_times(&src, &ids, &opts, fx.now()),
-        Err(StatsError::TooManyRuns { roots: 60, limit: 10, .. })
+        Err(StatsError::TooManyRuns {
+            roots: 60,
+            limit: 10,
+            ..
+        })
     ));
     assert_eq!(count(&src.run), 0);
     assert_eq!(count(&src.steps), 0);

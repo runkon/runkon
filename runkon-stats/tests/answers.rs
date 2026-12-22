@@ -97,10 +97,18 @@ macro_rules! stats_cases {
                 .enumerate()
                 {
                     let s = 200 + 200 * i as i64;
-                    fx.write(run(s, s + 100).status(status).step(agent("work", s, s + 100)));
+                    fx.write(
+                        run(s, s + 100)
+                            .status(status)
+                            .step(agent("work", s, s + 100)),
+                    );
                 }
                 fx.write(run(900, 1000).dry_run().step(agent("work", 900, 1000)));
-                fx.write(run(1100, 1200).workflow("other").step(agent("work", 1100, 1200)));
+                fx.write(
+                    run(1100, 1200)
+                        .workflow("other")
+                        .step(agent("work", 1100, 1200)),
+                );
                 fx.write(run(1300, 1400).running().step(agent("work", 1300, 1400)));
                 let src = fx.src();
                 let f = usual(usual_run_time(&src, WORKFLOW, None, &opts(), fx.now()).unwrap());
@@ -112,14 +120,26 @@ macro_rules! stats_cases {
                 let fx = fx();
                 for i in 0..5 {
                     let s = i * 100;
-                    fx.write(run(s, s + 10).input("project", "a").step(agent("work", s, s + 10)));
+                    fx.write(
+                        run(s, s + 10)
+                            .input("project", "a")
+                            .step(agent("work", s, s + 10)),
+                    );
                     let s = s + 50;
-                    fx.write(run(s, s + 40).input("project", "b").step(agent("work", s, s + 40)));
+                    fx.write(
+                        run(s, s + 40)
+                            .input("project", "b")
+                            .step(agent("work", s, s + 40)),
+                    );
                 }
                 // Started before the window (30 days before `now`): left out.
                 let old = -40 * 24 * 60;
                 for _ in 0..5 {
-                    fx.write(run(old, old + 99).input("project", "a").step(agent("work", old, old + 99)));
+                    fx.write(run(old, old + 99).input("project", "a").step(agent(
+                        "work",
+                        old,
+                        old + 99,
+                    )));
                 }
                 let src = fx.src();
                 let a = Scope::new("project", "a");
@@ -165,7 +185,10 @@ macro_rules! stats_cases {
                 assert_eq!(by_name["checks"], Some(0));
                 assert_eq!(by_name["publish"], Some(min(5)), "its outside wait cut out");
                 assert_eq!(
-                    steps.iter().map(|s| s.step_name.as_str()).collect::<Vec<_>>(),
+                    steps
+                        .iter()
+                        .map(|s| s.step_name.as_str())
+                        .collect::<Vec<_>>(),
                     ["code", "approve", "checks", "fix", "publish"]
                 );
             }
@@ -188,7 +211,8 @@ macro_rules! stats_cases {
                 let src = fx.src();
                 let f = usual(usual_run_time(&src, WORKFLOW, None, &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(30));
-                let f = usual(usual_step_time(&src, WORKFLOW, None, "a", &opts(), fx.now()).unwrap());
+                let f =
+                    usual(usual_step_time(&src, WORKFLOW, None, "a", &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(20));
             }
 
@@ -224,7 +248,8 @@ macro_rules! stats_cases {
                 let src = fx.src();
                 let f = usual(usual_run_time(&src, WORKFLOW, None, &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(20), "the stopped 10..70 is left out");
-                let f = usual(usual_step_time(&src, WORKFLOW, None, "a", &opts(), fx.now()).unwrap());
+                let f =
+                    usual(usual_step_time(&src, WORKFLOW, None, "a", &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(20));
             }
 
@@ -240,7 +265,8 @@ macro_rules! stats_cases {
                     );
                 }
                 let src = fx.src();
-                let f = usual(usual_step_time(&src, WORKFLOW, None, "a", &opts(), fx.now()).unwrap());
+                let f =
+                    usual(usual_step_time(&src, WORKFLOW, None, "a", &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(25), "0..10 and 5..25 overlap");
             }
 
@@ -253,11 +279,15 @@ macro_rules! stats_cases {
                         run(s, s + 40)
                             .step(agent("a", s, s + 10))
                             .step(agent("a", s + 20, s + 35).iteration(1))
-                            .step(agent("skipped", s + 35, s + 40).status(WorkflowStepStatus::Skipped)),
+                            .step(
+                                agent("skipped", s + 35, s + 40)
+                                    .status(WorkflowStepStatus::Skipped),
+                            ),
                     );
                 }
                 let src = fx.src();
-                let f = usual(usual_step_time(&src, WORKFLOW, None, "a", &opts(), fx.now()).unwrap());
+                let f =
+                    usual(usual_step_time(&src, WORKFLOW, None, "a", &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(25));
                 assert_eq!(
                     usual_step_time(&src, WORKFLOW, None, "skipped", &opts(), fx.now()).unwrap(),
@@ -270,16 +300,17 @@ macro_rules! stats_cases {
                 let fx = fx();
                 for i in 0..5 {
                     let s = i * 100;
-                    fx.write(
-                        run(s, s + 40)
-                            .step(agent("a", s, s + 30))
-                            .step(agent("b", s + 10, s + 40)),
-                    );
+                    fx.write(run(s, s + 40).step(agent("a", s, s + 30)).step(agent(
+                        "b",
+                        s + 10,
+                        s + 40,
+                    )));
                 }
                 let src = fx.src();
                 let f = usual(usual_run_time(&src, WORKFLOW, None, &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(40));
-                let f = usual(usual_step_time(&src, WORKFLOW, None, "b", &opts(), fx.now()).unwrap());
+                let f =
+                    usual(usual_step_time(&src, WORKFLOW, None, "b", &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(30));
             }
 
@@ -314,7 +345,8 @@ macro_rules! stats_cases {
                 let src = fx.src();
                 let f = usual(usual_run_time(&src, WORKFLOW, None, &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(40), "the child's gate 20..40 is a wait");
-                let f = usual(usual_step_time(&src, WORKFLOW, None, "sub", &opts(), fx.now()).unwrap());
+                let f =
+                    usual(usual_step_time(&src, WORKFLOW, None, "sub", &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(20));
                 let f = usual(usual_run_time(&src, "sub", None, &opts(), fx.now()).unwrap());
                 assert_eq!(f.median_ms, min(20), "the child workflow on its own");
@@ -372,7 +404,15 @@ macro_rules! stats_cases {
                 assert_eq!(left.left_ms, Some(min(12)));
                 assert_eq!(left.source, TimeLeftSource::HostEstimate);
                 assert!(matches!(
-                    time_left(&src, "01JUNKNOWNRUN0000000000000", None, "a", None, &opts(), now),
+                    time_left(
+                        &src,
+                        "01JUNKNOWNRUN0000000000000",
+                        None,
+                        "a",
+                        None,
+                        &opts(),
+                        now
+                    ),
                     Err(StatsError::RunNotFound(_))
                 ));
             }
@@ -394,7 +434,11 @@ macro_rules! stats_cases {
                 let src = fx.src();
                 let left =
                     time_left(&src, &current, None, "a", None, &opts(), fx.at(1000)).unwrap();
-                assert_eq!(left.left_ms, Some(min(30)), "10 + 20, gate and pool left out");
+                assert_eq!(
+                    left.left_ms,
+                    Some(min(30)),
+                    "10 + 20, gate and pool left out"
+                );
             }
 
             // ---- slow --------------------------------------------------------------
@@ -416,13 +460,15 @@ macro_rules! stats_cases {
                         .step(script("quiet", s + 40, 0).running())
                         .step(gate("approve", "human_approval", s + 10, 0).running()),
                 );
-                let rows = runkon_flow::traits::persistence::StepStore::get_steps(
-                    &*fx.p(),
-                    &current,
-                )
-                .unwrap();
+                let rows =
+                    runkon_flow::traits::persistence::StepStore::get_steps(&*fx.p(), &current)
+                        .unwrap();
                 let id_of = |name: &str| {
-                    rows.iter().find(|r| r.step_name == name).unwrap().id.clone()
+                    rows.iter()
+                        .find(|r| r.step_name == name)
+                        .unwrap()
+                        .id
+                        .clone()
                 };
                 let now = fx.at(s + 45);
                 let src = fx.src();
@@ -443,7 +489,9 @@ macro_rules! stats_cases {
                         SlowStep {
                             step_name: "s".into(),
                             step_id: id_of("s"),
-                            reason: SlowReason::NoProgress { since: fx.at(s + 30) },
+                            reason: SlowReason::NoProgress {
+                                since: fx.at(s + 30)
+                            },
                         },
                     ],
                     "s printed 15 min ago; the quiet script started 5 min ago; the gate waits"
@@ -454,15 +502,16 @@ macro_rules! stats_cases {
                 assert!(slow.contains(&SlowStep {
                     step_name: "b".into(),
                     step_id: id_of("b"),
-                    reason: SlowReason::NoProgress { since: fx.at(s + 20) },
+                    reason: SlowReason::NoProgress {
+                        since: fx.at(s + 20)
+                    },
                 }));
             }
 
             #[test]
             fn without_history_the_default_limits_apply() {
                 let fx = fx();
-                let current =
-                    fx.write(run(0, 0).running().step(agent("a", 0, 0).running()));
+                let current = fx.write(run(0, 0).running().step(agent("a", 0, 0).running()));
                 let src = fx.src();
                 let slow =
                     slow_steps(&src, &current, None, &HashMap::new(), &opts(), fx.at(29)).unwrap();
@@ -535,7 +584,11 @@ macro_rules! stats_cases {
                     fx.write(run(s, s + m).step(agent("work", s, s + m).cost(cost)));
                     s += 100;
                 }
-                fx.write(run(600, 699).dry_run().step(agent("work", 600, 699).cost(9.0)));
+                fx.write(
+                    run(600, 699)
+                        .dry_run()
+                        .step(agent("work", 600, 699).cost(9.0)),
+                );
                 let me = fx.write(run(1000, 1035).step(agent("work", 1000, 1035).cost(2.5)));
                 let src = fx.src();
                 let rank = rank_run(&src, &me, None, &opts(), fx.now()).unwrap();
@@ -559,7 +612,10 @@ macro_rules! stats_cases {
                 let me = fx.write(run(500, 510).step(agent("work", 500, 510)));
                 let src = fx.src();
                 let rank = rank_run(&src, &me, None, &opts(), fx.now()).unwrap();
-                assert_eq!((rank.compared, rank.time_percent, rank.cost_percent), (4, None, None));
+                assert_eq!(
+                    (rank.compared, rank.time_percent, rank.cost_percent),
+                    (4, None, None)
+                );
             }
 
             // ---- run sets ----------------------------------------------------------
@@ -567,11 +623,12 @@ macro_rules! stats_cases {
             #[test]
             fn run_set_times_unions_overlapping_runs() {
                 let fx = fx();
-                let r1 = fx.write(
-                    run(0, 30)
-                        .step(agent("a", 0, 10))
-                        .step(gate("approve", "human_approval", 10, 30)),
-                );
+                let r1 = fx.write(run(0, 30).step(agent("a", 0, 10)).step(gate(
+                    "approve",
+                    "human_approval",
+                    10,
+                    30,
+                )));
                 let r2 = fx.write(run(20, 50).step(agent("a", 20, 50)));
                 let r3 = fx.write(run(70, 80).step(agent("a", 70, 80)));
                 let src = fx.src();
@@ -582,7 +639,10 @@ macro_rules! stats_cases {
                 assert_eq!(t.running_ms, min(60));
                 assert_eq!(t.waits[&WaitKind::PersonGate], vec![iv(&fx, 10, 20)]);
                 assert_eq!(t.wait_ms[&WaitKind::PersonGate], min(10));
-                assert_eq!(t.working, vec![iv(&fx, 0, 10), iv(&fx, 20, 50), iv(&fx, 70, 80)]);
+                assert_eq!(
+                    t.working,
+                    vec![iv(&fx, 0, 10), iv(&fx, 20, 50), iv(&fx, 70, 80)]
+                );
                 assert_eq!(t.working_ms, min(50));
                 assert_eq!(t.idle, vec![iv(&fx, 50, 70)]);
                 assert_eq!(t.idle_ms, min(20));
@@ -610,16 +670,17 @@ macro_rules! stats_cases {
             #[test]
             fn usage_holds_come_from_the_host_hook() {
                 let fx = fx();
-                let r = fx.write(
-                    run(0, 40)
-                        .step(agent("a", 30, 40))
-                        .wait(wait(RunWaitKind::Pool, 0, 30)),
-                );
+                let r = fx.write(run(0, 40).step(agent("a", 30, 40)).wait(wait(
+                    RunWaitKind::Pool,
+                    0,
+                    30,
+                )));
                 let hold = iv(&fx, 10, 20);
-                let holds = move |pool: &PoolKey, span: Interval| -> Result<Vec<Interval>, StatsError> {
-                    assert_eq!(pool.as_str(), "agents");
-                    Ok(span.intersection(&hold).into_iter().collect())
-                };
+                let holds =
+                    move |pool: &PoolKey, span: Interval| -> Result<Vec<Interval>, StatsError> {
+                        assert_eq!(pool.as_str(), "agents");
+                        Ok(span.intersection(&hold).into_iter().collect())
+                    };
                 let src = fx.src().with_usage_holds(Arc::new(holds));
                 let t = run_set_times(&src, &[r], &opts(), fx.now()).unwrap();
                 assert_eq!(t.waits[&WaitKind::Pool], vec![iv(&fx, 0, 30)]);
@@ -638,15 +699,28 @@ macro_rules! stats_cases {
                 let few_roots = opts().with_max_set_roots(1);
                 assert!(matches!(
                     run_set_times(&src, &ids, &few_roots, fx.now()),
-                    Err(StatsError::TooManyRuns { roots: 2, limit: 1, .. })
+                    Err(StatsError::TooManyRuns {
+                        roots: 2,
+                        limit: 1,
+                        ..
+                    })
                 ));
                 let few_runs = opts().with_max_set_runs(2);
                 assert!(matches!(
                     run_set_times(&src, &ids, &few_runs, fx.now()),
-                    Err(StatsError::TooManyRuns { roots: 2, runs: 3, limit: 2 })
+                    Err(StatsError::TooManyRuns {
+                        roots: 2,
+                        runs: 3,
+                        limit: 2
+                    })
                 ));
                 assert!(matches!(
-                    run_set_times(&src, &["01JUNKNOWNRUN0000000000000".to_string()], &opts(), fx.now()),
+                    run_set_times(
+                        &src,
+                        &["01JUNKNOWNRUN0000000000000".to_string()],
+                        &opts(),
+                        fx.now()
+                    ),
                     Err(StatsError::RunNotFound(_))
                 ));
                 assert_eq!(run_set_times(&src, &[], &opts(), fx.now()).unwrap().runs, 0);

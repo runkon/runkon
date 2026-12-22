@@ -103,7 +103,10 @@ pub fn slow_steps(
                 WorkflowStepStatus::Running | WorkflowStepStatus::Waiting
             )
     };
-    if !groups.iter().any(|(_, rows)| rows.iter().any(|r| is_open(r))) {
+    if !groups
+        .iter()
+        .any(|(_, rows)| rows.iter().any(|r| is_open(r)))
+    {
         return Ok(vec![]);
     }
     let waiting_rows: Vec<&str> = facts
@@ -113,24 +116,26 @@ pub fn slow_steps(
         .filter_map(|w| w.step_id.as_deref())
         .collect();
 
-    let samples = samples(src, &workflow, scope, opts.max_runs, Some(run_id), opts, now)?;
+    let samples = samples(
+        src,
+        &workflow,
+        scope,
+        opts.max_runs,
+        Some(run_id),
+        opts,
+        now,
+    )?;
     let records_waits = src.records_waits();
     let mut out = Vec::new();
     for (step_name, rows) in &groups {
-        let open: Vec<_> = rows
-            .iter()
-            .filter(|r| is_open(r))
-            .collect();
+        let open: Vec<_> = rows.iter().filter(|r| is_open(r)).collect();
         let Some(newest) = open.last() else {
             continue;
         };
         if !rows.iter().any(|r| is_gate(r)) {
             let worked = millis(timeline.step_working(rows, now));
-            let figure = Figure::from_samples(
-                step_samples(&samples, step_name, now),
-                opts,
-                records_waits,
-            );
+            let figure =
+                Figure::from_samples(step_samples(&samples, step_name, now), opts, records_waits);
             let (limit_ms, from_history) = limit(figure, opts, opts.step_default_limit);
             if worked > limit_ms {
                 out.push(SlowStep {
@@ -193,7 +198,15 @@ pub fn run_pace(
     let facts = load_tree(src, run, opts)?;
     let timeline = Timeline::new(src, &facts, opts, now)?;
     let worked_ms = millis(interval::total(&timeline.working()));
-    let samples = samples(src, &workflow, scope, opts.max_runs, Some(run_id), opts, now)?;
+    let samples = samples(
+        src,
+        &workflow,
+        scope,
+        opts.max_runs,
+        Some(run_id),
+        opts,
+        now,
+    )?;
     let figure = Figure::from_samples(
         samples.iter().map(|s| millis(s.working())).collect(),
         opts,

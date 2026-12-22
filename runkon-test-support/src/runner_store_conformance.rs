@@ -881,13 +881,21 @@ macro_rules! runner_store_conformance {
                 let s: &dyn RunnerStore = &store;
                 assert!(s.records_hold_log());
                 let clock = FakeClock::new();
-                let first = granted(s.acquire_runner(&info("a"), lease(), clock.now()).expect("acquire"));
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
                 beat(s, &first, &[], clock.now());
                 assert!(hold_log_of(s, "agents").is_empty());
 
                 let entered = clock.advance(10);
                 beat(s, &first, &[pool_hold("agents", "usage limit")], entered);
-                beat(s, &first, &[pool_hold("agents", "still the limit")], clock.advance(10));
+                beat(
+                    s,
+                    &first,
+                    &[pool_hold("agents", "still the limit")],
+                    clock.advance(10),
+                );
                 let log = hold_log_of(s, "agents");
                 assert_eq!(log.len(), 1, "unchanged holds write nothing: {log:?}");
                 assert_eq!(log[0].reason, "usage limit");
@@ -900,7 +908,11 @@ macro_rules! runner_store_conformance {
                 let log = hold_log_of(s, "agents");
                 assert_eq!(log.len(), 1);
                 assert_eq!(log[0].ended_at, Some(left));
-                assert_eq!(hold_log_of(s, "other").len(), 1, "each pool has its own entry");
+                assert_eq!(
+                    hold_log_of(s, "other").len(),
+                    1,
+                    "each pool has its own entry"
+                );
 
                 let again = clock.advance(10);
                 beat(s, &first, &[pool_hold("agents", "usage limit")], again);
@@ -916,7 +928,10 @@ macro_rules! runner_store_conformance {
                 let store = ($make_store)();
                 let s: &dyn RunnerStore = &store;
                 let clock = FakeClock::new();
-                let first = granted(s.acquire_runner(&info("a"), lease(), clock.now()).expect("acquire"));
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
                 let holds = [pool_hold("agents", "limit"), pool_hold("other", "limit")];
                 beat(s, &first, &holds, clock.now());
                 assert!(s.drop_holds(clock.now()).expect("drop_holds"));
@@ -935,20 +950,41 @@ macro_rules! runner_store_conformance {
                 let store = ($make_store)();
                 let s: &dyn RunnerStore = &store;
                 let clock = FakeClock::new();
-                let first = granted(s.acquire_runner(&info("a"), lease(), clock.now()).expect("acquire"));
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
                 beat(s, &first, &[pool_hold("agents", "limit")], clock.now());
                 let released = clock.advance(5);
-                assert!(s.release_runner(&first, released).expect("release").is_applied());
+                assert!(s
+                    .release_runner(&first, released)
+                    .expect("release")
+                    .is_applied());
                 assert_eq!(hold_log_of(s, "agents")[0].ended_at, Some(released));
 
-                let second = granted(s.acquire_runner(&info("b"), lease(), clock.now()).expect("acquire"));
-                beat(s, &second, &[pool_hold("agents", "limit")], clock.advance(5));
+                let second = granted(
+                    s.acquire_runner(&info("b"), lease(), clock.now())
+                        .expect("acquire"),
+                );
+                beat(
+                    s,
+                    &second,
+                    &[pool_hold("agents", "limit")],
+                    clock.advance(5),
+                );
                 // The second runner dies; a third takes over once its lease ran out.
                 let later = clock.advance(3600);
-                granted(s.acquire_runner(&info("c"), lease(), later).expect("acquire"));
+                granted(
+                    s.acquire_runner(&info("c"), lease(), later)
+                        .expect("acquire"),
+                );
                 let log = hold_log_of(s, "agents");
                 assert_eq!(log.len(), 2);
-                assert_eq!(log[1].ended_at, Some(later), "a takeover closes the dead runner's entry");
+                assert_eq!(
+                    log[1].ended_at,
+                    Some(later),
+                    "a takeover closes the dead runner's entry"
+                );
             }
 
             /// `hold_log` gives the entries of one pool that overlap `[since, until)`, by
@@ -959,7 +995,10 @@ macro_rules! runner_store_conformance {
                 let s: &dyn RunnerStore = &store;
                 let clock = FakeClock::new();
                 let start = clock.now();
-                let first = granted(s.acquire_runner(&info("a"), lease(), start).expect("acquire"));
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), start)
+                        .expect("acquire"),
+                );
                 let held = |pools: &[&str], at| {
                     let holds: Vec<PoolHold> =
                         pools.iter().map(|p| pool_hold(p, "limit")).collect();

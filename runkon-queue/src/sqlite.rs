@@ -18,10 +18,10 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
+use runkon_pool::PoolKey;
 use rusqlite::{
     params, params_from_iter, Connection, Params, Row, Transaction, TransactionBehavior,
 };
-use runkon_pool::PoolKey;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
@@ -2867,7 +2867,10 @@ mod tests {
         beat(&store, &lease, &[pool_hold("agents")], &[]);
         let pool = PoolKey::new("agents");
         let window = (t0(), t0() + Duration::days(1));
-        assert!(store.hold_log(&pool, window.0, window.1).unwrap().is_empty());
+        assert!(store
+            .hold_log(&pool, window.0, window.1)
+            .unwrap()
+            .is_empty());
         let runner = store.runner().unwrap();
 
         store.migrate().unwrap();

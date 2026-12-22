@@ -101,12 +101,14 @@ pub fn sqlite() -> Fx {
 pub fn sqlite_unsynced() -> Fx {
     let dir = tempfile::tempdir().expect("tempdir");
     let conn = rusqlite::Connection::open(dir.path().join("flow.db")).expect("open");
-    conn.pragma_update(None, "journal_mode", "WAL").expect("wal");
-    conn.pragma_update(None, "synchronous", "OFF").expect("synchronous");
-    conn.pragma_update(None, "foreign_keys", true).expect("foreign keys");
-    let store =
-        SqliteWorkflowPersistence::open_checked(Arc::new(std::sync::Mutex::new(conn)))
-            .expect("open_checked");
+    conn.pragma_update(None, "journal_mode", "WAL")
+        .expect("wal");
+    conn.pragma_update(None, "synchronous", "OFF")
+        .expect("synchronous");
+    conn.pragma_update(None, "foreign_keys", true)
+        .expect("foreign keys");
+    let store = SqliteWorkflowPersistence::open_checked(Arc::new(std::sync::Mutex::new(conn)))
+        .expect("open_checked");
     store.migrate().expect("migrate");
     Fx {
         store: Arc::new(Holder(Arc::new(store))),
@@ -452,13 +454,22 @@ impl Fx {
                 .expect("open_run_wait")
                 .expect("the store records waits");
             if let Some(end) = w.end {
-                assert!(p.close_run_wait(&wait_id, self.at(end)).expect("close_run_wait"));
+                assert!(p
+                    .close_run_wait(&wait_id, self.at(end))
+                    .expect("close_run_wait"));
             }
         }
 
         if let Some((failed, resumed)) = spec.gap {
             let at = self.at(failed);
-            set_status(&*p, id, generation, WorkflowRunStatus::Failed, Some("failed"), at);
+            set_status(
+                &*p,
+                id,
+                generation,
+                WorkflowRunStatus::Failed,
+                Some("failed"),
+                at,
+            );
             assert!(p
                 .reopen_ended_run_at(id, TOKEN, generation, self.at(resumed))
                 .expect("reopen_ended_run_at"));
@@ -544,7 +555,8 @@ impl<S: HistorySource> HistorySource for Counting<S> {
     fn ended_runs(&self, q: &HistoryQuery) -> Result<EndedRuns, StatsError> {
         self.ended_runs.fetch_add(1, Ordering::SeqCst);
         let out = self.inner.ended_runs(q)?;
-        self.runs_returned.fetch_add(out.runs.len(), Ordering::SeqCst);
+        self.runs_returned
+            .fetch_add(out.runs.len(), Ordering::SeqCst);
         Ok(out)
     }
     fn run(&self, run_id: &str) -> Result<Option<RunSummary>, StatsError> {

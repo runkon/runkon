@@ -349,7 +349,10 @@ pub(crate) fn samples(
     query.max_runs = max_runs;
     let ended = src.ended_runs(&query)?;
     if ended.truncated {
-        tracing::debug!(workflow, "runkon-stats: history read stopped at the scan cap");
+        tracing::debug!(
+            workflow,
+            "runkon-stats: history read stopped at the scan cap"
+        );
     }
     let mut out = Vec::new();
     for run in ended.runs {

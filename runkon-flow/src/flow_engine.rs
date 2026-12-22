@@ -1368,7 +1368,10 @@ fn close_open_pool_waits(persistence: &dyn WorkflowPersistence, run_id: &str) {
         .filter(|w| w.kind == crate::types::RunWaitKind::Pool && w.ended_at.is_none())
     {
         if let Err(e) = persistence.close_run_wait(&wait.id, now) {
-            tracing::warn!("run {run_id}: could not close its pool wait {}: {e}", wait.id);
+            tracing::warn!(
+                "run {run_id}: could not close its pool wait {}: {e}",
+                wait.id
+            );
         }
     }
 }

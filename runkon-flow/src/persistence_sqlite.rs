@@ -2106,7 +2106,9 @@ impl RunStore for SqliteWorkflowPersistence {
         }
         let mut rows = Vec::new();
         for chunk in run_ids.chunks(WAIT_ID_CHUNK) {
-            let mut stmt = conn.prepare(&run_waits_query(chunk.len())).map_err(db_err)?;
+            let mut stmt = conn
+                .prepare(&run_waits_query(chunk.len()))
+                .map_err(db_err)?;
             let found = stmt
                 .query_map(rusqlite::params_from_iter(chunk), row_to_run_wait)
                 .map_err(db_err)?;
@@ -5843,7 +5845,10 @@ mod tests {
             .execute_batch("DROP TABLE workflow_run_waits")
             .unwrap();
         assert!(!p.records_waits());
-        assert!(p.run_waits(std::slice::from_ref(&run_id)).unwrap().is_empty());
+        assert!(p
+            .run_waits(std::slice::from_ref(&run_id))
+            .unwrap()
+            .is_empty());
         assert!(!p.close_run_wait("w", chrono::Utc::now()).unwrap());
         let err = p.open_run_wait(pool_wait(&run_id)).unwrap_err();
         assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
@@ -5982,12 +5987,15 @@ mod tests {
         let params: Vec<String> = ids[100..103].to_vec();
         let plan = plan_lines(&conn, &super::run_waits_query(params.len()), &params);
         assert!(
-            plan.iter().any(|l| l.starts_with("SEARCH workflow_run_waits")
-                && l.contains("idx_workflow_run_waits_run")),
+            plan.iter()
+                .any(|l| l.starts_with("SEARCH workflow_run_waits")
+                    && l.contains("idx_workflow_run_waits_run")),
             "expected a search on idx_workflow_run_waits_run: {plan:?}"
         );
         assert!(
-            !plan.iter().any(|l| l.starts_with("SCAN workflow_run_waits")),
+            !plan
+                .iter()
+                .any(|l| l.starts_with("SCAN workflow_run_waits")),
             "a full scan of workflow_run_waits: {plan:?}"
         );
     }
