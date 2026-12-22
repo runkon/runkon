@@ -86,7 +86,10 @@ fn answers_about_a_run_read_its_tree_and_the_window() {
     assert_eq!(count(&src.steps_runs), 1 + 20);
 
     let src = Counting::new(fx.src());
-    rank_run(&src, &ids[59], None, &opts, now).unwrap();
+    // Run ids order the history, and ids made in one millisecond come in no set order, so
+    // take the newest id: it is always among the runs the read gives first.
+    let newest = ids.iter().max().unwrap();
+    rank_run(&src, newest, None, &opts, now).unwrap();
     assert_eq!(count(&src.ended_runs), 1);
     assert!(
         count(&src.runs_returned) <= 21,
