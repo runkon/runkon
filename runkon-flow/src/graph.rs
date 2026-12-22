@@ -13,7 +13,8 @@
 //! step. Two items that would get the same id are told apart by a `_2`, `_3`, … suffix in
 //! tree order.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -233,6 +234,7 @@ impl WorkflowGraph {
             resolver,
             collapse_do: options.collapse_do,
             path: vec![def.name.clone()],
+            resolved: HashMap::new(),
         };
         let root = Scope {
             prefix: String::new(),
@@ -400,6 +402,9 @@ struct Builder<'a> {
     collapse_do: bool,
     /// The workflows being drawn, outermost first, for cycle detection.
     path: Vec<String>,
+    /// Each child workflow resolved so far in this build, errors included, so a child
+    /// called more than once is loaded once.
+    resolved: HashMap<String, Result<Arc<WorkflowDef>, crate::dsl::WorkflowLoadError>>,
 }
 
 impl Builder<'_> {
@@ -596,7 +601,7 @@ impl Builder<'_> {
                 let cond = format!("{}.{}", n.step, n.marker);
                 let sg = self.open_subgraph(
                     scope,
-                    &format!("while_{}_{}", n.step, n.marker),
+                    &block_raw_id(node).unwrap_or_default(),
                     SubgraphKind::While,
                     format!("while {cond}"),
                 );
@@ -627,7 +632,7 @@ impl Builder<'_> {
                 let cond = format!("{}.{}", n.step, n.marker);
                 let sg = self.open_subgraph(
                     scope,
-                    &format!("dowhile_{}_{}", n.step, n.marker),
+                    &block_raw_id(node).unwrap_or_default(),
                     SubgraphKind::DoWhile,
                     format!("do … while {cond}"),
                 );
@@ -651,7 +656,7 @@ impl Builder<'_> {
                 body
             }
             WorkflowNode::Do(n) => {
-                let raw = format!("do_{}", first_name(&n.body).unwrap_or("block"));
+                let raw = block_raw_id(node).unwrap_or_default();
                 if self.collapse_do {
                     let id = self.alloc(scope, &raw);
                     let count = n.body.len();
@@ -669,7 +674,7 @@ impl Builder<'_> {
                 )
             }
             WorkflowNode::Always(n) => {
-                let raw = format!("always_{}", first_name(&n.body).unwrap_or("block"));
+                let raw = block_raw_id(node).unwrap_or_default();
                 self.block(
                     scope,
                     &raw,
@@ -680,7 +685,6 @@ impl Builder<'_> {
                 )
             }
             WorkflowNode::Parallel(n) => {
-                let first = n.calls.first().map(|c| c.step_key()).unwrap_or_default();
                 let mut title = "parallel".to_string();
                 let mut opts: Vec<String> = Vec::new();
                 if n.fail_fast {
@@ -694,7 +698,7 @@ impl Builder<'_> {
                 }
                 let sg = self.open_subgraph(
                     scope,
-                    &format!("par_{first}"),
+                    &block_raw_id(node).unwrap_or_default(),
                     SubgraphKind::Parallel,
                     title,
                 );
@@ -744,7 +748,7 @@ impl Builder<'_> {
         negated: bool,
         incoming: Vec<Exit>,
     ) -> Flow {
-        let id = self.alloc(scope, &format!("{keyword}_{cond}"));
+        let id = self.alloc(scope, &conditional_raw_id(keyword, cond));
         self.push_node(
             scope,
             id.clone(),
@@ -838,10 +842,14 @@ impl Builder<'_> {
             }
             return flow;
         }
-        let child = match resolver.resolve(name) {
+        let loaded = self
+            .resolved
+            .entry(name.to_string())
+            .or_insert_with(|| resolver.resolve(name).map_err(WorkflowLoadError::from))
+            .clone();
+        let child = match loaded {
             Ok(child) => child,
-            Err(e) => {
-                let err = WorkflowLoadError::from(e);
+            Err(err) => {
                 let why = match &err {
                     WorkflowLoadError::NotFound(_) => "not found",
                     WorkflowLoadError::Invalid(_) => "can't load",
@@ -941,46 +949,47 @@ fn step_name(node: &WorkflowNode) -> Option<String> {
 }
 
 /// The first step name in `nodes`, depth first, for a block's id.
-fn first_name(nodes: &[WorkflowNode]) -> Option<&str> {
-    for node in nodes {
-        let found = match node {
-            WorkflowNode::Call(n) => Some(match &n.agent {
-                crate::dsl::AgentRef::Name(s) => s.as_str(),
-                crate::dsl::AgentRef::Path(s) => std::path::Path::new(s)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(s.as_str()),
-            }),
-            WorkflowNode::Script(n) => Some(n.name.as_str()),
-            WorkflowNode::Gate(n) => Some(n.name.as_str()),
-            WorkflowNode::ForEach(n) => Some(n.name.as_str()),
-            WorkflowNode::CallWorkflow(n) => Some(n.workflow.as_str()),
-            WorkflowNode::Parallel(n) => n.calls.first().map(|c| c.label()),
-            other => other.body().and_then(first_name),
-        };
-        if found.is_some() {
-            return found;
-        }
-    }
-    None
+fn first_name(nodes: &[WorkflowNode]) -> Option<String> {
+    nodes.iter().find_map(|node| match node {
+        WorkflowNode::Parallel(n) => n.calls.first().map(|c| c.step_key()),
+        other => step_name(other).or_else(|| other.body().and_then(first_name)),
+    })
 }
 
-/// The id a block would get, before any suffix: what `focus` matches a block against.
-fn block_id(node: &WorkflowNode) -> Option<String> {
-    let raw = match node {
-        WorkflowNode::If(n) => format!("if_{}", condition_text(&n.condition)),
-        WorkflowNode::Unless(n) => format!("unless_{}", condition_text(&n.condition)),
+/// The raw id of an `if` or `unless` block: what `conditional` allocates and
+/// `block_id` matches.
+fn conditional_raw_id(keyword: &str, cond: &str) -> String {
+    format!("{keyword}_{cond}")
+}
+
+/// The id a block is allocated from, before it is made safe or suffixed. The one place
+/// block ids are formatted, shared by drawing (`Builder::node`) and `focus` matching.
+fn block_raw_id(node: &WorkflowNode) -> Option<String> {
+    Some(match node {
+        WorkflowNode::If(n) => conditional_raw_id("if", &condition_text(&n.condition)),
+        WorkflowNode::Unless(n) => conditional_raw_id("unless", &condition_text(&n.condition)),
         WorkflowNode::While(n) => format!("while_{}_{}", n.step, n.marker),
         WorkflowNode::DoWhile(n) => format!("dowhile_{}_{}", n.step, n.marker),
-        WorkflowNode::Do(n) => format!("do_{}", first_name(&n.body).unwrap_or("block")),
-        WorkflowNode::Always(n) => format!("always_{}", first_name(&n.body).unwrap_or("block")),
+        WorkflowNode::Do(n) => {
+            format!("do_{}", first_name(&n.body).as_deref().unwrap_or("block"))
+        }
+        WorkflowNode::Always(n) => {
+            format!(
+                "always_{}",
+                first_name(&n.body).as_deref().unwrap_or("block")
+            )
+        }
         WorkflowNode::Parallel(n) => format!(
             "par_{}",
             n.calls.first().map(|c| c.step_key()).unwrap_or_default()
         ),
         _ => return None,
-    };
-    Some(safe_id(&raw))
+    })
+}
+
+/// The id a block would get, before any suffix: what `focus` matches a block against.
+fn block_id(node: &WorkflowNode) -> Option<String> {
+    block_raw_id(node).map(|raw| safe_id(&raw))
 }
 
 /// The first node in `nodes`, depth first, whose step name or block id is `name`.

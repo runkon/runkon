@@ -1035,3 +1035,52 @@ fn readme_example_matches_the_renderer() {
         "the README's diagram is stale; run with RUNKON_UPDATE_README=1 to rewrite it"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Shared block ids and the child cache
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_do_block_led_by_a_path_agent_parallel_is_focused_by_its_drawn_id() {
+    let def = parse(
+        r#"workflow p {
+  do {
+    parallel {
+      call ".claude/agents/plan.md"
+      call other
+    }
+  }
+}"#,
+    );
+    let out = draw_with(&def, &GraphOptions::default(), None);
+    assert!(out.contains("subgraph do_plan[\"do\"]"), "{out}");
+    let options = GraphOptions {
+        focus: Some("do_plan".to_string()),
+        ..GraphOptions::default()
+    };
+    let focused = draw_with(&def, &options, None);
+    assert!(focused.contains("subgraph do_plan[\"do\"]"), "{focused}");
+}
+
+struct CountingResolver {
+    inner: InMemoryWorkflowResolver,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl WorkflowResolver for CountingResolver {
+    fn resolve(&self, name: &str) -> Result<Arc<WorkflowDef>, EngineError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.resolve(name)
+    }
+}
+
+#[test]
+fn a_child_called_twice_is_resolved_once() {
+    let def = parse("workflow p {\n  call workflow review\n  call workflow review\n}");
+    let resolver = CountingResolver {
+        inner: child_resolver(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    draw_with(&def, &depth(1), Some(&resolver));
+    assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
