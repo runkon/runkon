@@ -160,8 +160,8 @@ pub use runner::{
     RUNNER_CLAIMANT,
 };
 pub use runner_store::{
-    GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease,
-    RunnerRecord, RunnerStore, StartHold,
+    GateDeath, HoldLogEntry, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
+    RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
 pub use schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 #[cfg(feature = "sqlite")]
