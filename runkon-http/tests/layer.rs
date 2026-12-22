@@ -117,13 +117,20 @@ async fn an_allowed_request_reaches_the_host_route_once() {
         ("POST", &[("host", "localhost")]),
         (
             "POST",
-            &[("host", "localhost:3000"), ("origin", "http://localhost:3000")],
+            &[
+                ("host", "localhost:3000"),
+                ("origin", "http://localhost:3000"),
+            ],
         ),
     ];
     for (count, (method, headers)) in requests.into_iter().enumerate() {
         let reply = call(&router, (method, "/mine"), headers).await;
         assert_eq!(reply.status, 200, "{method} {headers:?}");
-        assert_eq!(calls.load(Ordering::SeqCst), count + 1, "{method} {headers:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            count + 1,
+            "{method} {headers:?}"
+        );
     }
 }
 
@@ -146,9 +153,21 @@ async fn a_mounted_router_refuses_as_it_does_alone() {
     let app = host_with_api(&config, config.clone());
     let reset_api = ("DELETE", "/api/pools/agent/capacity");
     let requests: [(_, _, &[(&str, &str)]); 3] = [
-        (("GET", "/pools"), ("GET", "/api/pools"), &[("host", "example.com")]),
-        (RESET, reset_api, &[("host", "localhost"), ("origin", "https://evil.example")]),
-        (RESET, reset_api, &[("host", "localhost"), ("sec-fetch-site", "cross-site")]),
+        (
+            ("GET", "/pools"),
+            ("GET", "/api/pools"),
+            &[("host", "example.com")],
+        ),
+        (
+            RESET,
+            reset_api,
+            &[("host", "localhost"), ("origin", "https://evil.example")],
+        ),
+        (
+            RESET,
+            reset_api,
+            &[("host", "localhost"), ("sec-fetch-site", "cross-site")],
+        ),
     ];
     for (alone, mounted, headers) in requests {
         let expected = call(&bare, alone, headers).await;
