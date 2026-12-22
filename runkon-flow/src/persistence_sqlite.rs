@@ -1930,26 +1930,15 @@ impl RunStore for SqliteWorkflowPersistence {
 
     fn child_runs(&self, parent_ids: &[String]) -> Result<Vec<RunSummary>, EngineError> {
         let conn = self.lock()?;
-        let mut out = Vec::new();
-        for chunk in parent_ids.chunks(USAGE_ID_CHUNK) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let mut stmt = conn
-                .prepare(&format!(
-                    "SELECT {} FROM workflow_runs \
-                     WHERE parent_workflow_run_id IN ({placeholders})",
-                    *RUN_SUMMARY_COLUMNS
-                ))
-                .map_err(db_err)?;
-            let rows = stmt
-                .query_map(
-                    rusqlite::params_from_iter(chunk),
-                    row_to_listed_run_without_usage,
-                )
-                .map_err(db_err)?;
-            for row in rows {
-                out.push(row.map_err(db_err)?);
-            }
-        }
+        let mut out = query_in_chunks(
+            &conn,
+            &format!(
+                "SELECT {} FROM workflow_runs WHERE parent_workflow_run_id IN ({{in}})",
+                *RUN_SUMMARY_COLUMNS
+            ),
+            parent_ids,
+            row_to_listed_run_without_usage,
+        )?;
         out.sort_by(|a, b| b.id.cmp(&a.id));
         out.dedup_by(|a, b| a.id == b.id);
         Ok(out)
@@ -2440,24 +2429,16 @@ impl StepStore for SqliteWorkflowPersistence {
         let mut out: HashMap<String, Vec<WorkflowRunStep>> =
             run_ids.iter().map(|id| (id.clone(), Vec::new())).collect();
         let conn = self.lock()?;
-        for chunk in run_ids.chunks(USAGE_ID_CHUNK) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT {cols} FROM workflow_run_steps s \
-                 WHERE s.workflow_run_id IN ({placeholders}) \
-                 ORDER BY s.workflow_run_id, s.position",
-                cols = *STEP_COLUMNS_WITH_PREFIX,
-            );
-            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(chunk), row_to_step)
-                .map_err(db_err)?;
-            for row in rows {
-                let step = row.map_err(db_err)?;
-                out.entry(step.workflow_run_id.clone())
-                    .or_default()
-                    .push(step);
-            }
+        let sql = format!(
+            "SELECT {cols} FROM workflow_run_steps s \
+             WHERE s.workflow_run_id IN ({{in}}) \
+             ORDER BY s.workflow_run_id, s.position",
+            cols = *STEP_COLUMNS_WITH_PREFIX,
+        );
+        for step in query_in_chunks(&conn, &sql, run_ids, row_to_step)? {
+            out.entry(step.workflow_run_id.clone())
+                .or_default()
+                .push(step);
         }
         Ok(out)
     }
@@ -2587,52 +2568,28 @@ impl StepStore for SqliteWorkflowPersistence {
         }
         let ids = if include_children {
             walk_descendants(run_id, |level| {
-                let mut children = Vec::new();
-                for chunk in level.chunks(USAGE_ID_CHUNK) {
-                    let placeholders = vec!["?"; chunk.len()].join(", ");
-                    let mut stmt = conn
-                        .prepare(&format!(
-                            "SELECT id FROM workflow_runs \
-                             WHERE parent_workflow_run_id IN ({placeholders})"
-                        ))
-                        .map_err(db_err)?;
-                    let rows = stmt
-                        .query_map(rusqlite::params_from_iter(chunk), |r| r.get::<_, String>(0))
-                        .map_err(db_err)?;
-                    for row in rows {
-                        children.push(row.map_err(db_err)?);
-                    }
-                }
-                Ok(children)
+                query_in_chunks(
+                    &conn,
+                    "SELECT id FROM workflow_runs WHERE parent_workflow_run_id IN ({in})",
+                    level,
+                    |r| r.get::<_, String>(0),
+                )
             })?
         } else {
             vec![run_id.to_string()]
         };
         let mut found = false;
         let mut totals = UsageTotals::default();
-        for chunk in ids.chunks(USAGE_ID_CHUNK) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let (count, chunk_totals): (i64, UsageTotals) = conn
-                .query_row(
-                    &format!(
-                        "SELECT COUNT(*), {USAGE_SUMS_SQL} FROM workflow_step_usage \
-                         WHERE run_id IN ({placeholders})"
-                    ),
-                    rusqlite::params_from_iter(chunk),
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            UsageTotals {
-                                cost_usd: r.get("cost_usd")?,
-                                input_tokens: r.get("input_tokens")?,
-                                output_tokens: r.get("output_tokens")?,
-                                cache_read_tokens: r.get("cache_read_tokens")?,
-                                cache_write_tokens: r.get("cache_write_tokens")?,
-                            },
-                        ))
-                    },
-                )
-                .map_err(db_err)?;
+        let sums = query_in_chunks(
+            &conn,
+            &format!(
+                "SELECT COUNT(*), {USAGE_SUMS_SQL} FROM workflow_step_usage \
+                 WHERE run_id IN ({{in}})"
+            ),
+            &ids,
+            |r| Ok((r.get::<_, i64>(0)?, usage_totals(r)?)),
+        )?;
+        for (count, chunk_totals) in sums {
             if count > 0 {
                 found = true;
                 totals.merge(&chunk_totals);
@@ -2660,26 +2617,18 @@ impl StepStore for SqliteWorkflowPersistence {
         let mut depth = 0;
         while !level.is_empty() && depth <= MAX_ANCESTOR_DEPTH {
             let mut next = Vec::new();
-            for chunk in level.chunks(USAGE_ID_CHUNK) {
-                let placeholders = vec!["?"; chunk.len()].join(", ");
-                let mut stmt = conn
-                    .prepare(&format!(
-                        "SELECT parent_workflow_run_id, id FROM workflow_runs \
-                         WHERE parent_workflow_run_id IN ({placeholders})"
-                    ))
-                    .map_err(db_err)?;
-                let rows = stmt
-                    .query_map(rusqlite::params_from_iter(chunk), |r| {
-                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                    })
-                    .map_err(db_err)?;
-                for row in rows {
-                    let (parent, child) = row.map_err(db_err)?;
-                    if seen.insert(child.clone()) {
-                        next.push(child.clone());
-                    }
-                    children.entry(parent).or_default().push(child);
+            let edges = query_in_chunks(
+                &conn,
+                "SELECT parent_workflow_run_id, id FROM workflow_runs \
+                 WHERE parent_workflow_run_id IN ({in})",
+                &level,
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
+            for (parent, child) in edges {
+                if seen.insert(child.clone()) {
+                    next.push(child.clone());
                 }
+                children.entry(parent).or_default().push(child);
             }
             level = next;
             depth += 1;
@@ -2717,32 +2666,49 @@ fn own_usage(
     conn: &Connection,
     ids: &[String],
 ) -> Result<HashMap<String, UsageTotals>, EngineError> {
-    let mut out = HashMap::new();
+    let rows = query_in_chunks(
+        conn,
+        &format!(
+            "SELECT run_id, {USAGE_SUMS_SQL} FROM workflow_step_usage \
+             WHERE run_id IN ({{in}}) GROUP BY run_id"
+        ),
+        ids,
+        |r| Ok((r.get::<_, String>("run_id")?, usage_totals(r)?)),
+    )?;
+    Ok(rows.into_iter().collect())
+}
+
+/// One row of `USAGE_SUMS_SQL` as totals.
+fn usage_totals(r: &rusqlite::Row<'_>) -> rusqlite::Result<UsageTotals> {
+    Ok(UsageTotals {
+        cost_usd: r.get("cost_usd")?,
+        input_tokens: r.get("input_tokens")?,
+        output_tokens: r.get("output_tokens")?,
+        cache_read_tokens: r.get("cache_read_tokens")?,
+        cache_write_tokens: r.get("cache_write_tokens")?,
+    })
+}
+
+/// Run `sql` for `ids` a chunk at a time, `{in}` standing for the chunk's placeholders,
+/// and map every row with `map_row`. The one place that builds the `IN` list, splits the
+/// ids to stay under SQLite's variable limit and maps errors.
+fn query_in_chunks<T>(
+    conn: &Connection,
+    sql: &str,
+    ids: &[String],
+    map_row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, EngineError> {
+    let mut out = Vec::new();
     for chunk in ids.chunks(USAGE_ID_CHUNK) {
         let placeholders = vec!["?"; chunk.len()].join(", ");
         let mut stmt = conn
-            .prepare(&format!(
-                "SELECT run_id, {USAGE_SUMS_SQL} FROM workflow_step_usage \
-                 WHERE run_id IN ({placeholders}) GROUP BY run_id"
-            ))
+            .prepare(&sql.replace("{in}", &placeholders))
             .map_err(db_err)?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(chunk), |r| {
-                Ok((
-                    r.get::<_, String>("run_id")?,
-                    UsageTotals {
-                        cost_usd: r.get("cost_usd")?,
-                        input_tokens: r.get("input_tokens")?,
-                        output_tokens: r.get("output_tokens")?,
-                        cache_read_tokens: r.get("cache_read_tokens")?,
-                        cache_write_tokens: r.get("cache_write_tokens")?,
-                    },
-                ))
-            })
+            .query_map(rusqlite::params_from_iter(chunk), &map_row)
             .map_err(db_err)?;
         for row in rows {
-            let (id, totals) = row.map_err(db_err)?;
-            out.insert(id, totals);
+            out.push(row.map_err(db_err)?);
         }
     }
     Ok(out)

@@ -127,6 +127,18 @@ pub fn clip(a: &[Interval], span: Interval) -> Vec<Interval> {
     intersect(a, &[span])
 }
 
+/// Like [`clip`], for `a` already a union (sorted and disjoint, as [`union`] returns): a
+/// binary search finds the first interval that can overlap `span`, so a call costs
+/// `O(log n + k)` for the `k` intervals it keeps, and `a` isn't sorted again.
+pub fn clip_sorted(a: &[Interval], span: Interval) -> Vec<Interval> {
+    let from = a.partition_point(|i| i.end <= span.start);
+    a[from..]
+        .iter()
+        .take_while(|i| i.start < span.end)
+        .filter_map(|i| i.intersection(&span))
+        .collect()
+}
+
 /// How much time `a` holds, each moment counted once: the length of its union.
 pub fn total(a: &[Interval]) -> Duration {
     union(a.iter().copied())
@@ -208,6 +220,23 @@ mod tests {
             vec![iv(0, 10), iv(30, 40), iv(41, 60)],
             "overlapping cuts count once"
         );
+    }
+
+    #[test]
+    fn clip_sorted_matches_clip_on_a_union() {
+        let a = union([iv(0, 10), iv(20, 30), iv(40, 50), iv(60, 70)]);
+        for (s, e) in [
+            (5, 25),
+            (10, 20),
+            (0, 100),
+            (25, 45),
+            (71, 80),
+            (3, 4),
+            (-5, 1),
+        ] {
+            assert_eq!(clip_sorted(&a, iv(s, e)), clip(&a, iv(s, e)), "{s}..{e}");
+        }
+        assert!(clip_sorted(&[], iv(0, 5)).is_empty());
     }
 
     #[test]

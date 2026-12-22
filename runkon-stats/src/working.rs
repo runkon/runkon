@@ -249,7 +249,7 @@ impl Holds {
     fn within(&self, pool: &str, span: Interval) -> Vec<Interval> {
         self.0
             .get(pool)
-            .map(|holds| interval::clip(holds, span))
+            .map(|holds| interval::clip_sorted(holds, span))
             .unwrap_or_default()
     }
 }
