@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use runkon_flow::constants::metadata_keys;
 use runkon_flow::dsl::{parse_workflow_str, OnTimeout, WorkflowDef};
-use runkon_flow::engine::{ChildWorkflowContext, ChildWorkflowInput, ChildWorkflowRunner};
 use runkon_flow::engine::ExecutionState;
+use runkon_flow::engine::{ChildWorkflowContext, ChildWorkflowInput, ChildWorkflowRunner};
 use runkon_flow::engine_error::{EngineError, Result as EngineResult};
 use runkon_flow::status::WorkflowStepStatus;
 use runkon_flow::test_helpers::CountingPersistence;
@@ -69,7 +69,10 @@ impl ActionExecutor for MeteredAgent {
             return Err(EngineError::Workflow("a failed attempt".to_string()));
         }
         let mut metadata = HashMap::new();
-        metadata.insert(metadata_keys::INPUT_TOKENS.to_string(), self.input.to_string());
+        metadata.insert(
+            metadata_keys::INPUT_TOKENS.to_string(),
+            self.input.to_string(),
+        );
         metadata.insert(metadata_keys::OUTPUT_TOKENS.to_string(), "7".to_string());
         metadata.insert(
             metadata_keys::CACHE_READ_INPUT_TOKENS.to_string(),
@@ -98,9 +101,9 @@ fn parse(src: &str) -> WorkflowDef {
 }
 
 fn engine(agents: Vec<Arc<MeteredAgent>>) -> Arc<FlowEngine> {
-    let builder = agents
-        .iter()
-        .fold(FlowEngineBuilder::new(), |b, a| b.action(Box::new(Shared(Arc::clone(a)))));
+    let builder = agents.iter().fold(FlowEngineBuilder::new(), |b, a| {
+        b.action(Box::new(Shared(Arc::clone(a))))
+    });
     Arc::new(builder.build().expect("engine build"))
 }
 
@@ -236,7 +239,10 @@ fn run_on(
     engine.run(top, &mut state).expect("run returns a result")
 }
 
-fn run(top: &WorkflowDef, agents: Vec<Arc<MeteredAgent>>) -> (Arc<CountingPersistence>, WorkflowResult) {
+fn run(
+    top: &WorkflowDef,
+    agents: Vec<Arc<MeteredAgent>>,
+) -> (Arc<CountingPersistence>, WorkflowResult) {
     let persistence = Arc::new(CountingPersistence::new());
     let result = run_on(&persistence, top, vec![], agents);
     (persistence, result)
@@ -259,7 +265,10 @@ fn step_id(p: &CountingPersistence, run_id: &str, name: &str) -> String {
 #[test]
 fn an_agent_step_writes_one_row_with_its_tokens_cost_and_model() {
     let agent = Arc::new(MeteredAgent::new("planner", 100));
-    let (p, result) = run(&parse("workflow w { call planner }"), vec![Arc::clone(&agent)]);
+    let (p, result) = run(
+        &parse("workflow w { call planner }"),
+        vec![Arc::clone(&agent)],
+    );
     assert!(result.all_succeeded);
     let run_id = &result.workflow_run_id;
     let rows = usage_rows(&p, run_id);
@@ -280,7 +289,10 @@ fn an_agent_step_writes_one_row_with_its_tokens_cost_and_model() {
             cost_usd: Some(0.5),
         }
     );
-    let totals = p.run_usage(run_id, false).unwrap().expect("the run has usage");
+    let totals = p
+        .run_usage(run_id, false)
+        .unwrap()
+        .expect("the run has usage");
     assert_eq!(totals.input_tokens, Some(100));
     assert_eq!(totals.cost_usd, Some(0.5));
 }
@@ -350,9 +362,7 @@ fn parallel_branches_write_a_row_each() {
 
 #[test]
 fn script_and_gate_steps_write_no_row() {
-    let mut def = parse(
-        "workflow w {\n  script check {\n    run = \"echo ok\"\n  }\n}",
-    );
+    let mut def = parse("workflow w {\n  script check {\n    run = \"echo ok\"\n  }\n}");
     def.body.push(timeout_gate(OnTimeout::Continue));
     let (p, result) = run(&def, vec![]);
     assert!(result.all_succeeded);
@@ -387,7 +397,11 @@ fn a_call_workflow_writes_no_row_and_the_tree_sums_parent_and_child() {
     let child = call_row.child_run_id.clone().expect("the child run id");
 
     let parent_rows = usage_rows(&persistence, parent);
-    assert_eq!(parent_rows.len(), 1, "only the parent's own agent: {parent_rows:?}");
+    assert_eq!(
+        parent_rows.len(),
+        1,
+        "only the parent's own agent: {parent_rows:?}"
+    );
     assert_ne!(parent_rows[0].step_id, call_row.id);
     let child_rows = usage_rows(&persistence, &child);
     assert_eq!(child_rows.len(), 1, "{child_rows:?}");

@@ -26,9 +26,9 @@ use crate::traits::gate_approval_store::{
 use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
     refuse_waiting_status, run_not_found, waiting_on_json, walk_descendants, AncestorState,
-    AncestorWait, AncestorWaitStore, FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore,
-    NewRun, NewStep, RunFilter, RunParent, RunStatusWrite, RunStore, StepProgressUpdate, StepStore,
-    StepUpdate, ACTIVE_RUNS_LIMIT,
+    AncestorWait, AncestorWaitStore, FanOutItemRow, FanOutItemStatus, FanOutItemUpdate,
+    FanOutStore, LeaseStore, NewRun, NewStep, RunFilter, RunParent, RunStatusWrite, RunStore,
+    StepProgressUpdate, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT,
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
@@ -5275,15 +5275,22 @@ mod tests {
     fn assert_reads_usage_by_index(plan: &[(i64, String)], what: &str) {
         let lines: Vec<String> = plan
             .iter()
-            .map(|(_, l)| l.replace("SCAN TABLE ", "SCAN ").replace("SEARCH TABLE ", "SEARCH "))
+            .map(|(_, l)| {
+                l.replace("SCAN TABLE ", "SCAN ")
+                    .replace("SEARCH TABLE ", "SEARCH ")
+            })
             .collect();
         assert!(
-            lines.iter().any(|l| l.starts_with("SEARCH workflow_step_usage")
-                && l.contains("idx_workflow_step_usage_run")),
+            lines
+                .iter()
+                .any(|l| l.starts_with("SEARCH workflow_step_usage")
+                    && l.contains("idx_workflow_step_usage_run")),
             "{what}: expected a search on idx_workflow_step_usage_run: {plan:?}"
         );
         assert!(
-            !lines.iter().any(|l| l.starts_with("SCAN workflow_step_usage")),
+            !lines
+                .iter()
+                .any(|l| l.starts_with("SCAN workflow_step_usage")),
             "{what}: a full scan of workflow_step_usage: {plan:?}"
         );
         assert!(

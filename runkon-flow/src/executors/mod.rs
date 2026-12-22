@@ -922,10 +922,7 @@ fn usage_from_metadata(
         input_tokens: parse_metric_i64(metadata, metadata_keys::INPUT_TOKENS),
         output_tokens: parse_metric_i64(metadata, metadata_keys::OUTPUT_TOKENS),
         cache_read_tokens: parse_metric_i64(metadata, metadata_keys::CACHE_READ_INPUT_TOKENS),
-        cache_write_tokens: parse_metric_i64(
-            metadata,
-            metadata_keys::CACHE_CREATION_INPUT_TOKENS,
-        ),
+        cache_write_tokens: parse_metric_i64(metadata, metadata_keys::CACHE_CREATION_INPUT_TOKENS),
         cost_usd: parse_metric_f64(metadata, metadata_keys::COST_USD),
     };
     let reported = usage.cost_usd.is_some()

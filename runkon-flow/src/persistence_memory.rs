@@ -16,9 +16,9 @@ use crate::traits::gate_approval_store::{
 use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
     refuse_waiting_status, run_not_found, walk_descendants, AncestorState, AncestorWait,
-    AncestorWaitStore,
-    FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunFilter,
-    RunParent, RunStatusWrite, RunStore, StepProgressUpdate, StepStore, StepUpdate,
+    AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun,
+    NewStep, RunFilter, RunParent, RunStatusWrite, RunStore, StepProgressUpdate, StepStore,
+    StepUpdate,
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
@@ -544,7 +544,11 @@ impl RunStore for InMemoryWorkflowPersistence {
         // run with no rows gets no entry, so its totals stay `None`.
         let page: std::collections::HashSet<&str> = runs.iter().map(|r| r.id.as_str()).collect();
         let mut totals: HashMap<&str, UsageTotals> = HashMap::new();
-        for row in store.usage.iter().filter(|row| page.contains(row.run_id.as_str())) {
+        for row in store
+            .usage
+            .iter()
+            .filter(|row| page.contains(row.run_id.as_str()))
+        {
             totals
                 .entry(row.run_id.as_str())
                 .or_default()

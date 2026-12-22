@@ -1487,7 +1487,10 @@ pub fn record_step_skipped(state: &mut ExecutionState, step_key: String, step_la
 }
 
 /// Parse a metric value from a metadata map, logging a warning on parse failure.
-pub(crate) fn parse_metric_f64(map: &std::collections::HashMap<String, String>, key: &str) -> Option<f64> {
+pub(crate) fn parse_metric_f64(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<f64> {
     map.get(key).and_then(|v| {
         v.parse::<f64>()
             .map_err(|e| tracing::warn!("metadata key '{key}' has non-numeric value '{v}': {e}"))
@@ -1496,7 +1499,10 @@ pub(crate) fn parse_metric_f64(map: &std::collections::HashMap<String, String>, 
 }
 
 /// Parse an integer metric value from a metadata map, logging a warning on parse failure.
-pub(crate) fn parse_metric_i64(map: &std::collections::HashMap<String, String>, key: &str) -> Option<i64> {
+pub(crate) fn parse_metric_i64(
+    map: &std::collections::HashMap<String, String>,
+    key: &str,
+) -> Option<i64> {
     map.get(key).and_then(|v| {
         v.parse::<i64>()
             .map_err(|e| tracing::warn!("metadata key '{key}' has non-integer value '{v}': {e}"))
