@@ -1033,28 +1033,32 @@ pub struct ItemChanged<D> {
     pub runner_live: bool,
 }
 
-/// What [`QueueOps::clear_being_fixed`] did.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct BeingFixedCleared<D> {
-    /// The item, as stored after the change.
-    pub item: ItemView<D>,
-    /// Whether it had a mark to clear.
-    pub cleared: bool,
-    /// Whether a runner is live.
-    pub runner_live: bool,
+/// Declares a "mark cleared" result: the item, whether it had a mark, whether a runner is live.
+/// One shape for every mark kind, so the types and their schemas can't drift apart.
+macro_rules! cleared_mark {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        #[non_exhaustive]
+        pub struct $name<D> {
+            /// The item, as stored after the change.
+            pub item: ItemView<D>,
+            /// Whether it had a mark to clear.
+            pub cleared: bool,
+            /// Whether a runner is live.
+            pub runner_live: bool,
+        }
+    };
 }
 
-/// What [`QueueOps::clear_base_conflict`] did.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct BaseConflictCleared<D> {
-    /// The item, as stored after the change.
-    pub item: ItemView<D>,
-    /// Whether it had a mark to clear.
-    pub cleared: bool,
-    /// Whether a runner is live.
-    pub runner_live: bool,
+cleared_mark! {
+    /// What [`QueueOps::clear_being_fixed`] did.
+    BeingFixedCleared
+}
+
+cleared_mark! {
+    /// What [`QueueOps::clear_base_conflict`] did.
+    BaseConflictCleared
 }
 
 /// What [`QueueOps::pause`] did.
@@ -1449,51 +1453,39 @@ mod schema {
         }
     }
 
-    impl<D: ToSchema> PartialSchema for BeingFixedCleared<D> {
-        fn schema() -> RefOr<Schema> {
-            let fields = [
-                ("item", reference::<ItemView<D>>(), true),
-                ("cleared", bool::schema(), true),
-                ("runner_live", bool::schema(), true),
-            ];
-            object(
-                fields,
-                "The item after its being-fixed mark was cleared, and whether it had one.",
-            )
-        }
+    /// The schema of a "mark cleared" result, named for the mark it clears.
+    macro_rules! cleared_mark_schema {
+        ($name:ident, $what:literal) => {
+            impl<D: ToSchema> PartialSchema for $name<D> {
+                fn schema() -> RefOr<Schema> {
+                    let fields = [
+                        ("item", reference::<ItemView<D>>(), true),
+                        ("cleared", bool::schema(), true),
+                        ("runner_live", bool::schema(), true),
+                    ];
+                    object(
+                        fields,
+                        concat!(
+                            "The item after its ",
+                            $what,
+                            " mark was cleared, and whether it had one."
+                        ),
+                    )
+                }
+            }
+
+            impl<D: ToSchema> ToSchema for $name<D> {
+                fn name() -> Cow<'static, str> {
+                    Cow::Borrowed(stringify!($name))
+                }
+
+                fn schemas(schemas: &mut Schemas) {
+                    collect::<ItemView<D>>(schemas);
+                }
+            }
+        };
     }
 
-    impl<D: ToSchema> ToSchema for BeingFixedCleared<D> {
-        fn name() -> Cow<'static, str> {
-            Cow::Borrowed("BeingFixedCleared")
-        }
-
-        fn schemas(schemas: &mut Schemas) {
-            collect::<ItemView<D>>(schemas);
-        }
-    }
-
-    impl<D: ToSchema> PartialSchema for BaseConflictCleared<D> {
-        fn schema() -> RefOr<Schema> {
-            let fields = [
-                ("item", reference::<ItemView<D>>(), true),
-                ("cleared", bool::schema(), true),
-                ("runner_live", bool::schema(), true),
-            ];
-            object(
-                fields,
-                "The item after its base-conflict mark was cleared, and whether it had one.",
-            )
-        }
-    }
-
-    impl<D: ToSchema> ToSchema for BaseConflictCleared<D> {
-        fn name() -> Cow<'static, str> {
-            Cow::Borrowed("BaseConflictCleared")
-        }
-
-        fn schemas(schemas: &mut Schemas) {
-            collect::<ItemView<D>>(schemas);
-        }
-    }
+    cleared_mark_schema!(BeingFixedCleared, "being-fixed");
+    cleared_mark_schema!(BaseConflictCleared, "base-conflict");
 }
