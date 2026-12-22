@@ -800,7 +800,6 @@ fn an_answered_run_goes_before_items_the_host_ranks_at_i64_min_and_is_not_ranked
     // c is behind a in the queue, or ahead of it.
     for position in [7, 1] {
         let w = world();
-        w.shared.lowest_rank.store(true, Ordering::SeqCst);
         let asked = |id: ItemId| {
             let ranked = w.shared.ranked.lock().unwrap();
             ranked.iter().filter(|r| **r == id).count()
@@ -808,10 +807,12 @@ fn an_answered_run_goes_before_items_the_host_ranks_at_i64_min_and_is_not_ranked
         let a = w.enqueue("flat", 5);
         let b = w.enqueue_busy(6);
         let runner = w.runner();
+        // Ranked by position until a is at its gate, so that a starts before b.
         w.until(&runner, "b works", || w.has_run(b, "work"));
+        w.until(&runner, "a waits at its gate", || w.gate_row(a).is_some());
+        w.shared.lowest_rank.store(true, Ordering::SeqCst);
         let c = w.enqueue("work", position);
 
-        w.until(&runner, "a waits at its gate", || w.gate_row(a).is_some());
         w.approve(a);
         let asked_before = asked(a);
         w.until(&runner, "a waits for the place", || w.is_suspended(a));
