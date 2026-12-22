@@ -204,7 +204,11 @@ where
         // Its grant needs the host's answer: the run stays out of line until there is one,
         // rather than join and leave at every poll.
         self.run_agent_pool(item)?;
-        let priority = item.map_or(0, |i| i.position);
+        let def = match item {
+            Some(item) => self.phase_def_of(item)?,
+            None => None,
+        };
+        let priority = self.run_priority(item, def.as_ref(), now);
         if self
             .stores
             .pools
@@ -632,7 +636,7 @@ where
         }
         let resume = RunResume::new(
             ResumeReason::Died,
-            item.map_or(0, |i| i.position),
+            self.run_priority(item, def.as_ref(), now),
             Self::passed_agent_pool(def.as_ref(), agent_pool),
             item.and_then(StoredItem::gate_place),
         );

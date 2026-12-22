@@ -139,7 +139,7 @@ pub use error::QueueError;
 pub use event::QueueEvent;
 pub use host::{
     Admission, ItemLabel, PhaseLaunch, QueueHost, ResumeReason, RunResume, RunStart, RunVerdict,
-    StartGate, StartVerdict,
+    StartGate, StartVerdict, HOST_PRIORITY_MIN,
 };
 pub use item::{ItemId, ItemRef, NewItem, QueueItem, StoredItem, DEFAULT_MAX_ATTEMPTS};
 pub use memory::InMemoryQueueStore;

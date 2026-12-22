@@ -44,7 +44,9 @@
 //! 2. **Grant:** put items parked on a remembered answer whose
 //!    [`fingerprint`](QueueHost::fingerprint) changed back in their phase, then put ready
 //!    items in the line ([`PoolStore::join`]) of the pool the host chooses for them
-//!    ([`QueueHost::pool`], the phase's own by default), then, for each pool with a free
+//!    ([`QueueHost::pool`], the phase's own by default), ranked by the host's
+//!    [`pool_priority`](QueueHost::pool_priority), then set each item's waiter whose
+//!    priority differs from the host's answer now to it, then, for each pool with a free
 //!    place, take its [`grantable`](PoolStore::grantable) holders in order: a
 //!    suspended run is granted the place and its root resumed; an item is claimed through the host's admission check
 //!    and its phase's run created and started. A refused admission holds every grant in
@@ -130,7 +132,8 @@
 //! outside a grant: it renews the place while there is one ([`PoolStore::reinstate`], which
 //! passes the capacity by, isn't used for such a run). Each poll, before granting, it keeps
 //! the item of every such run that has no place in line once its gate is answered, ahead of
-//! every item still to start, with a priority below all positions. A grant resumes the root.
+//! every item still to start, with a priority below all positions and every
+//! [`pool_priority`](QueueHost::pool_priority) the host gives. A grant resumes the root.
 //! One whose resume was lost, because the runner stopped in between, is resumed again. Where
 //! such a run stands is stored with the item
 //! ([`PhaseMemo::gate_pool`](crate::PhaseMemo::gate_pool)), in the pool and in the run, so
@@ -170,7 +173,7 @@ use crate::cancel::{flow_err, lease_ran_out, parent_of, pool_err, RunEnder};
 use crate::claim::{Claim, ClaimEnd, ClaimOutcome, Claimant};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
-use crate::host::{Admission, QueueHost};
+use crate::host::{floor_priority, Admission, QueueHost};
 use crate::item::{ItemId, QueueItem, StoredItem};
 use crate::phase::{PhaseDef, PhaseName};
 use crate::runner_store::{Pause, PoolHold, RunnerClaim, RunnerInfo, RunnerLease, RunnerStore};
@@ -810,6 +813,60 @@ where
         self.decode(item)
             .and_then(|decoded| question(&decoded))
             .unwrap_or_else(on_error)
+    }
+
+    /// The host's [`pool_priority`](QueueHost::pool_priority) for the decoded `item` in the
+    /// phase `def`, raised to [`HOST_PRIORITY_MIN`](crate::HOST_PRIORITY_MIN). Never asked
+    /// for a run whose gate was answered, or for the item's wait for its gate place: those
+    /// keep [`QueueItem::gate_place`]'s priority, ahead of every answer.
+    fn decoded_priority(
+        &self,
+        item: &QueueItem<P>,
+        def: &PhaseDef,
+        waiting_since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> i64 {
+        floor_priority(self.host.pool_priority(item, def, waiting_since, now))
+    }
+
+    /// [`decoded_priority`](Self::decoded_priority) for the stored `item`. A payload that
+    /// can't be read gives the item's position (logged).
+    fn host_priority(
+        &self,
+        item: &StoredItem,
+        def: &PhaseDef,
+        waiting_since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> i64 {
+        match self.decode(item) {
+            Ok(decoded) => self.decoded_priority(&decoded, def, waiting_since, now),
+            Err(e) => {
+                tracing::warn!(
+                    "runner: could not ask the host for item {}'s pool priority in phase {}; \
+                     using its position: {}",
+                    item.id,
+                    def.name,
+                    with_causes(&e)
+                );
+                item.position
+            }
+        }
+    }
+
+    /// The priority a run resumes with when it isn't resuming for a gate place: the host's
+    /// answer for its item and the phase `def` the item is in, the item's position when it is
+    /// in no phase, and 0 for a run of no item.
+    fn run_priority(
+        &self,
+        item: Option<&StoredItem>,
+        def: Option<&PhaseDef>,
+        now: DateTime<Utc>,
+    ) -> i64 {
+        match (item, def) {
+            (Some(item), Some(def)) => self.host_priority(item, def, None, now),
+            (Some(item), None) => item.position,
+            (None, _) => 0,
+        }
     }
 
     /// Whether agents run in `pool`: known at the start, by key or by a pattern, or learned

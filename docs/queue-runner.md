@@ -253,8 +253,9 @@ The runner starts and resumes runs only through `QueueHost`:
   outside the queue) into an agent-running pool. It defaults to `Admitted`. A run that
   belongs to an item is asked about with `admit(item, pool, now)`.
 
-`RunStart::apply` and `RunResume::apply` set the run's `pool_priority` (the item's
-position), its `agent_pool` and its `start_place`. With a `start_place`, the engine takes the
+`RunStart::apply` and `RunResume::apply` set the run's `pool_priority` (the host's
+[`pool_priority`](#choosing-a-waiters-priority) for the item, its position by default), its
+`agent_pool` and its `start_place`. With a `start_place`, the engine takes the
 item's place over before the run's first step, so the run never finds its pool full of its own
 item's place.
 
@@ -585,9 +586,10 @@ place until the phase ends. The runs of a phase that runs agents, and of one mar
 has more holders than its size (see [`resource-pools.md`](resource-pools.md#the-step-boundary)),
 and the runner resumes them when there is room.
 
-Items line up in queue order. In each pool the runner grants in priority order and stops at
-the first holder it can't grant, so a later item never overtakes an earlier one, except an
-item the host holds or whose start failed (see
+Items line up in queue order, unless the host [ranks them](#choosing-a-waiters-priority)
+otherwise. In each pool the runner grants in priority order and stops at the first holder it
+can't grant, so a later item never overtakes an earlier one it ranks behind, except an item
+the host holds or whose start failed (see
 [Holding one item's start](#holding-one-items-start) and
 [When a phase's run can't start](#when-a-phases-run-cant-start)).
 
@@ -643,6 +645,70 @@ pool, even one nobody uses yet.
 queue in another process. That process has no `QueueHost`, so it takes the pool the runner put
 the item in, and for an item not in a pool yet asks `OpsHost::pool`. A host that overrides
 `QueueHost::pool` gives the same answer there.
+
+### Choosing a waiter's priority
+
+A pool grants its waiters by priority, lower first, and among equal priorities in the order
+they started to wait. By default an item's waiters rank by its queue position. To rank them
+otherwise, such as an approved ticket whose merge holds the base's merge lane ahead of tickets
+still starting, answer `pool_priority(item, phase, waiting_since, now)`. Ranking by phase, then
+by position:
+
+```rust
+fn pool_priority(
+    &self,
+    item: &QueueItem<MyPayload>,
+    phase: &PhaseDef,
+    _waiting_since: Option<DateTime<Utc>>,
+    _now: DateTime<Utc>,
+) -> i64 {
+    let rank: i64 = match phase.name.as_str() {
+        "finish" => 0,
+        "run" => 1,
+        _ => 2,
+    };
+    rank << 32 | item.position
+}
+```
+
+The runner asks about every pool waiter it creates for a queue item:
+
+- the item's own wait for a place to start a phase, with that phase, as it lines the item up;
+- the run a phase starts, whose answer is `RunStart::pool_priority`, and a run the runner
+  resumes (a granted place, a dead engine, a person's retry), whose answer is
+  `RunResume::pool_priority`, with the phase the item is in. The run's own waits, an agent
+  step's say, join with it;
+- at every poll, before granting, each waiter of the item: its own, or a suspended run of its
+  phase's, with the phase the item is in. Where the answer differs from the waiter's priority,
+  the runner sets it with `PoolStore::set_priority`, once; an unchanged answer writes nothing.
+  So a ranking that changes while a run waits takes effect at the next poll.
+
+`waiting_since` is when the waiter started to wait. It is given at the per-poll re-rank only,
+and is `None` as an item lines up and as a run starts or resumes, when nothing waits yet.
+With `now`, it lets a host move up a wait that has gone on long:
+
+```rust
+match waiting_since {
+    Some(since) if now - since > Duration::hours(2) => rank_ahead(item),
+    _ => usual_rank(item, phase),
+}
+```
+
+Some waiters aren't the host's to rank:
+
+- A run whose gate was answered, and that waits for the place it
+  [gave back at the gate](#giving-the-place-back-at-a-gate), isn't asked about: it waits with
+  `i64::MIN` plus its item's position, and resumes with the position. To keep it ahead of
+  every answer, the runner raises an answer below `HOST_PRIORITY_MIN` (`i64::MIN / 2`) to it,
+  so a host that answers `i64::MIN` still ranks behind such runs.
+- Waiters of runs started outside the queue keep their own priority; the host isn't asked.
+
+A priority only orders the waiters: a holder is never preempted. A running run's
+`pool_priority` stays what it was given when it started or resumed, so a later suspension may
+join with an old priority until the next poll re-ranks it.
+
+The runner asks for every waiter at every poll, so keep the method cheap, with no I/O. It
+can't fail.
 
 ### Giving the place back at a gate
 
@@ -747,7 +813,9 @@ you don't move keep their order among themselves.
 
 A waiter keeps the priority it joined with, so each poll, before granting, the runner sets
 the priority of every pool waiter that belongs to a queue item (the item's own waiter, or a
-suspended run of its phase) to the item's current position with `PoolStore::set_priority`.
+suspended run of its phase) to the host's current
+[`pool_priority`](#choosing-a-waiters-priority) answer, the item's current position by
+default, with `PoolStore::set_priority`.
 The queue and pool stores share no transaction: a `reposition` made after the poll read the
 queue is followed by the next poll. A suspended run's `pool_priority` stays what it was when
 the run was started or last resumed, so a later suspension may join with an old priority;

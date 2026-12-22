@@ -4,10 +4,10 @@
 //! its lease run out.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use runkon_flow::dsl::GateKind;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
@@ -98,7 +98,17 @@ struct FakeHost {
     prepared: Mutex<Vec<ItemId>>,
     /// The runs `create_run` made.
     created: Mutex<Vec<String>>,
+    /// The answer to `pool_priority`; the item's position when `None`.
+    priority: Mutex<Option<Rank>>,
+    /// What `pool_priority` was asked: the item, the phase and `waiting_since`.
+    priority_asked: Mutex<Vec<(ItemId, PhaseName, Since)>>,
 }
+
+/// A host's `pool_priority`: given the item, the phase, `waiting_since` and `now`.
+type Rank = Arc<dyn Fn(&QueueItem<Value>, &PhaseDef, Since, DateTime<Utc>) -> i64 + Send + Sync>;
+
+/// When a waiter started to wait, if it waits.
+type Since = Option<DateTime<Utc>>;
 
 type OnStart = Box<dyn FnOnce(&str) + Send>;
 type Hook = Box<dyn FnOnce() + Send>;
@@ -304,6 +314,22 @@ impl QueueHost<Value> for FakeHost {
         Ok(next_answer(answers).unwrap_or(StartGate::Go))
     }
 
+    fn pool_priority(
+        &self,
+        item: &QueueItem<Value>,
+        phase: &PhaseDef,
+        waiting_since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> i64 {
+        let asked = (item.id, phase.name.clone(), waiting_since);
+        self.priority_asked.lock().unwrap().push(asked);
+        let rank = self.priority.lock().unwrap().clone();
+        match rank {
+            Some(rank) => rank(item, phase, waiting_since, now),
+            None => item.position,
+        }
+    }
+
     fn subject(&self, item: &QueueItem<Value>) -> String {
         let subjects = self.subjects.lock().unwrap();
         match subjects.get(&item.id) {
@@ -487,6 +513,8 @@ fn world_with(agent_capacity: u32, phases: Phases) -> World {
         one_run: AtomicBool::new(false),
         prepared: Mutex::default(),
         created: Mutex::default(),
+        priority: Mutex::default(),
+        priority_asked: Mutex::default(),
     });
     World {
         clock,
@@ -538,6 +566,24 @@ impl World {
     fn heal_host(&self) {
         self.host.failing.lock().unwrap().clear();
         self.host.transient.lock().unwrap().clear();
+    }
+
+    /// Have the host answer `pool_priority` with `rank`.
+    fn rank<F>(&self, rank: F)
+    where
+        F: Fn(&QueueItem<Value>, &PhaseDef, Since, DateTime<Utc>) -> i64 + Send + Sync + 'static,
+    {
+        *self.host.priority.lock().unwrap() = Some(Arc::new(rank));
+    }
+
+    /// What `pool_priority` was asked about `item`: the phase and `waiting_since`.
+    fn priority_asked(&self, item: ItemId) -> Vec<(PhaseName, Since)> {
+        let asked = self.host.priority_asked.lock().unwrap();
+        asked
+            .iter()
+            .filter(|(id, ..)| *id == item)
+            .map(|(_, phase, since)| (phase.clone(), *since))
+            .collect()
     }
 
     fn start_count(&self) -> usize {
@@ -1185,6 +1231,187 @@ fn a_suspended_run_whose_item_moved_first_is_resumed_first() {
     assert_eq!(resumes[0].1.pool_priority, w.item(b).position);
     assert!(is_run(&w.holders("check")[0], &run_b));
     assert!(is_run(&w.waiters("check")[0], &run_a));
+}
+
+// ---------------------------------------------------------------------------
+// The host's pool priority
+// ---------------------------------------------------------------------------
+
+/// A runner of `w` on `pools`.
+fn runner_on(w: &World, pools: &Arc<HookedPools<LineCounter>>) -> Runner<Value, FakeHost> {
+    Runner::start(
+        RunnerStores {
+            pools: Arc::clone(pools) as Arc<dyn PoolStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        config(),
+        w.clock.now(),
+    )
+    .expect("start")
+}
+
+#[test]
+fn a_host_that_does_not_rank_gives_the_item_position() {
+    let w = world(1);
+    let other = w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["run"]);
+    let b = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    for id in [a, b] {
+        let priority = waiter_priority(&w, "agent", |h| is_item(h, id));
+        assert_eq!(priority, w.item(id).position);
+    }
+
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    w.poll(&runner);
+    let run = w.run_of(a);
+    assert_eq!(w.start_of(&run).pool_priority, w.item(a).position);
+}
+
+#[test]
+fn a_later_item_the_host_ranks_first_gets_the_next_place() {
+    let w = world(1);
+    let other = w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["run"]);
+    let b = w.enqueue(&["run"]);
+    w.rank(move |item, _, _, _| if item.id == b { -1 } else { item.position });
+    let runner = w.runner();
+    w.poll(&runner);
+    assert!(is_item(&w.waiters("agent")[0], b), "b waits ahead of a");
+    assert_eq!(waiter_priority(&w, "agent", |h| is_item(h, b)), -1);
+
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    let report = w.poll(&runner);
+    let run = w.run_of(b);
+    assert_eq!(report.started, vec![run.clone()]);
+    assert_eq!(w.start_of(&run).pool_priority, -1);
+    assert_eq!(w.step_of(a), Some(PhaseStep::Waiting));
+}
+
+#[test]
+fn an_item_waiter_is_re_ranked_once_when_the_host_answer_changes() {
+    let w = world(1);
+    w.occupy_long("agent", "outside-run");
+    let answer = Arc::new(AtomicI64::new(5));
+    let given = Arc::clone(&answer);
+    w.rank(move |_, _, _, _| given.load(Ordering::SeqCst));
+    let a = w.enqueue(&["run"]);
+    let pools = counting_pools(&w.pools);
+    let runner = runner_on(&w, &pools);
+    let joined = w.clock.now();
+    let set_priorities = || pools.hook.set_priorities.load(Ordering::SeqCst);
+
+    w.poll(&runner);
+    w.poll(&runner);
+    assert_eq!(set_priorities(), 0, "the answer it joined with holds");
+    assert_eq!(waiter_priority(&w, "agent", |h| is_item(h, a)), 5);
+    let asked = w.priority_asked(a);
+    assert_eq!(asked[0], (PhaseName::from("run"), None), "asked as it joins");
+    assert!(asked.contains(&(PhaseName::from("run"), Some(joined))));
+
+    answer.store(-3, Ordering::SeqCst);
+    w.poll(&runner);
+    assert_eq!(set_priorities(), 1);
+    assert_eq!(waiter_priority(&w, "agent", |h| is_item(h, a)), -3);
+    w.poll(&runner);
+    assert_eq!(set_priorities(), 1, "unchanged, so not set again");
+}
+
+#[test]
+fn a_suspended_run_is_re_ranked_once_when_the_host_answer_changes() {
+    let w = world(1);
+    w.occupy_long("check", "outside-run");
+    let answer = Arc::new(AtomicI64::new(7));
+    let given = Arc::clone(&answer);
+    w.rank(move |_, _, _, _| given.load(Ordering::SeqCst));
+    let a = w.enqueue(&["finish"]);
+    let pools = counting_pools(&w.pools);
+    let runner = runner_on(&w, &pools);
+    let set_priorities = || pools.hook.set_priorities.load(Ordering::SeqCst);
+    w.poll(&runner);
+    let run = w.run_of(a);
+    assert_eq!(w.start_of(&run).pool_priority, 7);
+    let engine = w.engine_takes(&run);
+    // The engine joins with 0 here, not the 7 it was given.
+    w.suspend(&run, &engine, "check", "review");
+    let suspended = w.clock.now();
+
+    w.poll(&runner);
+    assert_eq!(set_priorities(), 1);
+    assert_eq!(waiter_priority(&w, "check", |h| is_run(h, &run)), 7);
+    let asked = w.priority_asked(a);
+    assert!(
+        asked.contains(&(PhaseName::from("finish"), Some(suspended))),
+        "asked with the phase its item is in and when it started to wait: {asked:?}"
+    );
+    w.poll(&runner);
+    assert_eq!(set_priorities(), 1, "unchanged, so not set again");
+
+    answer.store(-2, Ordering::SeqCst);
+    w.poll(&runner);
+    assert_eq!(set_priorities(), 2);
+    assert_eq!(waiter_priority(&w, "check", |h| is_run(h, &run)), -2);
+    w.poll(&runner);
+    assert_eq!(set_priorities(), 2);
+}
+
+#[test]
+fn a_host_can_move_up_a_long_wait() {
+    let w = world(1);
+    w.occupy_long("agent", "outside-run");
+    w.rank(|item, _, waiting_since, now| match waiting_since {
+        Some(since) if now - since >= Duration::seconds(20) => -100,
+        _ => item.position,
+    });
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let b = w.enqueue(&["run"]);
+    w.poll(&runner);
+    assert_eq!(
+        waiter_priority(&w, "agent", |h| is_item(h, a)),
+        w.item(a).position
+    );
+
+    w.clock.advance(25);
+    let c = w.enqueue(&["run"]);
+    w.poll(&runner);
+    for id in [a, b] {
+        assert_eq!(waiter_priority(&w, "agent", |h| is_item(h, id)), -100);
+    }
+    assert_eq!(
+        waiter_priority(&w, "agent", |h| is_item(h, c)),
+        w.item(c).position,
+        "c has only just joined"
+    );
+}
+
+#[test]
+fn a_phase_start_is_ranked_by_the_phase_it_starts() {
+    let w = world(1);
+    w.rank(|item, phase, _, _| match phase.name.as_str() {
+        "finish" => -100,
+        _ => item.position,
+    });
+    let merge = w.occupy("merge:main", "outside-run");
+    let a = w.enqueue(&["finish"]);
+    let b = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    assert_eq!(waiter_priority(&w, "merge:main", |h| is_item(h, a)), -100);
+    assert!(w
+        .priority_asked(a)
+        .contains(&(PhaseName::from("finish"), None)));
+    let run_b = w.run_of(b);
+    assert_eq!(w.start_of(&run_b).pool_priority, w.item(b).position);
+
+    assert!(w.pools.release(&merge).expect("release").is_applied());
+    w.poll(&runner);
+    let run_a = w.run_of(a);
+    assert_eq!(w.start_of(&run_a).pool_priority, -100);
 }
 
 #[test]
@@ -2536,6 +2763,8 @@ impl<H: PoolHook> PoolStore for HookedPools<H> {
 #[derive(Default)]
 struct LineCounter {
     line_writes: AtomicUsize,
+    /// The `set_priority` calls alone, also counted in `line_writes`.
+    set_priorities: AtomicUsize,
     /// Whether `status` fails.
     unreadable: AtomicBool,
     /// Whether `reinstate` fails.
@@ -2547,6 +2776,9 @@ impl PoolHook for LineCounter {
         let refused = match method {
             "join" | "cancel_wait" | "set_priority" => {
                 self.line_writes.fetch_add(1, Ordering::SeqCst);
+                if method == "set_priority" {
+                    self.set_priorities.fetch_add(1, Ordering::SeqCst);
+                }
                 false
             }
             "status" => self.unreadable.load(Ordering::SeqCst),
@@ -9623,6 +9855,62 @@ mod across_processes {
             .enqueue(NewItem::new(Value::Null, plan(phases)), chrono::Utc::now())
             .expect("enqueue")
             .id
+    }
+
+    #[test]
+    fn a_later_item_the_host_ranks_first_gets_the_next_place() {
+        let w = world(1);
+        let db = database();
+        let (pools, queue) = other(&db);
+        let (pools, queue) = (Arc::new(pools), Arc::new(queue));
+        let now = w.clock.now();
+        let runner = Runner::start(
+            RunnerStores {
+                queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+                runner: Arc::clone(&queue) as Arc<dyn RunnerStore>,
+                pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
+                runs: Arc::clone(&w.runs) as Arc<dyn WorkflowPersistence>,
+            },
+            Arc::clone(&w.host),
+            RunnerInfo::new("test host"),
+            config(),
+            now,
+        )
+        .expect("start");
+        let agent = PoolKey::new("agent");
+        let outside = pools
+            .acquire(
+                &agent,
+                &Holder::run("outside-run", "elsewhere"),
+                0,
+                Duration::seconds(RUN_TTL),
+                now,
+            )
+            .expect("acquire")
+            .expect("the pool has room");
+        let add = || {
+            let item = NewItem::new(Value::Null, plan(&["run"]));
+            queue.enqueue(item, now).expect("enqueue").id
+        };
+        let (a, b) = (add(), add());
+        w.rank(move |item, _, _, _| if item.id == b { -1 } else { item.position });
+
+        runner.poll_once(now).expect("poll");
+        let line: Vec<_> = pools
+            .status(now)
+            .expect("status")
+            .into_iter()
+            .filter(|s| s.pool == agent)
+            .flat_map(|s| s.waiters)
+            .collect();
+        assert!(is_item(&line[0].holder, b), "b waits ahead of a");
+        assert_eq!(line[0].priority, -1);
+
+        assert!(pools.release(&outside).expect("release").is_applied());
+        let report = runner.poll_once(now).expect("poll");
+        assert_eq!(report.started.len(), 1);
+        assert_eq!(step_of(&queue, b), Some(PhaseStep::Running));
+        assert_eq!(step_of(&queue, a), Some(PhaseStep::Waiting));
     }
 
     #[test]
