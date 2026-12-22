@@ -9,7 +9,7 @@ use crate::error::StatsError;
 use crate::history::{HistorySource, WaitKind};
 use crate::interval::{self, Interval};
 use crate::options::StatsOptions;
-use crate::working::{collect_runs, load_facts, millis, Timeline};
+use crate::working::{collect_runs, load_facts, millis, Holds, Timeline};
 
 /// When a set of runs (and their child runs) was running, waiting and working. Runs
 /// overlap, so each moment is counted once: these are unions, never sums. Every list of
@@ -73,7 +73,8 @@ pub fn run_set_times(
     }
     let runs = collect_runs(src, roots, opts, Some(opts.max_set_runs))?;
     let facts = load_facts(src, runs)?;
-    let timeline = Timeline::new(src, &facts, opts, now)?;
+    let holds = Holds::read(src, &[&facts], now)?;
+    let timeline = Timeline::new(&facts, &holds, opts, now);
 
     let working = timeline.working();
     let idle = match (timeline.running.first(), timeline.running.last()) {

@@ -8,7 +8,7 @@ use crate::history::{HistorySource, Scope};
 use crate::interval;
 use crate::numeric::rank_percent;
 use crate::options::StatsOptions;
-use crate::working::{load_tree, millis, samples, Timeline};
+use crate::working::{millis, RunView};
 
 /// Where a run lies among the recent runs of its workflow, as a percent from 0 (less than
 /// every other) to 100 (more than every other). Working time and cost are ranked apart.
@@ -44,24 +44,10 @@ pub fn rank_run(
     now: DateTime<Utc>,
 ) -> Result<RunRank, StatsError> {
     opts.validate()?;
-    let run = src
-        .run(run_id)?
-        .ok_or_else(|| StatsError::RunNotFound(run_id.to_string()))?;
-    let workflow = run.workflow_name.clone();
-    let facts = load_tree(src, run, opts)?;
-    let worked_ms = millis(interval::total(
-        &Timeline::new(src, &facts, opts, now)?.working(),
-    ));
+    let view = RunView::load(src, run_id, opts, now)?;
+    let worked_ms = millis(interval::total(&view.timeline.working()));
 
-    let mut others = samples(
-        src,
-        &workflow,
-        scope,
-        opts.rank_runs.saturating_add(1),
-        Some(run_id),
-        opts,
-        now,
-    )?;
+    let mut others = view.others(src, scope, opts.rank_runs.saturating_add(1), opts, now)?;
     others.truncate(opts.rank_runs);
     let compared = others.len();
     let other_ms: Vec<i64> = others.iter().map(|s| millis(s.working())).collect();

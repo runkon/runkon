@@ -57,7 +57,19 @@ fn ten_thousand_runs() {
             .wait(wait(RunWaitKind::Pool, s, s + 1).in_step(0))
             .wait(wait(RunWaitKind::External, s + 10, s + 11).in_step(3))
             .wait(wait(RunWaitKind::Pool, s + 20, s + 21).in_step(6));
-        ids.push(fx.write(spec));
+        let id = fx.write(spec);
+        if i % 4 == 0 {
+            // Every fourth run has two child runs, so the answers walk trees too.
+            for k in 0..2 {
+                fx.write(
+                    run(s + k, s + 5)
+                        .workflow("child")
+                        .parent(&id)
+                        .step(agent("inner", s + k, s + 5)),
+                );
+            }
+        }
+        ids.push(id);
     }
     let s = 1_000;
     let mut current = run(s, 0).running().input("project", "alpha");
@@ -96,5 +108,5 @@ fn ten_thousand_runs() {
     let set = timed("run_set_times (200 roots)", || {
         run_set_times(&src, roots, &opts, now).unwrap()
     });
-    assert_eq!(set.runs, 200);
+    assert_eq!(set.runs, 200 + 50 * 2, "200 roots, 50 of them with two child runs");
 }

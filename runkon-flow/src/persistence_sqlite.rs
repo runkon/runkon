@@ -28,7 +28,7 @@ use crate::traits::persistence::{
     refuse_waiting_status, run_not_found, waiting_on_json, walk_descendants, AncestorState,
     AncestorWait, AncestorWaitStore, FanOutItemRow, FanOutItemStatus, FanOutItemUpdate,
     FanOutStore, LeaseStore, NewRun, NewStep, RunFilter, RunParent, RunStatusWrite, RunStore,
-    StepProgressUpdate, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT,
+    StepProgressUpdate, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT, MAX_ANCESTOR_DEPTH,
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
@@ -1928,6 +1928,33 @@ impl RunStore for SqliteWorkflowPersistence {
             .map_err(db_err)
     }
 
+    fn child_runs(&self, parent_ids: &[String]) -> Result<Vec<RunSummary>, EngineError> {
+        let conn = self.lock()?;
+        let mut out = Vec::new();
+        for chunk in parent_ids.chunks(USAGE_ID_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn
+                .prepare(&format!(
+                    "SELECT {} FROM workflow_runs \
+                     WHERE parent_workflow_run_id IN ({placeholders})",
+                    *RUN_SUMMARY_COLUMNS
+                ))
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(chunk),
+                    row_to_listed_run_without_usage,
+                )
+                .map_err(db_err)?;
+            for row in rows {
+                out.push(row.map_err(db_err)?);
+            }
+        }
+        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
+    }
+
     fn update_run_status(
         &self,
         run_id: &str,
@@ -2406,6 +2433,37 @@ impl StepStore for SqliteWorkflowPersistence {
             .map_err(db_err)
     }
 
+    fn get_steps_many(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<WorkflowRunStep>>, EngineError> {
+        let mut out: HashMap<String, Vec<WorkflowRunStep>> = run_ids
+            .iter()
+            .map(|id| (id.clone(), Vec::new()))
+            .collect();
+        let conn = self.lock()?;
+        for chunk in run_ids.chunks(USAGE_ID_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {cols} FROM workflow_run_steps s \
+                 WHERE s.workflow_run_id IN ({placeholders}) \
+                 ORDER BY s.workflow_run_id, s.position",
+                cols = *STEP_COLUMNS_WITH_PREFIX,
+            );
+            let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk), row_to_step)
+                .map_err(db_err)?;
+            for row in rows {
+                let step = row.map_err(db_err)?;
+                out.entry(step.workflow_run_id.clone())
+                    .or_default()
+                    .push(step);
+            }
+        }
+        Ok(out)
+    }
+
     fn set_step_progress(
         &self,
         step_id: &str,
@@ -2584,6 +2642,112 @@ impl StepStore for SqliteWorkflowPersistence {
         }
         Ok(found.then_some(totals))
     }
+
+    fn run_usage_many(
+        &self,
+        run_ids: &[String],
+        include_children: bool,
+    ) -> Result<HashMap<String, UsageTotals>, EngineError> {
+        let conn = self.lock()?;
+        if run_ids.is_empty() || !has_usage_table(&conn)? {
+            return Ok(HashMap::new());
+        }
+        if !include_children {
+            return own_usage(&conn, run_ids);
+        }
+        // The edges of every run's tree, read a level at a time for all the runs together.
+        let mut children: HashMap<String, Vec<String>> = HashMap::new();
+        let mut seen: HashSet<String> = run_ids.iter().cloned().collect();
+        let mut level: Vec<String> = seen.iter().cloned().collect();
+        let mut depth = 0;
+        while !level.is_empty() && depth <= MAX_ANCESTOR_DEPTH {
+            let mut next = Vec::new();
+            for chunk in level.chunks(USAGE_ID_CHUNK) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let mut stmt = conn
+                    .prepare(&format!(
+                        "SELECT parent_workflow_run_id, id FROM workflow_runs \
+                         WHERE parent_workflow_run_id IN ({placeholders})"
+                    ))
+                    .map_err(db_err)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(chunk), |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })
+                    .map_err(db_err)?;
+                for row in rows {
+                    let (parent, child) = row.map_err(db_err)?;
+                    if seen.insert(child.clone()) {
+                        next.push(child.clone());
+                    }
+                    children.entry(parent).or_default().push(child);
+                }
+            }
+            level = next;
+            depth += 1;
+        }
+        let all: Vec<String> = seen.into_iter().collect();
+        let own = own_usage(&conn, &all)?;
+        let mut out = HashMap::new();
+        for root in run_ids {
+            let tree = walk_descendants(root, |level| {
+                Ok(level
+                    .iter()
+                    .filter_map(|parent| children.get(parent))
+                    .flatten()
+                    .cloned()
+                    .collect())
+            })?;
+            let mut found = false;
+            let mut totals = UsageTotals::default();
+            for id in &tree {
+                if let Some(own_totals) = own.get(id) {
+                    found = true;
+                    totals.merge(own_totals);
+                }
+            }
+            if found {
+                out.insert(root.clone(), totals);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Each of `ids`' own summed usage, in chunked reads; a run with no rows has no entry.
+fn own_usage(
+    conn: &Connection,
+    ids: &[String],
+) -> Result<HashMap<String, UsageTotals>, EngineError> {
+    let mut out = HashMap::new();
+    for chunk in ids.chunks(USAGE_ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT run_id, {USAGE_SUMS_SQL} FROM workflow_step_usage \
+                 WHERE run_id IN ({placeholders}) GROUP BY run_id"
+            ))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(chunk), |r| {
+                Ok((
+                    r.get::<_, String>("run_id")?,
+                    UsageTotals {
+                        cost_usd: r.get("cost_usd")?,
+                        input_tokens: r.get("input_tokens")?,
+                        output_tokens: r.get("output_tokens")?,
+                        cache_read_tokens: r.get("cache_read_tokens")?,
+                        cache_write_tokens: r.get("cache_write_tokens")?,
+                    },
+                ))
+            })
+            .map_err(db_err)?;
+        for row in rows {
+            let (id, totals) = row.map_err(db_err)?;
+            out.insert(id, totals);
+        }
+    }
+    Ok(out)
 }
 
 impl FanOutStore for SqliteWorkflowPersistence {

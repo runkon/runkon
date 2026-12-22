@@ -28,7 +28,7 @@ const ENDED: [WorkflowRunStatus; 4] = [
 
 /// The [`HistorySource`] over any runkon-flow store, the SQLite and in-memory ones
 /// included. It reads only through the store traits ([`list_runs`], `get_steps`,
-/// `run_waits` and `run_usage`), never through SQL.
+/// `run_waits`, `child_runs`, `get_steps_many` and `run_usage_many`), never through SQL.
 ///
 /// - **Ended runs** are read a page of [`list_runs`] at a time, newest first, and the read
 ///   stops at the first of: `max_runs` runs kept, a run whose id (a ULID, which carries
@@ -192,6 +192,32 @@ impl HistorySource for FlowHistory {
         }
     }
 
+    fn children_of(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<RunSummary>>, StatsError> {
+        let mut out: HashMap<String, Vec<RunSummary>> = HashMap::new();
+        if run_ids.is_empty() {
+            return Ok(out);
+        }
+        for child in self.store.child_runs(run_ids)? {
+            if let Some(parent) = child.parent_workflow_run_id.clone() {
+                out.entry(parent).or_default().push(child);
+            }
+        }
+        Ok(out)
+    }
+
+    fn steps_of(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<WorkflowRunStep>>, StatsError> {
+        if run_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(self.store.get_steps_many(run_ids)?)
+    }
+
     fn waits(&self, run_ids: &[String]) -> Result<Vec<WaitRecord>, StatsError> {
         if run_ids.is_empty() {
             return Ok(vec![]);
@@ -209,13 +235,15 @@ impl HistorySource for FlowHistory {
     }
 
     fn costs(&self, run_ids: &[String]) -> Result<HashMap<String, f64>, StatsError> {
-        let mut out = HashMap::new();
-        for id in run_ids {
-            if let Some(cost) = self.store.run_usage(id, true)?.and_then(|u| u.cost_usd) {
-                out.insert(id.clone(), cost);
-            }
+        if run_ids.is_empty() {
+            return Ok(HashMap::new());
         }
-        Ok(out)
+        Ok(self
+            .store
+            .run_usage_many(run_ids, true)?
+            .into_iter()
+            .filter_map(|(id, usage)| usage.cost_usd.map(|cost| (id, cost)))
+            .collect())
     }
 
     fn usage_holds(&self, pool: &PoolKey, span: Interval) -> Result<Vec<Interval>, StatsError> {

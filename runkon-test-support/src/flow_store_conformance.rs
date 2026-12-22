@@ -77,7 +77,7 @@ macro_rules! flow_store_conformance {
             use ::runkon_flow::engine_error::EngineError;
             use ::runkon_flow::types::{
                 GateWait, NewRunWait, RunWaitKind, RunWaitRow, StepUsage, UsageTotals, WaitingOn,
-                WorkflowRun,
+                WorkflowRun, WorkflowRunStep,
             };
             use ::runkon_flow::CancellationReason;
             use $crate::FakeClock;
@@ -1041,6 +1041,39 @@ macro_rules! flow_store_conformance {
                 );
             }
 
+            /// `child_runs` lists the direct children of every run asked for in one call,
+            /// newest first, each once, and none of an unlisted run's.
+            #[test]
+            fn child_runs_lists_the_children_of_several_runs() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let root_a = listed_run(p, "wf", None, None, clock.now());
+                let root_b = listed_run(p, "wf", None, None, clock.now());
+                let root_c = listed_run(p, "wf", None, None, clock.now());
+                let child_a = listed_run(p, "wf", Some(&root_a), None, clock.now());
+                let child_b = listed_run(p, "wf", Some(&root_b), None, clock.now());
+                let _child_c = listed_run(p, "wf", Some(&root_c), None, clock.now());
+                let grandchild = listed_run(p, "wf", Some(&child_a), None, clock.now());
+
+                let ids = |parents: &[&String]| -> Vec<String> {
+                    let parents: Vec<String> = parents.iter().map(|id| (*id).clone()).collect();
+                    p.child_runs(&parents)
+                        .expect("child_runs")
+                        .into_iter()
+                        .map(|r| r.id)
+                        .collect()
+                };
+                assert_eq!(
+                    ids(&[&root_a, &root_b, &root_a]),
+                    newest_first(&[&child_a, &child_b]),
+                    "the children of both, each once, without the grandchild"
+                );
+                assert_eq!(ids(&[&child_a]), vec![grandchild]);
+                assert!(ids(&[]).is_empty());
+                assert!(ids(&[&child_b]).is_empty());
+            }
+
             /// Filters combine: a run is listed only when every condition holds.
             #[test]
             fn list_runs_combines_filters() {
@@ -1301,6 +1334,78 @@ macro_rules! flow_store_conformance {
                 assert_eq!(totals.cost_usd, Some(0.75), "a null cost adds nothing");
                 assert_eq!(totals.input_tokens, Some(17));
                 assert_eq!(totals.output_tokens, Some(8));
+            }
+
+            /// `run_usage_many` gives each run's `run_usage` in one call: a run with no
+            /// rows has no entry, and the trees of two runs don't mix.
+            #[test]
+            fn run_usage_many_matches_run_usage_for_each_run() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let root = new_run(p, None, clock.now());
+                let child = new_run(p, Some(&root), clock.now());
+                let other = new_run(p, None, clock.now());
+                let quiet = new_run(p, None, clock.now());
+                p.record_step_usage(&root, "s", 0, &usage(1, Some(0.5)), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&child, "s", 0, &usage(10, Some(0.25)), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&other, "s", 0, &usage(100, None), clock.now())
+                    .expect("record_step_usage");
+
+                let ids = vec![root.clone(), child.clone(), other.clone(), quiet.clone()];
+                for include_children in [false, true] {
+                    let many = p.run_usage_many(&ids, include_children).expect("run_usage_many");
+                    assert!(!many.contains_key(&quiet), "a run with no rows has no entry");
+                    for id in &ids {
+                        assert_eq!(
+                            many.get(id),
+                            p.run_usage(id, include_children).expect("run_usage").as_ref(),
+                            "run {id}, include_children = {include_children}"
+                        );
+                    }
+                }
+                let tree = p.run_usage_many(&ids, true).expect("run_usage_many");
+                assert_eq!(tree[&root].input_tokens, Some(11), "the root and its child");
+                assert_eq!(tree[&other].input_tokens, Some(100));
+                assert!(p.run_usage_many(&[], true).expect("run_usage_many").is_empty());
+            }
+
+            /// `get_steps_many` gives each run's rows in position order, an empty list for
+            /// a run with none, and never another run's rows.
+            #[test]
+            fn get_steps_many_matches_get_steps_for_each_run() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (first, gen_first) = running_run(p, None, "tok-a", clock.now());
+                let (second, gen_second) = running_run(p, None, "tok-b", clock.now());
+                let (empty, _) = running_run(p, None, "tok-c", clock.now());
+                for (run_id, generation, rows) in [(&first, gen_first, 3), (&second, gen_second, 2)] {
+                    for position in (0..rows).rev() {
+                        let mut step = new_step(run_id, generation, true);
+                        step.position = position;
+                        p.insert_step(step, clock.now()).expect("insert_step");
+                    }
+                }
+
+                let ids = vec![first.clone(), second.clone(), empty.clone()];
+                let many = p.get_steps_many(&ids).expect("get_steps_many");
+                assert_eq!(many.len(), 3);
+                let keys = |rows: &[WorkflowRunStep]| -> Vec<(String, i64)> {
+                    rows.iter().map(|s| (s.id.clone(), s.position)).collect()
+                };
+                for id in &ids {
+                    assert_eq!(
+                        keys(&many[id]),
+                        keys(&p.get_steps(id).expect("get_steps")),
+                        "run {id}"
+                    );
+                }
+                let positions: Vec<i64> = many[&first].iter().map(|s| s.position).collect();
+                assert_eq!(positions, vec![0, 1, 2]);
+                assert!(many[&empty].is_empty());
             }
 
             /// With `include_children`, `run_usage` adds the run's children and their

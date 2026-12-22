@@ -662,6 +662,23 @@ impl RunStore for InMemoryWorkflowPersistence {
             .collect())
     }
 
+    fn child_runs(&self, parent_ids: &[String]) -> Result<Vec<RunSummary>, EngineError> {
+        let parents: std::collections::HashSet<&str> =
+            parent_ids.iter().map(String::as_str).collect();
+        let store = self.lock()?;
+        let mut runs: Vec<&WorkflowRun> = store
+            .runs
+            .values()
+            .filter(|r| {
+                r.parent_workflow_run_id
+                    .as_deref()
+                    .is_some_and(|parent| parents.contains(parent))
+            })
+            .collect();
+        runs.sort_by(|a, b| b.id.cmp(&a.id));
+        Ok(runs.into_iter().map(RunSummary::from).collect())
+    }
+
     fn update_run_status(
         &self,
         run_id: &str,
@@ -962,6 +979,29 @@ impl StepStore for InMemoryWorkflowPersistence {
             .collect();
         steps.sort_by_key(|s| s.position);
         Ok(steps)
+    }
+
+    fn get_steps_many(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<WorkflowRunStep>>, EngineError> {
+        if self.fail_get_steps.load(Ordering::Relaxed) {
+            return Err(EngineError::Workflow("injected get_steps failure".into()));
+        }
+        let store = self.lock()?;
+        let mut out: HashMap<String, Vec<WorkflowRunStep>> = run_ids
+            .iter()
+            .map(|id| (id.clone(), Vec::new()))
+            .collect();
+        for step in store.steps.values() {
+            if let Some(rows) = out.get_mut(&step.workflow_run_id) {
+                rows.push(step.clone());
+            }
+        }
+        for rows in out.values_mut() {
+            rows.sort_by_key(|s| s.position);
+        }
+        Ok(out)
     }
 
     fn set_step_progress(

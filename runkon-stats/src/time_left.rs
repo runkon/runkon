@@ -8,7 +8,7 @@ use crate::history::{HistorySource, Scope};
 use crate::interval::Interval;
 use crate::options::StatsOptions;
 use crate::usual::UsualTime;
-use crate::working::{first_start, load_tree, millis, samples, step_groups, Timeline};
+use crate::working::{first_start, millis, step_groups, RunView};
 
 /// Which figure [`TimeLeft::left_ms`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,35 +56,21 @@ pub fn time_left(
     now: DateTime<Utc>,
 ) -> Result<TimeLeft, StatsError> {
     opts.validate()?;
-    let run = src
-        .run(run_id)?
-        .ok_or_else(|| StatsError::RunNotFound(run_id.to_string()))?;
-    let workflow = run.workflow_name.clone();
-    let facts = load_tree(src, run, opts)?;
-    let timeline = Timeline::new(src, &facts, opts, now)?;
-    let spent = step_groups(&facts, run_id)
+    let view = RunView::load(src, run_id, opts, now)?;
+    let spent = step_groups(&view.facts, run_id)
         .iter()
         .find(|(name, _)| name == current_step)
         .and_then(|(_, rows)| first_start(rows))
-        .map(|start| timeline.working_within(Interval::new(start, now)))
+        .map(|start| view.timeline.working_within(Interval::new(start, now)))
         .unwrap_or_else(Duration::zero);
     let spent_ms = millis(spent);
 
-    let samples = samples(
-        src,
-        &workflow,
-        scope,
-        opts.max_runs,
-        Some(run_id),
-        opts,
-        now,
-    )?;
+    let samples = view.others(src, scope, opts.max_runs, opts, now)?;
     let left: Vec<i64> = samples
         .iter()
         .filter_map(|s| {
-            let groups = s.groups();
-            let (_, rows) = groups.iter().find(|(name, _)| name == current_step)?;
-            let start = first_start(rows)?;
+            let rows = s.rows(current_step)?;
+            let start = first_start(&rows)?;
             let rest = millis(s.timeline.working_within(Interval::new(start, s.end(now))));
             Some((rest - spent_ms).max(0))
         })

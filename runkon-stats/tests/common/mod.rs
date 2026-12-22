@@ -526,7 +526,11 @@ pub struct Counting<S> {
     pub ended_runs: AtomicUsize,
     pub runs_returned: AtomicUsize,
     pub run: AtomicUsize,
+    /// Calls that read step rows, one run's or several runs' together.
     pub steps: AtomicUsize,
+    /// The runs those calls asked for.
+    pub steps_runs: AtomicUsize,
+    /// Calls that read child runs, one run's or several runs' together.
     pub children: AtomicUsize,
     pub waits: AtomicUsize,
     pub costs: AtomicUsize,
@@ -540,6 +544,7 @@ impl<S> Counting<S> {
             runs_returned: AtomicUsize::new(0),
             run: AtomicUsize::new(0),
             steps: AtomicUsize::new(0),
+            steps_runs: AtomicUsize::new(0),
             children: AtomicUsize::new(0),
             waits: AtomicUsize::new(0),
             costs: AtomicUsize::new(0),
@@ -565,11 +570,27 @@ impl<S: HistorySource> HistorySource for Counting<S> {
     }
     fn steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, StatsError> {
         self.steps.fetch_add(1, Ordering::SeqCst);
+        self.steps_runs.fetch_add(1, Ordering::SeqCst);
         self.inner.steps(run_id)
+    }
+    fn steps_of(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<WorkflowRunStep>>, StatsError> {
+        self.steps.fetch_add(1, Ordering::SeqCst);
+        self.steps_runs.fetch_add(run_ids.len(), Ordering::SeqCst);
+        self.inner.steps_of(run_ids)
     }
     fn children(&self, run_id: &str) -> Result<Vec<RunSummary>, StatsError> {
         self.children.fetch_add(1, Ordering::SeqCst);
         self.inner.children(run_id)
+    }
+    fn children_of(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<RunSummary>>, StatsError> {
+        self.children.fetch_add(1, Ordering::SeqCst);
+        self.inner.children_of(run_ids)
     }
     fn waits(&self, run_ids: &[String]) -> Result<Vec<WaitRecord>, StatsError> {
         self.waits.fetch_add(1, Ordering::SeqCst);

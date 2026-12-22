@@ -94,9 +94,8 @@ pub(crate) fn step_samples(samples: &[Sample], step_name: &str, now: DateTime<Ut
     samples
         .iter()
         .filter_map(|s| {
-            let groups = s.groups();
-            let (_, rows) = groups.iter().find(|(name, _)| name == step_name)?;
-            Some(millis(s.timeline.step_working(rows, s.end(now))))
+            let rows = s.rows(step_name)?;
+            Some(millis(s.timeline.step_working(&rows, s.end(now))))
         })
         .collect()
 }
@@ -150,10 +149,11 @@ pub fn usual_step_times(
     opts.validate()?;
     let samples = samples(src, workflow, scope, opts.max_runs, None, opts, now)?;
     let mut names: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for sample in &samples {
-        for (name, _) in sample.groups() {
-            if !names.contains(&name) {
-                names.push(name);
+        for name in sample.step_names() {
+            if seen.insert(name) {
+                names.push(name.to_string());
             }
         }
     }

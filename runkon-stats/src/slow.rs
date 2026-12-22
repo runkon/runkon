@@ -13,7 +13,7 @@ use crate::history::{HistorySource, Scope};
 use crate::interval;
 use crate::options::StatsOptions;
 use crate::usual::{step_samples, Figure};
-use crate::working::{is_gate, load_tree, millis, parse_time, samples, step_groups, Timeline};
+use crate::working::{is_gate, millis, parse_time, step_groups, RunView};
 
 /// Why a step is slow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,13 +89,9 @@ pub fn slow_steps(
     now: DateTime<Utc>,
 ) -> Result<Vec<SlowStep>, StatsError> {
     opts.validate()?;
-    let run = src
-        .run(run_id)?
-        .ok_or_else(|| StatsError::RunNotFound(run_id.to_string()))?;
-    let workflow = run.workflow_name.clone();
-    let facts = load_tree(src, run, opts)?;
-    let timeline = Timeline::new(src, &facts, opts, now)?;
-    let groups = step_groups(&facts, run_id);
+    let view = RunView::load(src, run_id, opts, now)?;
+    let (facts, timeline) = (&view.facts, &view.timeline);
+    let groups = step_groups(facts, run_id);
     let is_open = |row: &WorkflowRunStep| {
         row.ended_at.is_none()
             && matches!(
@@ -116,15 +112,7 @@ pub fn slow_steps(
         .filter_map(|w| w.step_id.as_deref())
         .collect();
 
-    let samples = samples(
-        src,
-        &workflow,
-        scope,
-        opts.max_runs,
-        Some(run_id),
-        opts,
-        now,
-    )?;
+    let samples = view.others(src, scope, opts.max_runs, opts, now)?;
     let records_waits = src.records_waits();
     let mut out = Vec::new();
     for (step_name, rows) in &groups {
@@ -191,22 +179,9 @@ pub fn run_pace(
     now: DateTime<Utc>,
 ) -> Result<RunPace, StatsError> {
     opts.validate()?;
-    let run = src
-        .run(run_id)?
-        .ok_or_else(|| StatsError::RunNotFound(run_id.to_string()))?;
-    let workflow = run.workflow_name.clone();
-    let facts = load_tree(src, run, opts)?;
-    let timeline = Timeline::new(src, &facts, opts, now)?;
-    let worked_ms = millis(interval::total(&timeline.working()));
-    let samples = samples(
-        src,
-        &workflow,
-        scope,
-        opts.max_runs,
-        Some(run_id),
-        opts,
-        now,
-    )?;
+    let view = RunView::load(src, run_id, opts, now)?;
+    let worked_ms = millis(interval::total(&view.timeline.working()));
+    let samples = view.others(src, scope, opts.max_runs, opts, now)?;
     let figure = Figure::from_samples(
         samples.iter().map(|s| millis(s.working())).collect(),
         opts,

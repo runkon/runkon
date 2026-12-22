@@ -134,6 +134,33 @@ pub trait HistorySource: Send + Sync {
     fn steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, StatsError>;
     /// The runs a run started directly (not their children), dismissed ones included.
     fn children(&self, run_id: &str) -> Result<Vec<RunSummary>, StatsError>;
+    /// The runs each of these runs started directly (not their children), dismissed ones
+    /// included, by the parent's id. A source that can read several runs' children at once
+    /// overrides this; the default calls [`children`](Self::children) for each id. The
+    /// answers read a tree one level at a time through it.
+    fn children_of(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<RunSummary>>, StatsError> {
+        let mut out = HashMap::with_capacity(run_ids.len());
+        for id in run_ids {
+            out.insert(id.clone(), self.children(id)?);
+        }
+        Ok(out)
+    }
+    /// Every step row of each of these runs, by run id; a run with none has an empty list
+    /// (or no entry). A source that can read several runs' rows at once overrides this;
+    /// the default calls [`steps`](Self::steps) for each id.
+    fn steps_of(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<WorkflowRunStep>>, StatsError> {
+        let mut out = HashMap::with_capacity(run_ids.len());
+        for id in run_ids {
+            out.insert(id.clone(), self.steps(id)?);
+        }
+        Ok(out)
+    }
     /// The recorded waits of these runs (not of their children), by start. The default
     /// records none.
     fn waits(&self, run_ids: &[String]) -> Result<Vec<WaitRecord>, StatsError> {
@@ -149,7 +176,9 @@ pub trait HistorySource: Send + Sync {
     /// recorded is left out, never given 0.
     fn costs(&self, run_ids: &[String]) -> Result<HashMap<String, f64>, StatsError>;
     /// The stretches within `span` when `pool` was held for a usage limit. The default
-    /// records none.
+    /// records none. The answers ask once for each pool, over the span from the first
+    /// pool wait's start to the last one's end among the runs they read, and cut the
+    /// result down to each wait.
     fn usage_holds(&self, pool: &PoolKey, span: Interval) -> Result<Vec<Interval>, StatsError> {
         let _ = (pool, span);
         Ok(vec![])
