@@ -77,9 +77,10 @@ pub const STEP_COLUMNS: &str =
      fan_out_total, fan_out_completed, fan_out_failed, fan_out_skipped, step_error, \
      progress, last_output_at, script_file, script_layer";
 
-/// Canonical metadata key strings for the seven Claude-SDK metric fields.
-/// Writers (`ClaudeAgentExecutor`) and readers (`record_step_success`) must
-/// use these constants so key names never diverge silently.
+/// Canonical metadata key strings for the agent metric fields (cost, turns, duration,
+/// tokens and the model asked for) and the other keys executors set.
+/// Writers (`ClaudeAgentExecutor`) and readers (`record_step_success`, the usage the engine
+/// stores) must use these constants so key names never diverge silently.
 pub mod metadata_keys {
     pub const COST_USD: &str = "cost_usd";
     pub const NUM_TURNS: &str = "num_turns";
@@ -88,6 +89,10 @@ pub mod metadata_keys {
     pub const OUTPUT_TOKENS: &str = "output_tokens";
     pub const CACHE_READ_INPUT_TOKENS: &str = "cache_read_input_tokens";
     pub const CACHE_CREATION_INPUT_TOKENS: &str = "cache_creation_input_tokens";
+    /// The model an agent step asked for: the workflow's override, or else the agent's
+    /// own `model:`. Not set when neither names one. The engine stores it with the
+    /// step's usage (`workflow_step_usage.model`).
+    pub const MODEL: &str = "model";
     /// Set by an executor whose step completed but whose output wasn't what the
     /// engine asked for (e.g. an agent that ended without a `<<<FLOW_OUTPUT>>>`
     /// block). The engine logs it and stores it as the step's `step_error`.

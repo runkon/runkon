@@ -147,6 +147,28 @@ worktree, the repo and the fallback roots. A file can be named without its endin
 `scripts/verify`), so a repo can override a shared script in another language. See
 [Finding the script](../docs/script-steps.md#finding-the-script).
 
+## Usage and cost
+
+The engine stores each agent step attempt's tokens and cost in the flow store
+(`workflow_step_usage`): the model the step asked for, input, output, cache-read and
+cache-write tokens, and `cost_usd`, as the executor reported them. Prices stay with the
+executor; runkon keeps no price table, and a row's cost is `None` when the executor
+reports tokens but no price. Only attempts that completed are recorded: a failed attempt,
+a script, a gate and a `call workflow` step write nothing (the child run's own agents
+record theirs).
+
+- `StepStore::step_usage(run_id)`: a run's rows.
+- `StepStore::run_usage(run_id, include_children)`: a run's sums, and with
+  `include_children` its child runs' too. `None` when there are no rows, so no usage and
+  a usage of 0 differ.
+- `RunSummary::cost_usd` and the token totals from `list_runs`: each run's own sums,
+  its children's not included.
+
+A host store that doesn't implement the three methods gets their defaults: nothing is
+written and the reads give nothing. A host that mirrors `CANONICAL_SCHEMA_DDL` in its own
+migrations adds the `workflow_step_usage` table and its index (schema version 8). See
+[`docs/storage/workflow-tables.md`](../docs/storage/workflow-tables.md#workflow_step_usage).
+
 ## License
 
 Dual-licensed under either:

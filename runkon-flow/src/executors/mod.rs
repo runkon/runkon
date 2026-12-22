@@ -904,7 +904,69 @@ pub(super) fn persist_completed_action_step(
             name: agent_label,
         },
         update,
-    )
+    )?;
+    record_attempt_usage(state, step_id, agent_label, attempt, output);
+    Ok(())
+}
+
+/// The tokens and cost in an agent attempt's metadata, or `None` when it reports
+/// neither: a model alone, `num_turns` or `duration_ms` (which script steps set) is not
+/// usage.
+fn usage_from_metadata(
+    metadata: &std::collections::HashMap<String, String>,
+) -> Option<crate::types::StepUsage> {
+    use crate::constants::metadata_keys;
+    use crate::engine::{parse_metric_f64, parse_metric_i64};
+    let usage = crate::types::StepUsage {
+        model: metadata.get(metadata_keys::MODEL).cloned(),
+        input_tokens: parse_metric_i64(metadata, metadata_keys::INPUT_TOKENS),
+        output_tokens: parse_metric_i64(metadata, metadata_keys::OUTPUT_TOKENS),
+        cache_read_tokens: parse_metric_i64(metadata, metadata_keys::CACHE_READ_INPUT_TOKENS),
+        cache_write_tokens: parse_metric_i64(
+            metadata,
+            metadata_keys::CACHE_CREATION_INPUT_TOKENS,
+        ),
+        cost_usd: parse_metric_f64(metadata, metadata_keys::COST_USD),
+    };
+    let reported = usage.cost_usd.is_some()
+        || usage.input_tokens.is_some()
+        || usage.output_tokens.is_some()
+        || usage.cache_read_tokens.is_some()
+        || usage.cache_write_tokens.is_some();
+    reported.then_some(usage)
+}
+
+/// Store the tokens and cost of a completed agent attempt, after its terminal update.
+/// Usage is reporting data: a failed write is logged and never fails the step or the run.
+///
+/// Only [`persist_completed_action_step`] calls this, so a `call workflow` step (whose
+/// metadata rolls up its child run's metrics, which the child's own steps record) never
+/// writes a row, and failed attempts, scripts and gates write none.
+fn record_attempt_usage(
+    state: &crate::engine::ExecutionState,
+    step_id: &str,
+    agent_label: &str,
+    attempt: u32,
+    output: &crate::traits::action_executor::ActionOutput,
+) {
+    let Some(usage) = usage_from_metadata(&output.metadata) else {
+        return;
+    };
+    if let Err(e) = state.persistence.record_step_usage(
+        &state.workflow_run_id,
+        step_id,
+        attempt,
+        &usage,
+        chrono::Utc::now(),
+    ) {
+        tracing::warn!(
+            run_id = %state.workflow_run_id,
+            step = %agent_label,
+            step_id,
+            error = %e,
+            "agent '{agent_label}': failed to record the step's usage: {e}"
+        );
+    }
 }
 
 /// Persist a completed step and record its success result in one call.
@@ -1013,6 +1075,53 @@ mod tests {
     use crate::traits::action_executor::ActionParams;
     use crate::traits::persistence::prelude::*;
     use crate::traits::persistence::RunStatusWrite;
+
+    #[test]
+    fn usage_is_read_only_when_a_token_or_cost_metric_is_reported() {
+        use crate::constants::metadata_keys;
+        let meta = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        assert_eq!(usage_from_metadata(&meta(&[])), None);
+        assert_eq!(
+            usage_from_metadata(&meta(&[
+                (metadata_keys::MODEL, "m"),
+                (metadata_keys::NUM_TURNS, "3"),
+                (metadata_keys::DURATION_MS, "10"),
+            ])),
+            None
+        );
+        assert_eq!(
+            usage_from_metadata(&meta(&[(metadata_keys::INPUT_TOKENS, "not a number")])),
+            None
+        );
+        let usage = usage_from_metadata(&meta(&[
+            (metadata_keys::MODEL, "m"),
+            (metadata_keys::INPUT_TOKENS, "10"),
+            (metadata_keys::OUTPUT_TOKENS, "20"),
+            (metadata_keys::CACHE_READ_INPUT_TOKENS, "30"),
+            (metadata_keys::CACHE_CREATION_INPUT_TOKENS, "40"),
+        ]))
+        .expect("tokens are usage");
+        assert_eq!(
+            usage,
+            crate::types::StepUsage {
+                model: Some("m".to_string()),
+                input_tokens: Some(10),
+                output_tokens: Some(20),
+                cache_read_tokens: Some(30),
+                cache_write_tokens: Some(40),
+                cost_usd: None,
+            }
+        );
+        let usage = usage_from_metadata(&meta(&[(metadata_keys::COST_USD, "0.25")]))
+            .expect("a cost alone is usage");
+        assert_eq!(usage.cost_usd, Some(0.25));
+        assert_eq!(usage.model, None);
+    }
 
     #[test]
     fn missing_required_output_returns_the_warning_only_when_required() {

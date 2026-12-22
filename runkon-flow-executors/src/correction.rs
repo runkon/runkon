@@ -232,6 +232,9 @@ pub fn run_agent_step(
     schema: Option<&OutputSchema>,
     agent_name: &str,
 ) -> Result<ActionOutput, AgentError> {
+    // The model the step asks for, taken before `request` is moved: the workflow's
+    // override, or else the agent's own `model:`.
+    let model = request.resolved_model().map(str::to_owned);
     let AgentRunOutcome {
         run: completed,
         markers,
@@ -293,6 +296,9 @@ pub fn run_agent_step(
         if let Some(v) = value {
             metadata.insert(key.to_string(), v);
         }
+    }
+    if let Some(model) = model {
+        metadata.insert(metadata_keys::MODEL.to_string(), model);
     }
     record_correction_attempts(&mut metadata, correction_attempts);
     record_recovery(&mut metadata, recovered_from);
@@ -762,6 +768,44 @@ mod tests {
         assert!(out.structured_output.is_some());
         assert_eq!(out.result_text.as_deref(), Some(GOOD));
         assert!(out.child_run_id.is_none());
+    }
+
+    #[test]
+    fn run_agent_step_records_the_model_the_step_asked_for() {
+        let model_of = |request: RuntimeRequest| {
+            let rt = ScriptedRuntime::new(vec![Ok(handle(GOOD, Some("s1"), 0.5, 1))]);
+            run_agent_step(
+                &rt,
+                request,
+                None,
+                None,
+                Duration::from_secs(1),
+                Some(&schema()),
+                "planner",
+            )
+            .expect("run succeeds")
+            .metadata
+            .get(metadata_keys::MODEL)
+            .cloned()
+        };
+        let with = |model: Option<&str>, agent_model: Option<&str>| {
+            let mut req = request();
+            req.model = model.map(str::to_string);
+            req.agent_def.model = agent_model.map(str::to_string);
+            req
+        };
+        // The workflow's override wins over the agent's own model.
+        assert_eq!(
+            model_of(with(Some("sonnet"), Some("haiku"))).as_deref(),
+            Some("sonnet")
+        );
+        // Only the agent's frontmatter model.
+        assert_eq!(
+            model_of(with(None, Some("haiku"))).as_deref(),
+            Some("haiku")
+        );
+        // Neither: the key is left out.
+        assert_eq!(model_of(with(None, None)), None);
     }
 
     #[test]

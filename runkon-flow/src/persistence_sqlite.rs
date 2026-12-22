@@ -25,15 +25,15 @@ use crate::traits::gate_approval_store::{
 };
 use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
-    refuse_waiting_status, run_not_found, waiting_on_json, AncestorState, AncestorWait,
-    AncestorWaitStore, FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore,
+    refuse_waiting_status, run_not_found, waiting_on_json, walk_descendants, AncestorState,
+    AncestorWait, AncestorWaitStore, FanOutItemRow, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore,
     NewRun, NewStep, RunFilter, RunParent, RunStatusWrite, RunStore, StepProgressUpdate, StepStore,
     StepUpdate, ACTIVE_RUNS_LIMIT,
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
-    extract_workflow_title, GateWait, RunSummary, StepProgress, WaitingOn, WorkflowRun,
-    WorkflowRunStep,
+    extract_workflow_title, GateWait, RunSummary, StepProgress, StepUsage, StepUsageRow,
+    UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 
 /// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
@@ -74,10 +74,16 @@ static RUN_SUMMARY_COLUMNS: std::sync::LazyLock<String> = std::sync::LazyLock::n
 /// Several statuses run one `status = ?` branch each, joined by `UNION ALL`: a single
 /// `status IN (...)` would read and sort every matching run to find the newest ids.
 /// Each branch stops at `limit`, so the outer sort sees at most `limit` rows per status.
+///
+/// With `with_usage`, the page is wrapped in a CTE (materialized, so it is read once)
+/// and joined to one grouped read of `workflow_step_usage`, restricted to the page's ids,
+/// for each run's own usage totals (`usage_*` columns): one read for the page, not one
+/// per run. Without it (a host database without the table), the page is read alone.
 fn list_runs_query(
     filter: &RunFilter,
     after: Option<&str>,
     limit: usize,
+    with_usage: bool,
 ) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
     // `limit` is at most LIST_RUNS_LIMIT, checked by the caller, so it fits an i64.
@@ -133,8 +139,37 @@ fn list_runs_query(
         params.push(limit.clone());
         format!("{} ORDER BY id DESC LIMIT ?", branches.join(" UNION ALL "))
     };
+    if !with_usage {
+        return (sql, params);
+    }
+    let sql = format!(
+        "WITH page AS MATERIALIZED ({sql}) \
+         SELECT page.*, u.cost_usd AS usage_cost_usd, u.input_tokens AS usage_input_tokens, \
+         u.output_tokens AS usage_output_tokens, \
+         u.cache_read_tokens AS usage_cache_read_tokens, \
+         u.cache_write_tokens AS usage_cache_write_tokens \
+         FROM page LEFT JOIN (\
+         SELECT run_id, {USAGE_SUMS_SQL} \
+         FROM workflow_step_usage WHERE run_id IN (SELECT id FROM page) GROUP BY run_id\
+         ) AS u ON u.run_id = page.id \
+         ORDER BY page.id DESC"
+    );
     (sql, params)
 }
+
+/// The summed usage columns, named as in `workflow_step_usage`. `SUM` over no rows, or
+/// over only nulls, is null, which reads as `None`.
+const USAGE_SUMS_SQL: &str = "SUM(cost_usd) AS cost_usd, SUM(input_tokens) AS input_tokens, \
+     SUM(output_tokens) AS output_tokens, SUM(cache_read_tokens) AS cache_read_tokens, \
+     SUM(cache_write_tokens) AS cache_write_tokens";
+
+/// The column list `step_usage` reads, in [`row_to_usage`]'s order.
+const USAGE_COLUMNS: &str = "id, run_id, step_id, attempt, model, input_tokens, output_tokens, \
+     cache_read_tokens, cache_write_tokens, cost_usd, recorded_at";
+
+/// The most run ids one `run_usage` query binds; a larger tree is summed in chunks.
+/// Below SQLite's oldest default variable limit (999).
+const USAGE_ID_CHUNK: usize = 500;
 
 /// Lease fence shared by the terminal update, the already-terminal check and the output
 /// backfill: the write only applies while the run's generation matches the caller's.
@@ -249,7 +284,39 @@ fn row_to_run(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRun> {
 /// A run row read with [`RUN_SUMMARY_COLUMNS`], for [`RunStore::list_runs`].
 fn row_to_listed_run(row: &rusqlite::Row) -> rusqlite::Result<RunSummary> {
     let has_definition_snapshot: bool = row.get("has_definition_snapshot")?;
+    let mut summary = row_to_summary(row, has_definition_snapshot)?;
+    summary.cost_usd = row.get("usage_cost_usd")?;
+    summary.input_tokens = row.get("usage_input_tokens")?;
+    summary.output_tokens = row.get("usage_output_tokens")?;
+    summary.cache_read_tokens = row.get("usage_cache_read_tokens")?;
+    summary.cache_write_tokens = row.get("usage_cache_write_tokens")?;
+    Ok(summary)
+}
+
+/// A row of the page query run without `workflow_step_usage` (see [`has_usage_table`]):
+/// no totals.
+fn row_to_listed_run_without_usage(row: &rusqlite::Row) -> rusqlite::Result<RunSummary> {
+    let has_definition_snapshot: bool = row.get("has_definition_snapshot")?;
     row_to_summary(row, has_definition_snapshot)
+}
+
+/// A `workflow_step_usage` row read with [`USAGE_COLUMNS`].
+fn row_to_usage(row: &rusqlite::Row) -> rusqlite::Result<StepUsageRow> {
+    Ok(StepUsageRow {
+        id: row.get("id")?,
+        run_id: row.get("run_id")?,
+        step_id: row.get("step_id")?,
+        attempt: row.get("attempt")?,
+        usage: StepUsage {
+            model: row.get("model")?,
+            input_tokens: row.get("input_tokens")?,
+            output_tokens: row.get("output_tokens")?,
+            cache_read_tokens: row.get("cache_read_tokens")?,
+            cache_write_tokens: row.get("cache_write_tokens")?,
+            cost_usd: row.get("cost_usd")?,
+        },
+        recorded_at: row.get("recorded_at")?,
+    })
 }
 
 /// The columns [`row_to_run`] and [`row_to_listed_run`] share: every run column but
@@ -290,6 +357,12 @@ fn row_to_summary(
         workflow_title,
         total_duration_ms: row.get("total_duration_ms")?,
         dismissed: dismissed_int != 0,
+        // Only `list_runs` reads usage, in `row_to_listed_run`.
+        cost_usd: None,
+        input_tokens: None,
+        output_tokens: None,
+        cache_read_tokens: None,
+        cache_write_tokens: None,
         extensions: Extensions::default(),
         owner_token: row.get("owner_token")?,
         lease_until: row.get("lease_until")?,
@@ -424,7 +497,7 @@ macro_rules! step_status_check {
     };
 }
 
-/// Engine-essential DDL for the three canonical workflow tables and their
+/// Engine-essential DDL for the four canonical workflow tables and their
 /// indexes. Column set mirrors [`RUN_COLUMNS`] and [`STEP_COLUMNS`] exactly.
 /// Conductor-specific extension columns (`worktree_id`, `ticket_id`, etc.) and
 /// FK references to conductor-only tables are intentionally excluded so the DDL
@@ -534,6 +607,20 @@ CREATE TABLE IF NOT EXISTS workflow_run_step_fan_out_items (
     UNIQUE (step_run_id, item_type, item_id)
 );
 
+CREATE TABLE IF NOT EXISTS workflow_step_usage (
+    id                 TEXT    PRIMARY KEY,
+    run_id             TEXT    NOT NULL REFERENCES workflow_runs(id),
+    step_id            TEXT    NOT NULL,
+    attempt            INTEGER NOT NULL,
+    model              TEXT,
+    input_tokens       INTEGER,
+    output_tokens      INTEGER,
+    cache_read_tokens  INTEGER,
+    cache_write_tokens INTEGER,
+    cost_usd           REAL,
+    recorded_at        TEXT    NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status
     ON workflow_runs(status);
 
@@ -560,6 +647,9 @@ CREATE INDEX IF NOT EXISTS idx_workflow_run_steps_child_run_id
 
 CREATE INDEX IF NOT EXISTS idx_fan_out_items_step
     ON workflow_run_step_fan_out_items(step_run_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_step_usage_run
+    ON workflow_step_usage(run_id);
 "
 );
 
@@ -603,7 +693,7 @@ CREATE TABLE IF NOT EXISTS runkon_flow_schema_versions (
 ";
 
 /// Create the canonical workflow tables (`workflow_runs`,
-/// `workflow_run_steps`, `workflow_run_step_fan_out_items`) and their
+/// `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_step_usage`) and their
 /// engine-essential indexes in the given connection.
 ///
 /// Idempotent — uses `CREATE TABLE IF NOT EXISTS`. Safe to call against an
@@ -642,7 +732,8 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
     migrate_v4_add_step_progress_columns(conn)?;
     migrate_v5_list_runs_indexes(conn)?;
     migrate_v6_add_step_script_columns(conn)?;
-    migrate_v7_add_wake_counter(conn)
+    migrate_v7_add_wake_counter(conn)?;
+    migrate_v8_add_step_usage_table(conn)
 }
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
@@ -711,6 +802,29 @@ const V7_DESCRIPTION: &str =
 fn migrate_v7_add_wake_counter(conn: &Connection) -> Result<(), EngineError> {
     runkon_pool::create_wake_table(conn).map_err(db_err)?;
     record_version(conn, 7, V7_DESCRIPTION)
+}
+
+const V8_DESCRIPTION: &str =
+    "add workflow_step_usage, each agent step attempt's tokens and cost (#415)";
+
+/// v8: `workflow_step_usage` and its `run_id` index (#415). [`CANONICAL_SCHEMA_DDL`]
+/// creates them, also on an existing database (`IF NOT EXISTS`), so this only records
+/// the version, as v5 does.
+fn migrate_v8_add_step_usage_table(conn: &Connection) -> Result<(), EngineError> {
+    record_version(conn, 8, V8_DESCRIPTION)
+}
+
+/// Whether `conn` has the `workflow_step_usage` table. A host that mirrors an older
+/// [`CANONICAL_SCHEMA_DDL`] in its own migrations may not have it yet: then the usage
+/// reads give nothing and a usage write is an error, and `list_runs` keeps working.
+fn has_usage_table(conn: &Connection) -> Result<bool, EngineError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+         WHERE type = 'table' AND name = 'workflow_step_usage')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(db_err)
 }
 
 /// Raise the wake counter inside the caller's transaction or savepoint, after a write that
@@ -1673,11 +1787,17 @@ impl RunStore for SqliteWorkflowPersistence {
         limit: usize,
     ) -> Result<Vec<RunSummary>, EngineError> {
         let after = check_list_args(after, limit)?;
-        let (sql, params) = list_runs_query(filter, after.as_deref(), limit);
         let conn = self.lock()?;
+        let with_usage = has_usage_table(&conn)?;
+        let (sql, params) = list_runs_query(filter, after.as_deref(), limit, with_usage);
+        let row_mapper: fn(&rusqlite::Row) -> rusqlite::Result<RunSummary> = if with_usage {
+            row_to_listed_run
+        } else {
+            row_to_listed_run_without_usage
+        };
         let mut stmt = conn.prepare(&sql).map_err(db_err)?;
         let rows = stmt
-            .query_map(rusqlite::params_from_iter(params), row_to_listed_run)
+            .query_map(rusqlite::params_from_iter(params), row_mapper)
             .map_err(db_err)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(db_err)
@@ -2052,6 +2172,144 @@ impl StepStore for SqliteWorkflowPersistence {
             Some(true) => Ok(()),
         }
     }
+
+    fn record_step_usage(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        attempt: u32,
+        usage: &StepUsage,
+        now: DateTime<Utc>,
+    ) -> Result<(), EngineError> {
+        let conn = self.lock()?;
+        if !has_usage_table(&conn)? {
+            return Err(EngineError::Persistence(
+                "record_step_usage: the database has no workflow_step_usage table; \
+                 migrate it, or add the table from CANONICAL_SCHEMA_DDL"
+                    .into(),
+            ));
+        }
+        // The run must exist even when the connection has foreign keys off.
+        let run_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE id = ?1)",
+                [run_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if !run_exists {
+            return Err(run_not_found(run_id));
+        }
+        conn.execute(
+            &format!(
+                "INSERT INTO workflow_step_usage ({USAGE_COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            ),
+            rusqlite::params![
+                new_id(),
+                run_id,
+                step_id,
+                attempt,
+                usage.model,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens,
+                usage.cost_usd,
+                now.to_rfc3339(),
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    fn step_usage(&self, run_id: &str) -> Result<Vec<StepUsageRow>, EngineError> {
+        let conn = self.lock()?;
+        if !has_usage_table(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {USAGE_COLUMNS} FROM workflow_step_usage WHERE run_id = ?1 \
+                 ORDER BY recorded_at, id"
+            ))
+            .map_err(db_err)?;
+        let rows = stmt.query_map([run_id], row_to_usage).map_err(db_err)?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(db_err)
+    }
+
+    fn run_usage(
+        &self,
+        run_id: &str,
+        include_children: bool,
+    ) -> Result<Option<UsageTotals>, EngineError> {
+        let conn = self.lock()?;
+        if !has_usage_table(&conn)? {
+            return Ok(None);
+        }
+        let ids = if include_children {
+            walk_descendants(run_id, |level| {
+                let mut children = Vec::new();
+                for chunk in level.chunks(USAGE_ID_CHUNK) {
+                    let placeholders = vec!["?"; chunk.len()].join(", ");
+                    let mut stmt = conn
+                        .prepare(&format!(
+                            "SELECT id FROM workflow_runs \
+                             WHERE parent_workflow_run_id IN ({placeholders})"
+                        ))
+                        .map_err(db_err)?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(chunk), |r| r.get::<_, String>(0))
+                        .map_err(db_err)?;
+                    for row in rows {
+                        children.push(row.map_err(db_err)?);
+                    }
+                }
+                Ok(children)
+            })?
+        } else {
+            vec![run_id.to_string()]
+        };
+        let mut found = false;
+        let mut totals = UsageTotals::default();
+        for chunk in ids.chunks(USAGE_ID_CHUNK) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let (count, chunk_totals): (i64, UsageTotals) = conn
+                .query_row(
+                    &format!(
+                        "SELECT COUNT(*), {USAGE_SUMS_SQL} FROM workflow_step_usage \
+                         WHERE run_id IN ({placeholders})"
+                    ),
+                    rusqlite::params_from_iter(chunk),
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            UsageTotals {
+                                cost_usd: r.get("cost_usd")?,
+                                input_tokens: r.get("input_tokens")?,
+                                output_tokens: r.get("output_tokens")?,
+                                cache_read_tokens: r.get("cache_read_tokens")?,
+                                cache_write_tokens: r.get("cache_write_tokens")?,
+                            },
+                        ))
+                    },
+                )
+                .map_err(db_err)?;
+            if count > 0 {
+                found = true;
+                totals.add(&StepUsage {
+                    model: None,
+                    input_tokens: chunk_totals.input_tokens,
+                    output_tokens: chunk_totals.output_tokens,
+                    cache_read_tokens: chunk_totals.cache_read_tokens,
+                    cache_write_tokens: chunk_totals.cache_write_tokens,
+                    cost_usd: chunk_totals.cost_usd,
+                });
+            }
+        }
+        Ok(found.then_some(totals))
+    }
 }
 
 impl FanOutStore for SqliteWorkflowPersistence {
@@ -2376,7 +2634,7 @@ mod tests {
     use super::{
         create_canonical_schema, record_version, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL,
         LEGACY_ROLE_CHECK, LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, PRE_257_ROLE_CHECK,
-        ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK,
+        ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
     };
     use crate::engine_error::EngineError;
     use crate::traits::persistence::prelude::*;
@@ -2535,7 +2793,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(violations, 0);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -2545,7 +2803,7 @@ mod tests {
         let sql = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
         assert_eq!(steps_sql(&conn), sql);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     /// `legacy_db()` plus a host-added column and a trigger. `ALTER TABLE ADD COLUMN`
@@ -2631,7 +2889,7 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1, "foreign_keys must be restored after the rebuild");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -2715,7 +2973,7 @@ mod tests {
                  VALUES ('s', 'r', 'script', 'stopped');",
         )
         .unwrap();
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -2779,7 +3037,7 @@ mod tests {
                 [],
             )
             .is_err());
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     /// A v2-era database (runkon's DDL before #256 and #257: no `'stopped'`, no
@@ -2815,7 +3073,7 @@ mod tests {
             [],
         )
         .expect("a migrated table must admit role 'loop'");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     /// A database already at the current v3 is not rebuilt again.
@@ -2848,7 +3106,7 @@ mod tests {
 
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         let applied_again: String = conn
             .query_row(
                 "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
@@ -2871,7 +3129,7 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     #[test]
@@ -2937,6 +3195,10 @@ mod tests {
             "workflow_runs table must exist"
         );
         assert!(
+            tables.contains(&"workflow_step_usage".to_string()),
+            "workflow_step_usage table must exist"
+        );
+        assert!(
             tables.contains(&"runkon_flow_schema_versions".to_string()),
             "runkon_flow_schema_versions table must exist"
         );
@@ -2963,6 +3225,7 @@ mod tests {
             "idx_workflow_runs_status",
             "idx_workflow_runs_status_id",
             "idx_workflow_runs_workflow_name_id",
+            "idx_workflow_step_usage_run",
         ] {
             assert!(
                 indexes.contains(&(*expected).to_string()),
@@ -3148,8 +3411,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            table_count, 5,
-            "table count must remain 5 (3 canonical + schema history + wake counter) \
+            table_count, 6,
+            "table count must remain 6 (4 canonical + schema history + wake counter) \
              after second call"
         );
     }
@@ -4591,7 +4854,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"progress".to_string()));
             assert!(columns.contains(&"last_output_at".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -4603,7 +4866,7 @@ mod tests {
         let c = conn.lock().unwrap();
         assert_eq!(step_columns(&c), columns);
         assert_eq!(steps_sql(&c), sql);
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     /// A host table that already has the columns (its own migration added them) isn't
@@ -4621,7 +4884,7 @@ mod tests {
         let before = (steps_sql(&conn), step_columns(&conn));
         create_canonical_schema(&conn).unwrap();
         assert_eq!((steps_sql(&conn), step_columns(&conn)), before);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     /// A v4 database without the `list_runs` indexes: migrating creates them, keeps the
@@ -4676,7 +4939,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("r1".to_string(), "wt1".to_string()));
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
     }
 
     /// The canonical DDL as v5 left it: without the columns v6 adds.
@@ -4714,7 +4977,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"script_file".to_string()));
             assert!(columns.contains(&"script_layer".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -4727,7 +4990,7 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(step_columns(&c), columns);
             assert_eq!(steps_sql(&c), sql);
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
         }
 
         let id = p
@@ -4794,7 +5057,7 @@ mod tests {
         p.migrate().unwrap();
         assert!(table_names(&conn.lock().unwrap()).contains(&"runkon_wake".to_string()));
         assert_eq!(wake_count(&p), 0);
-        assert_eq!(FLOW_SCHEMA_VERSION, 7);
+        assert!(FLOW_SCHEMA_VERSION >= 7);
     }
 
     #[test]
@@ -4860,7 +5123,7 @@ mod tests {
         filter: &crate::traits::persistence::RunFilter,
         after: Option<&str>,
     ) -> Vec<(i64, String)> {
-        let (sql, params) = super::list_runs_query(filter, after, 50);
+        let (sql, params) = super::list_runs_query(filter, after, 50, true);
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         stmt.query_map(rusqlite::params_from_iter(params), |r| {
             Ok((r.get::<_, i64>(1)?, r.get::<_, String>(3)?))
@@ -4917,6 +5180,23 @@ mod tests {
             .unwrap();
             ids.push(id);
         }
+        // Usage rows for most runs, two each, so the planner has a table worth indexing.
+        for (i, id) in ids.iter().enumerate().filter(|(i, _)| i % 4 != 0) {
+            for attempt in 0..2 {
+                tx.execute(
+                    "INSERT INTO workflow_step_usage \
+                     (id, run_id, step_id, attempt, input_tokens, cost_usd, recorded_at) \
+                     VALUES (?1, ?2, ?3, ?4, 10, 0.01, '2026-01-01 00:00:00')",
+                    rusqlite::params![
+                        ulid::Ulid::new().to_string(),
+                        id,
+                        format!("step-{i}"),
+                        attempt
+                    ],
+                )
+                .unwrap();
+            }
+        }
         tx.commit().unwrap();
         let cursor = ids[2500].clone();
 
@@ -4928,7 +5208,9 @@ mod tests {
                 !plan.iter().any(|(_, l)| is_full_scan(l)),
                 "{filter:?}: {plan:?}"
             );
+            assert_reads_usage_by_index(&plan, &format!("{filter:?}"));
             let plan = list_runs_plan(&conn, &filter, Some(&cursor));
+            assert_reads_usage_by_index(&plan, &format!("{filter:?} with a cursor"));
             assert!(
                 plan.iter()
                     .any(|(_, l)| l.starts_with("SEARCH workflow_runs") && l.contains("id<?")),
@@ -4982,7 +5264,181 @@ mod tests {
                     !sorts_all_matches(&plan),
                     "{filter:?}, cursor {after:?}: {plan:?}"
                 );
+                assert_reads_usage_by_index(&plan, &format!("{filter:?}, cursor {after:?}"));
             }
         }
+    }
+
+    /// The page's usage totals come from one grouped read of `workflow_step_usage` that
+    /// searches its `run_id` index: never a full scan of the table, and no subquery run
+    /// once per run.
+    fn assert_reads_usage_by_index(plan: &[(i64, String)], what: &str) {
+        let lines: Vec<String> = plan
+            .iter()
+            .map(|(_, l)| l.replace("SCAN TABLE ", "SCAN ").replace("SEARCH TABLE ", "SEARCH "))
+            .collect();
+        assert!(
+            lines.iter().any(|l| l.starts_with("SEARCH workflow_step_usage")
+                && l.contains("idx_workflow_step_usage_run")),
+            "{what}: expected a search on idx_workflow_step_usage_run: {plan:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.starts_with("SCAN workflow_step_usage")),
+            "{what}: a full scan of workflow_step_usage: {plan:?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("CORRELATED")),
+            "{what}: a subquery run once per row: {plan:?}"
+        );
+    }
+
+    // --- Step usage (#415) ---
+
+    fn usage(input: i64, cost: Option<f64>) -> crate::types::StepUsage {
+        crate::types::StepUsage {
+            model: Some("m".to_string()),
+            input_tokens: Some(input),
+            output_tokens: Some(1),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cost_usd: cost,
+        }
+    }
+
+    /// The canonical DDL as v7 left it: without `workflow_step_usage` and its index.
+    fn v7_ddl() -> String {
+        let start = CANONICAL_SCHEMA_DDL
+            .find("CREATE TABLE IF NOT EXISTS workflow_step_usage")
+            .expect("the DDL creates workflow_step_usage");
+        let end = start
+            + CANONICAL_SCHEMA_DDL[start..]
+                .find(");\n")
+                .expect("the table's CREATE ends")
+            + ");\n".len();
+        let index = "CREATE INDEX IF NOT EXISTS idx_workflow_step_usage_run\n    \
+                     ON workflow_step_usage(run_id);\n";
+        assert!(CANONICAL_SCHEMA_DDL.contains(index));
+        let mut ddl = CANONICAL_SCHEMA_DDL.to_string();
+        ddl.replace_range(start..end, "");
+        ddl.replace(index, "")
+    }
+
+    /// A v7 database with a run: migrating creates the usage table and its index, keeps
+    /// the run, and records v8; a second migrate changes nothing.
+    #[test]
+    fn migrate_from_v7_adds_the_step_usage_table() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&v7_ddl()).unwrap();
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        runkon_pool::create_wake_table(&conn).unwrap();
+        for v in 1..=7 {
+            record_version(&conn, v, "earlier").unwrap();
+        }
+        conn.execute_batch("INSERT INTO workflow_runs (id, workflow_name) VALUES ('r1', 'wf');")
+            .unwrap();
+        assert!(!table_names(&conn).contains(&"workflow_step_usage".to_string()));
+
+        let conn = shared(conn);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        assert_eq!(p.schema_version().unwrap().stored, Some(7));
+        p.migrate().unwrap();
+        let has_index = |c: &rusqlite::Connection| -> bool {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' \
+                 AND tbl_name = 'workflow_step_usage' AND name = 'idx_workflow_step_usage_run')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let tables = {
+            let c = conn.lock().unwrap();
+            let tables = table_names(&c);
+            assert!(tables.contains(&"workflow_step_usage".to_string()));
+            assert!(has_index(&c));
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+            tables
+        };
+        assert!(p.get_run("r1").unwrap().is_some());
+        assert_eq!(p.run_usage("r1", false).unwrap(), None);
+
+        p.migrate().unwrap();
+        {
+            let c = conn.lock().unwrap();
+            assert_eq!(table_names(&c), tables);
+            assert!(has_index(&c));
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+
+        p.record_step_usage("r1", "s1", 0, &usage(5, Some(0.5)), chrono::Utc::now())
+            .unwrap();
+        assert_eq!(p.step_usage("r1").unwrap().len(), 1);
+    }
+
+    /// A host database without `workflow_step_usage` (its own migrations mirror an older
+    /// DDL) still lists runs, with no totals; the usage reads give nothing and a usage
+    /// write is an error.
+    #[test]
+    fn a_database_without_the_usage_table_lists_runs_without_totals() {
+        let (p, run_id) = make_run_db();
+        p.lock()
+            .unwrap()
+            .execute_batch("DROP TABLE workflow_step_usage")
+            .unwrap();
+        let runs = p
+            .list_runs(&crate::traits::persistence::RunFilter::new(), None, 10)
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].id, run_id);
+        assert_eq!(runs[0].cost_usd, None);
+        assert_eq!(runs[0].input_tokens, None);
+        assert_eq!(p.run_usage(&run_id, true).unwrap(), None);
+        assert!(p.step_usage(&run_id).unwrap().is_empty());
+        let err = p
+            .record_step_usage(&run_id, "s1", 0, &usage(1, None), chrono::Utc::now())
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
+    }
+
+    /// A write for a run that doesn't exist is refused even with foreign keys off.
+    #[test]
+    fn a_usage_write_for_a_missing_run_is_refused_with_foreign_keys_off() {
+        let (p, _) = make_run_db();
+        p.lock()
+            .unwrap()
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .unwrap();
+        let err = p
+            .record_step_usage("no-such-run", "s1", 0, &usage(1, None), chrono::Utc::now())
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
+        assert!(p.step_usage("no-such-run").unwrap().is_empty());
+    }
+
+    /// A tree wider than one query's bound variables is summed in chunks.
+    #[test]
+    fn run_usage_sums_a_tree_wider_than_one_chunk() {
+        let (p, root) = make_run_db();
+        let now = chrono::Utc::now();
+        {
+            let c = p.lock().unwrap();
+            for i in 0..(USAGE_ID_CHUNK + 20) {
+                let id = format!("child-{i}");
+                c.execute(
+                    "INSERT INTO workflow_runs (id, workflow_name, parent_workflow_run_id) \
+                     VALUES (?1, 'wf', ?2)",
+                    rusqlite::params![id, root],
+                )
+                .unwrap();
+            }
+        }
+        for i in 0..(USAGE_ID_CHUNK + 20) {
+            p.record_step_usage(&format!("child-{i}"), "s", 0, &usage(1, None), now)
+                .unwrap();
+        }
+        let totals = p.run_usage(&root, true).unwrap().unwrap();
+        assert_eq!(totals.input_tokens, Some((USAGE_ID_CHUNK + 20) as i64));
+        assert_eq!(totals.cost_usd, None);
+        assert_eq!(p.run_usage(&root, false).unwrap(), None);
     }
 }

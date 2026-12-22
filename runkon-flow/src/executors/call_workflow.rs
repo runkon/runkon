@@ -312,6 +312,11 @@ pub fn execute_call_workflow(
                     "Sub-workflow '{}' completed successfully",
                     node.workflow
                 )),
+                // The child run's rolled-up metrics, for the in-memory run totals only.
+                // They must never become a `workflow_step_usage` row on this call step:
+                // the child's own agent steps record them in the child run, so
+                // `run_usage(parent, true)` would count them twice. This step persists
+                // through `persist_completed_step`, which records no usage.
                 metadata: {
                     use crate::constants::metadata_keys;
                     let mut meta = std::collections::HashMap::new();
