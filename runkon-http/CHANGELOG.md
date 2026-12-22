@@ -1,5 +1,11 @@
 # Changelog — runkon-http
 
+## 0.23.0 — Breaking
+
+- **Added:** the item views of `GET /queue` and `GET /queue/{item}` (and every result with an item) show an item's base conflict as `base_conflict`, with the conflicting files and when they were found, and its wait as `base_conflict` until its phase starts; `GET /needs-person` doesn't list it. The API description has the field and the wait. The host sets and clears the mark with `QueueOps`; no route does.
+
+- **Added:** `RequestChecks`, the `Host` and `Origin` checks of the routers as a tower layer that a host puts around its whole router, its own routes included: `app.layer(RequestChecks::new(&config))`, with the same `HttpConfig` it gives the router. It refuses with the same 403 and `ErrorBody` (`foreign_host`, `foreign_origin`) as the routes do, and the routers use it themselves, so a request under both is checked twice with the same result.
+
 ## 0.22.0 — Breaking
 
 - **Added:** `GET /queue` (`?items=open`, the default, or `?items=all`) and `GET /queue/{item}`, with what each item waits for and the host's `detail`, mounted when the operations have a queue: `Ops::with_queue(QueueOps)`. Their operations are `queue.list` and `queue.get`, and `Action::item()` has the item's id from the path. A wrong `items` value is a 422 with the code `invalid_query`; an unknown or malformed item is `item_not_found` or `invalid_item_id`.
