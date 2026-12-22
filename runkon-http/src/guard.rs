@@ -64,7 +64,7 @@ pub struct RequestChecks {
 
 impl RequestChecks {
     /// The checks with the hosts and origins of `config`.
-    pub fn new(config: &Allowed) -> Self {
+    pub fn new(config: &HttpConfig) -> Self {
         Self {
             allowed: Arc::new(config.allowed()),
         }
