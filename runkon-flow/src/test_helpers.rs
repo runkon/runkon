@@ -229,6 +229,7 @@ pub struct CountingPersistence {
     failing_cancel_reads: std::sync::atomic::AtomicBool,
     wait_write_fault: std::sync::Mutex<Option<WaitWriteFault>>,
     progress_writes: std::sync::Mutex<Vec<crate::traits::persistence::StepProgressUpdate>>,
+    fail_usage_writes: std::sync::atomic::AtomicBool,
 }
 
 impl Default for CountingPersistence {
@@ -249,7 +250,13 @@ impl CountingPersistence {
             failing_cancel_reads: std::sync::atomic::AtomicBool::new(false),
             wait_write_fault: Default::default(),
             progress_writes: Default::default(),
+            fail_usage_writes: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    /// While `v` is true, `record_step_usage` returns an error.
+    pub fn set_usage_writes_failing(&self, v: bool) {
+        self.fail_usage_writes
+            .store(v, std::sync::atomic::Ordering::Relaxed);
     }
     /// Every `set_step_progress` call made so far, in order, whether or not it changed a row.
     pub fn progress_writes(&self) -> Vec<crate::traits::persistence::StepProgressUpdate> {
@@ -514,6 +521,41 @@ impl StepStore for CountingPersistence {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(update.clone());
         self.inner.set_step_progress(step_id, update)
+    }
+
+    fn record_step_usage(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        attempt: u32,
+        usage: &crate::types::StepUsage,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), crate::engine_error::EngineError> {
+        if self
+            .fail_usage_writes
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(crate::engine_error::EngineError::Persistence(
+                "injected usage write failure".to_string(),
+            ));
+        }
+        self.inner
+            .record_step_usage(run_id, step_id, attempt, usage, now)
+    }
+
+    fn step_usage(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<crate::types::StepUsageRow>, crate::engine_error::EngineError> {
+        self.inner.step_usage(run_id)
+    }
+
+    fn run_usage(
+        &self,
+        run_id: &str,
+        include_children: bool,
+    ) -> Result<Option<crate::types::UsageTotals>, crate::engine_error::EngineError> {
+        self.inner.run_usage(run_id, include_children)
     }
 }
 

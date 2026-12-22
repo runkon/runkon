@@ -15,12 +15,16 @@ use crate::traits::gate_approval_store::{
 };
 use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
-    refuse_waiting_status, run_not_found, AncestorState, AncestorWait, AncestorWaitStore,
-    FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun, NewStep, RunFilter,
-    RunParent, RunStatusWrite, RunStore, StepProgressUpdate, StepStore, StepUpdate,
+    refuse_waiting_status, run_not_found, walk_descendants, AncestorState, AncestorWait,
+    AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun,
+    NewStep, RunFilter, RunParent, RunStatusWrite, RunStore, StepProgressUpdate, StepStore,
+    StepUpdate,
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
-use crate::types::{FanOutItemRow, GateWait, RunSummary, WaitingOn, WorkflowRun, WorkflowRunStep};
+use crate::types::{
+    FanOutItemRow, GateWait, RunSummary, StepUsage, StepUsageRow, UsageTotals, WaitingOn,
+    WorkflowRun, WorkflowRunStep,
+};
 use runkon_pool::{wake, WakeCounter};
 
 struct InMemoryStore {
@@ -33,6 +37,8 @@ struct InMemoryStore {
     /// Insertion-order list of fan_out_item ids; used to return items in stable order
     /// (mirrors real SQLite behaviour where rows sort by rowid = insertion order).
     fan_out_order: Vec<String>,
+    /// `workflow_step_usage` rows, in insertion order.
+    usage: Vec<StepUsageRow>,
 }
 
 /// In-memory implementation of `WorkflowPersistence` for test isolation.
@@ -62,6 +68,7 @@ impl InMemoryWorkflowPersistence {
                 fan_out_items: HashMap::new(),
                 fan_out_index: HashMap::new(),
                 fan_out_order: Vec::new(),
+                usage: Vec::new(),
             }),
             fail_get_fan_out_items: AtomicBool::new(false),
             fail_get_steps: AtomicBool::new(false),
@@ -532,7 +539,29 @@ impl RunStore for InMemoryWorkflowPersistence {
             })
             .collect();
         runs.sort_by(|a, b| b.id.cmp(&a.id));
-        Ok(runs.into_iter().take(limit).map(RunSummary::from).collect())
+        runs.truncate(limit);
+        // Each run's own usage totals, from one pass over the rows of the page's runs. A
+        // run with no rows gets no entry, so its totals stay `None`.
+        let page: std::collections::HashSet<&str> = runs.iter().map(|r| r.id.as_str()).collect();
+        let mut totals: HashMap<&str, UsageTotals> = HashMap::new();
+        for row in store
+            .usage
+            .iter()
+            .filter(|row| page.contains(row.run_id.as_str()))
+        {
+            totals
+                .entry(row.run_id.as_str())
+                .or_default()
+                .add(&row.usage);
+        }
+        Ok(runs
+            .into_iter()
+            .map(|r| {
+                let mut summary = RunSummary::from(r);
+                summary.set_usage(totals.remove(r.id.as_str()));
+                summary
+            })
+            .collect())
     }
 
     fn update_run_status(
@@ -815,6 +844,78 @@ impl StepStore for InMemoryWorkflowPersistence {
         step.progress = update.progress;
         step.last_output_at = update.last_output_at.map(|t| t.to_rfc3339());
         Ok(())
+    }
+
+    fn record_step_usage(
+        &self,
+        run_id: &str,
+        step_id: &str,
+        attempt: u32,
+        usage: &StepUsage,
+        now: DateTime<Utc>,
+    ) -> Result<(), EngineError> {
+        let mut store = self.lock()?;
+        if !store.runs.contains_key(run_id) {
+            return Err(run_not_found(run_id));
+        }
+        store.usage.push(StepUsageRow {
+            id: ulid::Ulid::new().to_string(),
+            run_id: run_id.to_string(),
+            step_id: step_id.to_string(),
+            attempt,
+            usage: usage.clone(),
+            recorded_at: now.to_rfc3339(),
+        });
+        Ok(())
+    }
+
+    fn step_usage(&self, run_id: &str) -> Result<Vec<StepUsageRow>, EngineError> {
+        let store = self.lock()?;
+        let mut rows: Vec<StepUsageRow> = store
+            .usage
+            .iter()
+            .filter(|row| row.run_id == run_id)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            a.recorded_at
+                .cmp(&b.recorded_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(rows)
+    }
+
+    fn run_usage(
+        &self,
+        run_id: &str,
+        include_children: bool,
+    ) -> Result<Option<UsageTotals>, EngineError> {
+        let store = self.lock()?;
+        let ids: std::collections::HashSet<String> = if include_children {
+            walk_descendants(run_id, |level| {
+                Ok(store
+                    .runs
+                    .values()
+                    .filter(|r| {
+                        r.parent_workflow_run_id
+                            .as_ref()
+                            .is_some_and(|parent| level.contains(parent))
+                    })
+                    .map(|r| r.id.clone())
+                    .collect())
+            })?
+            .into_iter()
+            .collect()
+        } else {
+            std::collections::HashSet::from([run_id.to_string()])
+        };
+        Ok(UsageTotals::from_rows(
+            store
+                .usage
+                .iter()
+                .filter(|row| ids.contains(&row.run_id))
+                .map(|row| &row.usage),
+        ))
     }
 }
 

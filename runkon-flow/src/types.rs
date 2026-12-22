@@ -421,6 +421,19 @@ pub struct RunSummary {
     pub workflow_title: Option<String>,
     pub total_duration_ms: Option<i64>,
     pub dismissed: bool,
+    /// The run's own summed cost in US dollars, from its `workflow_step_usage` rows.
+    /// Child runs are not included (see
+    /// [`run_usage`](crate::traits::persistence::StepStore::run_usage)). `None` when the
+    /// run has no rows, or no row has a cost.
+    pub cost_usd: Option<f64>,
+    /// The run's own summed input tokens; `None` as [`cost_usd`](Self::cost_usd) is.
+    pub input_tokens: Option<i64>,
+    /// The run's own summed output tokens; `None` as [`cost_usd`](Self::cost_usd) is.
+    pub output_tokens: Option<i64>,
+    /// The run's own summed cache-read tokens; `None` as [`cost_usd`](Self::cost_usd) is.
+    pub cache_read_tokens: Option<i64>,
+    /// The run's own summed cache-write tokens; `None` as [`cost_usd`](Self::cost_usd) is.
+    pub cache_write_tokens: Option<i64>,
     #[serde(skip)]
     pub extensions: Extensions,
     #[serde(skip)]
@@ -429,6 +442,18 @@ pub struct RunSummary {
     pub lease_until: Option<String>,
     #[serde(skip)]
     pub generation: i64,
+}
+
+impl RunSummary {
+    /// Set the run's own usage totals; `None` clears them all.
+    pub(crate) fn set_usage(&mut self, totals: Option<UsageTotals>) {
+        let totals = totals.unwrap_or_default();
+        self.cost_usd = totals.cost_usd;
+        self.input_tokens = totals.input_tokens;
+        self.output_tokens = totals.output_tokens;
+        self.cache_read_tokens = totals.cache_read_tokens;
+        self.cache_write_tokens = totals.cache_write_tokens;
+    }
 }
 
 /// By reference, so the definition snapshot is never copied.
@@ -478,6 +503,12 @@ impl From<&WorkflowRun> for RunSummary {
             workflow_title: workflow_title.clone(),
             total_duration_ms: *total_duration_ms,
             dismissed: *dismissed,
+            // A `WorkflowRun` holds no usage; `list_runs` fills these.
+            cost_usd: None,
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
             extensions: extensions.clone(),
             owner_token: owner_token.clone(),
             lease_until: lease_until.clone(),
@@ -1016,6 +1047,103 @@ pub struct FanOutItemRow {
     /// Per-item context map, merged into child workflow inputs as `item.<key>`.
     #[serde(default)]
     pub context: std::collections::HashMap<String, String>,
+}
+
+/// The tokens and cost of one agent step attempt, as
+/// [`StepStore::record_step_usage`](crate::traits::persistence::StepStore::record_step_usage)
+/// writes it. Each field is `None` when the executor didn't report it: `cost_usd` is
+/// `None` when an executor reports tokens but no price, and `model` is the model the
+/// step asked for (the workflow's override, or else the agent's own), not one a runtime
+/// reported back.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct StepUsage {
+    pub model: Option<String>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+    pub cost_usd: Option<f64>,
+}
+
+impl StepUsage {
+    /// Whether any token or cost value is set. The model alone is not usage.
+    pub fn has_values(&self) -> bool {
+        self.cost_usd.is_some()
+            || self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_write_tokens.is_some()
+    }
+}
+
+/// One row of the `workflow_step_usage` table, as
+/// [`StepStore::step_usage`](crate::traits::persistence::StepStore::step_usage) reads it.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct StepUsageRow {
+    /// The row's own id, a ULID the store makes.
+    pub id: String,
+    pub run_id: String,
+    /// The `workflow_run_steps` row id of the step.
+    pub step_id: String,
+    /// The attempt the row is for, counted from 0.
+    pub attempt: u32,
+    pub usage: StepUsage,
+    /// When the row was written, from the caller's clock.
+    pub recorded_at: String,
+}
+
+/// The summed tokens and cost of a run, or of a run and its descendants, as
+/// [`StepStore::run_usage`](crate::traits::persistence::StepStore::run_usage) returns
+/// them. Each field is the sum of the rows' non-null values, and `None` when every row's
+/// value is null.
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UsageTotals {
+    pub cost_usd: Option<f64>,
+    pub input_tokens: Option<i64>,
+    pub output_tokens: Option<i64>,
+    pub cache_read_tokens: Option<i64>,
+    pub cache_write_tokens: Option<i64>,
+}
+
+impl UsageTotals {
+    /// Add one row's values: a `None` value leaves its total as it was.
+    pub(crate) fn add(&mut self, usage: &StepUsage) {
+        self.merge(&UsageTotals {
+            cost_usd: usage.cost_usd,
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cache_read_tokens: usage.cache_read_tokens,
+            cache_write_tokens: usage.cache_write_tokens,
+        });
+    }
+
+    /// Add another set of totals: a `None` value leaves its total as it was.
+    pub(crate) fn merge(&mut self, other: &UsageTotals) {
+        fn sum_i64(total: &mut Option<i64>, value: Option<i64>) {
+            if let Some(v) = value {
+                *total = Some(total.unwrap_or(0).saturating_add(v));
+            }
+        }
+        if let Some(v) = other.cost_usd {
+            self.cost_usd = Some(self.cost_usd.unwrap_or(0.0) + v);
+        }
+        sum_i64(&mut self.input_tokens, other.input_tokens);
+        sum_i64(&mut self.output_tokens, other.output_tokens);
+        sum_i64(&mut self.cache_read_tokens, other.cache_read_tokens);
+        sum_i64(&mut self.cache_write_tokens, other.cache_write_tokens);
+    }
+
+    /// The totals of `rows`, or `None` when there are no rows.
+    pub(crate) fn from_rows<'a>(rows: impl IntoIterator<Item = &'a StepUsage>) -> Option<Self> {
+        let mut totals = None::<Self>;
+        for usage in rows {
+            totals.get_or_insert_with(Self::default).add(usage);
+        }
+        totals
+    }
 }
 
 #[cfg(test)]

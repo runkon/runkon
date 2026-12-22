@@ -48,7 +48,9 @@
 /// workflow name, roots only, the children of one run, a combination), ended runs
 /// included, paging with the cursor while runs are added between pages, a fixed order
 /// for runs made in the same millisecond, the refused limits and cursors, and the
-/// definition snapshot left out with its flag set. With `newer_schema`, it checks that a
+/// definition snapshot left out with its flag set, and step usage: rows written and read
+/// back, a write for a missing run refused, `run_usage` sums with and without child runs,
+/// and each listed run's own totals. With `newer_schema`, it checks that a
 /// newer schema is refused; with `dismiss`, that dismissed runs are left out by default
 /// and listed on request.
 #[macro_export]
@@ -70,7 +72,7 @@ macro_rules! flow_store_conformance {
             };
             use ::runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
             use ::runkon_flow::engine_error::EngineError;
-            use ::runkon_flow::types::{GateWait, WaitingOn, WorkflowRun};
+            use ::runkon_flow::types::{GateWait, StepUsage, UsageTotals, WaitingOn, WorkflowRun};
             use ::runkon_flow::CancellationReason;
             use $crate::FakeClock;
 
@@ -1171,6 +1173,223 @@ macro_rules! flow_store_conformance {
                 assert!(!flag(&without), "a run without one says so");
                 assert_eq!(run(p, &with).definition_snapshot.as_deref(), Some(snapshot));
                 assert_eq!(run(p, &without).definition_snapshot, None);
+            }
+
+            /// A usage row with the given input tokens and cost; the other values fixed.
+            fn usage(input: i64, cost: Option<f64>) -> StepUsage {
+                StepUsage {
+                    model: Some("model-a".to_string()),
+                    input_tokens: Some(input),
+                    output_tokens: Some(2),
+                    cache_read_tokens: None,
+                    cache_write_tokens: Some(4),
+                    cost_usd: cost,
+                }
+            }
+
+            /// Usage rows are written with the caller's time and a crate-made id, and read
+            /// back whole, nulls included, in the order they were recorded; another run's
+            /// rows are not read.
+            #[test]
+            fn step_usage_round_trips() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let run_id = new_run(p, None, clock.now());
+                let other = new_run(p, None, clock.now());
+                assert!(p.step_usage(&run_id).expect("step_usage").is_empty());
+
+                let first_at = clock.advance(1);
+                let full = StepUsage {
+                    model: Some("model-a".to_string()),
+                    input_tokens: Some(100),
+                    output_tokens: Some(20),
+                    cache_read_tokens: Some(30),
+                    cache_write_tokens: Some(40),
+                    cost_usd: Some(0.5),
+                };
+                p.record_step_usage(&run_id, "step-1", 0, &full, first_at)
+                    .expect("record_step_usage");
+                let second_at = clock.advance(1);
+                let bare = StepUsage {
+                    model: None,
+                    input_tokens: Some(7),
+                    output_tokens: None,
+                    cache_read_tokens: None,
+                    cache_write_tokens: None,
+                    cost_usd: None,
+                };
+                p.record_step_usage(&run_id, "step-2", 3, &bare, second_at)
+                    .expect("record_step_usage");
+                p.record_step_usage(&other, "step-x", 0, &full, second_at)
+                    .expect("record_step_usage");
+
+                let rows = p.step_usage(&run_id).expect("step_usage");
+                assert_eq!(rows.len(), 2, "{rows:?}");
+                assert_eq!(rows[0].run_id, run_id);
+                assert_eq!(rows[0].step_id, "step-1");
+                assert_eq!(rows[0].attempt, 0);
+                assert_eq!(rows[0].usage, full);
+                assert_time(Some(&rows[0].recorded_at), first_at, "recorded_at");
+                assert_eq!(rows[1].step_id, "step-2");
+                assert_eq!(rows[1].attempt, 3);
+                assert_eq!(rows[1].usage, bare, "null model and cost read back as None");
+                assert_time(Some(&rows[1].recorded_at), second_at, "recorded_at");
+                for row in &rows {
+                    assert!(row.id.parse::<::ulid::Ulid>().is_ok(), "{} is a ULID", row.id);
+                }
+                assert_ne!(rows[0].id, rows[1].id);
+                assert!(p.step_usage("no-such-run").expect("step_usage").is_empty());
+            }
+
+            /// A usage row for a run that doesn't exist is refused.
+            #[test]
+            fn step_usage_for_a_missing_run_is_an_error() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let missing = ::ulid::Ulid::new().to_string();
+                let err = p
+                    .record_step_usage(&missing, "step", 0, &usage(1, None), clock.now())
+                    .expect_err("a missing run is an error");
+                assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
+                assert!(p.step_usage(&missing).expect("step_usage").is_empty());
+            }
+
+            /// `run_usage` sums a run's rows; a total whose every value is null is `None`,
+            /// and a run with no rows has no usage at all.
+            #[test]
+            fn run_usage_sums_a_runs_rows() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let run_id = new_run(p, None, clock.now());
+                assert_eq!(p.run_usage(&run_id, false).expect("run_usage"), None);
+                assert_eq!(p.run_usage(&run_id, true).expect("run_usage"), None);
+                assert_eq!(p.run_usage("no-such-run", true).expect("run_usage"), None);
+
+                p.record_step_usage(&run_id, "a", 0, &usage(10, None), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&run_id, "b", 0, &usage(5, None), clock.now())
+                    .expect("record_step_usage");
+                assert_eq!(
+                    p.run_usage(&run_id, false).expect("run_usage"),
+                    Some(UsageTotals {
+                        cost_usd: None,
+                        input_tokens: Some(15),
+                        output_tokens: Some(4),
+                        cache_read_tokens: None,
+                        cache_write_tokens: Some(8),
+                    }),
+                    "tokens are summed while every cost is null"
+                );
+
+                p.record_step_usage(&run_id, "a", 1, &usage(1, Some(0.5)), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&run_id, "c", 0, &usage(1, Some(0.25)), clock.now())
+                    .expect("record_step_usage");
+                let totals = p
+                    .run_usage(&run_id, false)
+                    .expect("run_usage")
+                    .expect("the run has rows");
+                assert_eq!(totals.cost_usd, Some(0.75), "a null cost adds nothing");
+                assert_eq!(totals.input_tokens, Some(17));
+                assert_eq!(totals.output_tokens, Some(8));
+            }
+
+            /// With `include_children`, `run_usage` adds the run's children and their
+            /// children, never another root's; without it, only the run's own rows.
+            #[test]
+            fn run_usage_adds_descendants_on_request() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let root = new_run(p, None, clock.now());
+                let child = new_run(p, Some(&root), clock.now());
+                let grandchild = new_run(p, Some(&child), clock.now());
+                let quiet_child = new_run(p, Some(&root), clock.now());
+                let sibling_root = new_run(p, None, clock.now());
+                let _sibling_child = new_run(p, Some(&sibling_root), clock.now());
+
+                assert_eq!(p.run_usage(&root, true).expect("run_usage"), None, "no rows in the tree");
+
+                p.record_step_usage(&child, "s", 0, &usage(10, Some(0.5)), clock.now())
+                    .expect("record_step_usage");
+                assert_eq!(
+                    p.run_usage(&root, false).expect("run_usage"),
+                    None,
+                    "the root has no rows of its own"
+                );
+                p.record_step_usage(&root, "s", 0, &usage(1, None), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&grandchild, "s", 0, &usage(100, Some(0.25)), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&sibling_root, "s", 0, &usage(1000, Some(8.0)), clock.now())
+                    .expect("record_step_usage");
+
+                let own = p.run_usage(&root, false).expect("run_usage").expect("own rows");
+                assert_eq!(own.input_tokens, Some(1));
+                assert_eq!(own.cost_usd, None);
+
+                let tree = p.run_usage(&root, true).expect("run_usage").expect("tree rows");
+                assert_eq!(tree.input_tokens, Some(111), "root, child and grandchild");
+                assert_eq!(tree.output_tokens, Some(6));
+                assert_eq!(tree.cost_usd, Some(0.75));
+
+                let middle = p.run_usage(&child, true).expect("run_usage").expect("rows");
+                assert_eq!(middle.input_tokens, Some(110), "a child's tree leaves its parent out");
+                assert_eq!(p.run_usage(&quiet_child, true).expect("run_usage"), None);
+            }
+
+            /// Each listed run carries its own usage totals, its children's not included;
+            /// a run with no rows has `None`, not 0.
+            #[test]
+            fn list_runs_carries_each_runs_own_usage() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let parent = new_run(p, None, clock.now());
+                let child = new_run(p, Some(&parent), clock.now());
+                let quiet = new_run(p, None, clock.now());
+                p.record_step_usage(&parent, "s", 0, &usage(10, Some(0.5)), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&parent, "s", 1, &usage(5, None), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&child, "s", 0, &usage(100, Some(0.25)), clock.now())
+                    .expect("record_step_usage");
+
+                let listed = p.list_runs(&RunFilter::new(), None, 10).expect("list_runs");
+                let find = |id: &str| listed.iter().find(|r| r.id == id).expect("listed run");
+                let parent_row = find(&parent);
+                assert_eq!(parent_row.cost_usd, Some(0.5));
+                assert_eq!(parent_row.input_tokens, Some(15), "the child's rows are not added");
+                assert_eq!(parent_row.output_tokens, Some(4));
+                assert_eq!(parent_row.cache_read_tokens, None);
+                assert_eq!(parent_row.cache_write_tokens, Some(8));
+                let child_row = find(&child);
+                assert_eq!(child_row.cost_usd, Some(0.25));
+                assert_eq!(child_row.input_tokens, Some(100));
+                let quiet_row = find(&quiet);
+                assert_eq!(quiet_row.cost_usd, None);
+                assert_eq!(quiet_row.input_tokens, None);
+                assert_eq!(quiet_row.output_tokens, None);
+                assert_eq!(quiet_row.cache_read_tokens, None);
+                assert_eq!(quiet_row.cache_write_tokens, None);
+
+                let statuses = p
+                    .list_runs(
+                        &RunFilter::new()
+                            .statuses([WorkflowRunStatus::Pending, WorkflowRunStatus::Running]),
+                        None,
+                        10,
+                    )
+                    .expect("list_runs");
+                let parent_row = statuses.iter().find(|r| r.id == parent).expect("listed");
+                assert_eq!(
+                    parent_row.input_tokens,
+                    Some(15),
+                    "a filter on several statuses carries the totals too"
+                );
             }
 
             $(
