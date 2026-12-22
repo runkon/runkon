@@ -1309,7 +1309,11 @@ fn an_item_waiter_is_re_ranked_once_when_the_host_answer_changes() {
     assert_eq!(set_priorities(), 0, "the answer it joined with holds");
     assert_eq!(waiter_priority(&w, "agent", |h| is_item(h, a)), 5);
     let asked = w.priority_asked(a);
-    assert_eq!(asked[0], (PhaseName::from("run"), None), "asked as it joins");
+    assert_eq!(
+        asked[0],
+        (PhaseName::from("run"), None),
+        "asked as it joins"
+    );
     assert!(asked.contains(&(PhaseName::from("run"), Some(joined))));
 
     answer.store(-3, Ordering::SeqCst);
