@@ -15,7 +15,7 @@ use crate::claim::{check_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal}
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::host::{QueueHost, ResumeReason, RunResume, RunStart, StartGate};
-use crate::item::{ItemId, ItemRef, StoredItem};
+use crate::item::{ItemId, ItemRef, QueueItem, StoredItem};
 use crate::phase::PhaseDef;
 use crate::state::{PhaseState, PhaseStep};
 use crate::wait::BlockerStatus;
@@ -82,6 +82,16 @@ enum Launch {
     Start(RunStart),
     /// With the run's id.
     Resume(String, RunResume),
+}
+
+/// How the per-poll re-rank ranks one item's waiters, worked out once per poll.
+enum Ranking<P> {
+    /// Ask the host, about the item as decoded and the phase it is in.
+    Host(Box<QueueItem<P>>, PhaseDef),
+    /// The item's payload can't be read: its position.
+    Position,
+    /// The item is in no phase the runner knows: its waiters keep their priority.
+    Leave,
 }
 
 /// How [`Runner::launch_phase`] ended, short of a failure.
@@ -157,7 +167,8 @@ where
                 return;
             }
             let pool = place.pool.clone();
-            if let Err(e) = self.start_phase(&item, &def, &pool, Some(place), now, report) {
+            let line = (&pool, item.position);
+            if let Err(e) = self.start_phase(&item, &def, line, Some(place), now, report) {
                 tracing::warn!(
                     "runner: could not start item {}'s phase {}: {e}",
                     item.id,
@@ -185,8 +196,9 @@ where
         let Some(mut statuses) = self.pool_statuses(now) else {
             return;
         };
-        // Waiters follow the queue's order: an item moved since its waiter joined is set
-        // to its new position, then the pools are read again so grants use it.
+        // Waiters follow the host's ranking (the queue's order by default): a waiter whose
+        // priority differs from the host's answer now is set to it, then the pools are read
+        // again so grants use it.
         if self.reconcile_priorities(&items, &by_id, &statuses, now) {
             let Some(again) = self.pool_statuses(now) else {
                 return;
@@ -254,12 +266,15 @@ where
     }
 
     /// Set the priority of every waiter that belongs to a queue item (the item's own
-    /// waiter, or a suspended run of its phase) to the item's position, where they differ,
-    /// so pool grants follow a [`reposition`](crate::QueueStore::reposition). An item in line
-    /// for the place its run gave back at a gate ranks by its position too, but ahead of the
-    /// others ([`QueueItem::line_priority`](crate::QueueItem)). Waiters of no queue item are
-    /// left alone. Returns whether any priority changed; each failure is
-    /// logged.
+    /// waiter, or a suspended run of its phase) to the host's
+    /// [`pool_priority`](QueueHost::pool_priority) for the item, the phase it is in and how
+    /// long the waiter has waited, where they differ, so pool grants follow the host's
+    /// current answer (by default the item's position, so a
+    /// [`reposition`](crate::QueueStore::reposition)). An item in line for the place its run
+    /// gave back at a gate keeps its gate priority, ahead of every answer
+    /// ([`QueueItem::line_priority`](crate::QueueItem)), and the host isn't asked about it.
+    /// Waiters of no queue item are left alone. Returns whether any priority changed; each
+    /// failure is logged.
     fn reconcile_priorities(
         &self,
         items: &[StoredItem],
@@ -286,6 +301,8 @@ where
                 .map_err(|e| tracing::warn!("runner: could not find run {run_id}'s root: {e}"))
                 .ok()
         });
+        // Each item is decoded, and its phase looked up, once per poll.
+        let mut rankings: HashMap<ItemId, Ranking<P>> = HashMap::new();
         let mut changed = false;
         for status in statuses {
             for waiter in &status.waiters {
@@ -300,9 +317,25 @@ where
                 let Some(item) = item else {
                     continue;
                 };
-                let priority = match &waiter.holder {
-                    Holder::QueueItem { .. } => item.line_priority(&status.pool),
-                    Holder::Run { .. } => item.position,
+                let priority = if item.gate_pool() == Some(&status.pool) {
+                    match &waiter.holder {
+                        // In line for the place its run gave back at a gate: not the host's.
+                        Holder::QueueItem { .. } => item.line_priority(&status.pool),
+                        // The engine waits for a gate place as the item, so this shouldn't
+                        // happen; the host isn't asked about the gate pool either way.
+                        Holder::Run { .. } => item.position,
+                    }
+                } else {
+                    let ranking = rankings
+                        .entry(item.id)
+                        .or_insert_with(|| self.ranking(item));
+                    match ranking {
+                        Ranking::Host(decoded, def) => {
+                            self.decoded_priority(decoded, def, Some(waiter.waiting_since), now)
+                        }
+                        Ranking::Position => item.position,
+                        Ranking::Leave => continue,
+                    }
                 };
                 if priority == waiter.priority {
                     continue;
@@ -314,19 +347,46 @@ where
                 {
                     Ok(updated) => changed |= updated,
                     Err(e) => tracing::warn!(
-                        "runner: could not set the priority of {} {} in pool {} to item {}'s \
-                         position {}: {e}",
+                        "runner: could not set the priority of {} {} (item {}) in pool {} to \
+                         {priority}: {e}",
                         waiter.holder.kind(),
                         waiter.holder.id(),
-                        status.pool,
                         item.id,
-                        item.position
+                        status.pool,
                     ),
                 }
             }
         }
         self.memory().waiter_roots = roots;
         changed
+    }
+
+    /// How [`reconcile_priorities`](Self::reconcile_priorities) ranks `item`'s waiters this
+    /// poll. Each failure is logged.
+    fn ranking(&self, item: &StoredItem) -> Ranking<P> {
+        let def = match self.phase_def_of(item) {
+            Ok(Some(def)) => def,
+            Ok(None) => {
+                tracing::debug!(
+                    "runner: item {} is in no phase; its waiters keep their priority",
+                    item.id
+                );
+                return Ranking::Leave;
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "runner: could not find item {}'s phase to rank its waiters; they keep \
+                     their priority: {}",
+                    item.id,
+                    with_causes(&e)
+                );
+                return Ranking::Leave;
+            }
+        };
+        match self.decode_for_ranking(item, &def) {
+            Some(decoded) => Ranking::Host(Box::new(decoded), def),
+            None => Ranking::Position,
+        }
     }
 
     /// Bring a pending item, or one whose phase is done, into its next phase; then put an
@@ -422,12 +482,15 @@ where
         if let Some(place) = place {
             return Ok(Some((item, def, place)));
         }
-        if here.is_empty()
-            && self
-                .stores
-                .pools
-                .join(&pool, &holder, item.position, now)
-                .map_err(pool_err)?
+        if !here.is_empty() {
+            return Ok(None);
+        }
+        let priority = self.host_priority(&item, &def, None, now);
+        if self
+            .stores
+            .pools
+            .join(&pool, &holder, priority, now)
+            .map_err(pool_err)?
         {
             self.notify(vec![QueueEvent::PoolWaiting {
                 pool,
@@ -590,7 +653,8 @@ where
                         self.grant_run(waiter, run_id, items, reread, now, report)?
                     }
                     Holder::QueueItem { item_id, phase } => {
-                        self.grant_item(&status.pool, &holder, item_id, phase, now, report)?
+                        let waiter = (&status.pool, &holder, priority);
+                        self.grant_item(waiter, item_id, phase, now, report)?
                     }
                 };
                 match next {
@@ -665,9 +729,14 @@ where
             Some(item) => self.phase_def_of(item)?,
             None => None,
         };
+        // The host ranks a run of an item; a run of no item keeps the priority it waited with.
+        let pool_priority = match item.zip(def.as_ref()) {
+            Some((item, def)) => self.host_priority(item, def, None, now),
+            None => priority,
+        };
         let resume = RunResume::new(
             ResumeReason::Granted { pool: pool.clone() },
-            priority,
+            pool_priority,
             Self::passed_agent_pool(def.as_ref(), agent_pool),
             item.and_then(StoredItem::gate_place),
         );
@@ -726,11 +795,11 @@ where
     }
 
     /// Start the phase of the item next in line, when it still waits to, or see to its run
-    /// when that waits for the place it gave back at a gate.
+    /// when that waits for the place it gave back at a gate. `priority` is the one it waits
+    /// with in `pool`'s line.
     fn grant_item(
         &self,
-        pool: &PoolKey,
-        holder: &Holder,
+        (pool, holder, priority): (&PoolKey, &Holder, i64),
         item_id: &str,
         phase: &str,
         now: DateTime<Utc>,
@@ -762,18 +831,20 @@ where
             self.leave_line(pool, holder)?;
             return Ok(Next::Continue);
         }
-        self.start_phase(item, &def, pool, None, now, report)
+        self.start_phase(item, &def, (pool, priority), None, now, report)
     }
 
     /// Claim `item` (through the host's admission check), take its place in `pool` (or use
-    /// `held`, a place there), and start its phase's run. The host is asked first whether it
+    /// the place `held` names), and start its phase's run. `line` is the pool and the
+    /// priority the item waits with there, which it takes the place with (unused when it
+    /// already holds `held`). The host is asked first whether it
     /// may start, and whether a remembered result holds: it was asked when the item lined up,
     /// but items started since may have changed the answer.
     fn start_phase(
         &self,
         item: &StoredItem,
         def: &PhaseDef,
-        pool: &PoolKey,
+        (pool, priority): (&PoolKey, i64),
         held: Option<Place>,
         now: DateTime<Utc>,
         report: &mut PollReport,
@@ -816,7 +887,7 @@ where
             None => match self
                 .stores
                 .pools
-                .acquire(pool, &holder, item.position, self.config.place_lease, now)
+                .acquire(pool, &holder, priority, self.config.place_lease, now)
                 .map_err(pool_err)?
             {
                 Some(place) => place,
@@ -919,6 +990,7 @@ where
         };
         let start_place = def.runs_agents.then(|| place.clone());
         let agent_pool = Self::passed_agent_pool(Some(def), Some(place.pool.clone()));
+        let pool_priority = self.decoded_priority(&item, def, None, now);
 
         // Only the host's errors end up in `prepared` and `planned`.
         let prepared = self
@@ -931,7 +1003,7 @@ where
                         start_place,
                         ..RunResume::new(
                             ResumeReason::Retried { step: from.step },
-                            stored.position,
+                            pool_priority,
                             agent_pool,
                             None,
                         )
@@ -944,7 +1016,7 @@ where
                         launch,
                         start_place,
                         agent_pool,
-                        pool_priority: stored.position,
+                        pool_priority,
                         gate_place: None,
                     }))
                 }
