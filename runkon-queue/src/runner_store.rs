@@ -45,14 +45,6 @@
 //!   [`release_runner`](RunnerStore::release_runner), and is left alone by
 //!   [`request_stop`](RunnerStore::request_stop). Every [`RunnerRecord`] a backend returns
 //!   carries it, and a [`RunnerBeat`] carries it while it is active.
-//! - **The hold log** ([`hold_log`](RunnerStore::hold_log)), in a store that
-//!   [keeps one](RunnerStore::records_hold_log): a heartbeat that stores a hold on a pool
-//!   that had none opens an entry from its `now`, with the hold's reason, and one that stores
-//!   no hold on a pool that had one closes the pool's open entry at its `now`, in the
-//!   heartbeat's atomic step. A pool still held keeps its entry, also when the reason
-//!   changed. A heartbeat after [`drop_holds`](RunnerStore::drop_holds) stores no holds, so
-//!   it closes every entry; so do [`release_runner`](RunnerStore::release_runner) and a
-//!   takeover in [`acquire_runner`](RunnerStore::acquire_runner), at their `now`.
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_pool::PoolKey;
@@ -105,55 +97,6 @@ impl PoolHold {
             reason: self.reason.clone(),
         }
     }
-}
-
-/// A stretch of time the runner held a pool ([`PoolHold`]), as the hold log keeps it: from
-/// the heartbeat that first stored the hold to the one that stopped storing it. Read with
-/// [`RunnerStore::hold_log`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct HoldLogEntry {
-    /// The entry's id, a ULID the store makes.
-    pub id: String,
-    /// The pool held.
-    pub pool: PoolKey,
-    /// Why, in the host's words, as of the heartbeat that opened the entry.
-    pub reason: String,
-    /// When the hold began: the `now` of the heartbeat that first stored it.
-    pub since: DateTime<Utc>,
-    /// When it ended, or `None` while it lasts.
-    pub ended_at: Option<DateTime<Utc>>,
-}
-
-impl HoldLogEntry {
-    /// Whether the entry overlaps `[since, until)`: it began before `until`, and it lasts
-    /// or ended after `since`.
-    pub fn overlaps(&self, since: DateTime<Utc>, until: DateTime<Utc>) -> bool {
-        self.since < until && self.ended_at.is_none_or(|ended| ended > since)
-    }
-}
-
-/// How the hold log changes when the stored holds go from `before` to `after`: the holds
-/// whose pool entered (each pool once, its first hold), and the pools that left. A pool in
-/// both keeps its entry, whatever its reason.
-pub(crate) fn hold_log_change<'a>(
-    before: &[PoolHold],
-    after: &'a [PoolHold],
-) -> (Vec<&'a PoolHold>, Vec<PoolKey>) {
-    let mut opened: Vec<&PoolHold> = Vec::new();
-    for hold in after {
-        let was_held = before.iter().any(|b| b.pool == hold.pool);
-        if !was_held && !opened.iter().any(|o| o.pool == hold.pool) {
-            opened.push(hold);
-        }
-    }
-    let mut closed: Vec<PoolKey> = Vec::new();
-    for hold in before {
-        if !after.iter().any(|a| a.pool == hold.pool) && !closed.contains(&hold.pool) {
-            closed.push(hold.pool.clone());
-        }
-    }
-    (opened, closed)
 }
 
 /// One item whose start the host holds ([`QueueHost::may_start`](crate::QueueHost::may_start),
@@ -662,26 +605,6 @@ pub trait RunnerStore: Send + Sync {
         death: Option<GateDeath>,
         now: DateTime<Utc>,
     ) -> Result<(), QueueError>;
-
-    /// Whether this store keeps the hold log that [`hold_log`](Self::hold_log) reads. The
-    /// default is `false`; both built-in stores return `true`.
-    fn records_hold_log(&self) -> bool {
-        false
-    }
-
-    /// The hold log's entries for `pool` that overlap `[since, until)`
-    /// ([`HoldLogEntry::overlaps`]), by `since`, then `id`. See the module's
-    /// [backend contract](crate::runner_store) for when entries open and close. The default
-    /// returns none.
-    fn hold_log(
-        &self,
-        pool: &PoolKey,
-        since: DateTime<Utc>,
-        until: DateTime<Utc>,
-    ) -> Result<Vec<HoldLogEntry>, QueueError> {
-        let _ = (pool, since, until);
-        Ok(Vec::new())
-    }
 }
 
 /// The runner record [`acquire_runner`](RunnerStore::acquire_runner) writes over
@@ -737,54 +660,6 @@ impl RunnerLease {
 mod tests {
     use super::*;
     use crate::test_util::t0;
-
-    fn hold(pool: &str, reason: &str) -> PoolHold {
-        PoolHold {
-            pool: PoolKey::new(pool),
-            until: None,
-            reason: reason.into(),
-        }
-    }
-
-    #[test]
-    fn the_hold_log_opens_entered_pools_and_closes_left_ones() {
-        let before = [hold("a", "limit"), hold("b", "limit")];
-        let after = [
-            hold("b", "another reason"),
-            hold("c", "limit"),
-            hold("c", "twice"),
-        ];
-        let (opened, closed) = hold_log_change(&before, &after);
-        assert_eq!(opened, vec![&after[1]], "c entered, once; b kept its entry");
-        assert_eq!(closed, vec![PoolKey::new("a")]);
-        let (opened, closed) = hold_log_change(&after, &after);
-        assert!(
-            opened.is_empty() && closed.is_empty(),
-            "unchanged holds write nothing"
-        );
-    }
-
-    #[test]
-    fn a_hold_log_entry_overlaps_a_window() {
-        let entry = HoldLogEntry {
-            id: "e".into(),
-            pool: PoolKey::new("a"),
-            reason: "limit".into(),
-            since: t0() + Duration::seconds(10),
-            ended_at: Some(t0() + Duration::seconds(20)),
-        };
-        assert!(entry.overlaps(t0(), t0() + Duration::seconds(11)));
-        assert!(
-            !entry.overlaps(t0(), t0() + Duration::seconds(10)),
-            "until is exclusive"
-        );
-        assert!(!entry.overlaps(t0() + Duration::seconds(20), t0() + Duration::seconds(30)));
-        let open = HoldLogEntry {
-            ended_at: None,
-            ..entry
-        };
-        assert!(open.overlaps(t0() + Duration::seconds(100), t0() + Duration::seconds(200)));
-    }
 
     fn info(id: &str) -> RunnerInfo {
         RunnerInfo {

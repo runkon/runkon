@@ -13,13 +13,13 @@ use crate::placement::{first_unstarted, reposition_moves, EnqueueBatch, Placemen
 use crate::remember::RememberedResult;
 use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
-    acquire_runner_on, hold_log_change, GateDeath, HoldLogEntry, Pause, PoolHold, RunnerBeat,
-    RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore, StartHold,
+    acquire_runner_on, GateDeath, Pause, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
+    RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
 use crate::schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::store::QueueStore;
 use crate::Fenced;
-use runkon_pool::{wake, PoolKey, WakeCounter};
+use runkon_pool::{wake, WakeCounter};
 
 /// A [`QueueStore`] and [`RunnerStore`] that keeps everything in memory behind a mutex
 /// each, so each call is atomic. Its [`SchemaStore`] always reports the current version;
@@ -39,54 +39,13 @@ pub struct InMemoryQueueStore {
 type Results = BTreeMap<(String, PhaseName), RememberedResult>;
 
 /// The runner record (with its lease token), the pause (kept apart from the record, so it
-/// exists with no runner), the resume counts, the gate deaths and the hold log.
+/// exists with no runner), the resume counts and the gate deaths.
 #[derive(Debug, Default)]
 struct RunnerTables {
     record: Option<(RunnerRecord, String)>,
     pause: Option<Pause>,
     resumes: HashMap<String, u32>,
     gate_deaths: HashMap<String, GateDeath>,
-    /// The hold log's entries, in the order they were opened.
-    hold_log: Vec<HoldLogEntry>,
-}
-
-impl RunnerTables {
-    /// Log the change of the stored holds from `before` to `after` at `now`.
-    fn log_holds(&mut self, before: &[PoolHold], after: &[PoolHold], now: DateTime<Utc>) {
-        let (opened, closed) = hold_log_change(before, after);
-        for pool in closed {
-            for entry in self
-                .hold_log
-                .iter_mut()
-                .filter(|e| e.pool == pool && e.ended_at.is_none())
-            {
-                entry.ended_at = Some(now);
-            }
-        }
-        for hold in opened {
-            if self
-                .hold_log
-                .iter()
-                .any(|e| e.pool == hold.pool && e.ended_at.is_none())
-            {
-                continue;
-            }
-            self.hold_log.push(HoldLogEntry {
-                id: ulid::Ulid::new().to_string(),
-                pool: hold.pool.clone(),
-                reason: hold.reason.clone(),
-                since: now,
-                ended_at: None,
-            });
-        }
-    }
-
-    /// Close every open entry of the hold log at `now`.
-    fn close_hold_log(&mut self, now: DateTime<Utc>) {
-        for entry in self.hold_log.iter_mut().filter(|e| e.ended_at.is_none()) {
-            entry.ended_at = Some(now);
-        }
-    }
 }
 
 impl InMemoryQueueStore {
@@ -145,8 +104,6 @@ impl RunnerStore for InMemoryQueueStore {
             match acquire_runner_on(previous, info, lease, now, tables.pause.as_ref())? {
                 Ok((record, token)) => {
                     let granted = RunnerLease::of(&record, token.clone());
-                    // A takeover ends the holds of the runner before.
-                    tables.close_hold_log(record.started_at);
                     tables.record = Some((record, token));
                     RunnerClaim::Granted(granted)
                 }
@@ -170,11 +127,14 @@ impl RunnerStore for InMemoryQueueStore {
         let Some(record) = leased(&mut tables, lease) else {
             return Ok(Fenced::Stale);
         };
-        let before = record.holds.clone();
-        let beat = record.beat(lease, until, now, holds, start_holds, pause.as_ref());
-        let after = record.holds.clone();
-        tables.log_holds(&before, &after, now);
-        Ok(Fenced::Applied(beat))
+        Ok(Fenced::Applied(record.beat(
+            lease,
+            until,
+            now,
+            holds,
+            start_holds,
+            pause.as_ref(),
+        )))
     }
 
     fn request_stop(&self, now: DateTime<Utc>) -> Result<bool, QueueError> {
@@ -217,9 +177,7 @@ impl RunnerStore for InMemoryQueueStore {
         let Some(record) = leased(&mut tables, lease) else {
             return Ok(Fenced::Stale);
         };
-        let now = truncate(now);
-        record.release(now);
-        tables.close_hold_log(now);
+        record.release(truncate(now));
         Ok(Fenced::Applied(()))
     }
 
@@ -290,27 +248,6 @@ impl RunnerStore for InMemoryQueueStore {
             None => tables.gate_deaths.remove(run_id),
         };
         Ok(())
-    }
-
-    fn records_hold_log(&self) -> bool {
-        true
-    }
-
-    fn hold_log(
-        &self,
-        pool: &PoolKey,
-        since: DateTime<Utc>,
-        until: DateTime<Utc>,
-    ) -> Result<Vec<HoldLogEntry>, QueueError> {
-        let tables = self.lock_runner()?;
-        let mut entries: Vec<HoldLogEntry> = tables
-            .hold_log
-            .iter()
-            .filter(|e| e.pool == *pool && e.overlaps(since, until))
-            .cloned()
-            .collect();
-        entries.sort_by(|a, b| a.since.cmp(&b.since).then_with(|| a.id.cmp(&b.id)));
-        Ok(entries)
     }
 }
 
