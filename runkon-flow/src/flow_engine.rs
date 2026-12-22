@@ -965,10 +965,7 @@ impl FlowEngine {
                 }
             };
             if let Err(cycle_msg) = detect_workflow_cycles(&def.name, &cycle_loader) {
-                report.errors.push(ValidationError {
-                    message: cycle_msg,
-                    hint: None,
-                });
+                report.errors.push(ValidationError::new(cycle_msg));
             }
         }
 
@@ -1014,17 +1011,16 @@ fn validate_nodes_impl(
                 let name = n.agent.label();
                 if !ctx.action_registry.has_action(name) {
                     report_missing_target(report, CallTarget::Agent, name, n.optional, || {
-                        ValidationError {
-                            message: format!(
-                                "call '{}': no registered ActionExecutor for '{}'",
-                                n.agent.step_key(),
-                                name
-                            ),
-                            hint: Some(format!(
-                                "register an executor named '{}' or add a fallback executor",
-                                name
-                            )),
-                        }
+                        ValidationError::new(format!(
+                            "call '{}': no registered ActionExecutor for '{}'",
+                            n.agent.step_key(),
+                            name
+                        ))
+                        .with_hint(format!(
+                            "register an executor named '{}' or add a fallback executor",
+                            name
+                        ))
+                        .at_step(n.agent.step_key())
                     });
                 }
             }
@@ -1032,32 +1028,34 @@ fn validate_nodes_impl(
                 for agent_ref in &n.calls {
                     let name = agent_ref.label();
                     if !ctx.action_registry.has_action(name) {
-                        report.errors.push(ValidationError {
-                            message: format!(
+                        report.errors.push(
+                            ValidationError::new(format!(
                                 "parallel call '{}': no registered ActionExecutor for '{}'",
                                 agent_ref.step_key(),
                                 name
-                            ),
-                            hint: Some(format!(
+                            ))
+                            .with_hint(format!(
                                 "register an executor named '{}' or add a fallback executor",
                                 name
-                            )),
-                        });
+                            ))
+                            .at_step(agent_ref.step_key()),
+                        );
                     }
                 }
             }
             WorkflowNode::ForEach(n) => {
                 if ctx.item_provider_registry.get(&n.over).is_none() {
-                    report.errors.push(ValidationError {
-                        message: format!(
+                    report.errors.push(
+                        ValidationError::new(format!(
                             "foreach '{}': no registered ItemProvider for '{}'",
                             n.name, n.over
-                        ),
-                        hint: Some(format!(
+                        ))
+                        .with_hint(format!(
                             "register a provider with name '{}' via FlowEngineBuilder::item_provider()",
                             n.over
-                        )),
-                    });
+                        ))
+                        .at_step(&n.name),
+                    );
                 }
             }
             WorkflowNode::Gate(n) => {
@@ -1065,16 +1063,17 @@ fn validate_nodes_impl(
                 if n.gate_type.uses_resolver() {
                     let type_str = n.gate_type.as_str();
                     if !ctx.gate_resolver_registry.has_kind(&n.gate_type) {
-                        report.errors.push(ValidationError {
-                            message: format!(
+                        report.errors.push(
+                            ValidationError::new(format!(
                                 "gate '{}': no registered GateResolver for type '{}'",
                                 n.name, type_str
-                            ),
-                            hint: Some(format!(
+                            ))
+                            .with_hint(format!(
                                 "register a resolver with gate_kind() == GateKind::parse(\"{}\") via FlowEngineBuilder::gate_resolver()",
                                 type_str
-                            )),
-                        });
+                            ))
+                            .at_step(&n.name),
+                        );
                     }
                 }
             }
@@ -1100,18 +1099,20 @@ fn validate_nodes_impl(
                                             n.workflow, sub_err.message
                                         ),
                                         hint: sub_err.hint,
+                                        // Drawn on the parent's `call workflow` node.
+                                        step: Some(n.workflow.clone()),
                                     });
                                 }
                             }
                             Err(e) => {
                                 // Report every load failure so all missing sub-workflows
                                 // surface in one pass, not just the first one.
-                                let load_error = || ValidationError {
-                                    message: format!(
+                                let load_error = || {
+                                    ValidationError::new(format!(
                                         "call workflow '{}': sub-workflow could not be loaded: {}",
                                         n.workflow, e
-                                    ),
-                                    hint: None,
+                                    ))
+                                    .at_step(&n.workflow)
                                 };
                                 if matches!(e, EngineError::WorkflowNotFound(_)) {
                                     report_missing_target(

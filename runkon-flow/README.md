@@ -169,6 +169,121 @@ written and the reads give nothing. A host that mirrors `CANONICAL_SCHEMA_DDL` i
 migrations adds the `workflow_step_usage` table and its index (schema version 8). See
 [`docs/storage/workflow-tables.md`](../docs/storage/workflow-tables.md#workflow_step_usage).
 
+## Drawing a workflow
+
+A workflow can be drawn from its parsed tree alone: no store, no runs, no host.
+
+- `graph::WorkflowGraph::from_def(&def, &GraphOptions, resolver)` builds the graph:
+  nodes (id, kind, label, a dashed flag for optional calls, the subgraph each is in),
+  edges (`next`, `condition_true`, `condition_false`, `loop_back`, `always`) and subgraphs
+  (`do`, `parallel`, `while`, `do_while`, `always`, `call_workflow`). It serializes, so a
+  host can draw it its own way or colour its nodes with run data.
+- `GraphOptions`: `depth` (default 0) is how many levels of `call workflow` to draw as
+  the child's own graph, through the `WorkflowResolver` passed in; `collapse_do` draws
+  each `do` block as one node; `focus` draws only one step or block, and a name that
+  matches nothing is `GraphError::UnknownStep`.
+- `render::mermaid(&graph)` gives a Mermaid `flowchart TD`, which renders on GitHub and in
+  Obsidian.
+
+| Node | Shape |
+|---|---|
+| agent `call` | rectangle |
+| `script` | subroutine |
+| `gate` | hexagon |
+| `stop` | double circle |
+| `if`, `unless` | diamond, with the condition and `else` on its edges |
+| `parallel` | subgraph; a call's `if` on its edge, `fail_fast` and `min_success` in the title |
+| `while`, `do … while` | subgraph, with a back edge labelled with the condition and its limits |
+| `do` | subgraph, or one node with `collapse_do` |
+| `foreach` | stacked rectangle (Mermaid 11.3 or later) |
+| `always` | subgraph, joined from the end by a dotted edge |
+| `call workflow` | rounded rectangle, or the child's graph as a subgraph with `depth` |
+| optional `call` / `call workflow` | dashed border (`optional` class) |
+
+Node ids come from step names, with characters other than letters, digits and `_` made
+`_`. A block takes its id from its condition or its first step (`while_review_blocking`,
+`par_lint`), so adding a step changes only that step's lines and its edges. When two
+items would get the same id, the later one in the file gets `_2`, `_3`, …. Labels are
+quoted, with Mermaid's special characters written as entity codes.
+
+A workflow that fails validation still draws. Pass its `ValidationReport`
+(`FlowEngine::validate_report`) to `WorkflowGraph::with_validation` to put the steps with
+errors in the `error` class; errors about the workflow as a whole go in a note at the top.
+A child workflow the resolver can't load is drawn in the `error` class, marked
+`(not found)` or `(can't load)`, and a child that calls back into a workflow already drawn
+on the same path is drawn once, marked `↻ (cycle, not expanded)`. A file that doesn't
+parse has no tree: `dsl::parse_workflow_str` gives its error instead.
+
+```rust,ignore
+use runkon_flow::{render, GraphOptions, WorkflowGraph};
+
+let def = runkon_flow::dsl::parse_workflow_str(&source, "fix-and-ship.wf")?;
+let graph = WorkflowGraph::from_def(&def, &GraphOptions::default(), None)?;
+println!("{}", render::mermaid(&graph));
+```
+
+This workflow:
+
+<!-- graph-example:wf -->
+```wf
+workflow fix-and-ship {
+  call implement
+  call review
+  while review.blocking {
+    max_iterations = 3
+    call fix
+    call review
+  }
+  if review.approved {
+    gate human_approval {
+      prompt = "Merge?"
+    }
+  }
+  always {
+    script notify {
+      run = "./notify.sh"
+    }
+  }
+}
+```
+<!-- /graph-example:wf -->
+
+is drawn as (a test checks this diagram against the renderer):
+
+<!-- graph-example:mermaid -->
+```mermaid
+flowchart TD
+  classDef optional stroke-dasharray: 5 5
+  classDef cycle stroke-dasharray: 5 5
+  classDef error fill:#fde2e2,stroke:#c0392b,color:#000
+  start(("start"))
+  implement["implement"]
+  review["review"]
+  subgraph while_review_blocking["while review.blocking"]
+    while_review_blocking_check{"review.blocking"}
+    fix["fix"]
+    review_2["review"]
+  end
+  if_review_approved{"if review.approved"}
+  human_approval{{"human_approval"}}
+  done(("end"))
+  subgraph always["always"]
+    notify[["notify"]]
+  end
+  start --> implement
+  implement --> review
+  review --> while_review_blocking_check
+  while_review_blocking_check -->|"review.blocking"| fix
+  fix --> review_2
+  review_2 -->|"review.blocking, max 3"| while_review_blocking_check
+  while_review_blocking_check -->|"else"| if_review_approved
+  if_review_approved -->|"review.approved"| human_approval
+  human_approval --> done
+  if_review_approved -->|"else"| done
+  done -.->|"whatever the outcome"| notify
+```
+<!-- /graph-example:mermaid -->
+
 ## License
 
 Dual-licensed under either:
