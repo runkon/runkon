@@ -10,6 +10,7 @@ pub mod events;
 pub mod executors;
 pub mod extensions;
 pub mod flow_engine;
+pub mod graph;
 pub mod helpers;
 pub mod lookup;
 pub mod output_schema;
@@ -24,6 +25,7 @@ pub use persistence_sqlite::SqliteWorkflowPersistence;
 #[cfg(feature = "sqlite")]
 pub use persistence_sqlite::CANONICAL_SCHEMA_DDL;
 pub mod prompt_builder;
+pub mod render;
 pub mod status;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_helpers;
@@ -48,6 +50,7 @@ pub use extensions::RunFailureCause;
 pub use extensions::RunStopCause;
 pub use extensions::{ToolCallListener, ToolCallReporter};
 pub use flow_engine::{ChildRunInput, FlowEngine, FlowEngineBuilder, RunInput};
+pub use graph::{GraphError, GraphOptions, WorkflowGraph};
 pub use lookup::{FallbackRoots, LayerOrigin, PipelineLayers, ResolvedFile};
 pub use pools::{GateHold, LongToolCalls, PoolConfig, RunPools};
 pub use traits::action_executor::ActionRegistry;
