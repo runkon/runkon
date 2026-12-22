@@ -989,10 +989,8 @@ impl StepStore for InMemoryWorkflowPersistence {
             return Err(EngineError::Workflow("injected get_steps failure".into()));
         }
         let store = self.lock()?;
-        let mut out: HashMap<String, Vec<WorkflowRunStep>> = run_ids
-            .iter()
-            .map(|id| (id.clone(), Vec::new()))
-            .collect();
+        let mut out: HashMap<String, Vec<WorkflowRunStep>> =
+            run_ids.iter().map(|id| (id.clone(), Vec::new())).collect();
         for step in store.steps.values() {
             if let Some(rows) = out.get_mut(&step.workflow_run_id) {
                 rows.push(step.clone());

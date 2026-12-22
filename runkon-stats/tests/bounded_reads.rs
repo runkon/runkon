@@ -73,7 +73,11 @@ fn answers_about_a_run_read_its_tree_and_the_window() {
     let src = Counting::new(fx.src());
     time_left(&src, &current, None, "work", None, &opts, now).unwrap();
     assert_eq!(count(&src.ended_runs), 1);
-    assert_eq!(count(&src.steps), 2, "one read for the run, one for the samples");
+    assert_eq!(
+        count(&src.steps),
+        2,
+        "one read for the run, one for the samples"
+    );
     assert_eq!(count(&src.steps_runs), 1 + 20, "the run and 20 samples");
 
     let src = Counting::new(fx.src());
@@ -176,7 +180,11 @@ fn sample_trees_are_read_a_level_at_a_time() {
         "one read for each level of all the trees, not one for each run"
     );
     assert_eq!(count(&src.steps), 1);
-    assert_eq!(count(&src.steps_runs), 5 + 10, "the roots and their children");
+    assert_eq!(
+        count(&src.steps_runs),
+        5 + 10,
+        "the roots and their children"
+    );
     assert_eq!(count(&src.waits), 1);
 }
 
@@ -207,5 +215,9 @@ fn the_usage_hold_hook_is_asked_once_for_each_pool() {
         "one call for the pool, not one for each of the 5 waits"
     );
     let figure = usual.figure().expect("5 samples");
-    assert_eq!(figure.median_ms, min(6), "10 minutes less a 4-minute pool wait");
+    assert_eq!(
+        figure.median_ms,
+        min(6),
+        "10 minutes less a 4-minute pool wait"
+    );
 }

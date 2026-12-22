@@ -2437,10 +2437,8 @@ impl StepStore for SqliteWorkflowPersistence {
         &self,
         run_ids: &[String],
     ) -> Result<HashMap<String, Vec<WorkflowRunStep>>, EngineError> {
-        let mut out: HashMap<String, Vec<WorkflowRunStep>> = run_ids
-            .iter()
-            .map(|id| (id.clone(), Vec::new()))
-            .collect();
+        let mut out: HashMap<String, Vec<WorkflowRunStep>> =
+            run_ids.iter().map(|id| (id.clone(), Vec::new())).collect();
         let conn = self.lock()?;
         for chunk in run_ids.chunks(USAGE_ID_CHUNK) {
             let placeholders = vec!["?"; chunk.len()].join(", ");

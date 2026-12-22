@@ -61,12 +61,11 @@ fn ten_thousand_runs() {
         if i % 4 == 0 {
             // Every fourth run has two child runs, so the answers walk trees too.
             for k in 0..2 {
-                fx.write(
-                    run(s + k, s + 5)
-                        .workflow("child")
-                        .parent(&id)
-                        .step(agent("inner", s + k, s + 5)),
-                );
+                fx.write(run(s + k, s + 5).workflow("child").parent(&id).step(agent(
+                    "inner",
+                    s + k,
+                    s + 5,
+                )));
             }
         }
         ids.push(id);
@@ -108,5 +107,9 @@ fn ten_thousand_runs() {
     let set = timed("run_set_times (200 roots)", || {
         run_set_times(&src, roots, &opts, now).unwrap()
     });
-    assert_eq!(set.runs, 200 + 50 * 2, "200 roots, 50 of them with two child runs");
+    assert_eq!(
+        set.runs,
+        200 + 50 * 2,
+        "200 roots, 50 of them with two child runs"
+    );
 }
