@@ -9862,7 +9862,7 @@ mod across_processes {
     }
 
     #[test]
-    fn a_later_item_the_host_ranks_first_gets_the_next_place() {
+    fn a_later_item_the_host_ranks_first_gets_the_next_place_in_sqlite_stores() {
         let w = world(1);
         let db = database();
         let (pools, queue) = other(&db);

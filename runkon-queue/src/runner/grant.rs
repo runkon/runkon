@@ -94,13 +94,6 @@ enum Ranking<P> {
     Leave,
 }
 
-/// What an item starting its phase has in its pool: the place it already holds, or the
-/// priority it waits with in line, which it takes the place with.
-enum Held {
-    Place(Place),
-    Waits(i64),
-}
-
 /// How [`Runner::launch_phase`] ended, short of a failure.
 enum Launched {
     /// The phase's run, by id, is recorded and started.
@@ -174,8 +167,8 @@ where
                 return;
             }
             let pool = place.pool.clone();
-            let held = Held::Place(place);
-            if let Err(e) = self.start_phase(&item, &def, &pool, held, now, report) {
+            let line = (&pool, item.position);
+            if let Err(e) = self.start_phase(&item, &def, line, Some(place), now, report) {
                 tracing::warn!(
                     "runner: could not start item {}'s phase {}: {e}",
                     item.id,
@@ -390,18 +383,9 @@ where
                 return Ranking::Leave;
             }
         };
-        match self.decode(item) {
-            Ok(decoded) => Ranking::Host(Box::new(decoded), def),
-            Err(e) => {
-                tracing::warn!(
-                    "runner: could not ask the host for item {}'s pool priority in phase {}; \
-                     using its position: {}",
-                    item.id,
-                    def.name,
-                    with_causes(&e)
-                );
-                Ranking::Position
-            }
+        match self.decode_for_ranking(item, &def) {
+            Some(decoded) => Ranking::Host(Box::new(decoded), def),
+            None => Ranking::Position,
         }
     }
 
@@ -847,26 +831,24 @@ where
             self.leave_line(pool, holder)?;
             return Ok(Next::Continue);
         }
-        self.start_phase(item, &def, pool, Held::Waits(priority), now, report)
+        self.start_phase(item, &def, (pool, priority), None, now, report)
     }
 
     /// Claim `item` (through the host's admission check), take its place in `pool` (or use
-    /// the place `held` names), and start its phase's run. The host is asked first whether it
+    /// the place `held` names), and start its phase's run. `line` is the pool and the
+    /// priority the item waits with there, which it takes the place with (unused when it
+    /// already holds `held`). The host is asked first whether it
     /// may start, and whether a remembered result holds: it was asked when the item lined up,
     /// but items started since may have changed the answer.
     fn start_phase(
         &self,
         item: &StoredItem,
         def: &PhaseDef,
-        pool: &PoolKey,
-        held: Held,
+        (pool, priority): (&PoolKey, i64),
+        held: Option<Place>,
         now: DateTime<Utc>,
         report: &mut PollReport,
     ) -> Result<Next, QueueError> {
-        let (held, priority) = match held {
-            Held::Place(place) => (Some(place), item.position),
-            Held::Waits(priority) => (None, priority),
-        };
         let holder = Holder::queue_item(item.id.to_string(), def.name.as_str());
         let on_hold = |hold| {
             self.memory().start_holds.insert(item.id, hold);

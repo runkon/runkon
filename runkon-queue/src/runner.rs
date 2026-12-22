@@ -838,9 +838,18 @@ where
         waiting_since: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> i64 {
-        match self.decode(item) {
-            Ok(decoded) => self.decoded_priority(&decoded, def, waiting_since, now),
-            Err(e) => {
+        match self.decode_for_ranking(item, def) {
+            Some(decoded) => self.decoded_priority(&decoded, def, waiting_since, now),
+            None => item.position,
+        }
+    }
+
+    /// `item` decoded to be shown to the host's [`pool_priority`](QueueHost::pool_priority)
+    /// in the phase `def`. A payload that can't be read is logged, and gives `None`: the
+    /// caller ranks the item by its position.
+    fn decode_for_ranking(&self, item: &StoredItem, def: &PhaseDef) -> Option<QueueItem<P>> {
+        self.decode(item)
+            .map_err(|e| {
                 tracing::warn!(
                     "runner: could not ask the host for item {}'s pool priority in phase {}; \
                      using its position: {}",
@@ -848,9 +857,8 @@ where
                     def.name,
                     with_causes(&e)
                 );
-                item.position
-            }
-        }
+            })
+            .ok()
     }
 
     /// The priority a run resumes with when it isn't resuming for a gate place: the host's
