@@ -916,16 +916,8 @@ macro_rules! stats_cases {
                         .step(agent("b", 1010, 0).running())
                         .wait(wait(RunWaitKind::Pool, 1015, 1025).in_step(1)),
                 );
-                let left = time_left(
-                    &fx.src(),
-                    &current,
-                    None,
-                    "b",
-                    None,
-                    &opts(),
-                    fx.at(1035),
-                )
-                .unwrap();
+                let left =
+                    time_left(&fx.src(), &current, None, "b", None, &opts(), fx.at(1035)).unwrap();
                 assert_eq!(left.spent_ms, min(15));
                 assert_eq!(left.left_ms, Some(min(15)), "30 from b's start, 15 spent");
             }
@@ -987,8 +979,13 @@ macro_rules! stats_cases {
                         "{}",
                         case.name
                     );
-                    let pace = run_pace(&src, &current, None, &opts(), fx.at(1000 + limit)).unwrap();
-                    assert!(!pace.past_limit, "{}: at the limit is not past it", case.name);
+                    let pace =
+                        run_pace(&src, &current, None, &opts(), fx.at(1000 + limit)).unwrap();
+                    assert!(
+                        !pace.past_limit,
+                        "{}: at the limit is not past it",
+                        case.name
+                    );
                 }
             }
 
@@ -1041,8 +1038,7 @@ macro_rules! stats_cases {
                         .step(agent("a", 0, 30)),
                 );
                 let dry = fx.write(run(20, 60).dry_run().step(agent("a", 20, 60)));
-                let t =
-                    run_set_times(&fx.src(), &[cancelled, dry], &opts(), fx.now()).unwrap();
+                let t = run_set_times(&fx.src(), &[cancelled, dry], &opts(), fx.now()).unwrap();
                 assert_eq!(t.runs, 2);
                 assert_eq!(t.running, vec![iv(&fx, 0, 60)]);
                 assert_eq!(t.working_ms, min(60));
