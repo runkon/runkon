@@ -124,6 +124,30 @@ impl HttpConfig {
         self.max_blocking.get()
     }
 
+    /// The lists of hosts and origins, for [`RequestChecks`](crate::RequestChecks), which
+    /// needs nothing else of the config.
+    pub(crate) fn allowed(&self) -> Allowed {
+        Allowed {
+            hosts: self.hosts.clone(),
+            origins: self.origins.clone(),
+        }
+    }
+
+    /// Whether `host`, as a request names it, is in the list.
+    #[cfg(test)]
+    fn allows_host(&self, host: &str) -> bool {
+        self.allowed().allows_host(host)
+    }
+}
+
+/// The hosts and origins of an [`HttpConfig`], without its other parts.
+#[derive(Debug, Clone)]
+pub(crate) struct Allowed {
+    hosts: Vec<HostName>,
+    origins: Vec<Origin>,
+}
+
+impl Allowed {
     /// Whether `host`, as a request names it, is in the list.
     pub(crate) fn allows_host(&self, host: &str) -> bool {
         HostName::parse(host).is_some_and(|host| {
