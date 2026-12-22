@@ -1,6 +1,6 @@
 //! The queue's changes, on every store: lost races and their tries, `remove`'s rule about
 //! runs that haven't ended, each refusal leaving the store as it was, the host's own
-//! refusals, and `runner_live`.
+//! refusals, `runner_live`, and the host's own base-conflict calls.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use runkon_queue::{
     ItemId, ItemRevision, NewItem, ParkReason, Pause, PauseAllow, PhaseDef, PhaseName, PhaseState,
     PhaseStep, Phases, Placement, QueueError, QueueItem, QueueStore, RememberedResult,
     RemoveOutcome, RetryOption, RunnerClaim, RunnerInfo, RunnerRecord, RunnerStore, RunnerStores,
-    SqliteQueueStore, StoredItem,
+    SqliteQueueStore, StoredItem, Wait,
 };
 use runkon_test_support::FakeClock;
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,23 @@ impl OpsHost<Ticket> for Viewer {
 
     fn item(&self, item: &QueueItem<Ticket>) -> ItemText<u32> {
         ItemText::new("a ticket", item.payload.number)
+    }
+}
+
+/// Shows tickets and refuses every person's action, so a call that works with it doesn't
+/// ask the host.
+struct RefusesAll;
+
+impl OpsHost<Ticket> for RefusesAll {
+    type ItemDetail = u32;
+    type AddRequest = NoAdd;
+
+    fn item(&self, item: &QueueItem<Ticket>) -> ItemText<u32> {
+        ItemText::new("a ticket", item.payload.number)
+    }
+
+    fn may(&self, _item: &QueueItem<Ticket>, _action: &ItemAction) -> Result<(), Refusal> {
+        Err(Refusal::new(RefusalCode::NotAllowed, "nobody may"))
     }
 }
 
@@ -353,6 +370,8 @@ on_every_store!(
     cancel_stop_withdraws_only_a_stop_not_delivered,
     pause_is_checked_and_resume_returns_it,
     the_json_changes_read_the_hosts_request,
+    the_host_sets_and_clears_a_base_conflict,
+    a_base_conflict_is_refused_on_a_done_or_parked_item,
 );
 
 // ---------------------------------------------------------------------------------------
@@ -1404,4 +1423,125 @@ fn the_json_changes_read_the_hosts_request(open: Open) {
     let item = added.items[0].item.id.to_string();
     let removed = ops.remove(&[item], now()).expect("remove");
     assert_eq!(removed.items[0].detail, serde_json::json!(4));
+}
+
+// ---------------------------------------------------------------------------------------
+// The host's base-conflict calls
+
+/// The ids in queue order.
+fn order(setup: &Setup) -> Vec<ItemId> {
+    setup
+        .queue
+        .list()
+        .expect("list")
+        .iter()
+        .map(|item| item.id)
+        .collect()
+}
+
+fn the_host_sets_and_clears_a_base_conflict(open: Open) {
+    let setup = open();
+    setup.ticket(1);
+    let item = setup.ticket(2);
+    setup.ticket(3);
+    let i = id(&item);
+    // The host refuses every person's action, and isn't asked about its own calls.
+    let ops = QueueOps::new(
+        setup.stores_over(Arc::clone(&setup.queue)),
+        phases(),
+        RefusesAll,
+    );
+    let before = order(&setup);
+    let files = vec!["src/cart.rs".to_string(), "Cargo.lock".to_string()];
+
+    let set = ops
+        .set_base_conflict(&i, files.clone(), now())
+        .expect("set_base_conflict");
+    let mark = set.item.base_conflict.clone().expect("the mark");
+    assert_eq!(mark.files, files);
+    assert_eq!(mark.since, now());
+    assert_eq!(set.item.wait, Some(Wait::BaseConflict(mark.clone())));
+    assert!(!set.runner_live);
+    let stored = setup.get(&item).expect("stored");
+    assert_eq!(stored.base_conflict, Some(mark.clone()));
+    assert_eq!(stored.position, item.position, "it keeps its place");
+    assert_eq!(stored.phase, item.phase);
+    assert_eq!(stored.claim, None);
+    assert_eq!(order(&setup), before, "and its turn");
+    assert_eq!(ops.get(&i, now()).expect("get").base_conflict, Some(mark));
+
+    // Set again: replaced whole.
+    let later = now() + Duration::minutes(5);
+    let again = ops
+        .set_base_conflict(&i, vec!["README.md".into()], later)
+        .expect("set again");
+    let mark = again.item.base_conflict.expect("the mark");
+    assert_eq!(mark.files, ["README.md"]);
+    assert_eq!(mark.since, later);
+
+    let cleared = ops.clear_base_conflict(&i, now()).expect("clear");
+    assert!(cleared.cleared);
+    assert_eq!(cleared.item.base_conflict, None);
+    assert_eq!(cleared.item.wait, Some(Wait::RunnerStopped));
+    assert_eq!(setup.get(&item).expect("stored").base_conflict, None);
+    let unchanged = setup.get(&item).expect("stored");
+    let cleared = ops.clear_base_conflict(&i, now()).expect("clear again");
+    assert!(!cleared.cleared);
+    assert_eq!(
+        setup.get(&item),
+        Some(unchanged),
+        "with no mark, nothing is written"
+    );
+    assert_eq!(order(&setup), before);
+
+    // A person's action on the same item is still the host's to refuse.
+    let refused = refusal(ops.move_items(&[&i], Placement::First, now()));
+    assert_eq!(refused.code, RefusalCode::NotAllowed);
+}
+
+fn a_base_conflict_is_refused_on_a_done_or_parked_item(open: Open) {
+    let setup = open();
+    let ops = setup.ops();
+    let files = || vec!["src/cart.rs".to_string()];
+
+    let refused = refusal(ops.set_base_conflict("not-an-id", files(), now()));
+    assert_eq!(refused.code, RefusalCode::InvalidItemId);
+    let missing = ItemId::new().to_string();
+    let refused = refusal(ops.set_base_conflict(&missing, files(), now()));
+    assert_eq!(refused.code, RefusalCode::ItemNotFound);
+    let refused = refusal(ops.clear_base_conflict(&missing, now()));
+    assert_eq!(refused.code, RefusalCode::ItemNotFound);
+
+    let parked = setup.parked(1);
+    let before = setup.snapshot();
+    let refused = refusal(ops.set_base_conflict(&id(&parked), files(), now()));
+    assert_eq!(refused.code, RefusalCode::ItemParked);
+    assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
+
+    let done = setup.ticket(2);
+    let done = setup.change(&done, |it| {
+        it.close_as_done(now()).expect("close");
+    });
+    let before = setup.snapshot();
+    let refused = refusal(ops.set_base_conflict(&id(&done), files(), now()));
+    assert_eq!(refused.code, RefusalCode::ItemDone);
+    assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
+
+    // A mark set before the host parked the item is cleared in any state.
+    let marked = setup.ticket(3);
+    ops.set_base_conflict(&id(&marked), files(), now())
+        .expect("set_base_conflict");
+    setup.change(&marked, |it| {
+        it.park(
+            ParkReason::Held {
+                note: "merge failed: src/cart.rs".into(),
+            },
+            now(),
+        )
+        .expect("park");
+    });
+    let cleared = ops
+        .clear_base_conflict(&id(&marked), now())
+        .expect("clear on a parked item");
+    assert!(cleared.cleared);
 }

@@ -9,11 +9,16 @@
 //!    its run waits at a gate;
 //! 2. a blocker among its `depends_on`;
 //! 3. its `after` hold;
-//! 4. the runner's pause, for an item about to start a phase the pause holds;
-//! 5. the host's hold on the item's start ([`QueueHost::may_start`](crate::QueueHost::may_start));
-//! 6. a pool place, with its place in line;
-//! 7. a stopped runner;
-//! 8. the usage hold.
+//! 4. a base conflict the host's merge resolves at the item's turn
+//!    ([`QueueItem::base_conflict`]), for an item about to start a phase;
+//! 5. the runner's pause, for an item about to start a phase the pause holds;
+//! 6. the host's hold on the item's start ([`QueueHost::may_start`](crate::QueueHost::may_start));
+//! 7. a pool place, with its place in line;
+//! 8. a stopped runner;
+//! 9. the usage hold.
+//!
+//! These are for showing an item; the runner doesn't read them to choose what to start, so
+//! a base conflict keeps the item's place and turn.
 //!
 //! A done or running item, or one with a live claim, waits for nothing here; a run's own
 //! wait comes from runkon-flow's `WaitingOn`.
@@ -24,6 +29,7 @@ use runkon_pool::{Holder, PoolKey, PoolStatus};
 use serde::{Deserialize, Serialize};
 
 use crate::after::AfterStatus;
+use crate::conflict::BaseConflict;
 use crate::item::{ItemId, ItemRef, QueueItem};
 use crate::park::{BeingFixed, ParkReason, RetryOption};
 use crate::phase::PhaseName;
@@ -49,6 +55,9 @@ pub enum Wait {
         /// The other item.
         item: ItemId,
     },
+    /// Merging the new base into the item's work conflicts; the host's merge resolves it at
+    /// the item's turn, with no person. The item keeps its place and its turn.
+    BaseConflict(BaseConflict),
     /// The runner is paused ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)),
     /// so it doesn't start the item's next phase.
     Paused {
@@ -237,6 +246,9 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
         if matches!(facts.after, None | Some(AfterStatus::Holding)) {
             return Some(Wait::After { item: after.item });
         }
+    }
+    if let (true, Some(conflict)) = (starting, &item.base_conflict) {
+        return Some(Wait::BaseConflict(conflict.clone()));
     }
     if let (true, Some(pause)) = (starting, facts.pause.as_ref().filter(|p| p.is_active(now))) {
         return Some(Wait::Paused {
@@ -481,6 +493,94 @@ mod tests {
             ..WaitFacts::default()
         };
         assert_eq!(wait_for(&it, &facts, t0()), None);
+    }
+
+    fn conflicted(mut it: QueueItem<()>) -> QueueItem<()> {
+        it.set_base_conflict(vec!["src/lib.rs".into()], t0())
+            .unwrap();
+        it
+    }
+
+    fn base_conflict() -> Option<Wait> {
+        Some(Wait::BaseConflict(BaseConflict {
+            files: vec!["src/lib.rs".into()],
+            since: t0(),
+        }))
+    }
+
+    #[test]
+    fn a_base_conflict_comes_after_the_items_own_holds_and_before_the_queues() {
+        let it = conflicted(waiting());
+        let queue_wide = WaitFacts {
+            blockers: vec![],
+            after: None,
+            ..all_facts()
+        };
+        assert_eq!(wait_for(&it, &queue_wide, t0()), base_conflict());
+        assert_eq!(
+            wait_for(&conflicted(item()), &queue_wide, t0()),
+            base_conflict(),
+            "a pending item too"
+        );
+        assert_eq!(
+            wait_for(&it, &WaitFacts::default(), t0()),
+            base_conflict(),
+            "with nothing else in the way"
+        );
+        assert_eq!(
+            wait_for(&it, &all_facts(), t0()),
+            Some(Wait::Blocker {
+                blockers: vec![blocker()]
+            })
+        );
+        let mut held = it.clone();
+        let other = after_on(&mut held);
+        assert_eq!(
+            wait_for(&held, &queue_wide, t0()),
+            Some(Wait::After { item: other })
+        );
+    }
+
+    #[test]
+    fn a_running_gated_or_claimed_item_shows_no_base_conflict() {
+        let mut running = conflicted(waiting());
+        running.phase_started("r", t0()).unwrap();
+        assert_eq!(wait_for(&running, &WaitFacts::default(), t0()), None);
+        running.phase_gated(None, t0()).unwrap();
+        assert!(matches!(
+            wait_for(&running, &WaitFacts::default(), t0()),
+            Some(Wait::Person(PersonRequest::Gate { .. }))
+        ));
+
+        let mut claimed = conflicted(waiting());
+        claim_on(
+            &mut claimed,
+            &Claimant::agent("a"),
+            Duration::seconds(60),
+            t0(),
+        )
+        .unwrap();
+        assert_eq!(wait_for(&claimed, &WaitFacts::default(), t0()), None);
+    }
+
+    #[test]
+    fn a_parked_or_done_item_with_a_base_conflict_shows_its_park_or_nothing() {
+        let mut parked = conflicted(waiting());
+        park(&mut parked);
+        assert!(matches!(
+            wait_for(&parked, &WaitFacts::default(), t0()),
+            Some(Wait::Person(PersonRequest::Parked { .. }))
+        ));
+        let mut done = conflicted(waiting());
+        done.close_as_done(t0()).unwrap();
+        assert_eq!(wait_for(&done, &WaitFacts::default(), t0()), None);
+    }
+
+    #[test]
+    fn a_base_conflict_wait_serializes_with_its_tag() {
+        let json = serde_json::to_value(base_conflict().unwrap()).unwrap();
+        assert_eq!(json["wait"], "base_conflict");
+        assert_eq!(json["files"], serde_json::json!(["src/lib.rs"]));
     }
 
     #[test]

@@ -70,7 +70,7 @@ Checks (optional for a backend): `max_attempts` is at least 1; `phase_name` is p
 
 ## Child tables
 
-Each child row belongs to one item, through `item_id`. `runkon_queue_parks`, `runkon_queue_after` and `runkon_queue_claims` hold zero or one row per item; `runkon_queue_attempts` holds zero or more, ordered by `ordinal`.
+Each child row belongs to one item, through `item_id`. `runkon_queue_parks`, `runkon_queue_after`, `runkon_queue_claims` and `runkon_queue_base_conflicts` hold zero or one row per item; `runkon_queue_attempts` holds zero or more, ordered by `ordinal`.
 
 `item_id` references `runkon_queue_items.id`, and the SQLite DDL declares `ON DELETE CASCADE`. The store doesn't rely on it: `remove` and `remove_unchanged` delete an item's child rows themselves before the item's row, because a host's shared connection may run with foreign keys off. A backend may enforce the reference or not.
 
@@ -144,6 +144,18 @@ The claims that failed or expired since the item was enqueued or a person last r
 | `why` | text, nullable | Why it failed: present exactly when `end_kind` is `failed`. |
 
 Primary key: `(item_id, ordinal)`.
+
+### `runkon_queue_base_conflicts`
+
+An item's base conflict: the host found that merging the new base into the item's work conflicts, and its merge resolves it at the item's turn (`QueueItem::base_conflict`). A row exists exactly while the item has the mark. The host sets and clears it and writes it with `update`; no other store method changes it, and a reposition or a claim keeps it. It came with schema version 10.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `item_id` | id | The item. |
+| `files` | JSON | An array of the conflicting files, as text, in the host's order. |
+| `since` | timestamp | When the host found the conflict. |
+
+Primary key: `item_id`.
 
 ## `runkon_queue_results`
 
@@ -257,6 +269,6 @@ One row per schema migration applied to the store.
 | `description` | text | |
 | `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
 
-The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, version 5 adds `runkon_queue_gate_deaths`, version 6 adds the columns `stop_delivered` and `drop_holds_requested` to `runkon_queue_runner` and `allow_started_runs` to `runkon_queue_runner_pause`, version 7 adds the column `unique_key` to `runkon_queue_items`, with its unique index, version 8 adds the column `start_holds` to `runkon_queue_runner`, and version 9 adds `runkon_wake`, the wake counter shared with the pool and workflow tables; `migrate` on an older database adds each table, column and index without losing a row. The defaults of version 6's columns leave a stored runner and pause with their meaning, and items stored before version 7 have no key until the host sets one with `update`. A runner stored before version 8 has no start holds until its next heartbeat. The index needs its column, so a migration adds the column first. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, version 5 adds `runkon_queue_gate_deaths`, version 6 adds the columns `stop_delivered` and `drop_holds_requested` to `runkon_queue_runner` and `allow_started_runs` to `runkon_queue_runner_pause`, version 7 adds the column `unique_key` to `runkon_queue_items`, with its unique index, version 8 adds the column `start_holds` to `runkon_queue_runner`, version 9 adds `runkon_wake`, the wake counter shared with the pool and workflow tables, and version 10 adds `runkon_queue_base_conflicts`; `migrate` on an older database adds each table, column and index without losing a row. The defaults of version 6's columns leave a stored runner and pause with their meaning, and items stored before version 7 have no key until the host sets one with `update`. A runner stored before version 8 has no start holds until its next heartbeat, and items stored before version 10 have no base conflict. The index needs its column, so a migration adds the column first. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
 These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.
