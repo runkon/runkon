@@ -91,6 +91,20 @@ fn with_holds(history: FlowHistory, runner: Arc<dyn RunnerStore>) -> FlowHistory
 
 A pool wait's time inside those intervals is reported as a usage hold. Without the hook, `run_set_times` lists usage holds as unrecorded.
 
+## Speed
+
+Every answer reads a bounded window of history. Over a SQLite store of 10,000 ended runs, in a release build, each answer takes under 100 ms. Measured once (`cargo test --release -p runkon-stats --features sqlite -- --ignored ten_thousand_runs --nocapture`):
+
+| Answer | Time |
+| --- | --- |
+| `usual_run_time` | 6.4 ms |
+| `usual_step_time` | 5.9 ms |
+| `time_left` | 6.0 ms |
+| `slow_steps` | 5.9 ms |
+| `run_pace` | 5.9 ms |
+| `rank_run` | 6.0 ms |
+| `run_set_times` (200 roots) | 13.9 ms |
+
 ## License
 
 Dual-licensed under either:

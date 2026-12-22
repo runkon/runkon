@@ -725,6 +725,328 @@ macro_rules! stats_cases {
                 ));
                 assert_eq!(run_set_times(&src, &[], &opts(), fx.now()).unwrap().runs, 0);
             }
+
+            // ---- every answer, every case --------------------------------------------
+
+            /// A history shape: the sample runs it writes and what each answer should make
+            /// of them. All its runs have the same figures, so a wrong count shows as a
+            /// different median.
+            struct Case {
+                name: &'static str,
+                /// The step the step-level answers ask about, and its role.
+                step: &'static str,
+                role: &'static str,
+                /// Writes one completed run starting at minute `s`.
+                seed: fn(&Fx, i64) -> String,
+                /// The step's working time (minutes).
+                step_work: i64,
+                /// The run's working time.
+                run_work: i64,
+                /// The working time from the step's first start to the run's end.
+                rest: i64,
+            }
+
+            /// 0..10 agent, person gate 10..40, agent `b` 40..70 with an outside wait
+            /// 50..60, automatic gate 70..80, script 80..90 that only waits outside.
+            fn seed_external(fx: &Fx, s: i64) -> String {
+                fx.write(
+                    run(s, s + 90)
+                        .step(agent("a", s, s + 10))
+                        .step(gate("approve", "human_approval", s + 10, s + 40))
+                        .step(agent("b", s + 40, s + 70))
+                        .step(gate("checks", "pr_checks", s + 70, s + 80))
+                        .step(script("publish", s + 80, s + 90))
+                        .wait(wait(RunWaitKind::External, s + 50, s + 60).in_step(2))
+                        .wait(wait(RunWaitKind::External, s + 80, s + 90).in_step(4)),
+                )
+            }
+
+            /// `b` fails 10..15, the run is stopped until 65, `b` runs again 65..80.
+            fn seed_resumed(fx: &Fx, s: i64) -> String {
+                fx.write(
+                    run(s, s + 80)
+                        .step(agent("a", s, s + 10))
+                        .step(agent("b", s + 10, s + 15).status(WorkflowStepStatus::Failed))
+                        .step(agent("b", s + 65, s + 80).attempt(1))
+                        .gap(s + 15, s + 65),
+                )
+            }
+
+            /// `b` fails 10..25 and its retry runs 15..30: the attempts overlap.
+            fn seed_retried(fx: &Fx, s: i64) -> String {
+                fx.write(
+                    run(s, s + 30)
+                        .step(agent("a", s, s + 10))
+                        .step(agent("b", s + 10, s + 25).status(WorkflowStepStatus::Failed))
+                        .step(agent("b", s + 15, s + 30).attempt(1)),
+                )
+            }
+
+            /// `b` 10..30 and `c` 20..40 run in parallel.
+            fn seed_parallel(fx: &Fx, s: i64) -> String {
+                fx.write(
+                    run(s, s + 40)
+                        .step(agent("a", s, s + 10))
+                        .step(agent("b", s + 10, s + 30))
+                        .step(agent("c", s + 20, s + 40)),
+                )
+            }
+
+            fn seed_child(fx: &Fx, s: i64) -> String {
+                parent_with_child(fx, s).0
+            }
+
+            fn seed_plain(fx: &Fx, s: i64) -> String {
+                three_steps(fx, s)
+            }
+
+            fn cases() -> Vec<Case> {
+                vec![
+                    Case {
+                        name: "automatic gates and outside waits",
+                        step: "b",
+                        role: "agent",
+                        seed: seed_external,
+                        step_work: 20,
+                        run_work: 30,
+                        rest: 20,
+                    },
+                    Case {
+                        name: "resumed run",
+                        step: "b",
+                        role: "agent",
+                        seed: seed_resumed,
+                        step_work: 20,
+                        run_work: 30,
+                        rest: 20,
+                    },
+                    Case {
+                        name: "retried step",
+                        step: "b",
+                        role: "agent",
+                        seed: seed_retried,
+                        step_work: 20,
+                        run_work: 30,
+                        rest: 20,
+                    },
+                    Case {
+                        name: "parallel steps",
+                        step: "b",
+                        role: "agent",
+                        seed: seed_parallel,
+                        step_work: 20,
+                        run_work: 40,
+                        rest: 30,
+                    },
+                    Case {
+                        name: "child run",
+                        step: "sub",
+                        role: "workflow",
+                        seed: seed_child,
+                        step_work: 20,
+                        run_work: 40,
+                        rest: 30,
+                    },
+                    Case {
+                        name: "cancelled and dry runs around",
+                        step: "b",
+                        role: "agent",
+                        seed: seed_plain,
+                        step_work: 20,
+                        run_work: 40,
+                        rest: 30,
+                    },
+                ]
+            }
+
+            /// A cancelled run and a dry run of the same workflow, long and with every step
+            /// name: neither is a sample, in any case.
+            fn noise(fx: &Fx) {
+                let long = || {
+                    run(100, 700)
+                        .step(agent("a", 100, 700))
+                        .step(agent("b", 100, 700))
+                        .step(step("sub", "workflow", 100, 700))
+                };
+                fx.write(long().status(WorkflowRunStatus::Cancelled));
+                fx.write(long().dry_run());
+            }
+
+            /// Five runs of the case, and the noise.
+            fn history(fx: &Fx, case: &Case) {
+                for i in 0..5 {
+                    (case.seed)(fx, i * 200);
+                }
+                noise(fx);
+            }
+
+            #[test]
+            fn time_left_in_every_case() {
+                for case in cases() {
+                    let fx = fx();
+                    history(&fx, &case);
+                    let current = fx.write(
+                        run(1000, 0)
+                            .running()
+                            .step(agent("a", 1000, 1010))
+                            .step(step(case.step, case.role, 1010, 0).running()),
+                    );
+                    let src = fx.src();
+                    let left =
+                        time_left(&src, &current, None, case.step, None, &opts(), fx.at(1010))
+                            .unwrap();
+                    assert_eq!(usual(left.history.clone()).samples, 5, "{}", case.name);
+                    assert_eq!(left.spent_ms, 0, "{}", case.name);
+                    assert_eq!(left.source, TimeLeftSource::History, "{}", case.name);
+                    assert_eq!(left.left_ms, Some(min(case.rest)), "{}", case.name);
+                }
+            }
+
+            #[test]
+            fn time_left_leaves_out_what_the_run_waited_so_far() {
+                let fx = fx();
+                for i in 0..5 {
+                    seed_plain(&fx, i * 200);
+                }
+                // The run reached `b` 25 minutes ago, 10 of them waiting on a pool.
+                let current = fx.write(
+                    run(1000, 0)
+                        .running()
+                        .step(agent("a", 1000, 1010))
+                        .step(agent("b", 1010, 0).running())
+                        .wait(wait(RunWaitKind::Pool, 1015, 1025).in_step(1)),
+                );
+                let left = time_left(
+                    &fx.src(),
+                    &current,
+                    None,
+                    "b",
+                    None,
+                    &opts(),
+                    fx.at(1035),
+                )
+                .unwrap();
+                assert_eq!(left.spent_ms, min(15));
+                assert_eq!(left.left_ms, Some(min(15)), "30 from b's start, 15 spent");
+            }
+
+            #[test]
+            fn slow_steps_in_every_case() {
+                for case in cases() {
+                    let fx = fx();
+                    history(&fx, &case);
+                    // The step has worked 35 minutes; its usual limit is 20 × 1.5 = 30.
+                    let current = fx.write(
+                        run(1000, 0)
+                            .running()
+                            .step(agent("a", 1000, 1010))
+                            .step(step(case.step, case.role, 1010, 0).running()),
+                    );
+                    let src = fx.src();
+                    let slow =
+                        slow_steps(&src, &current, None, &HashMap::new(), &opts(), fx.at(1045))
+                            .unwrap();
+                    assert_eq!(slow.len(), 1, "{}: {slow:?}", case.name);
+                    assert_eq!(slow[0].step_name, case.step, "{}", case.name);
+                    assert_eq!(
+                        slow[0].reason,
+                        SlowReason::PastLimit {
+                            worked_ms: min(35),
+                            limit_ms: min(case.step_work * 3 / 2),
+                            from_history: true
+                        },
+                        "{}",
+                        case.name
+                    );
+                    let slow =
+                        slow_steps(&src, &current, None, &HashMap::new(), &opts(), fx.at(1025))
+                            .unwrap();
+                    assert!(slow.is_empty(), "{}: 15 minutes is not slow", case.name);
+                }
+            }
+
+            #[test]
+            fn run_pace_in_every_case() {
+                for case in cases() {
+                    let fx = fx();
+                    history(&fx, &case);
+                    let limit = case.run_work * 3 / 2;
+                    let current =
+                        fx.write(run(1000, 0).running().step(agent("a", 1000, 0).running()));
+                    let src = fx.src();
+                    let pace =
+                        run_pace(&src, &current, None, &opts(), fx.at(1000 + limit + 1)).unwrap();
+                    assert_eq!(
+                        pace,
+                        RunPace {
+                            worked_ms: min(limit + 1),
+                            limit_ms: min(limit),
+                            from_history: true,
+                            past_limit: true
+                        },
+                        "{}",
+                        case.name
+                    );
+                    let pace = run_pace(&src, &current, None, &opts(), fx.at(1000 + limit)).unwrap();
+                    assert!(!pace.past_limit, "{}: at the limit is not past it", case.name);
+                }
+            }
+
+            #[test]
+            fn rank_in_every_case() {
+                for case in cases() {
+                    let fx = fx();
+                    history(&fx, &case);
+                    // The run itself has the same shape as the others: it ties with all.
+                    let me = (case.seed)(&fx, 1000);
+                    let rank = rank_run(&fx.src(), &me, None, &opts(), fx.now()).unwrap();
+                    assert_eq!(rank.compared, 5, "{}", case.name);
+                    assert_eq!(rank.worked_ms, min(case.run_work), "{}", case.name);
+                    assert_eq!(rank.time_percent, Some(50), "{}", case.name);
+                    assert_eq!(rank.cost_usd, None, "{}", case.name);
+                }
+            }
+
+            #[test]
+            fn run_set_times_in_every_case() {
+                for case in cases() {
+                    let fx = fx();
+                    let id = (case.seed)(&fx, 0);
+                    let t = run_set_times(&fx.src(), &[id], &opts(), fx.now()).unwrap();
+                    assert_eq!(t.working_ms, min(case.run_work), "{}", case.name);
+                    assert!(t.idle.is_empty(), "{}", case.name);
+                }
+            }
+
+            #[test]
+            fn run_set_times_counts_retries_and_parallel_steps_once() {
+                let fx = fx();
+                let r = fx.write(
+                    run(0, 30)
+                        .step(agent("a", 0, 10).status(WorkflowStepStatus::Failed))
+                        .step(agent("a", 5, 20).attempt(1))
+                        .step(agent("b", 15, 30)),
+                );
+                let t = run_set_times(&fx.src(), &[r], &opts(), fx.now()).unwrap();
+                assert_eq!(t.working, vec![iv(&fx, 0, 30)]);
+                assert_eq!(t.working_ms, min(30));
+            }
+
+            #[test]
+            fn run_set_times_counts_the_runs_the_host_names_whatever_their_status() {
+                let fx = fx();
+                let cancelled = fx.write(
+                    run(0, 30)
+                        .status(WorkflowRunStatus::Cancelled)
+                        .step(agent("a", 0, 30)),
+                );
+                let dry = fx.write(run(20, 60).dry_run().step(agent("a", 20, 60)));
+                let t =
+                    run_set_times(&fx.src(), &[cancelled, dry], &opts(), fx.now()).unwrap();
+                assert_eq!(t.runs, 2);
+                assert_eq!(t.running, vec![iv(&fx, 0, 60)]);
+                assert_eq!(t.working_ms, min(60));
+            }
         }
     };
 }
