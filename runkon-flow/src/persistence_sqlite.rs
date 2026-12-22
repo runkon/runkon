@@ -5341,8 +5341,10 @@ mod tests {
         for v in 1..=7 {
             record_version(&conn, v, "earlier").unwrap();
         }
-        conn.execute_batch("INSERT INTO workflow_runs (id, workflow_name, parent_run_id) VALUES ('r1', 'wf', '');")
-            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO workflow_runs (id, workflow_name, parent_run_id) VALUES ('r1', 'wf', '');",
+        )
+        .unwrap();
         assert!(!table_names(&conn).contains(&"workflow_step_usage".to_string()));
 
         let conn = shared(conn);
