@@ -175,6 +175,32 @@ Reading it back: `StepStore::step_usage(run_id)` gives a run's rows in order of 
 
 A host that runs its own migrations on these tables (`from_shared_connection`) adds the table and its index from `CANONICAL_SCHEMA_DDL`. Until it does, the SQLite store lists runs with no totals, reads no usage, and the engine logs a warning for each usage write it can't make.
 
+## `workflow_run_waits`
+
+One row per wait of a run that isn't a gate: time the run spent waiting for a pool place, on an outside source, or stopped before a resume. A reader of run history takes these out of a run's working time. Gate waits are not recorded here: a gate's own step row holds its times. Added in schema version 9.
+
+| Column | Type | Null | Default | Meaning |
+|---|---|---|---|---|
+| `id` | id | no | | Primary key. |
+| `run_id` | id | no | | The run that waited. References `workflow_runs.id` with `ON DELETE CASCADE`: deleting a run deletes its wait rows. A write for a run that doesn't exist is refused. |
+| `step_id` | id | yes | | The `workflow_run_steps.id` of the step that waited, when its row existed when the wait began. Not a foreign key. Null for pool waits: a step takes its place before its row is written. |
+| `kind` | enum | no | | `pool` (waiting for a place in a resource pool), `external` (waiting on an outside source) or `stopped` (the gap between a run's end and its resume). |
+| `detail` | text | no | | The pool's key for `pool`, the source for `external`, and the status the run had ended with (`failed` or `stopped`) for `stopped`. |
+| `started_at` | timestamp | no | | When the wait began, from the caller's clock: a pool wait's `since`, a gap's old `ended_at`. |
+| `ended_at` | timestamp | yes | | When it ended, from the caller's `now`; null while it lasts. |
+
+Index: `run_id`, for the rows of a set of runs (`RunStore::run_waits`).
+
+When rows are written, each in the same transaction as the write it belongs to:
+
+- **Pool waits.** `set_run_waiting` with a `WaitingOn::Resource` wait of the run itself opens a `pool` row from the wait's `since`, unless the run has an open one already. An ancestor that shows the wait of a descendant gets no row. An applied `update_run_status` or `update_run_status_fenced` closes the run's open `pool` rows at its `now`: the resume's `running` write, a cancel, an end. The engine also records the wait of a step in an `always` block, which waits in-process for its place instead of suspending (`open_run_wait`, then `close_run_wait` however the wait ends), and closes any `pool` row still open when it resumes the run.
+- **Resume gaps.** `reopen_ended_run_at`, which `FlowEngine::resume` calls, writes a closed `stopped` row from the run's old `ended_at` to its `now` when it reopens a `failed` or `stopped` run. A completed or cancelled run isn't reopened and gets none. The older `reopen_ended_run` writes no row.
+- **External waits.** Written through `open_run_wait` and `close_run_wait`. Nothing in runkon writes them yet; the kind is there for steps that hold an external source.
+
+Waits are reporting data: `open_run_wait` and `close_run_wait` aren't fenced by the lease, and the engine logs a failed write without failing the step or the run. The five methods (`records_waits`, `open_run_wait`, `close_run_wait`, `run_waits`, `reopen_ended_run_at`) have defaults on `RunStore` (no rows, `records_waits() == false`), so a host's own store compiles unchanged.
+
+A host that runs its own migrations on these tables (`from_shared_connection`) adds the table and its index from `CANONICAL_SCHEMA_DDL`. Until it does, the SQLite store reports `records_waits() == false`, reads no waits, refuses `open_run_wait`, and every other write works as before.
+
 ## The wake counter
 
 The workflow store raises the database's wake counter, `runkon_wake` (described in `storage/pool-tables.md`), in the same transaction as each write that can let something start, and only when the write changed a row: a terminal status written to a run (it ended), `set_run_waiting` (it suspended), and a recorded `approve_gate` or `reject_gate`. A host that owns these tables (`from_shared_connection`) or writes run state itself creates the table (`runkon_pool::create_wake_table`) and calls `runkon_pool::raise_wake` in the same transaction as those writes; without it, the queue runner learns of them at its next interval.
@@ -201,5 +227,6 @@ Versions so far:
 | 6 | Add the nullable `workflow_run_steps.script_file` and `script_layer` columns. Only columns the table lacks are added; no existing column or row changes. A host that runs its own migrations on these tables adds the two columns itself (`script_file TEXT NULL`, `script_layer TEXT NULL`) before running this build: the SQLite store reads them with every step and writes them when a script step's attempt starts. |
 | 7 | Create `runkon_wake`, the wake counter, with its one row at 0, unless the pool or queue migration created it already. |
 | 8 | Create `workflow_step_usage` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
+| 9 | Create `workflow_run_waits` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
 
 The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.

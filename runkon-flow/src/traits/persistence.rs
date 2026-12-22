@@ -60,8 +60,8 @@ use crate::dsl::GateKind;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::types::{
-    RunSummary, StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun,
-    WorkflowRunStep,
+    NewRunWait, RunSummary, RunWaitRow, StepProgress, StepUsage, StepUsageRow, UsageTotals,
+    WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 
 pub use crate::traits::gate_approval_store::{
@@ -864,6 +864,71 @@ pub trait RunStore: Send + Sync {
         token: &str,
         generation: i64,
     ) -> Result<bool, EngineError>;
+
+    /// Whether this store records waits in `workflow_run_waits`: pool waits, external
+    /// waits and the gap before a resume. A reader of run history treats those waits as
+    /// unrecorded when this is `false`. The default is `false`; both built-in stores
+    /// return `true` (the SQLite store once its database has the table, schema v9).
+    ///
+    /// A store that records waits adds these writes to the existing ones, each in the
+    /// same lock or transaction as the write it belongs to:
+    ///
+    /// - [`set_run_waiting`](Self::set_run_waiting) with
+    ///   [`WaitingOn::Resource`] whose `run_id` is the run itself opens a `pool` row from
+    ///   the wait's `since`, with the pool key as `detail` and no `step_id`, unless the run
+    ///   has an open `pool` row already (setting the same wait again opens no second one).
+    ///   An ancestor that shows the wait of a descendant gets no row.
+    /// - An applied [`update_run_status`](Self::update_run_status) or
+    ///   [`update_run_status_fenced`](Self::update_run_status_fenced) closes every open
+    ///   `pool` row of the run at its `now`: a resume (`running`), a cancel and an end all
+    ///   end the wait. So does [`reopen_ended_run_at`](Self::reopen_ended_run_at).
+    /// - [`clear_run_waiting`](Self::clear_run_waiting) takes no `now` and touches no wait
+    ///   row.
+    fn records_waits(&self) -> bool {
+        false
+    }
+
+    /// Open a wait: a `workflow_run_waits` row with a new ULID id, `started_at` from the
+    /// caller and no `ended_at`. Returns the row's id, or `None` from a store that records
+    /// no waits (the default). Not fenced: waits are reporting data. A missing run is an
+    /// `EngineError::Persistence`.
+    fn open_run_wait(&self, wait: NewRunWait) -> Result<Option<String>, EngineError> {
+        let _ = wait;
+        Ok(None)
+    }
+
+    /// Close the open wait `wait_id` at `now`. Returns whether a row changed: `false` for
+    /// a row closed already or an unknown id, so closing twice is harmless. The default
+    /// returns `false`.
+    fn close_run_wait(&self, wait_id: &str, now: DateTime<Utc>) -> Result<bool, EngineError> {
+        let _ = (wait_id, now);
+        Ok(false)
+    }
+
+    /// The wait rows of the runs `run_ids` (not their children), open and closed, in
+    /// order of `started_at`, then `id`. Empty for no ids or unknown runs; the default
+    /// returns none.
+    fn run_waits(&self, run_ids: &[String]) -> Result<Vec<RunWaitRow>, EngineError> {
+        let _ = run_ids;
+        Ok(Vec::new())
+    }
+
+    /// [`reopen_ended_run`](Self::reopen_ended_run) at `now`, for `FlowEngine::resume`.
+    /// A store that [records waits](Self::records_waits) writes, in the same write as the
+    /// reopen, a closed `stopped` row from the run's old `ended_at` to `now`, with the
+    /// status it had ended with (`failed` or `stopped`) as `detail`, and closes the run's
+    /// open `pool` rows at `now`. Nothing is written when the run isn't reopened. The
+    /// default calls `reopen_ended_run` and writes no row.
+    fn reopen_ended_run_at(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EngineError> {
+        let _ = now;
+        self.reopen_ended_run(run_id, token, generation)
+    }
 }
 
 /// Step rows: one per step attempt of a run.

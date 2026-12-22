@@ -32,8 +32,8 @@ use crate::traits::persistence::{
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
-    extract_workflow_title, GateWait, RunSummary, StepProgress, StepUsage, StepUsageRow,
-    UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
+    extract_workflow_title, GateWait, NewRunWait, RunSummary, RunWaitKind, RunWaitRow,
+    StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 
 /// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
@@ -621,6 +621,16 @@ CREATE TABLE IF NOT EXISTS workflow_step_usage (
     recorded_at        TEXT    NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS workflow_run_waits (
+    id         TEXT PRIMARY KEY,
+    run_id     TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+    step_id    TEXT,
+    kind       TEXT NOT NULL,
+    detail     TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at   TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status
     ON workflow_runs(status);
 
@@ -650,6 +660,9 @@ CREATE INDEX IF NOT EXISTS idx_fan_out_items_step
 
 CREATE INDEX IF NOT EXISTS idx_workflow_step_usage_run
     ON workflow_step_usage(run_id);
+
+CREATE INDEX IF NOT EXISTS idx_workflow_run_waits_run
+    ON workflow_run_waits(run_id);
 "
 );
 
@@ -693,7 +706,8 @@ CREATE TABLE IF NOT EXISTS runkon_flow_schema_versions (
 ";
 
 /// Create the canonical workflow tables (`workflow_runs`,
-/// `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_step_usage`) and their
+/// `workflow_run_steps`, `workflow_run_step_fan_out_items`, `workflow_step_usage`,
+/// `workflow_run_waits`) and their
 /// engine-essential indexes in the given connection.
 ///
 /// Idempotent — uses `CREATE TABLE IF NOT EXISTS`. Safe to call against an
@@ -733,7 +747,8 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
     migrate_v5_list_runs_indexes(conn)?;
     migrate_v6_add_step_script_columns(conn)?;
     migrate_v7_add_wake_counter(conn)?;
-    migrate_v8_add_step_usage_table(conn)
+    migrate_v8_add_step_usage_table(conn)?;
+    migrate_v9_add_run_waits_table(conn)
 }
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
@@ -814,17 +829,111 @@ fn migrate_v8_add_step_usage_table(conn: &Connection) -> Result<(), EngineError>
     record_version(conn, 8, V8_DESCRIPTION)
 }
 
+const V9_DESCRIPTION: &str =
+    "add workflow_run_waits, pool waits and the gap before a resume (#393)";
+
+/// v9: `workflow_run_waits` and its `run_id` index (#393). [`CANONICAL_SCHEMA_DDL`]
+/// creates them, also on an existing database (`IF NOT EXISTS`), so this only records
+/// the version, as v8 does.
+fn migrate_v9_add_run_waits_table(conn: &Connection) -> Result<(), EngineError> {
+    record_version(conn, 9, V9_DESCRIPTION)
+}
+
+/// Whether `conn` has the table `name`.
+fn has_table(conn: &Connection, name: &str) -> Result<bool, EngineError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
+        [name],
+        |r| r.get(0),
+    )
+    .map_err(db_err)
+}
+
 /// Whether `conn` has the `workflow_step_usage` table. A host that mirrors an older
 /// [`CANONICAL_SCHEMA_DDL`] in its own migrations may not have it yet: then the usage
 /// reads give nothing and a usage write is an error, and `list_runs` keeps working.
 fn has_usage_table(conn: &Connection) -> Result<bool, EngineError> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master \
-         WHERE type = 'table' AND name = 'workflow_step_usage')",
-        [],
-        |r| r.get(0),
+    has_table(conn, "workflow_step_usage")
+}
+
+/// Whether `conn` has the `workflow_run_waits` table. A host that mirrors an older
+/// [`CANONICAL_SCHEMA_DDL`] may not have it yet: then no wait is recorded, the wait reads
+/// give nothing, `open_run_wait` is an error, and every other write works as before.
+fn has_waits_table(conn: &Connection) -> Result<bool, EngineError> {
+    has_table(conn, "workflow_run_waits")
+}
+
+/// The column list the wait reads use, in [`row_to_run_wait`]'s order.
+const WAIT_COLUMNS: &str = "id, run_id, step_id, kind, detail, started_at, ended_at";
+
+/// The most run ids one `run_waits` query binds; more are read in chunks.
+const WAIT_ID_CHUNK: usize = 500;
+
+/// A `workflow_run_waits` row read with [`WAIT_COLUMNS`].
+fn row_to_run_wait(row: &rusqlite::Row) -> rusqlite::Result<RunWaitRow> {
+    let kind: String = row.get("kind")?;
+    let kind = RunWaitKind::try_from(kind.as_str()).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(
+            3,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        )
+    })?;
+    Ok(RunWaitRow {
+        id: row.get("id")?,
+        run_id: row.get("run_id")?,
+        step_id: row.get("step_id")?,
+        kind,
+        detail: row.get("detail")?,
+        started_at: row.get("started_at")?,
+        ended_at: row.get("ended_at")?,
+    })
+}
+
+/// Close every open `pool` wait of `run_id` at `now`, on the caller's transaction or
+/// savepoint. Does nothing on a database without the table.
+fn close_pool_waits_on(conn: &Connection, run_id: &str, now: &str) -> Result<(), EngineError> {
+    if !has_waits_table(conn)? {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE workflow_run_waits SET ended_at = ?2 \
+         WHERE run_id = ?1 AND kind = 'pool' AND ended_at IS NULL",
+        rusqlite::params![run_id, now],
     )
-    .map_err(db_err)
+    .map_err(db_err)?;
+    Ok(())
+}
+
+/// Open a `pool` wait for `run_id` when `waiting_on` is the run's own pool wait and the
+/// run has no open one, on the caller's transaction or savepoint. Does nothing on a
+/// database without the table.
+fn open_pool_wait_on(
+    conn: &Connection,
+    run_id: &str,
+    waiting_on: &WaitingOn,
+) -> Result<(), EngineError> {
+    let WaitingOn::Resource {
+        run_id: waiting_run,
+        pool,
+        since,
+        ..
+    } = waiting_on
+    else {
+        return Ok(());
+    };
+    if waiting_run != run_id || !has_waits_table(conn)? {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO workflow_run_waits (id, run_id, step_id, kind, detail, started_at) \
+         SELECT ?1, ?2, NULL, 'pool', ?3, ?4 \
+         WHERE NOT EXISTS (SELECT 1 FROM workflow_run_waits \
+         WHERE run_id = ?2 AND kind = 'pool' AND ended_at IS NULL)",
+        rusqlite::params![new_id(), run_id, pool.as_str(), since],
+    )
+    .map_err(db_err)?;
+    Ok(())
 }
 
 /// Raise the wake counter inside the caller's transaction or savepoint, after a write that
@@ -1168,6 +1277,21 @@ impl SqliteWorkflowPersistence {
                 rusqlite::params![run_id, dismissed as i64],
             )
             .expect("test helper: setting dismissed succeeds");
+    }
+
+    /// Test helper: set the `inputs` of `run_id`, as a host does when it starts a run.
+    /// Nothing in the store traits writes them. Mirrors
+    /// `InMemoryWorkflowPersistence::set_run_inputs`.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_run_inputs(&self, run_id: &str, inputs: &HashMap<String, String>) {
+        let json = serde_json::to_string(inputs).expect("test helper: inputs serialize");
+        self.lock()
+            .expect("test helper: connection mutex is not poisoned")
+            .execute(
+                "UPDATE workflow_runs SET inputs = ?2 WHERE id = ?1",
+                rusqlite::params![run_id, json],
+            )
+            .expect("test helper: setting inputs succeeds");
     }
 
     /// Test helper: clear the lease owner for `run_id` and keep a `grace_secs` lease, as a
@@ -1562,6 +1686,7 @@ fn write_run_status(
         )
         .map_err(db_err)?;
     }
+    close_pool_waits_on(&tx, run_id, &now)?;
     recompute_ancestor_waits_on(&tx, run_id)?;
     if status.is_terminal() {
         // The run ended: its item can move on, and its places are free.
@@ -1844,28 +1969,7 @@ impl RunStore for SqliteWorkflowPersistence {
         generation: i64,
     ) -> Result<bool, EngineError> {
         let mut conn = self.lock()?;
-        let tx = conn.savepoint().map_err(db_err)?;
-        let changed = tx
-            .execute(
-                &format!(
-                    "UPDATE workflow_runs SET status = 'running', ended_at = NULL, error = NULL, \
-                     result_summary = NULL, blocked_on = NULL \
-                     WHERE id = :id AND {RUN_FENCE_SQL} AND status IN ('failed', 'stopped')"
-                ),
-                named_params![":id": run_id, ":token": token, ":generation": generation],
-            )
-            .map_err(db_err)?;
-        if changed > 0 {
-            recompute_ancestor_waits_on(&tx, run_id)?;
-            tx.commit().map_err(db_err)?;
-            return Ok(true);
-        }
-        let (_, owner, run_generation) =
-            run_status_and_fence(&tx, run_id)?.ok_or_else(|| run_not_found(run_id))?;
-        if !fence_holds(owner.as_deref(), run_generation, token, generation) {
-            return Err(lease_lost());
-        }
-        Ok(false)
+        reopen_run(&mut conn, run_id, token, generation, None)
     }
 
     fn set_run_waiting(
@@ -1894,6 +1998,7 @@ impl RunStore for SqliteWorkflowPersistence {
             )
             .map_err(db_err)?;
         if changed > 0 {
+            open_pool_wait_on(&tx, run_id, waiting_on)?;
             recompute_ancestor_waits_on(&tx, run_id)?;
             // The run suspended: the runner may resume it once it can go on.
             raise_wake(&tx)?;
@@ -1925,6 +2030,180 @@ impl RunStore for SqliteWorkflowPersistence {
         }
         Ok(changed > 0)
     }
+
+    /// `true` when the database has `workflow_run_waits` (schema v9, or a host that added
+    /// the table); `false` when it hasn't, or it can't be read.
+    fn records_waits(&self) -> bool {
+        match self.lock().and_then(|conn| has_waits_table(&conn)) {
+            Ok(has) => has,
+            Err(e) => {
+                tracing::warn!("records_waits: could not read the schema: {e}");
+                false
+            }
+        }
+    }
+
+    fn open_run_wait(&self, wait: NewRunWait) -> Result<Option<String>, EngineError> {
+        let conn = self.lock()?;
+        if !has_waits_table(&conn)? {
+            return Err(EngineError::Persistence(
+                "open_run_wait: the database has no workflow_run_waits table; migrate it, \
+                 or add the table from CANONICAL_SCHEMA_DDL"
+                    .into(),
+            ));
+        }
+        // The run must exist even when the connection has foreign keys off.
+        let run_exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM workflow_runs WHERE id = ?1)",
+                [&wait.run_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        if !run_exists {
+            return Err(run_not_found(&wait.run_id));
+        }
+        let id = new_id();
+        conn.execute(
+            &format!(
+                "INSERT INTO workflow_run_waits ({WAIT_COLUMNS}) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)"
+            ),
+            rusqlite::params![
+                id,
+                wait.run_id,
+                wait.step_id,
+                wait.kind.as_str(),
+                wait.detail,
+                wait.started_at.to_rfc3339(),
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(Some(id))
+    }
+
+    fn close_run_wait(&self, wait_id: &str, now: DateTime<Utc>) -> Result<bool, EngineError> {
+        let conn = self.lock()?;
+        if !has_waits_table(&conn)? {
+            return Ok(false);
+        }
+        let changed = conn
+            .execute(
+                "UPDATE workflow_run_waits SET ended_at = ?2 WHERE id = ?1 AND ended_at IS NULL",
+                rusqlite::params![wait_id, now.to_rfc3339()],
+            )
+            .map_err(db_err)?;
+        Ok(changed > 0)
+    }
+
+    fn run_waits(&self, run_ids: &[String]) -> Result<Vec<RunWaitRow>, EngineError> {
+        if run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock()?;
+        if !has_waits_table(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::new();
+        for chunk in run_ids.chunks(WAIT_ID_CHUNK) {
+            let mut stmt = conn.prepare(&run_waits_query(chunk.len())).map_err(db_err)?;
+            let found = stmt
+                .query_map(rusqlite::params_from_iter(chunk), row_to_run_wait)
+                .map_err(db_err)?;
+            for row in found {
+                rows.push(row.map_err(db_err)?);
+            }
+        }
+        if run_ids.len() > WAIT_ID_CHUNK {
+            rows.sort_by(|a, b| {
+                a.started_at
+                    .cmp(&b.started_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        Ok(rows)
+    }
+
+    fn reopen_ended_run_at(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EngineError> {
+        let mut conn = self.lock()?;
+        reopen_run(&mut conn, run_id, token, generation, Some(now))
+    }
+}
+
+/// The query [`RunStore::run_waits`] runs for `n` run ids. It reads through
+/// `idx_workflow_run_waits_run`.
+fn run_waits_query(n: usize) -> String {
+    let placeholders = vec!["?"; n].join(", ");
+    format!(
+        "SELECT {WAIT_COLUMNS} FROM workflow_run_waits WHERE run_id IN ({placeholders}) \
+         ORDER BY started_at, id"
+    )
+}
+
+/// Reopen a `failed` or `stopped` run, fenced, in one savepoint. With `now` (from
+/// [`RunStore::reopen_ended_run_at`]) and a database that has `workflow_run_waits`, it
+/// also writes the closed `stopped` row from the run's old `ended_at` to `now` and closes
+/// the run's open `pool` rows.
+fn reopen_run(
+    conn: &mut Connection,
+    run_id: &str,
+    token: &str,
+    generation: i64,
+    now: Option<DateTime<Utc>>,
+) -> Result<bool, EngineError> {
+    let tx = conn.savepoint().map_err(db_err)?;
+    // The status and end the run had, read before the reopen clears them.
+    let ended: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT status, ended_at FROM workflow_runs WHERE id = ?1",
+            [run_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(db_err)?;
+    let changed = tx
+        .execute(
+            &format!(
+                "UPDATE workflow_runs SET status = 'running', ended_at = NULL, error = NULL, \
+                 result_summary = NULL, blocked_on = NULL \
+                 WHERE id = :id AND {RUN_FENCE_SQL} AND status IN ('failed', 'stopped')"
+            ),
+            named_params![":id": run_id, ":token": token, ":generation": generation],
+        )
+        .map_err(db_err)?;
+    if changed > 0 {
+        if let Some(now) = now {
+            let now = now.to_rfc3339();
+            if has_waits_table(&tx)? {
+                if let Some((status, Some(ended_at))) = &ended {
+                    tx.execute(
+                        &format!(
+                            "INSERT INTO workflow_run_waits ({WAIT_COLUMNS}) \
+                             VALUES (?1, ?2, NULL, 'stopped', ?3, ?4, ?5)"
+                        ),
+                        rusqlite::params![new_id(), run_id, status, ended_at, now],
+                    )
+                    .map_err(db_err)?;
+                }
+            }
+            close_pool_waits_on(&tx, run_id, &now)?;
+        }
+        recompute_ancestor_waits_on(&tx, run_id)?;
+        tx.commit().map_err(db_err)?;
+        return Ok(true);
+    }
+    let (_, owner, run_generation) =
+        run_status_and_fence(&tx, run_id)?.ok_or_else(|| run_not_found(run_id))?;
+    if !fence_holds(owner.as_deref(), run_generation, token, generation) {
+        return Err(lease_lost());
+    }
+    Ok(false)
 }
 
 impl StepStore for SqliteWorkflowPersistence {
@@ -2628,6 +2907,7 @@ mod tests {
         create_canonical_schema, record_version, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL,
         LEGACY_ROLE_CHECK, LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, PRE_257_ROLE_CHECK,
         ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
+        WAIT_ID_CHUNK,
     };
     use crate::engine_error::EngineError;
     use crate::traits::persistence::prelude::*;
@@ -2786,7 +3066,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(violations, 0);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[test]
@@ -2796,7 +3076,7 @@ mod tests {
         let sql = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
         assert_eq!(steps_sql(&conn), sql);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     /// `legacy_db()` plus a host-added column and a trigger. `ALTER TABLE ADD COLUMN`
@@ -2882,7 +3162,7 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1, "foreign_keys must be restored after the rebuild");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[test]
@@ -2966,7 +3246,7 @@ mod tests {
                  VALUES ('s', 'r', 'script', 'stopped');",
         )
         .unwrap();
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[test]
@@ -3030,7 +3310,7 @@ mod tests {
                 [],
             )
             .is_err());
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     /// A v2-era database (runkon's DDL before #256 and #257: no `'stopped'`, no
@@ -3066,7 +3346,7 @@ mod tests {
             [],
         )
         .expect("a migrated table must admit role 'loop'");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     /// A database already at the current v3 is not rebuilt again.
@@ -3099,7 +3379,7 @@ mod tests {
 
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
         let applied_again: String = conn
             .query_row(
                 "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
@@ -3122,7 +3402,7 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     #[test]
@@ -3192,6 +3472,10 @@ mod tests {
             "workflow_step_usage table must exist"
         );
         assert!(
+            tables.contains(&"workflow_run_waits".to_string()),
+            "workflow_run_waits table must exist"
+        );
+        assert!(
             tables.contains(&"runkon_flow_schema_versions".to_string()),
             "runkon_flow_schema_versions table must exist"
         );
@@ -3219,6 +3503,7 @@ mod tests {
             "idx_workflow_runs_status_id",
             "idx_workflow_runs_workflow_name_id",
             "idx_workflow_step_usage_run",
+            "idx_workflow_run_waits_run",
         ] {
             assert!(
                 indexes.contains(&(*expected).to_string()),
@@ -3404,8 +3689,8 @@ mod tests {
             )
             .unwrap();
         assert_eq!(
-            table_count, 6,
-            "table count must remain 6 (4 canonical + schema history + wake counter) \
+            table_count, 7,
+            "table count must remain 7 (5 canonical + schema history + wake counter) \
              after second call"
         );
     }
@@ -4847,7 +5132,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"progress".to_string()));
             assert!(columns.contains(&"last_output_at".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -4859,7 +5144,7 @@ mod tests {
         let c = conn.lock().unwrap();
         assert_eq!(step_columns(&c), columns);
         assert_eq!(steps_sql(&c), sql);
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     /// A host table that already has the columns (its own migration added them) isn't
@@ -4877,7 +5162,7 @@ mod tests {
         let before = (steps_sql(&conn), step_columns(&conn));
         create_canonical_schema(&conn).unwrap();
         assert_eq!((steps_sql(&conn), step_columns(&conn)), before);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     /// A v4 database without the `list_runs` indexes: migrating creates them, keeps the
@@ -4932,7 +5217,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("r1".to_string(), "wt1".to_string()));
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
     }
 
     /// The canonical DDL as v5 left it: without the columns v6 adds.
@@ -4970,7 +5255,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"script_file".to_string()));
             assert!(columns.contains(&"script_layer".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -4983,7 +5268,7 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(step_columns(&c), columns);
             assert_eq!(steps_sql(&c), sql);
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
         }
 
         let id = p
@@ -5358,7 +5643,7 @@ mod tests {
             let tables = table_names(&c);
             assert!(tables.contains(&"workflow_step_usage".to_string()));
             assert!(has_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
             tables
         };
         assert!(p.get_run("r1").unwrap().is_some());
@@ -5369,7 +5654,7 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(table_names(&c), tables);
             assert!(has_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
         }
 
         p.record_step_usage("r1", "s1", 0, &usage(5, Some(0.5)), chrono::Utc::now())
@@ -5461,5 +5746,283 @@ mod tests {
         assert_eq!(totals.input_tokens, Some((USAGE_ID_CHUNK + 20) as i64));
         assert_eq!(totals.cost_usd, None);
         assert_eq!(p.run_usage(&root, false).unwrap(), None);
+    }
+
+    // --- Run waits (#393) ---
+
+    /// The canonical DDL as v8 left it: without `workflow_run_waits` and its index.
+    fn v8_ddl() -> String {
+        let start = CANONICAL_SCHEMA_DDL
+            .find("CREATE TABLE IF NOT EXISTS workflow_run_waits")
+            .expect("the DDL creates workflow_run_waits");
+        let end = start
+            + CANONICAL_SCHEMA_DDL[start..]
+                .find(");\n")
+                .expect("the table's CREATE ends")
+            + ");\n".len();
+        let index = "CREATE INDEX IF NOT EXISTS idx_workflow_run_waits_run\n    \
+                     ON workflow_run_waits(run_id);\n";
+        assert!(CANONICAL_SCHEMA_DDL.contains(index));
+        let mut ddl = CANONICAL_SCHEMA_DDL.to_string();
+        ddl.replace_range(start..end, "");
+        ddl.replace(index, "")
+    }
+
+    fn has_waits_index(c: &rusqlite::Connection) -> bool {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' \
+             AND tbl_name = 'workflow_run_waits' AND name = 'idx_workflow_run_waits_run')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A v8 database with a run: it records no waits until migrated; migrating creates the
+    /// table and its index, keeps the run, and records v9; a second migrate changes
+    /// nothing.
+    #[test]
+    fn migrate_from_v8_adds_the_run_waits_table() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&v8_ddl()).unwrap();
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        runkon_pool::create_wake_table(&conn).unwrap();
+        for v in 1..=8 {
+            record_version(&conn, v, "earlier").unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO workflow_runs (id, workflow_name, parent_run_id) VALUES ('r1', 'wf', '');",
+        )
+        .unwrap();
+        assert!(!table_names(&conn).contains(&"workflow_run_waits".to_string()));
+
+        let conn = shared(conn);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        assert_eq!(p.schema_version().unwrap().stored, Some(8));
+        assert!(!p.records_waits());
+        p.migrate().unwrap();
+        let tables = {
+            let c = conn.lock().unwrap();
+            let tables = table_names(&c);
+            assert!(tables.contains(&"workflow_run_waits".to_string()));
+            assert!(has_waits_index(&c));
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            tables
+        };
+        assert!(p.get_run("r1").unwrap().is_some());
+        assert!(p.records_waits());
+        assert!(p.run_waits(&["r1".to_string()]).unwrap().is_empty());
+
+        p.migrate().unwrap();
+        {
+            let c = conn.lock().unwrap();
+            assert_eq!(table_names(&c), tables);
+            assert!(has_waits_index(&c));
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        }
+    }
+
+    fn pool_wait(run_id: &str) -> crate::types::NewRunWait {
+        crate::types::NewRunWait {
+            run_id: run_id.to_string(),
+            step_id: None,
+            kind: crate::types::RunWaitKind::Pool,
+            detail: "agents".to_string(),
+            started_at: chrono::Utc::now(),
+        }
+    }
+
+    /// A host database without `workflow_run_waits` (its own migrations mirror an older
+    /// DDL) records no waits: the reads give nothing, opening a wait is an error, and
+    /// status writes work as before.
+    #[test]
+    fn a_database_without_the_waits_table_records_no_waits() {
+        let (p, run_id) = make_run_db();
+        p.lock()
+            .unwrap()
+            .execute_batch("DROP TABLE workflow_run_waits")
+            .unwrap();
+        assert!(!p.records_waits());
+        assert!(p.run_waits(std::slice::from_ref(&run_id)).unwrap().is_empty());
+        assert!(!p.close_run_wait("w", chrono::Utc::now()).unwrap());
+        let err = p.open_run_wait(pool_wait(&run_id)).unwrap_err();
+        assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
+        let write = p
+            .update_run_status(
+                &run_id,
+                crate::status::WorkflowRunStatus::Failed,
+                None,
+                None,
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(write, crate::traits::persistence::RunStatusWrite::Applied);
+    }
+
+    /// Deleting a run deletes its wait rows with it, with foreign keys on.
+    #[test]
+    fn deleting_a_run_deletes_its_wait_rows() {
+        let (p, run_id) = make_run_db();
+        p.open_run_wait(pool_wait(&run_id)).unwrap();
+        assert_eq!(p.run_waits(std::slice::from_ref(&run_id)).unwrap().len(), 1);
+        let c = p.lock().unwrap();
+        c.pragma_update(None, "foreign_keys", true).unwrap();
+        c.execute("DELETE FROM workflow_runs WHERE id = ?1", [&run_id])
+            .unwrap();
+        let left: i64 = c
+            .query_row("SELECT COUNT(*) FROM workflow_run_waits", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// A wait for a run that doesn't exist is refused even with foreign keys off.
+    #[test]
+    fn a_wait_for_a_missing_run_is_refused_with_foreign_keys_off() {
+        let (p, _) = make_run_db();
+        p.lock()
+            .unwrap()
+            .execute_batch("PRAGMA foreign_keys = OFF")
+            .unwrap();
+        let err = p.open_run_wait(pool_wait("no-such-run")).unwrap_err();
+        assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
+    }
+
+    /// More run ids than one query binds are read in chunks, still in order.
+    #[test]
+    fn run_waits_reads_more_ids_than_one_chunk() {
+        let (p, root) = make_run_db();
+        let mut ids = Vec::new();
+        {
+            let c = p.lock().unwrap();
+            for i in 0..(WAIT_ID_CHUNK + 20) {
+                let id = format!("run-{i:04}");
+                c.execute(
+                    "INSERT INTO workflow_runs (id, workflow_name, parent_workflow_run_id) \
+                     VALUES (?1, 'wf', ?2)",
+                    rusqlite::params![id, root],
+                )
+                .unwrap();
+                ids.push(id);
+            }
+        }
+        let start = chrono::Utc::now();
+        for (i, id) in ids.iter().enumerate().rev() {
+            let mut wait = pool_wait(id);
+            wait.started_at = start + chrono::Duration::seconds(i as i64);
+            p.open_run_wait(wait).unwrap();
+        }
+        let rows = p.run_waits(&ids).unwrap();
+        assert_eq!(rows.len(), ids.len());
+        let order: Vec<&str> = rows.iter().map(|r| r.run_id.as_str()).collect();
+        let expected: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(order, expected);
+    }
+
+    /// A database with many runs and wait rows, for the query-plan tests. Returns the
+    /// connection and the run ids.
+    fn history_db() -> (rusqlite::Connection, Vec<String>) {
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_canonical_schema(&conn).unwrap();
+        // Several thousand runs, with no ANALYZE: hosts don't run it.
+        let statuses = ["running", "completed", "failed", "cancelled", "stopped"];
+        let tx = conn.transaction().unwrap();
+        let mut ids: Vec<String> = Vec::new();
+        for i in 0..5000usize {
+            let id = ulid::Ulid::new().to_string();
+            let parent = (i % 3 == 0).then(|| ids.last().cloned()).flatten();
+            tx.execute(
+                "INSERT INTO workflow_runs \
+                 (id, workflow_name, parent_run_id, status, started_at, \
+                  parent_workflow_run_id, dismissed) \
+                 VALUES (?1, ?2, '', ?3, '2026-01-01T00:00:00Z', ?4, ?5)",
+                rusqlite::params![
+                    id,
+                    format!("wf-{}", i % 40),
+                    statuses[i % statuses.len()],
+                    parent,
+                    (i % 10 == 0) as i64,
+                ],
+            )
+            .unwrap();
+            for kind in ["pool", "stopped"] {
+                tx.execute(
+                    "INSERT INTO workflow_run_waits \
+                     (id, run_id, kind, detail, started_at, ended_at) \
+                     VALUES (?1, ?2, ?3, 'p', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z')",
+                    rusqlite::params![ulid::Ulid::new().to_string(), id, kind],
+                )
+                .unwrap();
+            }
+            ids.push(id);
+        }
+        tx.commit().unwrap();
+        (conn, ids)
+    }
+
+    fn plan_lines(conn: &rusqlite::Connection, sql: &str, params: &[String]) -> Vec<String> {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(rusqlite::params_from_iter(params), |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<String>>>()
+        .unwrap()
+        .into_iter()
+        .map(|l| {
+            l.replace("SCAN TABLE ", "SCAN ")
+                .replace("SEARCH TABLE ", "SEARCH ")
+        })
+        .collect()
+    }
+
+    /// `run_waits` searches the `run_id` index: it never reads the whole table.
+    #[test]
+    fn run_waits_searches_the_run_index() {
+        let (conn, ids) = history_db();
+        let params: Vec<String> = ids[100..103].to_vec();
+        let plan = plan_lines(&conn, &super::run_waits_query(params.len()), &params);
+        assert!(
+            plan.iter().any(|l| l.starts_with("SEARCH workflow_run_waits")
+                && l.contains("idx_workflow_run_waits_run")),
+            "expected a search on idx_workflow_run_waits_run: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|l| l.starts_with("SCAN workflow_run_waits")),
+            "a full scan of workflow_run_waits: {plan:?}"
+        );
+    }
+
+    /// The list a reader of run history pages through (the ended statuses of one
+    /// workflow, dismissed runs included, roots only or not) reads by an index ordered by
+    /// id: no full scan of `workflow_runs`, and no sort of every match.
+    #[test]
+    fn the_ended_runs_of_a_workflow_are_listed_by_index() {
+        use crate::status::WorkflowRunStatus;
+        use crate::traits::persistence::RunFilter;
+
+        let (conn, ids) = history_db();
+        let ended = RunFilter::new()
+            .workflow_name("wf-7")
+            .statuses([
+                WorkflowRunStatus::Completed,
+                WorkflowRunStatus::Failed,
+                WorkflowRunStatus::Cancelled,
+                WorkflowRunStatus::Stopped,
+            ])
+            .include_dismissed(true);
+        for filter in [ended.clone(), ended.roots_only()] {
+            for after in [None, Some(ids[2500].as_str())] {
+                let plan = list_runs_plan(&conn, &filter, after);
+                assert!(
+                    !plan.iter().any(|(_, l)| is_full_scan(l)),
+                    "{filter:?}, cursor {after:?}: {plan:?}"
+                );
+                assert!(
+                    !sorts_all_matches(&plan),
+                    "{filter:?}, cursor {after:?}: {plan:?}"
+                );
+                assert_reads_usage_by_index(&plan, &format!("{filter:?}, cursor {after:?}"));
+            }
+        }
     }
 }

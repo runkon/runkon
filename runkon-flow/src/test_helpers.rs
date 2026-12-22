@@ -476,6 +476,37 @@ impl RunStore for CountingPersistence {
     ) -> Result<bool, crate::engine_error::EngineError> {
         self.inner.clear_run_waiting(id, token, generation)
     }
+    fn records_waits(&self) -> bool {
+        self.inner.records_waits()
+    }
+    fn open_run_wait(
+        &self,
+        wait: crate::types::NewRunWait,
+    ) -> Result<Option<String>, crate::engine_error::EngineError> {
+        self.inner.open_run_wait(wait)
+    }
+    fn close_run_wait(
+        &self,
+        wait_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, crate::engine_error::EngineError> {
+        self.inner.close_run_wait(wait_id, now)
+    }
+    fn run_waits(
+        &self,
+        run_ids: &[String],
+    ) -> Result<Vec<crate::types::RunWaitRow>, crate::engine_error::EngineError> {
+        self.inner.run_waits(run_ids)
+    }
+    fn reopen_ended_run_at(
+        &self,
+        id: &str,
+        token: &str,
+        generation: i64,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, crate::engine_error::EngineError> {
+        self.inner.reopen_ended_run_at(id, token, generation, now)
+    }
 }
 
 impl StepStore for CountingPersistence {
