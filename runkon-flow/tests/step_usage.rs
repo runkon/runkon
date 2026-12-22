@@ -17,6 +17,7 @@ use runkon_flow::engine_error::{EngineError, Result as EngineResult};
 use runkon_flow::status::WorkflowStepStatus;
 use runkon_flow::test_helpers::CountingPersistence;
 use runkon_flow::traits::action_executor::{ActionOutput, ActionParams, ActionRegistry, StepInfo};
+use runkon_flow::traits::gate_resolver::{GateParams, GatePoll, GateResolver};
 use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::traits::persistence::NewRun;
 use runkon_flow::traits::run_context::RunContext;
@@ -104,7 +105,30 @@ fn engine(agents: Vec<Arc<MeteredAgent>>) -> Arc<FlowEngine> {
     let builder = agents.iter().fold(FlowEngineBuilder::new(), |b, a| {
         b.action(Box::new(Shared(Arc::clone(a))))
     });
-    Arc::new(builder.build().expect("engine build"))
+    Arc::new(
+        builder
+            .gate_resolver(ApprovalResolver)
+            .build()
+            .expect("engine build"),
+    )
+}
+
+/// Registers `human_approval` so a gate validates; it times out before it is polled.
+struct ApprovalResolver;
+
+impl GateResolver for ApprovalResolver {
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("human_approval")
+    }
+
+    fn poll(
+        &self,
+        _run_id: &str,
+        _params: &GateParams,
+        _ctx: &dyn RunContext,
+    ) -> Result<GatePoll, EngineError> {
+        Ok(GatePoll::Pending)
+    }
 }
 
 /// An `Arc<MeteredAgent>` as an executor, so a test keeps a handle on its calls.
