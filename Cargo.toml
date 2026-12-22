@@ -1,5 +1,5 @@
 [workspace]
-members = ["runkon-anthropic", "runkon-flow", "runkon-flow-executors", "runkon-google", "runkon-http", "runkon-notify", "runkon-ops", "runkon-pool", "runkon-queue", "runkon-runtimes", "runkon-test-support"]
+members = ["runkon-anthropic", "runkon-flow", "runkon-flow-executors", "runkon-google", "runkon-http", "runkon-notify", "runkon-ops", "runkon-pool", "runkon-queue", "runkon-runtimes", "runkon-stats", "runkon-test-support"]
 resolver = "2"
 
 [workspace.package]
@@ -18,3 +18,4 @@ runkon-ops = { path = "runkon-ops", version = "0.22.0-alpha" }
 runkon-pool = { path = "runkon-pool", version = "0.22.0-alpha" }
 runkon-queue = { path = "runkon-queue", version = "0.22.0-alpha" }
 runkon-runtimes = { path = "runkon-runtimes", version = "0.22.0-alpha" }
+runkon-stats = { path = "runkon-stats", version = "0.22.0-alpha" }
