@@ -529,7 +529,7 @@ where
             // A phase that runs no agents keeps its place on the item.
             start_place: place.clone().filter(|_| def.runs_agents),
             agent_pool: Self::passed_agent_pool(Some(def), agent_pool),
-            pool_priority: current.position,
+            pool_priority: self.decoded_priority(&decoded, def, None, now),
             gate_place: current.gate_place(),
         };
         tracing::info!("runner: run {} is still pending; starting it again", run.id);

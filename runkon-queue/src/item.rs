@@ -100,7 +100,8 @@ pub struct QueueItem<P> {
     /// The item's id.
     pub id: ItemId,
     /// The item's place in the queue, lower first; also its priority in the pools it waits
-    /// for.
+    /// for, unless the host's [`pool_priority`](crate::QueueHost::pool_priority) says
+    /// otherwise.
     pub position: i64,
     /// The host's data.
     pub payload: P,

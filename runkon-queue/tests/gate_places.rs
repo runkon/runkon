@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use runkon_flow::dsl::{
     AgentRef, ApprovalMode, CallWorkflowNode, GateKind, GateNode, OnChildStop, OnTimeout,
     ParallelNode, WorkflowDef, WorkflowNode,
@@ -36,7 +36,7 @@ use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore};
 use runkon_queue::{
     InMemoryQueueStore, ItemId, ItemLabel, NewItem, PhaseDef, PhaseLaunch, PhaseState, Phases,
     QueueError, QueueHost, QueueItem, QueueStore, RunResume, RunStart, Runner, RunnerConfig,
-    RunnerInfo, RunnerStore, RunnerStores, StoredItem,
+    RunnerInfo, RunnerStore, RunnerStores, StoredItem, HOST_PRIORITY_MIN,
 };
 use serde_json::Value;
 
@@ -143,6 +143,10 @@ struct Shared {
     checks_pass: Arc<AtomicBool>,
     /// What went wrong in the engine's threads.
     errors: Mutex<Vec<String>>,
+    /// Whether the host ranks every waiter at `i64::MIN`, not by position.
+    lowest_rank: AtomicBool,
+    /// The items the host's `pool_priority` was asked about, once per call.
+    ranked: Mutex<Vec<ItemId>>,
 }
 
 /// Runs every `call` step of `item`'s runs.
@@ -424,6 +428,20 @@ impl QueueHost<Value> for Host {
         })
     }
 
+    fn pool_priority(
+        &self,
+        item: &QueueItem<Value>,
+        _phase: &PhaseDef,
+        _waiting_since: Option<DateTime<Utc>>,
+        _now: DateTime<Utc>,
+    ) -> i64 {
+        self.0.ranked.lock().unwrap().push(item.id);
+        match self.0.lowest_rank.load(Ordering::SeqCst) {
+            true => i64::MIN,
+            false => item.position,
+        }
+    }
+
     fn keeps_place_at_gates(
         &self,
         item: &QueueItem<Value>,
@@ -516,6 +534,8 @@ fn world_of(phases: Vec<PhaseDef>, agents: u32) -> World {
         crash,
         checks_pass,
         errors: Mutex::default(),
+        lowest_rank: AtomicBool::new(false),
+        ranked: Mutex::default(),
     });
     World {
         host: Arc::new(Host(Arc::clone(&shared))),
@@ -772,6 +792,46 @@ fn an_answered_run_waits_for_the_place_then_goes_before_items_still_to_start() {
         }
         let steps = [(a, "before"), (b, "work"), (a, "after"), (c, "work")];
         w.assert_ran(&steps);
+    }
+}
+
+#[test]
+fn an_answered_run_goes_before_items_the_host_ranks_at_i64_min_and_is_not_ranked_by_it() {
+    // c is behind a in the queue, or ahead of it.
+    for position in [7, 1] {
+        let w = world();
+        let asked = |id: ItemId| {
+            let ranked = w.shared.ranked.lock().unwrap();
+            ranked.iter().filter(|r| **r == id).count()
+        };
+        let a = w.enqueue("flat", 5);
+        let b = w.enqueue_busy(6);
+        let runner = w.runner();
+        // Ranked by position until a is at its gate, so that a starts before b.
+        w.until(&runner, "b works", || w.has_run(b, "work"));
+        w.until(&runner, "a waits at its gate", || w.gate_row(a).is_some());
+        w.shared.lowest_rank.store(true, Ordering::SeqCst);
+        let c = w.enqueue("work", position);
+
+        w.approve(a);
+        let asked_before = asked(a);
+        w.until(&runner, "a waits for the place", || w.is_suspended(a));
+        w.poll_on(&runner);
+        let pools = w.shared.pools.status(Utc::now()).expect("status");
+        let merge = pools.into_iter().find(|p| p.pool.as_str() == MERGE);
+        let line = merge.expect("the merge pool").waiters;
+        assert_eq!(line[0].holder.id(), a.to_string(), "a is first in line");
+        assert!(line[0].priority < HOST_PRIORITY_MIN);
+        assert_eq!(line[1].holder.id(), c.to_string());
+        assert_eq!(line[1].priority, HOST_PRIORITY_MIN, "i64::MIN is raised");
+
+        w.finish(b);
+        for id in [a, b, c] {
+            w.until(&runner, "all finish", || w.is_done(id));
+        }
+        w.assert_ran(&[(a, "before"), (b, "work"), (a, "after"), (c, "work")]);
+        assert_eq!(asked(a), asked_before, "not asked about a once answered");
+        assert!(asked(c) > 0, "c is ranked by the host");
     }
 }
 

@@ -13,6 +13,22 @@ use crate::item::{ItemRef, QueueItem};
 use crate::phase::{PhaseDef, Phases};
 use crate::wait::BlockerStatus;
 
+/// The lowest priority the runner gives a waiter from the host's
+/// [`pool_priority`](QueueHost::pool_priority): an answer below it is raised to it.
+///
+/// The values below are kept for runs whose gate was answered and that wait for the place
+/// they gave back: they wait with `i64::MIN` plus their item's position, so they go ahead of
+/// every waiter the host ranks, one ranked at `i64::MIN` included. A pool orders its waiters
+/// by priority and then by how long they waited, with nothing above priority, so this floor
+/// is what keeps them first.
+pub const HOST_PRIORITY_MIN: i64 = i64::MIN / 2;
+
+/// `priority`, a host's [`pool_priority`](QueueHost::pool_priority) answer, raised to
+/// [`HOST_PRIORITY_MIN`] when below it.
+pub(crate) fn floor_priority(priority: i64) -> i64 {
+    priority.max(HOST_PRIORITY_MIN)
+}
+
 /// What an item is, in the host's words, for people.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -224,7 +240,8 @@ pub struct RunStart {
     /// holds. The runner never passes `None`, which means the engine's agent pool.
     pub agent_pool: Option<PoolKey>,
     /// The priority the run's pool waits rank by ([`WorkflowExecConfig::pool_priority`]):
-    /// the item's position.
+    /// the host's [`pool_priority`](QueueHost::pool_priority) for the item and the phase
+    /// it starts (the item's position by default).
     pub pool_priority: i64,
     /// The item's place, which the run gives back while it waits at a gate for a person
     /// ([`WorkflowExecConfig::gate_place`]): set for a phase that
@@ -275,8 +292,11 @@ pub enum ResumeReason {
 pub struct RunResume {
     /// Why.
     pub reason: ResumeReason,
-    /// The priority the run's pool waits rank by: its item's position, or the priority it
-    /// waited with.
+    /// The priority the run's pool waits rank by: the host's
+    /// [`pool_priority`](QueueHost::pool_priority) for its item and the phase the item is in
+    /// (the item's position by default). A run whose gate was answered resumes with its
+    /// item's position, without asking the host. A run of no item resumes with the priority
+    /// it waited with, or 0 after its engine died.
     pub pool_priority: i64,
     /// The pool the run's agent steps use, as in [`RunStart::agent_pool`]: the item's pool
     /// for a phase that runs agents, and
@@ -440,6 +460,46 @@ pub trait QueueHost<P>: Send + Sync {
     ) -> Result<StartGate, QueueError> {
         let _ = (item, phase, now);
         Ok(StartGate::Go)
+    }
+
+    /// The priority `item`'s pool waiters rank by in `phase`: lower goes first, and waiters
+    /// of the same priority go in the order they started to wait. The default is the item's
+    /// [position](QueueItem::position), so waiters follow the queue's order.
+    ///
+    /// The runner asks about every pool waiter it creates for a queue item:
+    ///
+    /// - the item's own wait for a place to start `phase`, as it lines the item up;
+    /// - the run it starts, whose answer is [`RunStart::pool_priority`], and a run it resumes,
+    ///   whose answer is [`RunResume::pool_priority`], with the phase the item is in. The
+    ///   run's own waits for a place (an agent step's, say) rank by it;
+    /// - at every poll, each waiter of the item (its own, or a suspended run of its phase's),
+    ///   with the phase the item is in. Where the answer differs from the waiter's priority,
+    ///   the runner changes it ([`PoolStore::set_priority`](runkon_pool::PoolStore::set_priority)),
+    ///   so the next free place follows the host's current answer.
+    ///
+    /// `waiting_since` is when the waiter started to wait, given at the per-poll re-rank
+    /// only, so a host can move up a wait that has gone on long. It is `None` when nothing
+    /// waits yet: as the item lines up, and as a run starts or resumes. `now` is the poll's
+    /// time.
+    ///
+    /// It isn't asked about a run whose gate was answered and that waits for the place it
+    /// gave back at the gate ([`PhaseDef::yields_at_gates`]), nor about the item's wait for
+    /// that place: they keep a priority below [`HOST_PRIORITY_MIN`], ahead of every answer.
+    /// An answer below `HOST_PRIORITY_MIN`, `i64::MIN` included, is raised to it. Waiters
+    /// of runs started outside the queue aren't the runner's, and it never asks about them.
+    /// A holder is never preempted: a priority only orders the waiters.
+    ///
+    /// The runner asks often (for every waiter at every poll), so the method must be cheap,
+    /// with no I/O, and it can't fail, as [`describe`](Self::describe).
+    fn pool_priority(
+        &self,
+        item: &QueueItem<P>,
+        phase: &PhaseDef,
+        waiting_since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> i64 {
+        let _ = (phase, waiting_since, now);
+        item.position
     }
 
     /// The host's lasting name for what `item` works on, such as a ticket or document id.
@@ -774,6 +834,9 @@ mod tests {
             StartGate::Go
         );
         assert_eq!(host.pool(&it, &def).unwrap(), def.pool);
+        let t0 = crate::test_util::t0();
+        assert_eq!(host.pool_priority(&it, &def, None, t0), it.position);
+        assert_eq!(host.pool_priority(&it, &def, Some(t0), t0), it.position);
         assert_eq!(host.subject(&it), it.id.to_string());
         assert_eq!(host.fingerprint(&it, &def).unwrap(), None);
         assert!(host.prepare(&it, &def).unwrap().is_empty());
@@ -974,6 +1037,15 @@ mod tests {
             ..place
         });
         assert_eq!(read.start_place, expected);
+    }
+
+    #[test]
+    fn host_priorities_below_the_floor_are_raised_to_it() {
+        assert_eq!(floor_priority(i64::MIN), HOST_PRIORITY_MIN);
+        assert_eq!(floor_priority(HOST_PRIORITY_MIN - 1), HOST_PRIORITY_MIN);
+        assert_eq!(floor_priority(HOST_PRIORITY_MIN), HOST_PRIORITY_MIN);
+        assert_eq!(floor_priority(-5), -5);
+        assert_eq!(floor_priority(i64::MAX), i64::MAX);
     }
 
     #[test]
