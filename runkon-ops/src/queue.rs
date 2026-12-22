@@ -9,10 +9,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use runkon_pool::PoolStatus;
 use runkon_queue::{
-    after_status, holds_or_waits, pool_line, queue_busy_in, wait_for, After, Attempt, Blocker,
-    BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause, PhaseName, PhaseState, Phases,
-    PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState, RunnerStores, StartHold, StoredItem,
-    Wait, WaitFacts,
+    after_status, holds_or_waits, pool_line, queue_busy_in, wait_for, After, Attempt,
+    BaseConflict, Blocker, BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause,
+    PhaseName, PhaseState, Phases, PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState,
+    RunnerStores, StartHold, StoredItem, Wait, WaitFacts,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -397,6 +397,7 @@ fn item_view<D>(stored: &StoredItem, text: ItemText<D>, wait: Option<Wait>) -> I
         depends_on: stored.depends_on.clone(),
         after: stored.after.clone(),
         park: stored.park.clone(),
+        base_conflict: stored.base_conflict.clone(),
         claim: stored.claim.as_ref().map(ClaimView::of),
         attempts: stored.attempts.clone(),
         max_attempts: stored.max_attempts,
@@ -517,6 +518,11 @@ pub struct ItemView<D> {
     pub after: Option<After>,
     /// Why it is parked and what a person may do, when it is parked.
     pub park: Option<Park>,
+    /// The host's mark that merging the new base conflicts, for its merge to resolve at the
+    /// item's turn, with no person: the conflicting files and when it was found. While the
+    /// item waits to start a phase, its [`wait`](Self::wait) is
+    /// [`Wait::BaseConflict`](runkon_queue::Wait::BaseConflict).
+    pub base_conflict: Option<BaseConflict>,
     /// Who has claimed it, while someone has.
     pub claim: Option<ClaimView>,
     /// The claims that failed or expired since it was enqueued or last retried, oldest first.
@@ -638,6 +644,7 @@ impl<D> ItemView<D> {
             depends_on,
             after,
             park,
+            base_conflict,
             claim,
             attempts,
             max_attempts,
@@ -657,6 +664,7 @@ impl<D> ItemView<D> {
             depends_on,
             after,
             park,
+            base_conflict,
             claim,
             attempts,
             max_attempts,
@@ -735,7 +743,7 @@ pub(crate) mod schema {
 
     impl<D: ToSchema> PartialSchema for ItemView<D> {
         fn schema() -> RefOr<Schema> {
-            let fields: [(&str, RefOr<Schema>, bool); 17] = [
+            let fields: [(&str, RefOr<Schema>, bool); 18] = [
                 ("id", reference::<ItemId>(), true),
                 ("position", i64::schema(), true),
                 ("label", String::schema(), true),
@@ -746,6 +754,7 @@ pub(crate) mod schema {
                 ("depends_on", array(reference::<ItemRef>()), true),
                 ("after", nullable(reference::<After>()), false),
                 ("park", nullable(reference::<Park>()), false),
+                ("base_conflict", nullable(reference::<BaseConflict>()), false),
                 ("claim", nullable(reference::<ClaimView>()), false),
                 ("attempts", array(reference::<Attempt>()), true),
                 ("max_attempts", u32::schema(), true),
@@ -772,6 +781,7 @@ pub(crate) mod schema {
             collect::<ItemRef>(schemas);
             collect::<After>(schemas);
             collect::<Park>(schemas);
+            collect::<BaseConflict>(schemas);
             collect::<ClaimView>(schemas);
             collect::<Attempt>(schemas);
             collect::<Wait>(schemas);

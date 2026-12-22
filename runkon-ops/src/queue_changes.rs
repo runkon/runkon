@@ -375,6 +375,67 @@ where
         })
     }
 
+    /// Mark `item`'s base as conflicting in `files`: merging the new base into its work
+    /// conflicts, and the host's merge resolves it at the item's turn, with no person.
+    /// Replaces an earlier mark. The item keeps its place, phase, claim and turn; while it
+    /// waits to start a phase, its view's wait is
+    /// [`Wait::BaseConflict`](runkon_queue::Wait::BaseConflict), and
+    /// [`needs_person`](crate::RunOps::needs_person) doesn't list it.
+    ///
+    /// This is the host's own call, not a person's, so it doesn't ask [`OpsHost::may`], and
+    /// no HTTP route makes it. When the host's merge fails to resolve the conflict, the host
+    /// parks the item with the files in the reason and clears the mark
+    /// ([`clear_base_conflict`](Self::clear_base_conflict)).
+    ///
+    /// Refusals: `invalid_item_id`; `item_not_found`; `item_done`; `item_parked`;
+    /// `changed_meanwhile`.
+    pub fn set_base_conflict(
+        &self,
+        item: &str,
+        files: Vec<String>,
+        now: DateTime<Utc>,
+    ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
+        let (stored, ()) = self.write_item(item, now, |stored| {
+            if stored.is_done() {
+                return Err(done(item));
+            }
+            if stored.is_parked() {
+                return Err(item_refusal(
+                    RefusalCode::ItemParked,
+                    format!("item {item} is parked, so it waits for a person already"),
+                    item,
+                ));
+            }
+            stored
+                .set_base_conflict(files.clone(), now)
+                .map_err(OpError::during(format!("set_base_conflict: item {item}")))?;
+            Ok((None, ()))
+        })?;
+        self.changed(&stored, now)
+    }
+
+    /// Clear `item`'s base-conflict mark, in any state. With no mark, nothing is written,
+    /// and [`cleared`](BaseConflictCleared::cleared) is `false`.
+    ///
+    /// The host's own call, as [`set_base_conflict`](Self::set_base_conflict) is: it
+    /// doesn't ask [`OpsHost::may`].
+    ///
+    /// Refusals: `invalid_item_id`; `item_not_found`; `changed_meanwhile`.
+    pub fn clear_base_conflict(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+    ) -> Result<BaseConflictCleared<H::ItemDetail>, OpError> {
+        let (stored, cleared) =
+            self.write_item(item, now, |stored| Ok((None, stored.clear_base_conflict())))?;
+        let ItemChanged { item, runner_live } = self.changed(&stored, now)?;
+        Ok(BaseConflictCleared {
+            item,
+            cleared,
+            runner_live,
+        })
+    }
+
     /// Pause the runner: it keeps the queue's books, but starts nothing new, except what
     /// `request.allow` permits, until [`resume`](Self::resume) or `request.until`. Replaces
     /// an earlier pause. It is stored apart from the runner, so it holds also for a runner
@@ -524,12 +585,27 @@ where
         now: DateTime<Utc>,
         mut decide: impl FnMut(&mut StoredItem) -> Result<(ItemAction, T), OpError>,
     ) -> Result<(StoredItem, T), OpError> {
+        self.write_item(item, now, |stored| {
+            decide(stored).map(|(action, value)| (Some(action), value))
+        })
+    }
+
+    /// [`change_item`](Self::change_item), for a person's action (`Some`), which the host
+    /// is asked about, or for the host's own call (`None`), which it isn't.
+    fn write_item<T>(
+        &self,
+        item: &str,
+        now: DateTime<Utc>,
+        mut decide: impl FnMut(&mut StoredItem) -> Result<(Option<ItemAction>, T), OpError>,
+    ) -> Result<(StoredItem, T), OpError> {
         let id = parse_item_id(item)?;
         retrying(&[item], || {
             let read = self.stored(&id, item)?;
             let mut changed = read.clone();
             let (action, value) = decide(&mut changed)?;
-            self.may(&read, &action)?;
+            if let Some(action) = &action {
+                self.may(&read, action)?;
+            }
             if changed == read {
                 return Ok(Try::Done((read, value)));
             }
@@ -945,8 +1021,9 @@ pub struct Removed<D> {
 }
 
 /// What a change to one item did: [`QueueOps::retry`], [`set_after`](QueueOps::set_after),
-/// [`release_after`](QueueOps::release_after) and
-/// [`mark_being_fixed`](QueueOps::mark_being_fixed).
+/// [`release_after`](QueueOps::release_after),
+/// [`mark_being_fixed`](QueueOps::mark_being_fixed) and
+/// [`set_base_conflict`](QueueOps::set_base_conflict).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct ItemChanged<D> {
@@ -960,6 +1037,18 @@ pub struct ItemChanged<D> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct BeingFixedCleared<D> {
+    /// The item, as stored after the change.
+    pub item: ItemView<D>,
+    /// Whether it had a mark to clear.
+    pub cleared: bool,
+    /// Whether a runner is live.
+    pub runner_live: bool,
+}
+
+/// What [`QueueOps::clear_base_conflict`] did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct BaseConflictCleared<D> {
     /// The item, as stored after the change.
     pub item: ItemView<D>,
     /// Whether it had a mark to clear.
@@ -1267,7 +1356,7 @@ mod schema {
     use utoipa::openapi::RefOr;
     use utoipa::{PartialSchema, ToSchema};
 
-    use super::{Added, AddedItem, BeingFixedCleared, ItemChanged, Removed};
+    use super::{Added, AddedItem, BaseConflictCleared, BeingFixedCleared, ItemChanged, Removed};
     use crate::queue::schema::{array, collect, object, reference, Schemas};
     use crate::queue::ItemView;
 
@@ -1377,6 +1466,30 @@ mod schema {
     impl<D: ToSchema> ToSchema for BeingFixedCleared<D> {
         fn name() -> Cow<'static, str> {
             Cow::Borrowed("BeingFixedCleared")
+        }
+
+        fn schemas(schemas: &mut Schemas) {
+            collect::<ItemView<D>>(schemas);
+        }
+    }
+
+    impl<D: ToSchema> PartialSchema for BaseConflictCleared<D> {
+        fn schema() -> RefOr<Schema> {
+            let fields = [
+                ("item", reference::<ItemView<D>>(), true),
+                ("cleared", bool::schema(), true),
+                ("runner_live", bool::schema(), true),
+            ];
+            object(
+                fields,
+                "The item after its base-conflict mark was cleared, and whether it had one.",
+            )
+        }
+    }
+
+    impl<D: ToSchema> ToSchema for BaseConflictCleared<D> {
+        fn name() -> Cow<'static, str> {
+            Cow::Borrowed("BaseConflictCleared")
         }
 
         fn schemas(schemas: &mut Schemas) {

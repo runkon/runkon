@@ -10,6 +10,7 @@ use ulid::Ulid;
 
 use crate::after::After;
 use crate::claim::{Attempt, Claim};
+use crate::conflict::BaseConflict;
 use crate::error::QueueError;
 use crate::park::Park;
 use crate::phase::PhaseName;
@@ -127,6 +128,12 @@ pub struct QueueItem<P> {
     /// counts. See [`QueueStore::enqueue`](crate::QueueStore::enqueue).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unique_key: Option<String>,
+    /// The host's mark that merging the new base conflicts, for its merge to resolve at the
+    /// item's turn. Set and cleared by the host only
+    /// ([`set_base_conflict`](Self::set_base_conflict),
+    /// [`clear_base_conflict`](Self::clear_base_conflict)); no transition touches it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_conflict: Option<BaseConflict>,
     /// The highest claim generation granted on this item. Store-owned.
     pub claim_generation: u64,
     /// The item's revision, which fences [`QueueStore::update`](crate::QueueStore::update).
@@ -265,6 +272,7 @@ impl<P> QueueItem<P> {
             attempts: self.attempts.clone(),
             max_attempts: self.max_attempts,
             unique_key: self.unique_key.clone(),
+            base_conflict: self.base_conflict.clone(),
             claim_generation: self.claim_generation,
             revision: self.revision,
             created_at: self.created_at,
@@ -399,6 +407,7 @@ impl<P> NewItem<P> {
             attempts: Vec::new(),
             max_attempts: self.max_attempts,
             unique_key: self.unique_key,
+            base_conflict: None,
             claim_generation: 0,
             revision: 1,
             created_at: now,
@@ -585,6 +594,7 @@ mod tests {
         let it = item();
         let json = serde_json::to_value(&it).unwrap();
         assert!(json.get("unique_key").is_none());
+        assert!(json.get("base_conflict").is_none());
         assert_eq!(serde_json::from_value::<QueueItem<()>>(json).unwrap(), it);
         let new = NewItem::new((), vec!["a".into()]);
         let json = serde_json::to_value(&new).unwrap();

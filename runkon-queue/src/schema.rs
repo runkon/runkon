@@ -19,7 +19,8 @@ use crate::error::QueueError;
 /// - 8: a column for the items whose start the host holds, as the runner last reported them.
 /// - 9: the wake counter, `runkon_wake`, which the stores raise when an item can start (the
 ///   pool and workflow migrations create the same table).
-pub const QUEUE_SCHEMA_VERSION: i64 = 9;
+/// - 10: the items' base conflicts, which the host sets for its merge to resolve.
+pub const QUEUE_SCHEMA_VERSION: i64 = 10;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
