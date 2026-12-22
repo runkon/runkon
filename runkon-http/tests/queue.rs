@@ -1,4 +1,5 @@
-//! The queue's routes: `GET /queue` and `GET /queue/{item}`, and the changes.
+//! The queue's routes: `GET /queue` and `GET /queue/{item}`, and the changes, and an
+//! item's base conflict as they show it.
 
 mod common;
 
@@ -7,15 +8,18 @@ use std::sync::Arc;
 use axum::Router;
 use chrono::{Duration, Utc};
 use common::{
-    disk_error, empty, full_queue_ops, json_request, queue_ops, request, send, working_ops,
-    working_queue_ops, Fixed, Reply, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
+    disk_error, empty, full_queue_ops, json_request, phases, queue_ops, request, send, working_ops,
+    working_queue_ops, Fixed, Reply, Ticket, Tickets, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM,
+    PARKED_ITEM,
 };
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+use runkon_flow::traits::persistence::WorkflowPersistence;
 use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation, Ops};
-use runkon_ops::{ItemText, NoAdd, OpsHost, PoolOps, QueueOps};
+use runkon_ops::{ItemText, NoAdd, OpsHost, PoolOps, QueueOps, RunOps};
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
 use runkon_queue::{
-    InMemoryQueueStore, Pause, PhaseDef, Phases, QueueItem, QueueStore, RunnerStore, RunnerStores,
+    InMemoryQueueStore, ItemId, NewItem, Pause, PhaseDef, Phases, QueueItem, QueueStore,
+    RunnerStore, RunnerStores,
 };
 use serde_json::{json, Value};
 
@@ -465,4 +469,65 @@ async fn read_only_has_no_changes_of_the_queue() {
     let reply = post(&router, "/queue/remove", json!({ "items": [OPEN_ITEM] })).await;
     assert_eq!(reply.status, 405);
     assert_eq!(open_ids(&router).await, [OPEN_ITEM]);
+}
+
+// ---------------------------------------------------------------------------------------
+// A base conflict
+
+/// The queue's item views show a base conflict the host set, with its files and as the
+/// item's wait, and `GET /needs-person` doesn't list the item: the host's merge resolves it
+/// at the item's turn.
+#[tokio::test]
+async fn an_item_with_a_base_conflict_shows_it_and_needs_no_person() {
+    let queue = Arc::new(InMemoryQueueStore::new());
+    let specs = vec![PoolSpec::new("agent", 1), PoolSpec::new("merge:*", 1)];
+    let pools: Arc<dyn PoolStore> = Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"));
+    let runs: Arc<dyn WorkflowPersistence> = Arc::new(InMemoryWorkflowPersistence::new());
+    let stores = RunnerStores {
+        queue: queue.clone(),
+        runner: queue.clone(),
+        pools: Arc::clone(&pools),
+        runs: Arc::clone(&runs),
+    };
+    let now = Utc::now();
+    let plan = phases().plan(&[]).expect("a plan");
+    let id: ItemId = OPEN_ITEM.parse().expect("a valid id");
+    let new = NewItem::new(Ticket { number: 1 }, plan).with_id(id);
+    queue
+        .enqueue(new.encode().expect("encode"), now)
+        .expect("enqueue");
+    let files = vec!["src/cart.rs".to_string(), "Cargo.lock".to_string()];
+    QueueOps::new(stores.clone(), phases(), Tickets)
+        .set_base_conflict(OPEN_ITEM, files, now)
+        .expect("set_base_conflict");
+
+    let run_ops = RunOps::new(Arc::clone(&runs), Arc::clone(&pools)).with_queue(QueueOps::new(
+        stores.clone(),
+        phases(),
+        Tickets,
+    ));
+    let ops = Ops::from(PoolOps::new(Arc::clone(&pools)))
+        .with_queue(QueueOps::new(stores, phases(), Tickets))
+        .with_runs(run_ops);
+    let router = read_only(ops, HttpConfig::default());
+
+    let shown = json!(["src/cart.rs", "Cargo.lock"]);
+    let reply = send(&router, get(&format!("/queue/{OPEN_ITEM}"))).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["base_conflict"]["files"], shown);
+    assert!(reply.body["base_conflict"]["since"].is_string());
+    assert_eq!(reply.body["wait"]["wait"], "base_conflict");
+    assert_eq!(reply.body["wait"]["files"], shown);
+    assert_eq!(reply.body["park"], json!(null));
+
+    let reply = send(&router, get("/queue")).await;
+    assert_eq!(reply.status, 200);
+    let item = &reply.body["items"][0];
+    assert_eq!(item["id"], OPEN_ITEM);
+    assert_eq!(item["base_conflict"]["files"], shown);
+    assert_eq!(item["wait"]["wait"], "base_conflict");
+
+    let reply = send(&router, get("/needs-person")).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["tasks"], json!([]));
 }

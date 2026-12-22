@@ -144,11 +144,12 @@ The proposal is a `PoolId` worked out from the key: letters, digits and `:`, `.`
 | `retry` | item id, a `RetryOption` or the recommended one | the item | `item_not_found`, `item_not_parked`, `option_not_offered` (with those that are) |
 | `set_after`, `release_after` | item id, the other item | the item | `item_not_found`, `item_not_parked`, `invalid_after` (a cycle, itself, a done item) |
 | `mark_being_fixed`, `clear_being_fixed` | item id, by whom, until | the item | `item_not_found`, `item_not_parked` |
+| `set_base_conflict`, `clear_base_conflict` (the host's own, no route) | item id, the conflicting files | the item; whether there was a mark | `item_not_found`, `item_done`, `item_parked` (set only) |
 | `pause`, `resume` | reason, until, `PauseAllow` | the pause in force, or the one cleared | `invalid_pause` |
 | `stop_runner`, `cancel_stop` | none | whether a runner was live; whether a stop was withdrawn | `stop_already_delivered` |
 | `drop_holds` | none | whether a runner was live | none |
 
-`ItemView` has the fields runkon knows (id, position, phase, step, run, attempts, park with its options, `wait`, claim times) and one `detail` field with the host's `ItemDetail`.
+`ItemView` has the fields runkon knows (id, position, phase, step, run, attempts, park with its options, `base_conflict`, `wait`, claim times) and one `detail` field with the host's `ItemDetail`. `base_conflict` is the host's mark that merging the new base conflicts, for its merge to resolve at the item's turn: the files and when they were found. It shows as the `base_conflict` wait, needs no person, and changes neither the item's place nor its turn. Setting and clearing it are the host's calls, so they don't ask `OpsHost::may`.
 
 `remove` refuses an item whose run hasn't ended. An item whose run ended but that the runner hasn't noticed yet is removed: the operation ends the claim it read, and no newer one, and tries again.
 

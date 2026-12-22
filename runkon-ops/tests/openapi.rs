@@ -1,12 +1,12 @@
 //! The types a web API shows or takes have OpenAPI schemas (`utoipa` feature).
 
 use runkon_ops::{
-    Added, AnswerGate, BeingFixedCleared, CancelRun, Cancelled, CapacityReset, CapacitySet,
-    Changes, ClaimView, GateAnswered, GateView, HolderView, HoldsDropped, IdKind, ItemChanged,
-    ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved, NeedsPerson, NoAdd, PauseRequest,
-    Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId, RemoveItems, Removed,
-    ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunnerView, SetAfter, SetCapacity,
-    StopAsked, StopCancelled, Topic,
+    Added, AnswerGate, BaseConflictCleared, BeingFixedCleared, CancelRun, Cancelled, CapacityReset,
+    CapacitySet, Changes, ClaimView, GateAnswered, GateView, HolderView, HoldsDropped, IdKind,
+    ItemChanged, ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved, NeedsPerson, NoAdd,
+    PauseRequest, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId,
+    RemoveItems, Removed, ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunnerView, SetAfter,
+    SetCapacity, StopAsked, StopCancelled, Topic,
 };
 use utoipa::openapi::schema::Schema;
 use utoipa::openapi::RefOr;
@@ -197,6 +197,7 @@ fn the_change_results_have_schemas_with_the_hosts_detail() {
     let removed = schemas_of::<Removed<TicketDetail>>();
     let changed = schemas_of::<ItemChanged<TicketDetail>>();
     let cleared = schemas_of::<BeingFixedCleared<TicketDetail>>();
+    let unmarked = schemas_of::<BaseConflictCleared<TicketDetail>>();
     for (schemas, names) in [
         (
             &added,
@@ -207,6 +208,15 @@ fn the_change_results_have_schemas_with_the_hosts_detail() {
         (
             &cleared,
             &["BeingFixedCleared", "ItemView", "TicketDetail"][..],
+        ),
+        (
+            &unmarked,
+            &[
+                "BaseConflictCleared",
+                "ItemView",
+                "BaseConflict",
+                "TicketDetail",
+            ][..],
         ),
     ] {
         for name in names {
@@ -228,6 +238,7 @@ fn the_change_results_have_schemas_with_the_hosts_detail() {
         (&removed, "Removed"),
         (&changed, "ItemChanged"),
         (&cleared, "BeingFixedCleared"),
+        (&unmarked, "BaseConflictCleared"),
     ] {
         let required = schemas[name]["required"].as_array().unwrap();
         assert!(
@@ -276,6 +287,7 @@ fn the_queue_views_have_schemas_with_the_hosts_detail() {
             "RunnerView",
             "ClaimView",
             "Wait",
+            "BaseConflict",
             "Pause",
             detail,
         ] {
