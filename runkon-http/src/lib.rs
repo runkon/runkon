@@ -10,7 +10,7 @@
 //!
 //! use axum::http::request::Parts;
 //! use axum::Router;
-//! use runkon_http::{Action, Actor, Authorizer, Denied, HttpConfig};
+//! use runkon_http::{Action, Actor, Authorizer, Denied, HttpConfig, RequestChecks};
 //! use runkon_ops::PoolOps;
 //! use runkon_pool::{InMemoryPoolStore, PoolSpec};
 //!
@@ -28,10 +28,14 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let store = InMemoryPoolStore::new(vec![PoolSpec::new("merge:*", 1)])?;
 //! let pools = PoolOps::new(Arc::new(store)).with_max_capacity(8);
-//! let api = runkon_http::with_changes(pools, HttpConfig::default(), Login);
+//! let config = HttpConfig::default();
+//! let api = runkon_http::with_changes(pools, config.clone(), Login);
 //!
-//! // `GET /api/pools` and the rest, beside the host's own routes.
-//! let app: Router = Router::new().nest("/api", api);
+//! // `GET /api/pools` and the rest, beside the host's own routes, all of them behind the
+//! // `Host` and `Origin` checks.
+//! let app: Router = Router::new()
+//!     .nest("/api", api)
+//!     .layer(RequestChecks::new(&config));
 //! # Ok(())
 //! # }
 //! ```
@@ -217,7 +221,12 @@
 //!    and goes on.
 //! 3. **The [`Authorizer`]**, under [`with_changes`]. The body isn't read before its yes.
 //!
-//! The checks cover this router only, not the host's other routes. [`read_only`] shows the
+//! The router checks its own routes only. To give the host's other routes the same checks,
+//! put [`RequestChecks`], built from the same [`HttpConfig`], around the host's whole router.
+//! It refuses with the same 403s, `foreign_host` and `foreign_origin`. A request to this
+//! router is then checked twice, with the same answer.
+//!
+//! [`read_only`] shows the
 //! pools, with their holders' labels, the queue, with its items' labels and details, and the
 //! runs, with their steps, errors and gates, to anyone who can reach the server under an
 //! allowed name. The crate sends no CORS headers: a host whose pages are on another origin adds that
@@ -339,6 +348,7 @@ use serde::Serialize;
 pub use auth::{Action, Actor, Authorizer, Denied, Operation};
 pub use config::{ConfigError, HttpConfig, LOOPBACK_HOSTS};
 pub use error::ErrorBody;
+pub use guard::{RequestChecks, RequestChecksService};
 pub use live::{LiveUpdates, Subscription};
 pub use routes::{AddItems, PoolList};
 

@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use axum::extract::rejection::PathRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request};
-use axum::middleware::from_fn_with_state;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::on;
@@ -24,7 +23,7 @@ use tokio::sync::Semaphore;
 use crate::auth::{Action, Actor, Authorizer};
 use crate::config::HttpConfig;
 use crate::error::{ApiCode, ApiError};
-use crate::guard::guard;
+use crate::guard::RequestChecks;
 use crate::live::{LiveUpdates, Subscription};
 use crate::routes::{mounted, Route};
 use crate::Ops;
@@ -49,6 +48,7 @@ pub(crate) fn router(
     config: HttpConfig,
     authorizer: Option<Arc<dyn Authorizer>>,
 ) -> Router {
+    let checks = RequestChecks::new(&config);
     // `Semaphore::new` panics above its maximum.
     let permits = config.max_blocking().min(Semaphore::MAX_PERMITS);
     let with_changes = authorizer.is_some();
@@ -72,7 +72,7 @@ pub(crate) fn router(
         })
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         // A `layer`, as a `route_layer` would skip the 405 answers.
-        .layer(from_fn_with_state(Arc::new(config), guard))
+        .layer(checks)
 }
 
 async fn dispatch(route: &'static Route, shared: Arc<Shared>, request: Request) -> Response {

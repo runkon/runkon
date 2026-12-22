@@ -90,7 +90,17 @@ Two checks run before it, because any page open in a browser on the same machine
 - **`Host`:** every request must name an allowed host. By default those are `localhost`, `127.0.0.1` and `[::1]`, on any port. `HttpConfig::with_hosts` replaces the list.
 - **`Origin`:** a change is refused when its `Origin` isn't in the list, or when the browser marks it `Sec-Fetch-Site: cross-site`. The list is empty by default, so **add the origin of your own pages** with `HttpConfig::with_origins(["http://localhost:3000"])`. A request with neither header, as from `curl`, goes on to the authorizer.
 
-They cover this router only, not your other routes.
+They cover this router only. To give your own routes the same checks, put `RequestChecks` around your whole router, built from the same `HttpConfig`:
+
+```rust
+let config = HttpConfig::default().with_origins(["http://localhost:3000"])?;
+let app = Router::new()
+    .route("/settings", get(settings))
+    .nest("/api", runkon_http::read_only(ops, config.clone()))
+    .layer(runkon_http::RequestChecks::new(&config));
+```
+
+Your routes then refuse a foreign `Host` or `Origin` with the same 403 and body as runkon-http's (`foreign_host`, `foreign_origin`). A request to runkon-http's routes is checked twice, with the same answer. Put it on with `layer`, not `route_layer`, so that it covers the 404s and 405s too.
 
 ## Errors
 
