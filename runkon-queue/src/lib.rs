@@ -22,6 +22,10 @@
 //! - **Parking.** A [`ParkReason`] and [`RetryOption`]s, the recommended first: resume
 //!   from a step, run the phase again, start over, close as done. A [`BeingFixed`] mark
 //!   says someone is on it, until it runs out.
+//! - **Base conflicts.** A [`BaseConflict`] mark says merging the new base into an item's
+//!   work conflicts, and the host's merge resolves it at the item's turn, with no person.
+//!   The host sets and clears it ([`QueueItem::set_base_conflict`]) and writes the item with
+//!   [`QueueStore::update`]; the item keeps its place and its turn.
 //! - **Remembered phases.** A phase marked [`PhaseDef::remembered`](PhaseDef::remembered())
 //!   has its completed run's ending stored by the host's [`subject`](QueueHost::subject)
 //!   and [`fingerprint`](QueueHost::fingerprint) ([`RememberedResult`]), and reused with no
@@ -109,6 +113,7 @@
 pub mod after;
 pub mod cancel;
 pub mod claim;
+pub mod conflict;
 pub mod error;
 pub mod event;
 pub mod host;
@@ -135,6 +140,7 @@ pub use claim::{
     Attempt, AttemptEnd, Claim, ClaimEnd, ClaimEnded, ClaimOutcome, ClaimRefusal, Claimant,
     ClaimantKind, Claimed,
 };
+pub use conflict::BaseConflict;
 pub use error::QueueError;
 pub use event::QueueEvent;
 pub use host::{

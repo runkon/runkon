@@ -268,6 +268,7 @@ on_every_store!(
     runs_are_listed_page_by_page,
     get_has_the_steps_and_the_child_runs,
     no_result_has_the_lease_token,
+    an_item_with_a_base_conflict_needs_no_person,
 );
 
 // ---------------------------------------------------------------------------------------
@@ -791,6 +792,42 @@ fn a_gate_in_a_child_run_is_listed_once(open: Open) {
     let listed = tasks[1].gate.as_ref().expect("then the gate");
     assert_eq!(listed.run_id, child);
     assert_eq!(listed.step_id, gate);
+}
+
+/// A base conflict is for the host's merge to resolve at the item's turn: `needs_person`
+/// leaves the item out, and lists it once the host parks it.
+fn an_item_with_a_base_conflict_needs_no_person(open: Open) {
+    let s = open();
+    let ops = s.ops_with_queue();
+    let new = NewItem::new(Ticket { number: 1 }, plan());
+    let item = s
+        .queue
+        .enqueue(new.encode().expect("encode"), now())
+        .expect("enqueue");
+    let set = s
+        .queue_ops()
+        .set_base_conflict(&item.id.to_string(), vec!["src/cart.rs".into()], now())
+        .expect("set_base_conflict");
+    assert!(set.item.base_conflict.is_some());
+    let tasks = ops.needs_person(now()).expect("needs_person").tasks;
+    assert!(tasks.is_empty(), "{tasks:?}");
+
+    // The host's merge failed: it parks the item with the files and clears the mark.
+    s.change(&item, |it| {
+        it.clear_base_conflict();
+        let reason = ParkReason::NeedsPerson {
+            phase: None,
+            run_id: None,
+            kind: "base_conflict".into(),
+            message: "merging the base conflicts in src/cart.rs".into(),
+        };
+        it.park(reason, now()).expect("park");
+    });
+    let tasks = ops.needs_person(now()).expect("needs_person").tasks;
+    assert_eq!(tasks.len(), 1, "{tasks:?}");
+    let listed = tasks[0].item.as_ref().expect("the parked item");
+    assert_eq!(listed.id, item.id);
+    assert_eq!(listed.base_conflict, None);
 }
 
 // ---------------------------------------------------------------------------------------

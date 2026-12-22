@@ -63,7 +63,9 @@
 /// for 40,000 subjects; `remove_unchanged` removing every item or none,
 /// naming each changed, missing or claimed one, also with a claim racing it; unique keys
 /// through `enqueue` (concurrent ones too), `enqueue_at` and `update`, free again once the
-/// item is done or removed.
+/// item is done or removed; a base-conflict mark set and cleared through `update`, read
+/// back whole by `get`, `list` and `list_open`, kept by a reposition and a claim, and gone
+/// with its item.
 #[macro_export]
 macro_rules! queue_store_conformance {
     (@module $make_store:expr; $($extra:item)*) => {
@@ -2172,6 +2174,65 @@ macro_rules! queue_store_conformance {
                 assert!(p.remove(&open.id).expect("remove"));
                 let reopened = update(p, &reopened, now);
                 assert_eq!(enqueue(p, keyed("t-1"), now), reopened);
+            }
+
+            /// A base-conflict mark set on an item and written with `update` reads back
+            /// whole (files in order, `since` truncated to microseconds) through `get`,
+            /// `list` and `list_open`; a reposition and a claim keep it; `update` clears it;
+            /// removing the item drops it, and an item enqueued again with its id has none.
+            #[test]
+            fn a_base_conflict_is_set_kept_and_cleared() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                queue_of(p, 3, 10, clock.now());
+                let mut marked = get(p, &id(2));
+                marked.advance(clock.now()).expect("advance");
+                let found = clock.now() + ::chrono::Duration::nanoseconds(1_234_567);
+                let files: Vec<String> =
+                    vec!["src/z.rs".into(), "Cargo.toml".into(), "a.md".into()];
+                marked.set_base_conflict(files.clone(), found).expect("set_base_conflict");
+                let stored = update(p, &marked, clock.advance(1));
+                let mark = stored.base_conflict.clone().expect("the mark is stored");
+                assert_eq!(mark.files, files, "the files keep their order");
+                assert_eq!(mark.since, trunc(found));
+                assert_eq!(get(p, &id(2)), stored);
+                let listed = p.list().expect("list");
+                assert!(listed.contains(&stored), "{listed:?}");
+                let open = p.list_open().expect("list_open");
+                assert!(open.contains(&stored), "{open:?}");
+                for other in [id(1), id(3)] {
+                    assert_eq!(get(p, &other).base_conflict, None, "only its own item");
+                }
+
+                reposition(p, &[id(2)], Placement::First, clock.advance(1));
+                let moved = get(p, &id(2));
+                assert_eq!(order(p)[0], id(2));
+                assert_eq!(moved.base_conflict, Some(mark.clone()), "a reposition keeps it");
+
+                let held = granted(p, &id(2), "a", clock.now());
+                assert_eq!(get(p, &id(2)).base_conflict, Some(mark.clone()));
+                assert!(p
+                    .end_claim(&held, ClaimEnd::Succeeded, clock.advance(1))
+                    .expect("end_claim")
+                    .is_applied());
+                let mut cleared = get(p, &id(2));
+                assert_eq!(cleared.base_conflict, Some(mark), "a claim keeps it");
+
+                assert!(cleared.clear_base_conflict());
+                let cleared = update(p, &cleared, clock.advance(1));
+                assert_eq!(cleared.base_conflict, None);
+                assert_eq!(get(p, &id(2)), cleared);
+
+                let mut again = get(p, &id(2));
+                again
+                    .set_base_conflict(vec!["b.rs".into()], clock.now())
+                    .expect("set_base_conflict");
+                update(p, &again, clock.now());
+                assert!(p.remove(&id(2)).expect("remove"));
+                let back = enqueue(p, new_item().with_id(id(2)), clock.now());
+                assert_eq!(back.base_conflict, None);
+                assert_eq!(get(p, &id(2)).base_conflict, None);
             }
 
             /// `migrate` on a current schema changes nothing and can run again.

@@ -962,6 +962,61 @@ per poll, and each try emits its claim and pool events again (`pool.waiting`,
 `pool.granted`, and the claim's start and end). A host that wants to wait longer answers
 `NotYet` from `may_start`.
 
+## A base conflict to resolve at its turn
+
+The host may find, before an approved item's turn, that merging the new base into its work
+conflicts, and mean to let its own merge resolve that when the item's turn comes, with no
+person. Parking the item would ask a person for nothing, and leaving it as it is hides the
+conflict from anyone looking at the queue. Mark it instead: a `BaseConflict` with the
+conflicting files and when the host found them.
+
+```rust
+let mut item = queue_store.get(&id)?.expect("stored");
+item.set_base_conflict(vec!["src/cart.rs".into(), "Cargo.lock".into()], now)?;
+queue_store.update(&item, now)?;
+```
+
+or, from a process with `runkon_ops::QueueOps`, `ops.set_base_conflict(item, files, now)`.
+`clear_base_conflict` removes it, in either form. The `QueueOps` calls are the host's own:
+they don't ask `OpsHost::may`, and no HTTP route makes them.
+
+- **It changes nothing about the item's turn.** The item keeps its place, phase, claim and
+  pool line. The runner doesn't read the mark: it starts the item as it would without one,
+  and the host's merge workflow resolves the conflict when it runs.
+- **It is the host's.** No queue transition sets or clears it, not a park, a retry, a phase
+  that ends nor closing the item. Setting it is refused on a done or a parked item (a parked
+  item waits for a person already); clearing it works in any state. Setting it again
+  replaces the files and the time.
+- **It shows as a wait.** `wait_for` reports `Wait::BaseConflict` for an item about to start
+  a phase, after the item's own waits (a person, a blocker, an `after` hold) and before the
+  queue's (the pause, the host's hold on its start, a pool place, a stopped runner, a usage
+  hold), so a view tells "approved, with a base conflict to resolve at its turn" from plain
+  "approved". A running item, or one with a live claim, waits for nothing here, as before.
+  runkon-ops' `ItemView` carries the mark as `base_conflict`, and runkon-http's `GET /queue`
+  and `GET /queue/{item}` show it.
+- **It needs no person.** `RunOps::needs_person` lists parked items only, so it leaves the
+  item out.
+
+When the host's merge fails to resolve the conflict, park the item as for any failure, with
+the files in the reason, and clear the mark in the same write:
+
+```rust
+item.clear_base_conflict();
+item.park(
+    ParkReason::NeedsPerson {
+        phase: item.current_phase().cloned(),
+        run_id: Some(run_id),
+        kind: "base_conflict".into(),
+        message: format!("merging the base conflicts in {}", files.join(", ")),
+    },
+    now,
+)?;
+queue_store.update(&item, now)?;
+```
+
+The SQLite store keeps the mark in `runkon_queue_base_conflicts`, added by queue schema
+version 10: run `SchemaStore::migrate` at startup.
+
 ## Dead runs and `NeedsResume`
 
 A run whose lease has run out while it was running, pending or waiting is dead: its

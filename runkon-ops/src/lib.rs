@@ -157,6 +157,14 @@
 //!   resumes it.
 //! - **Every result says whether a runner is live** (`runner_live`). With none, the change is
 //!   stored, but nothing starts until one runs.
+//! - **The host's own calls.** [`set_base_conflict`](QueueOps::set_base_conflict) and
+//!   [`clear_base_conflict`](QueueOps::clear_base_conflict) mark and unmark an item whose
+//!   base conflicts, for the host's merge to resolve at its turn. They are the host's, not a
+//!   person's: they don't ask [`OpsHost::may`], no HTTP route makes them, and
+//!   [`QueueChanges`] doesn't have them. The item keeps its place and turn, its view shows
+//!   [`base_conflict`](ItemView::base_conflict) and the
+//!   [`BaseConflict`](runkon_queue::Wait::BaseConflict) wait, and
+//!   [`needs_person`](RunOps::needs_person) doesn't list it.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -377,9 +385,9 @@ pub use host::{ItemAction, ItemText, NoAdd, OpsHost};
 pub use pools::{CapacityReset, CapacitySet, HolderView, PoolOps, PoolRef, PoolView, SetCapacity};
 pub use queue::{ClaimView, ItemFilter, ItemView, QueueOps, QueueReads, QueueView, RunnerView};
 pub use queue_changes::{
-    Added, AddedItem, BeingFixedCleared, HoldsDropped, ItemChanged, MarkBeingFixed, MoveItems,
-    Moved, PauseRequest, Paused, QueueChanges, RemoveItems, Removed, Resumed, RetryItem, SetAfter,
-    StopAsked, StopCancelled,
+    Added, AddedItem, BaseConflictCleared, BeingFixedCleared, HoldsDropped, ItemChanged,
+    MarkBeingFixed, MoveItems, Moved, PauseRequest, Paused, QueueChanges, RemoveItems, Removed,
+    Resumed, RetryItem, SetAfter, StopAsked, StopCancelled,
 };
 pub use runs::{
     AnswerGate, CancelRun, Cancelled, FanOutView, GateAnswerView, GateAnswered, GateChoice,

@@ -100,7 +100,12 @@
 //! The queue's routes are there only when the [`Ops`] have a queue, given with
 //! [`Ops::with_queue`]. `{item}` is the item's id, `id` in its view. Each item has what it
 //! waits for, as `wait`, and the host's own fields, as `detail`, whose type the host's
-//! [`OpsHost`](runkon_ops::OpsHost) chooses:
+//! [`OpsHost`](runkon_ops::OpsHost) chooses. An item whose base the host found conflicting,
+//! for its merge to resolve at the item's turn, has the files and when they were found as
+//! `base_conflict`, and waits for `base_conflict` until its phase starts; `GET /needs-person`
+//! doesn't list it. The host sets and clears the mark with
+//! [`QueueOps::set_base_conflict`](runkon_ops::QueueOps::set_base_conflict) and
+//! [`clear_base_conflict`](runkon_ops::QueueOps::clear_base_conflict); no route does:
 //!
 //! ```
 //! use std::sync::Arc;
