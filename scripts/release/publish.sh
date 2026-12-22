@@ -17,6 +17,9 @@
 #      (and runkon-ops, if it isn't there yet):
 #        cargo publish -p runkon-pool && cargo publish -p runkon-ops &&
 #          cargo publish -p runkon-http
+#      For runkon-stats, after the runkon-pool and runkon-flow of the same release:
+#        cargo publish -p runkon-pool && cargo publish -p runkon-flow &&
+#          cargo publish -p runkon-stats
 #   2. Add the trusted publisher (this repo and release.yml) in each new crate's settings on
 #      crates.io.
 # The workflow then publishes the rest: this script skips versions already there.
@@ -29,7 +32,7 @@ if [[ "${1:-}" == "--dry-run" ]]; then
   dry_run=(--dry-run)
 fi
 
-crates=(runkon-pool runkon-ops runkon-http runkon-runtimes runkon-flow runkon-queue runkon-flow-executors runkon-anthropic runkon-google runkon-notify)
+crates=(runkon-pool runkon-ops runkon-http runkon-runtimes runkon-flow runkon-stats runkon-queue runkon-flow-executors runkon-anthropic runkon-google runkon-notify)
 
 version=$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)
 [[ -n "$version" ]] || { echo "could not parse workspace version from Cargo.toml"; exit 1; }
