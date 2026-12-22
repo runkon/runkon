@@ -177,16 +177,6 @@ As built, every change's result also has `runner_live`, so a screen can say that
 
 As built (#375): `list` also refuses `invalid_limit` (1 to 500, 50 by default); `get` returns `RunDetail` (the `RunView`, its `StepView`s and child runs); `gate` refuses `run_not_found`, `gate_not_found` and `gate_not_waiting`; `answer_gate` also refuses `run_not_found` and `gate_not_found`, and returns `GateAnswered` with `next`, a `NextWait`: another `gate` of the run's tree, the `engine` that holds the run, the `runner`, `runner_stopped` when the run is queued but no runner is live, or the `host`. `resume` refuses `run_not_queued` also when `RunOps` has no queue, and resumes a child through the root of its tree. `answer_gate` answers only a gate that waits for a person: a `pr_approval`, `pr_checks` or `quality` gate is its resolver's to decide, and is refused as `gate_not_for_person`. Every refusal may carry `status`, the status of what it is about. The guarded write is a breaking change of `GateApprovalStore`: `approve_gate` and `reject_gate` take the run id, and return `GateAnswer::OtherRun` or `GateAnswer::NoGate` instead of writing, also for a step that doesn't exist. The cancel code the runner used is `runkon_queue::cancel::RunEnder`, which the runner and `RunOps::cancel` both call. The runs topic of the live updates carries the ids of the runs that changed.
 
-### Stats (later)
-
-`runkon-stats` (#393) computes figures from run history when they are asked for: usual times, time left, slow steps, rank, and the working time of a set of runs. It has no routes of its own yet. Later, and not part of #393:
-
-- **runkon-ops:** `StatsOps`, with `usual_time`, `run_stats` and `run_set_times`.
-- **runkon-http:**
-  - `GET /runs/{run}/stats`: time left, slow steps and rank;
-  - `GET /workflows/{workflow}/stats?scope_input=..&scope=..`: usual times per step;
-  - `POST /runs/times`: a body of at most 200 run ids.
-
 ## HTTP
 
 ```rust

@@ -190,7 +190,7 @@ A backend stores these documents as the crate gives them. It needn't understand 
 
 ## Runner tables
 
-These five tables belong to `runkon_queue::RunnerStore`, which the runner (`runkon_queue::Runner`) uses and a host that only uses the queue core needn't implement. The first two came with schema version 2, `runkon_queue_runner_pause` with version 3, `runkon_queue_gate_deaths` with version 5, and `runkon_queue_hold_log` with version 11; version 8 added the column `start_holds`. A backend implements `RunnerStore` on them and checks it with `runkon_test_support::runner_store_conformance!`. Each `RunnerStore` method is one atomic step, like a `QueueStore` method.
+These four tables belong to `runkon_queue::RunnerStore`, which the runner (`runkon_queue::Runner`) uses and a host that only uses the queue core needn't implement. The first two came with schema version 2, `runkon_queue_runner_pause` with version 3, and `runkon_queue_gate_deaths` with version 5; version 8 added the column `start_holds`. A backend implements `RunnerStore` on them and checks it with `runkon_test_support::runner_store_conformance!`. Each `RunnerStore` method is one atomic step, like a `QueueStore` method.
 
 ### `runkon_queue_runner`
 
@@ -246,28 +246,6 @@ The runner's pause, set by `RunnerStore::set_paused` from any process: the runne
 | `allow` | text | What may still start: `nothing`, or `finish_phases` (phases marked finishing). |
 | `allow_started_runs` | boolean (integer 0 or 1), default 0 | Whether suspended runs that already started may be granted places and resume. With `allow` it gives the four `PauseAllow` values: 0 is `Nothing` or `FinishPhases`, 1 is `StartedRuns` or `StartedRunsAndFinishPhases`. Came with version 6. |
 
-### `runkon_queue_hold_log`
-
-When the runner held each pool: one row per stretch of time a pool was in the runner's `holds`, from the heartbeat that first stored a hold on it to the one that stopped storing it. `holds` itself is overwritten at each heartbeat; this keeps the history, so a reader of run history can tell a run's wait for a usage limit (its pool wait while the pool was held) from a wait for a place. Read with `RunnerStore::hold_log(pool, since, until)`, which gives a pool's rows that overlap `[since, until)`, by `since`. Came with version 11.
-
-| Column | Type | Meaning |
-|---|---|---|
-| `id` | id | Primary key, a ULID the crate makes. |
-| `pool` | text | The pool's key. |
-| `reason` | text | The hold's reason, as of the heartbeat that opened the row. |
-| `since` | timestamp | The `now` of the heartbeat that first stored a hold on the pool. |
-| `ended_at` | timestamp, nullable | The `now` of the write that ended it; null while the pool is held. |
-
-Index: `(pool, since)`, for `hold_log`.
-
-Rows are written in the same atomic step as the runner's own writes, from their `now`:
-
-- A heartbeat compares the holds it stores with the stored ones, by pool. A pool that entered gets a row (unless it has an open one); a pool that left has its open row closed. A pool still held keeps its row, also when its reason changed, so unchanged holds write nothing.
-- The heartbeat after `drop_holds` stores no holds, so it closes every row.
-- `release_runner`, and `acquire_runner` when it takes over from a runner whose lease ran out, close every open row.
-
-`RunnerStore::records_hold_log` says whether a store keeps the log: `false` by default, `true` for both built-in stores (for SQLite, once migrated to version 11; until then the runner's writes log nothing). Both methods have defaults, so a host's own `RunnerStore` compiles unchanged.
-
 ## The wake counter
 
 The queue store raises the database's wake counter, `runkon_wake` (described in `storage/pool-tables.md`), in the same transaction as each write that can let an item start, and only when the write changed a row:
@@ -291,6 +269,6 @@ One row per schema migration applied to the store.
 | `description` | text | |
 | `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
 
-The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, version 5 adds `runkon_queue_gate_deaths`, version 6 adds the columns `stop_delivered` and `drop_holds_requested` to `runkon_queue_runner` and `allow_started_runs` to `runkon_queue_runner_pause`, version 7 adds the column `unique_key` to `runkon_queue_items`, with its unique index, version 8 adds the column `start_holds` to `runkon_queue_runner`, version 9 adds `runkon_wake`, the wake counter shared with the pool and workflow tables, version 10 adds `runkon_queue_base_conflicts`, and version 11 adds `runkon_queue_hold_log` with its index; `migrate` on an older database adds each table, column and index without losing a row. The defaults of version 6's columns leave a stored runner and pause with their meaning, and items stored before version 7 have no key until the host sets one with `update`. A runner stored before version 8 has no start holds until its next heartbeat, and items stored before version 10 have no base conflict. The index needs its column, so a migration adds the column first. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, version 5 adds `runkon_queue_gate_deaths`, version 6 adds the columns `stop_delivered` and `drop_holds_requested` to `runkon_queue_runner` and `allow_started_runs` to `runkon_queue_runner_pause`, version 7 adds the column `unique_key` to `runkon_queue_items`, with its unique index, version 8 adds the column `start_holds` to `runkon_queue_runner`, version 9 adds `runkon_wake`, the wake counter shared with the pool and workflow tables, and version 10 adds `runkon_queue_base_conflicts`; `migrate` on an older database adds each table, column and index without losing a row. The defaults of version 6's columns leave a stored runner and pause with their meaning, and items stored before version 7 have no key until the host sets one with `update`. A runner stored before version 8 has no start holds until its next heartbeat, and items stored before version 10 have no base conflict. The index needs its column, so a migration adds the column first. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
 These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.

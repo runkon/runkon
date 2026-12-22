@@ -526,15 +526,10 @@ impl FlowEngine {
         // `Waiting`: the `Running` write clears that, and a gate still pending sets it
         // again.
         let (token, generation) = state.lease_fence()?;
-        // `reopen_ended_run_at` also records the gap since the run ended as a wait, in the
-        // same write.
         if reopen_ended
-            && state.persistence.reopen_ended_run_at(
-                &state.workflow_run_id,
-                token,
-                generation,
-                chrono::Utc::now(),
-            )?
+            && state
+                .persistence
+                .reopen_ended_run(&state.workflow_run_id, token, generation)?
         {
             tracing::info!("resume: reopened run '{}'", state.workflow_run_id);
         } else {
@@ -559,10 +554,6 @@ impl FlowEngine {
                 }
             }
         }
-
-        // The status write above ends a pool wait the run was suspended on. Close any wait
-        // still open, as from a store whose status write doesn't.
-        close_open_pool_waits(state.persistence.as_ref(), &state.workflow_run_id);
 
         // A run started with a place (a queue item's, handed to the run that starts its
         // phase) takes it over now, before its first step needs the pool.
@@ -1345,33 +1336,6 @@ impl Drop for FlowEngine {
                 CancellationReason::EngineShutdown,
                 &entry.registry,
                 &entry.exec_info,
-            );
-        }
-    }
-}
-
-/// Close the open `pool` waits of `run_id` at the current time: the run is running again.
-/// Waits are reporting data, so a failed read or write is logged and never fails the run.
-fn close_open_pool_waits(persistence: &dyn WorkflowPersistence, run_id: &str) {
-    if !persistence.records_waits() {
-        return;
-    }
-    let waits = match persistence.run_waits(&[run_id.to_string()]) {
-        Ok(waits) => waits,
-        Err(e) => {
-            tracing::warn!("run {run_id}: could not read its waits to close them: {e}");
-            return;
-        }
-    };
-    let now = chrono::Utc::now();
-    for wait in waits
-        .iter()
-        .filter(|w| w.kind == crate::types::RunWaitKind::Pool && w.ended_at.is_none())
-    {
-        if let Err(e) = persistence.close_run_wait(&wait.id, now) {
-            tracing::warn!(
-                "run {run_id}: could not close its pool wait {}: {e}",
-                wait.id
             );
         }
     }
