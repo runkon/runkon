@@ -15,11 +15,14 @@ trap 'rm -rf "${tmp}"' EXIT
 # The script sources lib-path.sh and lib-diff-range.sh from the pipeline base,
 # which neither this repo nor CI has. These stubs follow the contract of the
 # base's .conductor/scripts/lib-path.sh and lib-diff-range.sh (pipeline base
-# 0.34.0): lib_path prints the library's path, resolve_diff_range sets
-# DIFF_ARGS and DIFF_DESC, and changed_files_to writes the NUL-separated
-# changed names to its argument and fails when git fails. Here the range is
-# always SINCE..HEAD. The script prefers a lib-path.sh next to itself, so the
-# stub is used only while .conductor/scripts/lib-path.sh doesn't exist.
+# 0.40.1): lib_path prints the library's path, resolve_diff_range sets
+# DIFF_ARGS, DIFF_PATHS and DIFF_DESC, and changed_files_to FILE [opts...]
+# writes the NUL-separated changed names to FILE, limited to DIFF_PATHS behind
+# `--`, and fails when git fails. DIFF_PATHS comes from SCOPE_PATHS, a JSON
+# array of paths; empty, [] or an unfilled {{...}} means no limit. Here the
+# range is always SINCE..HEAD. The script prefers a lib-path.sh next to
+# itself, so the stub is used only while .conductor/scripts/lib-path.sh
+# doesn't exist.
 mkdir -p "${tmp}/base/scripts"
 cat >"${tmp}/base/scripts/lib-path.sh" <<'STUB'
 lib_path() {
@@ -30,9 +33,15 @@ cat >"${tmp}/base/scripts/lib-diff-range.sh" <<'STUB'
 resolve_diff_range() {
   DIFF_ARGS=("${SINCE}" HEAD)
   DIFF_DESC="commits since ${SINCE:0:8}"
+  DIFF_PATHS=()
+  local raw="${SCOPE_PATHS:-}" path
+  [ -n "$raw" ] && [[ "$raw" != *"{{"* ]] || return 0
+  while IFS= read -r -d '' path; do
+    [ -n "$path" ] && DIFF_PATHS+=(":(literal)$path")
+  done < <(printf '%s' "$raw" | jq -j '.[] | . + "\u0000"')
 }
 changed_files_to() {
-  if ! git diff "${DIFF_ARGS[@]}" --name-only -z > "$1"; then
+  if ! git diff "${DIFF_ARGS[@]}" --name-only -z "${@:2}" ${DIFF_PATHS[@]+-- "${DIFF_PATHS[@]}"} > "$1"; then
     echo "ERROR: git diff ${DIFF_ARGS[*]} failed." >&2
     return 1
   fi
@@ -55,6 +64,7 @@ out=""
 status=0
 repo=""
 since=""
+scope_paths=""
 repos=0
 
 fail() {
@@ -69,6 +79,7 @@ start() {
   out=""
   status=0
   since=""
+  scope_paths=""
   repos=$((repos + 1))
   repo="${tmp}/repo-${repos}"
   mkdir -p "${repo}"
@@ -91,12 +102,13 @@ base() {
   since=$(git -C "${repo}" rev-parse HEAD)
 }
 
-# run: commits the change and runs the script on base..HEAD.
+# run: commits the change and runs the script on base..HEAD, with the case's
+# scope_paths as SCOPE_PATHS ("" for no limit).
 run() {
   git -C "${repo}" add -A
   git -C "${repo}" commit -q -m change
   status=0
-  out=$(cd "${repo}" && SINCE="${since}" "${script}" 2>&1) || status=$?
+  out=$(cd "${repo}" && SINCE="${since}" SCOPE_PATHS="${scope_paths}" "${script}" 2>&1) || status=$?
 }
 
 markers() {
@@ -445,6 +457,66 @@ fn count_items(conn: &Connection) -> i64 {
 RS
 run
 assert_silent
+finish
+
+# --- SCOPE_PATHS: a conflict-resolution re-review limits the files (#4211).
+start "scope paths: a schema change outside the scoped files"
+put runkon-queue/src/schema.rs <<'RS'
+pub const QUEUE_SCHEMA_VERSION: i64 = 2;
+RS
+put runkon-queue/src/phase.rs <<'RS'
+pub fn first_phase(phases: &[String]) -> Option<&String> {
+    phases.first()
+}
+RS
+base
+put runkon-queue/src/schema.rs <<'RS'
+pub const QUEUE_SCHEMA_VERSION: i64 = 3;
+RS
+put runkon-queue/src/phase.rs <<'RS'
+pub fn first_phase(phases: &[String]) -> Option<&String> {
+    phases.iter().next()
+}
+RS
+scope_paths='["runkon-queue/src/phase.rs"]'
+run
+assert_silent
+finish
+
+start "scope paths: the scoped files include the schema change"
+put runkon-queue/src/schema.rs <<'RS'
+pub const QUEUE_SCHEMA_VERSION: i64 = 2;
+RS
+put runkon-queue/src/phase.rs <<'RS'
+pub fn first_phase(phases: &[String]) -> Option<&String> {
+    phases.first()
+}
+RS
+base
+put runkon-queue/src/schema.rs <<'RS'
+pub const QUEUE_SCHEMA_VERSION: i64 = 3;
+RS
+put runkon-queue/src/phase.rs <<'RS'
+pub fn first_phase(phases: &[String]) -> Option<&String> {
+    phases.iter().next()
+}
+RS
+scope_paths='["runkon-queue/src/phase.rs", "runkon-queue/src/schema.rs"]'
+run
+assert_emits
+finish
+
+start "scope paths: an unfilled {{scope_paths}} means no limit"
+put runkon-queue/src/schema.rs <<'RS'
+pub const QUEUE_SCHEMA_VERSION: i64 = 2;
+RS
+base
+put runkon-queue/src/schema.rs <<'RS'
+pub const QUEUE_SCHEMA_VERSION: i64 = 3;
+RS
+scope_paths='{{scope_paths}}'
+run
+assert_emits
 finish
 
 if [[ $failures -gt 0 ]]; then

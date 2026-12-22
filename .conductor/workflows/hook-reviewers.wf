@@ -8,24 +8,43 @@ workflow hook-reviewers {
   }
 
   // The inputs the base review-pr passes to hook-reviewers. A child doesn't see the
-  // parent's variables, so a hook declares all five; previous_round and user_decisions
-  // feed the shared review-diff-scope prompt.
+  // parent's variables, so a hook declares all seven; previous_round, user_decisions and
+  // scope_paths feed the shared review-diff-scope prompt, scope_paths (a JSON array, "" or []
+  // for no limit, #4211) also the detect step, and only_reviewers is review-pr's selection in
+  // a disputed-only re-review (#3720), "" otherwise.
   inputs {
     base_branch default = ""
     scope default = "full"
     since default = ""
+    scope_paths default = ""
     previous_round default = ""
     user_decisions default = ""
+    only_reviewers default = ""
   }
 
   // DB Migrations: fires when the diff changes the SQLite schema or the SQL that runs
-  // against it (#182). An incremental review decides from the commits since the last one.
+  // against it (#182). An incremental review decides from the commits since the last one,
+  // limited to scope_paths when a conflict-resolution re-review sets it. The detection reads
+  // the changed lines, so it isn't a path-only [[review.reviewers]] entry (#414).
   script detect-db-migrations {
     run = ".conductor/scripts/detect-db-migrations.sh"
     env = {
       BASE_BRANCH = "{{base_branch}}"
       SCOPE       = "{{scope}}"
       SINCE       = "{{since}}"
+      SCOPE_PATHS = "{{scope_paths}}"
+    }
+  }
+
+  // Whether DB Migrations runs (#3720): without only_reviewers, on its detect marker; with it,
+  // only when selected. Not named select-reviewers: the aggregator reads the last
+  // select-reviewers entry (review-pr's) for the carried reviewers. Never named review-*.
+  script select-hook-reviewers {
+    run = ".conductor/scripts/select-reviewers"
+    env = {
+      ONLY_REVIEWERS = "{{only_reviewers}}"
+      PRIOR_CONTEXTS = "{{prior_contexts}}"
+      REVIEWERS      = "review-db-migrations:detect-db-migrations.has_db_migrations"
     }
   }
 
@@ -35,6 +54,6 @@ workflow hook-reviewers {
     output    = "review-findings"
     with      = ["review-diff-scope", "off-diff-findings"]
     fail_fast = false
-    call review-db-migrations { retries = 1  if = "detect-db-migrations.has_db_migrations" }
+    call review-db-migrations { retries = 1  if = "select-hook-reviewers.run_review_db_migrations" }
   }
 }
