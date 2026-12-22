@@ -1,5 +1,15 @@
 # Changelog — runkon-queue
 
+## 0.23.0 — Breaking
+
+- **Added:** a base-conflict mark on a queue item: the host found that merging the new base into the item's work conflicts, and its merge resolves it at the item's turn, with no person. `BaseConflict { files, since }`; `QueueItem::set_base_conflict(files, now)`, refused on a done or parked item, and `QueueItem::clear_base_conflict()`, which works in any state and returns whether there was a mark. Write the item with `QueueStore::update`. No queue transition sets or clears the mark, and the item keeps its place, phase, claim and turn: the runner doesn't read it. When the merge fails to resolve the conflict, park the item with the files in the reason and clear the mark in the same write. See `docs/queue-runner.md`, "A base conflict to resolve at its turn".
+- **Changed (breaking):** `QueueItem` has a new field, `base_conflict: Option<BaseConflict>`. Code that builds a `QueueItem` with a struct literal adds `base_conflict: None`; an item in JSON from an older build reads with none. An outside `QueueStore` must store the field and return it whole from every read, keep it through `reposition` and the claim calls, and drop it with the item; `runkon_test_support::queue_store_conformance!` checks it.
+- **Changed (breaking):** `Wait` has a new variant, `Wait::BaseConflict(BaseConflict)` (tag `base_conflict`), which `wait_for` reports for an item about to start a phase with the mark, after a person, a blocker and an `after` hold and before the pause, the host's hold, a pool place, a stopped runner and a usage hold. An exhaustive `match` on `Wait` adds an arm.
+- **Changed (breaking):** queue schema version 10 (`QUEUE_SCHEMA_VERSION = 10`) adds the table `runkon_queue_base_conflicts`. Run `SchemaStore::migrate` at startup; stored items keep their rows and read with no mark. A build older than this one refuses the migrated database, so upgrade every process that opens it.
+
+- **Added:** `QueueHost::pool_priority(item, phase, waiting_since, now)`, so a host chooses the priority a queue item's pool waiters rank by (lower first). The runner asks it as an item lines up to start a phase (with that phase), for `RunStart::pool_priority` and `RunResume::pool_priority` (with the phase the item is in), and at every poll for each of the item's waiters, with `waiting_since` set, calling `PoolStore::set_priority` only when the answer changed. The default answers the item's position, so a host that doesn't implement it sees no change. A run whose gate was answered isn't asked about and still goes first. See `docs/queue-runner.md`, "Choosing a waiter's priority".
+- **Added:** `HOST_PRIORITY_MIN` (`i64::MIN / 2`): the runner raises a `pool_priority` answer below it to it, so runs whose gate was answered, which wait below it, stay ahead of every answer, `i64::MIN` included.
+
 ## 0.22.0 — Breaking
 
 - **Added:** `queue_busy_in(items, runs, now)`, which answers as `queue_busy` does from open items the caller has already read with `QueueStore::list_open`, so a caller that needs the items anyway reads them once.

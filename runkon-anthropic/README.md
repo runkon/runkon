@@ -18,7 +18,7 @@ Two ways to invoke Claude inside a `runkon-flow` workflow, both implementing `ru
 
 ```toml
 [dependencies]
-runkon-anthropic = "0.22.0-alpha"
+runkon-anthropic = "0.23.0-alpha"
 ```
 
 Optional features:

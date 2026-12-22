@@ -1,5 +1,10 @@
 # Changelog — runkon-ops
 
+## 0.23.0 — Breaking
+
+- **Added:** `ItemView::base_conflict`, the host's mark that merging the new base into the item's work conflicts, for its merge to resolve at the item's turn: the files and when they were found. Its `wait` is `Wait::BaseConflict` while it waits to start a phase. The `utoipa` schema of `ItemView` has the field.
+- **Added:** `QueueOps::set_base_conflict(item, files, now)` and `QueueOps::clear_base_conflict(item, now)`, the host's own calls to set and clear the mark. They don't ask `OpsHost::may`, and `QueueChanges` doesn't have them. Setting refuses `item_done` and `item_parked`; both refuse `invalid_item_id`, `item_not_found` and `changed_meanwhile`. The item keeps its place and turn. `clear_base_conflict` returns a `BaseConflictCleared` (`item`, `cleared`, `runner_live`). `RunOps::needs_person` doesn't list an item with the mark.
+
 ## 0.22.0 — Breaking
 
 - **Added:** `QueueOps`, the queue's reads, over a runner's `RunnerStores` from any process with no runner in it. `list(filter, now)` returns a `QueueView` (the runner as a `RunnerView`, whether the queue is `busy`, the pause while it holds, and the open items or, with `ItemFilter::All`, all of them), and `get(item, now)` one item's `ItemView`. An `ItemView` has runkon's fields, what the item waits for (`wait`, worked out by `runkon_queue::wait_for` from facts gathered here) and the host's own `detail`. A call reads the items, the pools and the runner once each, however many items there are. With no runner live, an item that could start waits for `RunnerStopped`. No claim token or lease generation is shown.
