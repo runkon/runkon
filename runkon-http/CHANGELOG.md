@@ -1,5 +1,11 @@
 # Changelog — runkon-http
 
+## 0.24.0 — Breaking
+
+- **Added:** the pool endpoints show a process outside any run among a pool's holders and waiters, as `{"kind": "process", "id": …, "label": …}` labelled by its own label, and the API description's `Holder` schema has the `process` variant.
+
+- **Changed:** a pool's body has `unlimited` and `external`, and its `capacity` is `null` for an unlimited pool. `PUT` and `DELETE /pools/{pool}/capacity` may refuse with `pool_unlimited` (422), and the API description lists it.
+
 ## 0.23.0 — Breaking
 
 - **Added:** the item views of `GET /queue` and `GET /queue/{item}` (and every result with an item) show an item's base conflict as `base_conflict`, with the conflicting files and when they were found, and its wait as `base_conflict` until its phase starts; `GET /needs-person` doesn't list it. The API description has the field and the wait. The host sets and clears the mark with `QueueOps`; no route does.
