@@ -50,7 +50,10 @@
 /// for runs made in the same millisecond, the refused limits and cursors, and the
 /// definition snapshot left out with its flag set, and step usage: rows written and read
 /// back, a write for a missing run refused, `run_usage` sums with and without child runs,
-/// and each listed run's own totals. With `newer_schema`, it checks that a
+/// and each listed run's own totals, `get_runs` for several ids, and run waits: rows opened, read back and closed
+/// once, a pool wait opened by `set_run_waiting` and closed by a status write (never on an
+/// ancestor), and the gap before a resume written by `reopen_ended_run_at` only when it
+/// reopens the run. With `newer_schema`, it checks that a
 /// newer schema is refused; with `dismiss`, that dismissed runs are left out by default
 /// and listed on request.
 #[macro_export]
@@ -72,7 +75,10 @@ macro_rules! flow_store_conformance {
             };
             use ::runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
             use ::runkon_flow::engine_error::EngineError;
-            use ::runkon_flow::types::{GateWait, StepUsage, UsageTotals, WaitingOn, WorkflowRun};
+            use ::runkon_flow::types::{
+                GateWait, NewRunWait, RunWaitKind, RunWaitRow, StepUsage, UsageTotals, WaitingOn,
+                WorkflowRun, WorkflowRunStep,
+            };
             use ::runkon_flow::CancellationReason;
             use $crate::FakeClock;
 
@@ -1035,6 +1041,131 @@ macro_rules! flow_store_conformance {
                 );
             }
 
+            /// An input filter keeps the runs whose input has exactly that value, alone and
+            /// with a status filter; a run without the input is a non-match.
+            #[test]
+            fn list_runs_filters_by_input() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let a = new_run(p, None, clock.now());
+                let b = new_run(p, None, clock.now());
+                let c = new_run(p, None, clock.now());
+                let _no_inputs = new_run(p, None, clock.now());
+                let inputs = |v: &str| {
+                    ::std::collections::HashMap::from([("repo".to_string(), v.to_string())])
+                };
+                store.set_run_inputs(&a, &inputs("x"));
+                store.set_run_inputs(&b, &inputs("y"));
+                store.set_run_inputs(&c, &inputs("x"));
+
+                assert_eq!(
+                    page(p, &RunFilter::new().input_equals("repo", "x"), None, 10),
+                    newest_first(&[&a, &c])
+                );
+                assert!(page(p, &RunFilter::new().input_equals("repo", "z"), None, 10).is_empty());
+                assert!(page(p, &RunFilter::new().input_equals("other", "x"), None, 10).is_empty());
+                let both = RunFilter::new()
+                    .input_equals("repo", "x")
+                    .statuses([WorkflowRunStatus::Pending, WorkflowRunStatus::Running]);
+                assert_eq!(page(p, &both, None, 10), newest_first(&[&a, &c]));
+                let none = RunFilter::new()
+                    .input_equals("repo", "x")
+                    .statuses([WorkflowRunStatus::Completed]);
+                assert!(page(p, &none, None, 10).is_empty());
+            }
+
+            /// `created_since` keeps the runs created at or after the time, and combines
+            /// with the other filters.
+            #[test]
+            fn list_runs_filters_by_created_since() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+                let old_a = new_run(p, None, clock.now());
+                let old_b = listed_run(p, "other", None, None, clock.now());
+                wait();
+                let since = ::chrono::Utc::now();
+                wait();
+                let new_a = new_run(p, None, clock.now());
+                let new_b = listed_run(p, "other", None, None, clock.now());
+
+                assert_eq!(
+                    page(p, &RunFilter::new().created_since(since), None, 10),
+                    newest_first(&[&new_a, &new_b])
+                );
+                assert_eq!(
+                    page(p, &RunFilter::new(), None, 10),
+                    newest_first(&[&old_a, &old_b, &new_a, &new_b])
+                );
+                assert_eq!(
+                    page(p, &RunFilter::new().created_since(since).workflow_name("wf"), None, 10),
+                    std::slice::from_ref(&new_a)
+                );
+                let later = ::chrono::Utc::now() + ::chrono::Duration::hours(1);
+                assert!(page(p, &RunFilter::new().created_since(later), None, 10).is_empty());
+            }
+
+            /// `get_runs` reads several runs in one call, newest first, each once, leaving
+            /// out an id with no run.
+            #[test]
+            fn get_runs_reads_several_runs() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let a = listed_run(p, "wf", None, None, clock.now());
+                let b = listed_run(p, "wf", Some(&a), None, clock.now());
+                let _c = listed_run(p, "wf", None, None, clock.now());
+
+                let ids = |wanted: &[&str]| -> Vec<String> {
+                    let wanted: Vec<String> = wanted.iter().map(|id| id.to_string()).collect();
+                    p.get_runs(&wanted)
+                        .expect("get_runs")
+                        .into_iter()
+                        .map(|r| r.id)
+                        .collect()
+                };
+                assert_eq!(
+                    ids(&[&a, "01ARZ3NDEKTSV4RRFFQ69G5FAV", &b, &a]),
+                    newest_first(&[&a, &b])
+                );
+                assert!(ids(&[]).is_empty());
+            }
+
+            /// `child_runs` lists the direct children of every run asked for in one call,
+            /// newest first, each once, and none of an unlisted run's.
+            #[test]
+            fn child_runs_lists_the_children_of_several_runs() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let root_a = listed_run(p, "wf", None, None, clock.now());
+                let root_b = listed_run(p, "wf", None, None, clock.now());
+                let root_c = listed_run(p, "wf", None, None, clock.now());
+                let child_a = listed_run(p, "wf", Some(&root_a), None, clock.now());
+                let child_b = listed_run(p, "wf", Some(&root_b), None, clock.now());
+                let _child_c = listed_run(p, "wf", Some(&root_c), None, clock.now());
+                let grandchild = listed_run(p, "wf", Some(&child_a), None, clock.now());
+
+                let ids = |parents: &[&String]| -> Vec<String> {
+                    let parents: Vec<String> = parents.iter().map(|id| (*id).clone()).collect();
+                    p.child_runs(&parents)
+                        .expect("child_runs")
+                        .into_iter()
+                        .map(|r| r.id)
+                        .collect()
+                };
+                assert_eq!(
+                    ids(&[&root_a, &root_b, &root_a]),
+                    newest_first(&[&child_a, &child_b]),
+                    "the children of both, each once, without the grandchild"
+                );
+                assert_eq!(ids(&[&child_a]), vec![grandchild]);
+                assert!(ids(&[]).is_empty());
+                assert!(ids(&[&child_b]).is_empty());
+            }
+
             /// Filters combine: a run is listed only when every condition holds.
             #[test]
             fn list_runs_combines_filters() {
@@ -1297,6 +1428,78 @@ macro_rules! flow_store_conformance {
                 assert_eq!(totals.output_tokens, Some(8));
             }
 
+            /// `run_usage_many` gives each run's `run_usage` in one call: a run with no
+            /// rows has no entry, and the trees of two runs don't mix.
+            #[test]
+            fn run_usage_many_matches_run_usage_for_each_run() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let root = new_run(p, None, clock.now());
+                let child = new_run(p, Some(&root), clock.now());
+                let other = new_run(p, None, clock.now());
+                let quiet = new_run(p, None, clock.now());
+                p.record_step_usage(&root, "s", 0, &usage(1, Some(0.5)), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&child, "s", 0, &usage(10, Some(0.25)), clock.now())
+                    .expect("record_step_usage");
+                p.record_step_usage(&other, "s", 0, &usage(100, None), clock.now())
+                    .expect("record_step_usage");
+
+                let ids = vec![root.clone(), child.clone(), other.clone(), quiet.clone()];
+                for include_children in [false, true] {
+                    let many = p.run_usage_many(&ids, include_children).expect("run_usage_many");
+                    assert!(!many.contains_key(&quiet), "a run with no rows has no entry");
+                    for id in &ids {
+                        assert_eq!(
+                            many.get(id),
+                            p.run_usage(id, include_children).expect("run_usage").as_ref(),
+                            "run {id}, include_children = {include_children}"
+                        );
+                    }
+                }
+                let tree = p.run_usage_many(&ids, true).expect("run_usage_many");
+                assert_eq!(tree[&root].input_tokens, Some(11), "the root and its child");
+                assert_eq!(tree[&other].input_tokens, Some(100));
+                assert!(p.run_usage_many(&[], true).expect("run_usage_many").is_empty());
+            }
+
+            /// `get_steps_many` gives each run's rows in position order, an empty list for
+            /// a run with none, and never another run's rows.
+            #[test]
+            fn get_steps_many_matches_get_steps_for_each_run() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (first, gen_first) = running_run(p, None, "tok-a", clock.now());
+                let (second, gen_second) = running_run(p, None, "tok-b", clock.now());
+                let (empty, _) = running_run(p, None, "tok-c", clock.now());
+                for (run_id, generation, rows) in [(&first, gen_first, 3), (&second, gen_second, 2)] {
+                    for position in (0..rows).rev() {
+                        let mut step = new_step(run_id, generation, true);
+                        step.position = position;
+                        p.insert_step(step, clock.now()).expect("insert_step");
+                    }
+                }
+
+                let ids = vec![first.clone(), second.clone(), empty.clone()];
+                let many = p.get_steps_many(&ids).expect("get_steps_many");
+                assert_eq!(many.len(), 3);
+                let keys = |rows: &[WorkflowRunStep]| -> Vec<(String, i64)> {
+                    rows.iter().map(|s| (s.id.clone(), s.position)).collect()
+                };
+                for id in &ids {
+                    assert_eq!(
+                        keys(&many[id]),
+                        keys(&p.get_steps(id).expect("get_steps")),
+                        "run {id}"
+                    );
+                }
+                let positions: Vec<i64> = many[&first].iter().map(|s| s.position).collect();
+                assert_eq!(positions, vec![0, 1, 2]);
+                assert!(many[&empty].is_empty());
+            }
+
             /// With `include_children`, `run_usage` adds the run's children and their
             /// children, never another root's; without it, only the run's own rows.
             #[test]
@@ -1390,6 +1593,212 @@ macro_rules! flow_store_conformance {
                     Some(15),
                     "a filter on several statuses carries the totals too"
                 );
+            }
+
+            fn pool_wait_of(run_id: &str, since: Time) -> WaitingOn {
+                WaitingOn::Resource {
+                    run_id: run_id.to_string(),
+                    pool: ::runkon_flow::types::PoolKey::new("agents"),
+                    step: "step".to_string(),
+                    since: since.to_rfc3339(),
+                }
+            }
+
+            fn waits_of(p: &dyn WorkflowPersistence, run_id: &str) -> Vec<RunWaitRow> {
+                p.run_waits(&[run_id.to_string()]).expect("run_waits")
+            }
+
+            /// A wait opened, read back, and closed once: a second close and an unknown id
+            /// change nothing. Both built-in stores record waits.
+            #[test]
+            fn run_waits_round_trip() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                assert!(p.records_waits());
+                let id = new_run(p, None, clock.now());
+                let other = new_run(p, None, clock.now());
+                let opened = clock.advance(5);
+                let wait_id = p
+                    .open_run_wait(NewRunWait {
+                        run_id: id.clone(),
+                        step_id: Some("step-1".to_string()),
+                        kind: RunWaitKind::External,
+                        detail: "checks".to_string(),
+                        started_at: opened,
+                    })
+                    .expect("open_run_wait")
+                    .expect("a store that records waits returns the row's id");
+                assert!(::ulid::Ulid::from_string(&wait_id).is_ok(), "{wait_id}");
+
+                let rows = waits_of(p, &id);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].id, wait_id);
+                assert_eq!(rows[0].run_id, id);
+                assert_eq!(rows[0].step_id.as_deref(), Some("step-1"));
+                assert_eq!(rows[0].kind, RunWaitKind::External);
+                assert_eq!(rows[0].detail, "checks");
+                assert_time(Some(rows[0].started_at.as_str()), opened, "started_at");
+                assert!(rows[0].ended_at.is_none());
+                assert!(waits_of(p, &other).is_empty());
+                assert!(p.run_waits(&[]).expect("run_waits").is_empty());
+
+                let closed = clock.advance(7);
+                assert!(p.close_run_wait(&wait_id, closed).expect("close_run_wait"));
+                assert!(!p.close_run_wait(&wait_id, clock.advance(1)).expect("close twice"));
+                assert!(!p.close_run_wait("no-such-wait", clock.now()).expect("unknown id"));
+                let rows = waits_of(p, &id);
+                assert_time(rows[0].ended_at.as_deref(), closed, "ended_at, from the first close");
+
+                assert!(matches!(
+                    p.open_run_wait(NewRunWait {
+                        run_id: "missing".to_string(),
+                        step_id: None,
+                        kind: RunWaitKind::Pool,
+                        detail: "agents".to_string(),
+                        started_at: clock.now(),
+                    }),
+                    Err(EngineError::Persistence(_))
+                ));
+            }
+
+            /// `run_waits` reads the rows of several runs at once, by `started_at`.
+            #[test]
+            fn run_waits_reads_several_runs_in_order() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let a = new_run(p, None, clock.now());
+                let b = new_run(p, None, clock.now());
+                let c = new_run(p, None, clock.now());
+                let open = |run_id: &str, at: Time| {
+                    p.open_run_wait(NewRunWait {
+                        run_id: run_id.to_string(),
+                        step_id: None,
+                        kind: RunWaitKind::Pool,
+                        detail: "agents".to_string(),
+                        started_at: at,
+                    })
+                    .expect("open_run_wait")
+                    .expect("an id")
+                };
+                let late = open(&a, clock.advance(30));
+                let early = open(&b, clock.advance(-20));
+                let _elsewhere = open(&c, clock.now());
+                let rows = p
+                    .run_waits(&[a.clone(), b.clone()])
+                    .expect("run_waits");
+                assert_eq!(
+                    rows.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+                    vec![early, late]
+                );
+            }
+
+            /// `set_run_waiting` on the run's own pool wait opens one `pool` row from the
+            /// wait's `since`; setting it again opens no second one; an ancestor showing
+            /// the wait gets none; an applied status write closes it at its `now`.
+            #[test]
+            fn a_pool_wait_is_recorded_by_the_wait_and_status_writes() {
+                use WorkflowRunStatus::*;
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (parent, _) = running_run(p, None, "parent", clock.now());
+                let (child, gen) = running_run(p, Some(&parent), "child", clock.now());
+
+                let since = clock.advance(10);
+                let wait = pool_wait_of(&child, since);
+                assert!(p.set_run_waiting(&child, "child", gen, &wait).unwrap());
+                clock.advance(3);
+                assert!(p.set_run_waiting(&child, "child", gen, &wait).unwrap());
+                let rows = waits_of(p, &child);
+                assert_eq!(rows.len(), 1, "setting the same wait again opens no second row");
+                assert_eq!(rows[0].kind, RunWaitKind::Pool);
+                assert_eq!(rows[0].detail, "agents");
+                assert!(rows[0].step_id.is_none());
+                assert_time(Some(rows[0].started_at.as_str()), since, "started_at, the wait's since");
+                assert!(rows[0].ended_at.is_none());
+                assert_eq!(run(p, &parent).status, Waiting, "the parent shows the wait");
+                assert!(waits_of(p, &parent).is_empty(), "the parent gets no row");
+
+                // A person wait opens no row.
+                let (gated, gated_gen) = running_run(p, None, "gated", clock.now());
+                assert!(p
+                    .set_run_waiting(&gated, "gated", gated_gen, &person_wait(&gated, clock.now()))
+                    .unwrap());
+                assert!(waits_of(p, &gated).is_empty());
+
+                // The resume's `running` write closes it.
+                let resumed = clock.advance(20);
+                assert_eq!(
+                    p.update_run_status_fenced(&child, "child", gen, Running, None, None, resumed)
+                        .unwrap(),
+                    RunStatusWrite::Applied
+                );
+                let rows = waits_of(p, &child);
+                assert_time(rows[0].ended_at.as_deref(), resumed, "ended_at, the resume's now");
+
+                // A cancel of a waiting run closes its open row too.
+                let since = clock.advance(5);
+                assert!(p
+                    .set_run_waiting(&child, "child", gen, &pool_wait_of(&child, since))
+                    .unwrap());
+                assert_eq!(waits_of(p, &child).len(), 2, "a new wait opens a new row");
+                let cancelled = clock.advance(5);
+                assert_eq!(
+                    p.update_run_status(&child, Cancelled, None, None, cancelled).unwrap(),
+                    RunStatusWrite::Applied
+                );
+                let rows = waits_of(p, &child);
+                assert!(rows.iter().all(|r| r.ended_at.is_some()), "{rows:?}");
+                assert_time(rows[1].ended_at.as_deref(), cancelled, "ended_at, the cancel's now");
+            }
+
+            /// `reopen_ended_run_at` writes the closed `stopped` gap from the old `ended_at`
+            /// to its `now`, with the old status, and only when it reopens the run.
+            #[test]
+            fn reopen_ended_run_at_records_the_gap() {
+                use WorkflowRunStatus::*;
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+
+                for ended in [Failed, Stopped] {
+                    let (id, gen) = running_run(p, None, "tok", clock.now());
+                    let at = clock.advance(5);
+                    assert_eq!(
+                        p.update_run_status_fenced(&id, "tok", gen, ended.clone(), None, None, at)
+                            .unwrap(),
+                        RunStatusWrite::Applied
+                    );
+                    assert!(is_lease_lost(&p.reopen_ended_run_at(&id, "other", gen, clock.now())));
+                    assert!(waits_of(p, &id).is_empty(), "{ended}: a refused reopen writes none");
+                    let resumed = clock.advance(60);
+                    assert!(p.reopen_ended_run_at(&id, "tok", gen, resumed).unwrap(), "{ended}");
+                    assert_eq!(run(p, &id).status, Running);
+                    let rows = waits_of(p, &id);
+                    assert_eq!(rows.len(), 1, "{ended}");
+                    assert_eq!(rows[0].kind, RunWaitKind::Stopped);
+                    assert_eq!(rows[0].detail, ended.to_string());
+                    assert_time(Some(rows[0].started_at.as_str()), at, "started_at, the old ended_at");
+                    assert_time(rows[0].ended_at.as_deref(), resumed, "ended_at, the reopen's now");
+                }
+
+                for terminal in [Completed, Cancelled] {
+                    let (id, gen) = running_run(p, None, "tok", clock.now());
+                    let at = clock.advance(5);
+                    assert_eq!(
+                        p.update_run_status_fenced(&id, "tok", gen, terminal.clone(), None, None, at)
+                            .unwrap(),
+                        RunStatusWrite::Applied
+                    );
+                    assert!(!p.reopen_ended_run_at(&id, "tok", gen, clock.advance(5)).unwrap());
+                    assert!(waits_of(p, &id).is_empty(), "{terminal}: not reopened, no gap");
+                }
+
+                let (id, gen) = running_run(p, None, "tok", clock.now());
+                assert!(!p.reopen_ended_run_at(&id, "tok", gen, clock.now()).unwrap());
+                assert!(waits_of(p, &id).is_empty(), "a running run has no gap");
             }
 
             $(

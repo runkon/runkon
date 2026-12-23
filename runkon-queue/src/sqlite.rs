@@ -18,6 +18,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
+use runkon_pool::PoolKey;
 use rusqlite::{
     params, params_from_iter, Connection, Params, Row, Transaction, TransactionBehavior,
 };
@@ -38,8 +39,8 @@ use crate::placement::{first_unstarted, reposition_moves, EnqueueBatch, Placemen
 use crate::remember::RememberedResult;
 use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
-    acquire_runner_on, GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim, RunnerInfo,
-    RunnerLease, RunnerRecord, RunnerStore, StartHold,
+    acquire_runner_on, hold_log_plan, GateDeath, HoldLogEntry, Pause, PauseAllow, PoolHold,
+    RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::state::PhaseState;
@@ -190,13 +191,23 @@ CREATE TABLE IF NOT EXISTS runkon_queue_gate_deaths (
     state       TEXT NOT NULL CHECK (state IN ('waiting', 'resumed')),
     recorded_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS runkon_queue_hold_log (
+    id       TEXT NOT NULL PRIMARY KEY,
+    pool     TEXT NOT NULL,
+    reason   TEXT NOT NULL,
+    since    TEXT NOT NULL,
+    ended_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_runkon_queue_hold_log_pool_since
+    ON runkon_queue_hold_log (pool, since);
 ";
 
 /// The migrations [`SchemaStore::migrate`] records, by version. Every table in
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
 /// adds only the tables and indexes of the later versions. Columns a later version added to
 /// a table are in [`ADDED_COLUMNS`], and are added first: an index may need one.
-const MIGRATIONS: [(i64, &str); 10] = [
+const MIGRATIONS: [(i64, &str); 11] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
@@ -210,6 +221,7 @@ const MIGRATIONS: [(i64, &str); 10] = [
     (8, "start holds"),
     (9, "the wake counter"),
     (10, "base conflicts"),
+    (11, "hold log"),
 ];
 
 /// The columns added to a table after the version that created it: the version that added
@@ -1914,13 +1926,86 @@ fn update_runner(
     Ok(())
 }
 
+/// The hold log's table. A database not yet migrated to version 11 lacks it: the runner's
+/// writes then log nothing rather than fail.
+const HOLD_LOG_TABLE: &str = "runkon_queue_hold_log";
+
+/// Log the change of the stored holds from `before` to `after` at `now` in the hold log,
+/// inside the write's transaction: open an entry for each pool that entered, unless it has
+/// an open one, and close the open entry of each pool that left.
+fn log_holds(
+    conn: &Connection,
+    op: &str,
+    before: &[PoolHold],
+    after: &[PoolHold],
+    now: DateTime<Utc>,
+) -> Result<(), QueueError> {
+    if before == after || !has_table(conn, op, HOLD_LOG_TABLE)? {
+        return Ok(());
+    }
+    let mut stmt = conn
+        .prepare("SELECT pool FROM runkon_queue_hold_log WHERE ended_at IS NULL")
+        .map_err(db_err(op, "read the open hold log entries"))?;
+    let open_pools = stmt
+        .query_map([], |row| row.get::<_, String>(0).map(PoolKey::new))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<PoolKey>>>())
+        .map_err(db_err(op, "read the open hold log entries"))?;
+    let plan = hold_log_plan(before, after, &open_pools);
+    let now = sqlite_time(now);
+    for pool in plan.close {
+        conn.execute(
+            "UPDATE runkon_queue_hold_log SET ended_at = ?2 \
+             WHERE pool = ?1 AND ended_at IS NULL",
+            params![pool.as_str(), now],
+        )
+        .map_err(db_err(op, "close a hold log entry"))?;
+    }
+    for hold in plan.open {
+        conn.execute(
+            "INSERT INTO runkon_queue_hold_log (id, pool, reason, since) \
+             VALUES (?1, ?2, ?3, ?4)",
+            params![
+                ulid::Ulid::new().to_string(),
+                hold.pool.as_str(),
+                hold.reason,
+                now
+            ],
+        )
+        .map_err(db_err(op, "open a hold log entry"))?;
+    }
+    Ok(())
+}
+
+/// Close every open entry of the hold log at `now`, inside the write's transaction.
+fn close_hold_log(conn: &Connection, op: &str, now: DateTime<Utc>) -> Result<(), QueueError> {
+    if !has_table(conn, op, HOLD_LOG_TABLE)? {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE runkon_queue_hold_log SET ended_at = ?1 WHERE ended_at IS NULL",
+        params![sqlite_time(now)],
+    )
+    .map_err(db_err(op, "close the hold log"))?;
+    Ok(())
+}
+
+/// What a fenced runner write logs in the hold log.
+enum HoldLogWrite {
+    /// The change of the stored holds, at this time.
+    Change(DateTime<Utc>),
+    /// Every open entry closed, at this time.
+    CloseAll(DateTime<Utc>),
+}
+
 impl SqliteQueueStore {
-    /// Run `body` on the runner record `lease` fences, in a write transaction, and write
-    /// the record back; [`Fenced::Stale`] when the lease isn't current or was released.
+    /// Run `body` on the runner record `lease` fences, in a write transaction, write the
+    /// record back, and log its holds as `hold_log` says; [`Fenced::Stale`] when the lease
+    /// isn't current or was released.
     fn fenced_runner<T>(
         &self,
         op: &str,
         lease: &RunnerLease,
+        hold_log: HoldLogWrite,
         body: impl FnOnce(&mut RunnerRecord) -> T,
     ) -> Result<Fenced<T>, QueueError> {
         self.write(op, |conn| {
@@ -1931,8 +2016,13 @@ impl SqliteQueueStore {
                 return Ok(Fenced::Stale);
             }
             let stored = record.start_holds.clone();
+            let held_before = record.holds.clone();
             let value = body(&mut record);
             update_runner(conn, op, &record, &stored)?;
+            match hold_log {
+                HoldLogWrite::Change(now) => log_holds(conn, op, &held_before, &record.holds, now)?,
+                HoldLogWrite::CloseAll(now) => close_hold_log(conn, op, now)?,
+            }
             Ok(Fenced::Applied(value))
         })
     }
@@ -1981,6 +2071,8 @@ impl RunnerStore for SqliteQueueStore {
                 match acquire_runner_on(previous, info, lease, now, pause.as_ref())? {
                     Ok((record, token)) => {
                         insert_runner(conn, op, &record, &token)?;
+                        // A takeover ends the holds of the runner before.
+                        close_hold_log(conn, op, record.started_at)?;
                         RunnerClaim::Granted(RunnerLease::of(&record, token))
                     }
                     Err(live) => RunnerClaim::Held(live),
@@ -1999,7 +2091,7 @@ impl RunnerStore for SqliteQueueStore {
     ) -> Result<Fenced<RunnerBeat>, QueueError> {
         let now = truncate(now);
         let until = claim::lease_until(now, ttl)?;
-        self.fenced_runner("heartbeat", lease, |record| {
+        self.fenced_runner("heartbeat", lease, HoldLogWrite::Change(now), |record| {
             let pause = record.paused.clone();
             record.beat(lease, until, now, holds, start_holds, pause.as_ref())
         })
@@ -2024,9 +2116,14 @@ impl RunnerStore for SqliteQueueStore {
         now: DateTime<Utc>,
     ) -> Result<Fenced<()>, QueueError> {
         let now = truncate(now);
-        self.fenced_runner("release_runner", lease, |record| {
-            record.release(now);
-        })
+        self.fenced_runner(
+            "release_runner",
+            lease,
+            HoldLogWrite::CloseAll(now),
+            |record| {
+                record.release(now);
+            },
+        )
     }
 
     fn runner(&self) -> Result<Option<RunnerRecord>, QueueError> {
@@ -2176,6 +2273,59 @@ impl RunnerStore for SqliteQueueStore {
             Ok(())
         })
     }
+
+    /// `true` when the database has the hold log (queue schema version 11); `false` when it
+    /// hasn't, or it can't be read.
+    fn records_hold_log(&self) -> bool {
+        let op = "records_hold_log";
+        match self.read(op, |conn| has_table(conn, op, HOLD_LOG_TABLE)) {
+            Ok(has) => has,
+            Err(e) => {
+                tracing::warn!("{op}: could not read the schema: {e}");
+                false
+            }
+        }
+    }
+
+    fn hold_log(
+        &self,
+        pool: &PoolKey,
+        since: DateTime<Utc>,
+        until: DateTime<Utc>,
+    ) -> Result<Vec<HoldLogEntry>, QueueError> {
+        let op = format!("hold_log of pool {pool}");
+        self.read(&op, |conn| {
+            if !has_table(conn, &op, HOLD_LOG_TABLE)? {
+                return Ok(Vec::new());
+            }
+            let rows: Vec<(String, String, String, String, Option<String>)> = query_all(
+                conn,
+                &op,
+                "read the hold log",
+                "SELECT id, pool, reason, since, ended_at FROM runkon_queue_hold_log \
+                 WHERE pool = ?1 AND since < ?3 AND (ended_at IS NULL OR ended_at > ?2) \
+                 ORDER BY since, id",
+                params![
+                    pool.as_str(),
+                    sqlite_time(truncate(since)),
+                    sqlite_time(truncate(until))
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )?;
+            rows.into_iter()
+                .map(|(id, pool, reason, since, ended_at)| {
+                    let at = format!("runkon_queue_hold_log {id}");
+                    Ok(HoldLogEntry {
+                        since: parse_time(&since, &at)?,
+                        ended_at: ended_at.map(|t| parse_time(&t, &at)).transpose()?,
+                        id,
+                        pool: PoolKey::new(pool),
+                        reason,
+                    })
+                })
+                .collect()
+        })
+    }
 }
 
 impl SchemaStore for SqliteQueueStore {
@@ -2189,7 +2339,8 @@ impl SchemaStore for SqliteQueueStore {
     /// runner tables), 3 (the runner pause), 4 (the remembered results), 5 (the gate
     /// deaths), 6 (the columns for started runs under a pause, a delivered stop and dropped
     /// holds), 7 (the items' unique key), 8 (the runner's start holds), 9 (the wake counter,
-    /// `runkon_wake`) and 10 (the items' base conflicts), in one transaction.
+    /// `runkon_wake`), 10 (the items' base conflicts) and 11 (the hold log), in one
+    /// transaction.
     /// Upgrades a database of any earlier version and keeps its rows. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
@@ -2258,16 +2409,17 @@ mod tests {
     }
 
     /// The tables each migration after the first added.
-    const ADDED_TABLES: [(i64, &[&str]); 5] = [
+    const ADDED_TABLES: [(i64, &[&str]); 6] = [
         (2, &["runkon_queue_runner", "runkon_queue_run_resumes"]),
         (3, &["runkon_queue_runner_pause"]),
         (4, &["runkon_queue_results"]),
         (5, &["runkon_queue_gate_deaths"]),
         (10, &["runkon_queue_base_conflicts"]),
+        (11, &["runkon_queue_hold_log"]),
     ];
 
     /// The number of tables a current database has.
-    const CURRENT_TABLES: i64 = 12;
+    const CURRENT_TABLES: i64 = 13;
 
     /// The index version 7 added.
     const UNIQUE_KEY_INDEX: &str = "idx_runkon_queue_items_unique_key";
@@ -2682,7 +2834,7 @@ mod tests {
         item.advance(t0()).unwrap();
         let item = store.update(&item, t0()).unwrap().applied().unwrap();
         roll_back(&conn, &store, 9);
-        assert_eq!(table_count(&conn), CURRENT_TABLES - 1);
+        assert_eq!(table_count(&conn), CURRENT_TABLES - 2);
 
         store.migrate().unwrap();
         assert_current(&conn, &store);
@@ -2697,6 +2849,45 @@ mod tests {
         let marked = store.update(&marked, t0()).unwrap().applied().unwrap();
         assert_eq!(store.get(&item.id).unwrap(), Some(marked));
         assert_eq!(count(&conn, "runkon_queue_base_conflicts"), 1);
+    }
+
+    fn pool_hold(pool: &str) -> PoolHold {
+        PoolHold {
+            pool: PoolKey::new(pool),
+            until: None,
+            reason: "usage limit".into(),
+        }
+    }
+
+    /// What a version 10 build leaves: every table but the hold log. Its runner keeps
+    /// beating, logging nothing, until the database is migrated; then holds are logged.
+    #[test]
+    fn migrate_upgrades_a_version_10_database_with_the_hold_log() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let lease = acquired(&store);
+        roll_back(&conn, &store, 10);
+        assert_eq!(table_count(&conn), CURRENT_TABLES - 1);
+        assert!(!store.records_hold_log());
+
+        beat(&store, &lease, &[pool_hold("agents")], &[]);
+        let pool = PoolKey::new("agents");
+        let window = (t0(), t0() + Duration::days(1));
+        assert!(store
+            .hold_log(&pool, window.0, window.1)
+            .unwrap()
+            .is_empty());
+        let runner = store.runner().unwrap();
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        assert!(store.records_hold_log());
+        assert_eq!(store.runner().unwrap(), runner);
+        beat(&store, &lease, &[], &[]);
+        beat(&store, &lease, &[pool_hold("agents")], &[]);
+        let log = store.hold_log(&pool, window.0, window.1).unwrap();
+        assert_eq!(log.len(), 1);
+        assert!(log[0].ended_at.is_none());
     }
 
     #[test]

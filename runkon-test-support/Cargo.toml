@@ -12,7 +12,7 @@ chrono = "0.4"
 
 [dev-dependencies]
 # For tests/store_conformance.rs, which builds the conformance suite in this crate.
-runkon-flow = { path = "../runkon-flow" }
+runkon-flow = { path = "../runkon-flow", features = ["test-utils"] }
 # For tests/pool_store_conformance.rs, which builds the pool conformance suite here.
 runkon-pool = { path = "../runkon-pool" }
 # For tests/queue_store_conformance.rs, which builds the queue conformance suite here.
