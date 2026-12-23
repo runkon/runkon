@@ -204,11 +204,13 @@ folders, and the same rules for what is a shell command. It returns a `ScriptSte
   saying which file and in which layer (`ScriptLayer`). A shell command has none.
 
 Templated `run` values (`{{…}}`) are only known at run time and are skipped.
-`validate_script_steps` with `make_layered_script_resolver` keeps working and stops on
-two matches too, but it doesn't report the targets, it reports a shell command such as
-`make` as not found, and it also searches a skills dir when given one, which the run
-doesn't. `find_script(run, &layers)` with `script_search_layers(…)` looks up a single
-name.
+Neither the run nor `check_script_steps` searches a skills dir: a script that exists
+only in a skills dir fails both. `find_script(run, &layers)` with
+`script_search_layers(…)` looks up a single name.
+
+The older string resolvers (`validate_script_steps`, `make_script_resolver`,
+`make_layered_script_resolver` and `default_skills_dir`) are deprecated; use the
+functions above instead.
 
 Each script attempt's step row records the file it ran and its layer, in two nullable
 columns of `workflow_run_steps`, read on `WorkflowRunStep`:

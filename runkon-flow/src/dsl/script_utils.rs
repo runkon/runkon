@@ -379,17 +379,30 @@ pub fn find_script(
 
 /// Returns the default skills directory (`$HOME/.claude/skills`), or `None`
 /// if the `HOME` environment variable is not set.
+///
+/// Deprecated: a run doesn't search the skills dir, and neither does
+/// `check_script_steps`, so nothing needs this path.
+#[deprecated(
+    since = "0.25.0",
+    note = "a run doesn't search the skills dir, and check_script_steps doesn't either; nothing needs this path"
+)]
 pub fn default_skills_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").map(|h| PathBuf::from(&h).join(".claude/skills"))
 }
 
-/// Build a resolver closure suitable for passing to `validate_script_steps`.
+/// Build a resolver closure for the deprecated `validate_script_steps`.
 ///
 /// The closure's `Err` is the whole message, the [`ScriptLookupError`] as text: an
 /// absolute path, no match (with the paths searched), two matches by ending in one folder,
-/// or a file that can't be used. [`make_layered_script_lookup`] with `check_script_steps`
-/// also follows the run's rules for shell commands, and reports the file and layer each
+/// or a file that can't be used.
+///
+/// Deprecated: use [`make_layered_script_lookup`] with `check_script_steps`, which decide
+/// each `run` as the run does (shell commands included) and report the file and layer each
 /// step runs.
+#[deprecated(
+    since = "0.25.0",
+    note = "use make_layered_script_lookup with check_script_steps, which decide each `run` as the run does"
+)]
 pub fn make_script_resolver(
     search_roots: Vec<PathBuf>,
 ) -> impl Fn(&str) -> Result<PathBuf, String> {
@@ -508,8 +521,17 @@ pub fn script_search_roots(
         .collect()
 }
 
-/// Build a resolver closure for `validate_script_steps` that searches the same layers
-/// as the run: worktree, repo, fallback roots, then the skills dir.
+/// Build a resolver closure for the deprecated `validate_script_steps` that searches the
+/// worktree, repo and fallback roots, then `skills_dir` when one is given. The run doesn't
+/// search a skills dir, so a script found only there passes this check and then fails the
+/// run.
+///
+/// Deprecated: use [`make_layered_script_lookup`] with `check_script_steps`, which search
+/// the same layers as the run (no skills dir) and decide each `run` as the run does.
+#[deprecated(
+    since = "0.25.0",
+    note = "use make_layered_script_lookup with check_script_steps, which decide each `run` as the run does"
+)]
 pub fn make_layered_script_resolver(
     working_dir: &Path,
     repo_path: &Path,
@@ -517,6 +539,7 @@ pub fn make_layered_script_resolver(
     config_dir: &Path,
     skills_dir: Option<&Path>,
 ) -> impl Fn(&str) -> Result<PathBuf, String> {
+    #[allow(deprecated)]
     make_script_resolver(script_search_roots(
         working_dir,
         repo_path,
@@ -564,6 +587,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn make_script_resolver_returns_explicit_error_for_absolute_path() {
         let resolver = make_script_resolver(vec![PathBuf::from("/tmp")]);
         let err = resolver("/etc/shadow").expect_err("absolute path must error");
@@ -574,6 +598,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn layered_resolver_finds_fallback_script_and_repo_shadows_it() {
         let repo = tempfile::tempdir().unwrap();
         let base = tempfile::tempdir().unwrap();
@@ -750,6 +775,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn two_ending_matches_are_ambiguous_and_name_both() {
         let root = tempfile::tempdir().unwrap();
         let later = tempfile::tempdir().unwrap();

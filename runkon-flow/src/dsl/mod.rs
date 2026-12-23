@@ -18,10 +18,12 @@ pub use api::{
 pub use parser::parse_duration_str;
 pub(crate) use parser::parse_workflow_file;
 pub use parser::parse_workflow_str;
+#[allow(deprecated)]
+pub use script_utils::{default_skills_dir, make_layered_script_resolver, make_script_resolver};
 pub use script_utils::{
-    default_skills_dir, find_script, make_layered_script_lookup, make_layered_script_resolver,
-    make_script_resolver, resolve_script_path, resolve_script_path_checked, script_search_layers,
-    script_search_roots, ResolvedScript, ScriptLayer, ScriptLookupError, SCRIPT_ENDINGS,
+    find_script, make_layered_script_lookup, resolve_script_path, resolve_script_path_checked,
+    script_search_layers, script_search_roots, ResolvedScript, ScriptLayer, ScriptLookupError,
+    SCRIPT_ENDINGS,
 };
 pub(crate) use types::effective_require_output;
 #[allow(unused_imports)]
@@ -36,7 +38,9 @@ pub use types::{
     QUALITY_GATE_TYPE,
 };
 pub(crate) use types::{is_cost_template, parse_cost_ceiling};
+#[allow(deprecated)]
+pub use validation::validate_script_steps;
 pub use validation::{
-    check_script_steps, validate_script_steps, validate_workflow_semantics, ScriptStepReport,
-    ScriptStepTarget, ValidationContext, ValidationError, ValidationReport, WorkflowLoadError,
+    check_script_steps, validate_workflow_semantics, ScriptStepReport, ScriptStepTarget,
+    ValidationContext, ValidationError, ValidationReport, WorkflowLoadError,
 };

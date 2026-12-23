@@ -692,9 +692,13 @@ fn validate_conditional_branch<F>(
 /// that the file is executable. Templated `run` values are skipped. The resolver's `Err`
 /// is reported as the whole message, after the step's name.
 ///
-/// A host that wants the file and layer each step will run, and the run's rules for shell
-/// commands, calls [`check_script_steps`] with
-/// [`make_layered_script_lookup`](crate::dsl::make_layered_script_lookup) instead.
+/// Deprecated: call [`check_script_steps`] with
+/// [`make_layered_script_lookup`](crate::dsl::make_layered_script_lookup) instead. They
+/// follow the run's rules for shell commands and report the file and layer each step runs.
+#[deprecated(
+    since = "0.25.0",
+    note = "use check_script_steps with make_layered_script_lookup, which follow the run's rules for shell commands and report the file and layer each step runs"
+)]
 pub fn validate_script_steps<F>(def: &WorkflowDef, path_resolver: &F) -> Vec<ValidationError>
 where
     F: Fn(&str) -> Result<std::path::PathBuf, String>,
@@ -884,7 +888,9 @@ mod tests {
     use std::any::Any;
     use std::collections::HashMap;
 
-    use super::{validate_script_steps, validate_workflow_semantics, ValidationContext};
+    #[allow(deprecated)]
+    use super::validate_script_steps;
+    use super::{validate_workflow_semantics, ValidationContext};
     use crate::dsl::parse_workflow_str;
     use crate::engine_error::EngineError;
     use crate::traits::item_provider::{
@@ -1126,6 +1132,7 @@ workflow empty {
     // ---- validate_script_steps ----
 
     #[test]
+    #[allow(deprecated)]
     fn script_with_template_variable_skips_path_check() {
         let src = r#"
 workflow wf {
@@ -1145,6 +1152,7 @@ workflow wf {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn script_path_not_found_produces_error() {
         let src = r#"
 workflow wf {
@@ -1167,6 +1175,7 @@ workflow wf {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn script_path_resolved_ok_has_no_errors() {
         let src = r#"
 workflow wf {
@@ -1198,6 +1207,7 @@ workflow wf {
     }
 
     #[test]
+    #[allow(deprecated)]
     fn workflow_with_multiple_scripts_checks_each() {
         let src = r#"
 workflow wf {
@@ -1354,6 +1364,7 @@ workflow wf {{
 
     #[cfg(unix)]
     #[test]
+    #[allow(deprecated)]
     fn validate_script_steps_reports_lookup_errors_as_they_are() {
         use crate::dsl::make_script_resolver;
         let root = tempfile::tempdir().unwrap();
