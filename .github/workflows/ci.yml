@@ -78,7 +78,10 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - run: .conductor/scripts/tests/detect-db-migrations.test.sh
+      # The token lets the public-host case check .conductor/release-hosts.toml with the real gh.
       - run: .conductor/tests/release-hooks.test.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
 
   clippy:
     name: Clippy
