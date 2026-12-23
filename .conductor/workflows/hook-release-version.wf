@@ -1,0 +1,26 @@
+workflow hook-release-version {
+  meta {
+    title       = "Hook: release version commit (runkon)"
+    description = "runkon's version commit: scripts/release/changelog.sh and scripts/release/bump.sh, committed as release: <version>, and skipped when that commit is already HEAD. Base hook point of release; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  inputs {
+    version default = ""
+    release_branch default = ""
+    default_branch default = ""
+    start_sha default = ""
+    repo default = ""
+  }
+
+  // `release: <version>` in the worktree; release's push-release pushes it. The changelog
+  // label is Breaking exactly when a fragment has a Changed (breaking) entry, and is shown at
+  // the gate (release_gate_note). A dry run makes the commit too, locally only.
+  script release-version-commit {
+    run     = ".conductor/scripts/release-version-commit.sh"
+    env     = { VERSION = "{{version}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 900
+  }
+}

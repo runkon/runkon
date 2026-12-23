@@ -1,0 +1,27 @@
+workflow hook-release-check {
+  meta {
+    title       = "Hook: release check (runkon)"
+    description = "runkon's release check: no open issue in the version's milestone, no PR open into the release branch, and scripts/release/changelog.sh --check passes. Base hook point of release; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  // What release passes to its hooks. A child doesn't see the parent's variables, so a hook
+  // declares all five; this one reads three.
+  inputs {
+    version default = ""
+    release_branch default = ""
+    default_branch default = ""
+    start_sha default = ""
+    repo default = ""
+  }
+
+  // Collects every reason, then refuses with FLOW_STOP. A missing milestone or a failed gh call
+  // is a reason, never a pass. Read-only, so it also runs in a dry run.
+  script release-check-runkon {
+    run     = ".conductor/scripts/release-check-runkon.sh"
+    env     = { VERSION = "{{version}}" RELEASE_BRANCH = "{{release_branch}}" REPO = "{{repo}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 300
+  }
+}

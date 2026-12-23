@@ -11,6 +11,19 @@ clippy_args = ["--all-features"]
 paths = [".conductor/scripts/detect-db-migrations.sh", ".conductor/scripts/tests/**"]
 run = ".conductor/scripts/tests/detect-db-migrations.test.sh"
 
+# The release hooks' fixture test (#410), as CI's pipeline-scripts job runs it: the hook scripts,
+# their shared lib, the test itself, the real changelog.sh, which the check cases run, and
+# release.yml, whose test features the test-suite case compares.
+[[test_when]]
+paths = [
+  ".conductor/scripts/release-*.sh",
+  ".conductor/scripts/lib-runkon-release.sh",
+  ".conductor/tests/**",
+  "scripts/release/changelog.sh",
+  ".github/workflows/release.yml",
+]
+run = ".conductor/tests/release-hooks.test.sh"
+
 # No [path_crates] or [path_tests]: no crate test reads a file outside its crate, so
 # neither has a path to map to a crate's tests.
 
