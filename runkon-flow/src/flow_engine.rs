@@ -1366,24 +1366,14 @@ fn close_open_waits(persistence: &dyn WorkflowPersistence, run_id: &str) {
             return;
         }
     };
-    let now = chrono::Utc::now();
-    let closes = |kind: crate::types::RunWaitKind| {
-        matches!(
-            kind,
-            crate::types::RunWaitKind::Pool | crate::types::RunWaitKind::External
-        )
-    };
-    for wait in waits
-        .iter()
-        .filter(|w| closes(w.kind) && w.ended_at.is_none())
-    {
-        if let Err(e) = persistence.close_run_wait(&wait.id, now) {
-            tracing::warn!(
-                "run {run_id}: could not close its {} wait {}: {e}",
-                wait.kind,
-                wait.id
-            );
-        }
+    for wait in waits.iter().filter(|w| {
+        w.ended_at.is_none()
+            && matches!(
+                w.kind,
+                crate::types::RunWaitKind::Pool | crate::types::RunWaitKind::External
+            )
+    }) {
+        crate::pools::close_wait_logged(persistence, run_id, &wait.id);
     }
 }
 

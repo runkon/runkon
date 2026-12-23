@@ -632,37 +632,36 @@ fn add_override_until(conn: &Connection, op: &str) -> Result<(), PoolError> {
 /// On a database not yet migrated to version 5 it records the defaults only, so every pool
 /// stays limited there until `migrate` runs.
 fn record_defaults(conn: &Connection, op: &str, specs: &[PoolSpec]) -> Result<(), PoolError> {
-    if !has_unlimited_columns(conn, op)? {
-        for spec in specs {
-            conn.execute(
-                "INSERT INTO runkon_pool_specs (key, default_capacity, override_capacity) \
-                 VALUES (?1, ?2, NULL) \
-                 ON CONFLICT(key) DO UPDATE SET default_capacity = excluded.default_capacity",
-                params![spec.key.as_str(), i64::from(spec.capacity)],
-            )
-            .map_err(db_err(op, "record the default capacities"))?;
-        }
-        return Ok(());
-    }
+    // One statement for both forms: the version 5 terms are appended only where the columns
+    // exist, so the default-recording rules live in this one place.
+    let with_unlimited = has_unlimited_columns(conn, op)?;
+    let sql = if with_unlimited {
+        "INSERT INTO runkon_pool_specs \
+         (key, default_capacity, override_capacity, override_until, unlimited, external) \
+         VALUES (?1, ?2, NULL, NULL, ?3, ?4) \
+         ON CONFLICT(key) DO UPDATE SET default_capacity = excluded.default_capacity, \
+         unlimited = excluded.unlimited, external = excluded.external, \
+         override_capacity = CASE WHEN excluded.unlimited = 1 THEN NULL \
+         ELSE override_capacity END, \
+         override_until = CASE WHEN excluded.unlimited = 1 THEN NULL \
+         ELSE override_until END"
+    } else {
+        "INSERT INTO runkon_pool_specs (key, default_capacity, override_capacity) \
+         VALUES (?1, ?2, NULL) \
+         ON CONFLICT(key) DO UPDATE SET default_capacity = excluded.default_capacity"
+    };
     for spec in specs {
-        conn.execute(
-            "INSERT INTO runkon_pool_specs \
-             (key, default_capacity, override_capacity, override_until, unlimited, external) \
-             VALUES (?1, ?2, NULL, NULL, ?3, ?4) \
-             ON CONFLICT(key) DO UPDATE SET default_capacity = excluded.default_capacity, \
-             unlimited = excluded.unlimited, external = excluded.external, \
-             override_capacity = CASE WHEN excluded.unlimited = 1 THEN NULL \
-             ELSE override_capacity END, \
-             override_until = CASE WHEN excluded.unlimited = 1 THEN NULL \
-             ELSE override_until END",
-            params![
-                spec.key.as_str(),
-                i64::from(spec.capacity),
-                spec.is_unlimited(),
-                spec.external,
-            ],
-        )
-        .map_err(db_err(op, "record the default capacities"))?;
+        let key = spec.key.as_str();
+        let capacity = i64::from(spec.capacity);
+        let result = if with_unlimited {
+            conn.execute(
+                sql,
+                params![key, capacity, spec.is_unlimited(), spec.external],
+            )
+        } else {
+            conn.execute(sql, params![key, capacity])
+        };
+        result.map_err(db_err(op, "record the default capacities"))?;
     }
     Ok(())
 }

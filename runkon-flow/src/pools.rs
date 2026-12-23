@@ -100,7 +100,7 @@ use crate::engine::ExecutionState;
 use crate::engine_error::{EngineError, Result};
 use crate::extensions::ToolCallListener;
 use crate::status::WorkflowRunStatus;
-use crate::traits::persistence::walk_ancestors;
+use crate::traits::persistence::{walk_ancestors, WorkflowPersistence};
 use crate::types::{
     GatePlace, NewRunWait, PoolKey, RunSuspension, RunWaitKind, WaitingOn, NO_AGENT_POOL,
 };
@@ -508,15 +508,7 @@ fn close_external_wait(state: &ExecutionState) {
         external.open.take()
     };
     if let Some(wait_id) = open {
-        if let Err(e) = state
-            .persistence
-            .close_run_wait(&wait_id, chrono::Utc::now())
-        {
-            tracing::warn!(
-                "run {}: could not close its external wait {wait_id}: {e}",
-                state.workflow_run_id
-            );
-        }
+        close_wait_logged(state.persistence.as_ref(), &state.workflow_run_id, &wait_id);
     }
 }
 
@@ -537,23 +529,7 @@ pub(crate) fn open_external_wait(state: &ExecutionState, step_id: &str) {
     let Some(pool) = external.pending.take() else {
         return;
     };
-    if !state.persistence.records_waits() {
-        return;
-    }
-    let wait = NewRunWait {
-        run_id: state.workflow_run_id.clone(),
-        step_id: Some(step_id.to_string()),
-        kind: RunWaitKind::External,
-        detail: pool.as_str().to_string(),
-        started_at: chrono::Utc::now(),
-    };
-    match state.persistence.open_run_wait(wait) {
-        Ok(id) => external.open = id,
-        Err(e) => tracing::warn!(
-            "run {}: could not record its external wait on pool {pool}: {e}",
-            state.workflow_run_id
-        ),
-    }
+    external.open = open_wait_logged(state, RunWaitKind::External, Some(step_id), &pool);
 }
 
 /// A place's lease: the run's lease TTL, so a dead run's place expires with its lease and
@@ -865,13 +841,30 @@ fn wait_in_process(
 /// Record that the run waits in-process for a place in `pool`: the id of the wait row, or
 /// `None` when the store records no waits or the write failed (logged).
 fn open_pool_wait(state: &ExecutionState, pool: &PoolKey) -> Option<String> {
+    open_wait_logged(state, RunWaitKind::Pool, None, pool)
+}
+
+/// Close the wait [`open_pool_wait`] recorded. A failed write is logged.
+fn close_pool_wait(state: &ExecutionState, wait_id: &str) {
+    close_wait_logged(state.persistence.as_ref(), &state.workflow_run_id, wait_id);
+}
+
+/// Open a run wait of `kind` on `pool`, for `step_id` when the wait belongs to a step row.
+/// The id of the wait row, or `None` when the store records no waits or the write failed
+/// (logged). The one place a pool-related wait is built and opened.
+fn open_wait_logged(
+    state: &ExecutionState,
+    kind: RunWaitKind,
+    step_id: Option<&str>,
+    pool: &PoolKey,
+) -> Option<String> {
     if !state.persistence.records_waits() {
         return None;
     }
-    let wait = crate::types::NewRunWait {
+    let wait = NewRunWait {
         run_id: state.workflow_run_id.clone(),
-        step_id: None,
-        kind: crate::types::RunWaitKind::Pool,
+        step_id: step_id.map(str::to_string),
+        kind,
         detail: pool.as_str().to_string(),
         started_at: chrono::Utc::now(),
     };
@@ -879,7 +872,7 @@ fn open_pool_wait(state: &ExecutionState, pool: &PoolKey) -> Option<String> {
         Ok(id) => id,
         Err(e) => {
             tracing::warn!(
-                "run {}: could not record its wait for pool {pool}: {e}",
+                "run {}: could not record its {kind} wait on pool {pool}: {e}",
                 state.workflow_run_id
             );
             None
@@ -887,16 +880,15 @@ fn open_pool_wait(state: &ExecutionState, pool: &PoolKey) -> Option<String> {
     }
 }
 
-/// Close the wait [`open_pool_wait`] recorded. A failed write is logged.
-fn close_pool_wait(state: &ExecutionState, wait_id: &str) {
-    if let Err(e) = state
-        .persistence
-        .close_run_wait(wait_id, chrono::Utc::now())
-    {
-        tracing::warn!(
-            "run {}: could not close its pool wait {wait_id}: {e}",
-            state.workflow_run_id
-        );
+/// Close the run wait `wait_id` of `run_id` now. A failed write is logged: waits are
+/// reporting data and never fail a run.
+pub(crate) fn close_wait_logged(
+    persistence: &dyn WorkflowPersistence,
+    run_id: &str,
+    wait_id: &str,
+) {
+    if let Err(e) = persistence.close_run_wait(wait_id, chrono::Utc::now()) {
+        tracing::warn!("run {run_id}: could not close its wait {wait_id}: {e}");
     }
 }
 
