@@ -1,5 +1,12 @@
 # Changelog — runkon-queue
 
+## 0.24.0 — Breaking
+
+- **Added:** the hold log: when the runner held each pool. A heartbeat that stores a hold on a pool that had none opens an entry, with the hold's reason, and one that stops storing it closes the entry, in the heartbeat's atomic step; a pool still held keeps its entry. The heartbeat after `drop_holds`, `release_runner` and a takeover close every open entry. Read it with `RunnerStore::hold_log(pool, since, until)`, which gives a pool's entries (`HoldLogEntry { id, pool, reason, since, ended_at }`) overlapping the window, and ask `RunnerStore::records_hold_log()` whether a store keeps it. Both methods have defaults (no entries, `false`), so a host's own `RunnerStore` compiles unchanged; both built-in stores implement them, and `runner_store_conformance!` checks them. A host joins the log with its runs' pool waits to tell a wait for a usage limit from a wait for a place. See `docs/storage/queue-tables.md`.
+- **Changed:** queue schema version 11 (`QUEUE_SCHEMA_VERSION = 11`) adds the table `runkon_queue_hold_log` and its index on `(pool, since)`. Run `SchemaStore::migrate` at startup; until then the SQLite store logs no holds and the runner works as before. A build older than this one refuses the migrated database, so upgrade every process that opens it.
+
+- **Changed:** the runner's grant pass leaves a process outside any run (`Holder::Process`) alone: it never grants it, takes it out of line or ends it, and never changes its priority. When it reaches a process waiter it grants nobody behind it in that pool, and leaves the free place for the process's own `acquire`. A process waiter whose waiter lease ran out is reaped by the poll, and the next in line is granted.
+
 ## 0.23.0 — Breaking
 
 - **Added:** a base-conflict mark on a queue item: the host found that merging the new base into the item's work conflicts, and its merge resolves it at the item's turn, with no person. `BaseConflict { files, since }`; `QueueItem::set_base_conflict(files, now)`, refused on a done or parked item, and `QueueItem::clear_base_conflict()`, which works in any state and returns whether there was a mark. Write the item with `QueueStore::update`. No queue transition sets or clears the mark, and the item keeps its place, phase, claim and turn: the runner doesn't read it. When the merge fails to resolve the conflict, park the item with the files in the reason and clear the mark in the same write. See `docs/queue-runner.md`, "A base conflict to resolve at its turn".

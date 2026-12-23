@@ -1,5 +1,12 @@
 # Changelog — runkon-ops
 
+## 0.24.0 — Breaking
+
+- **Added:** pool views show a process outside any run as a holder or waiter: `HolderView::holder` is `{"kind": "process", "id": …, "label": …}`, and its default label is the process's own label (`process <id>` when that is empty) unless the host's label hook names it. The `Holder` schema has the `process` variant, and `Waiter` a nullable `lease_until`.
+
+- **Changed (breaking):** `PoolView::capacity` is `Option<u32>`, `None` (`null` in JSON) for an unlimited pool. Read `Some(n)` where you read `n`.
+- **Added:** `PoolView::unlimited` and `PoolView::external`, so a host can label an external pool's card "Waiting on outside sources", and the refusal code `pool_unlimited` (`RefusalCode::PoolUnlimited`, kind invalid): `set_capacity` and `reset_capacity` return it for an unlimited pool, a pattern stored as unlimited, or a pool an unlimited pattern sizes.
+
 ## 0.23.0 — Breaking
 
 - **Added:** `ItemView::base_conflict`, the host's mark that merging the new base into the item's work conflicts, for its merge to resolve at the item's turn: the files and when they were found. Its `wait` is `Wait::BaseConflict` while it waits to start a phase. The `utoipa` schema of `ItemView` has the field.
