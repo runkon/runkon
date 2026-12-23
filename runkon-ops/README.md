@@ -143,7 +143,9 @@ fn two_merges_for_an_hour(store: Arc<dyn PoolStore>) -> Result<(), OpError> {
     match pools.set_capacity("merge:*", &request, now) {
         Ok(set) => {
             for pool in set.pools {
-                println!("{}: {} of {} taken", pool.key, pool.holders.len(), pool.capacity);
+                // An unlimited pool has no capacity.
+                let capacity = pool.capacity.map_or("unlimited".to_string(), |c| c.to_string());
+                println!("{}: {} of {capacity} taken", pool.key, pool.holders.len());
             }
             Ok(())
         }

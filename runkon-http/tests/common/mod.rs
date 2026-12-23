@@ -37,8 +37,9 @@ pub struct HookedStore {
     hook: Hook,
 }
 
-/// `agent` and `merge:*` with one place each. In `merge:shop/main`, `r1` has the place and an
-/// item waits. Sizes up to 8 are allowed.
+/// `agent` and `merge:*` with one place each, and the external pattern `wait:*`. In
+/// `merge:shop/main`, `r1` has the place and an item waits, and `r3` holds `wait:ci`. Sizes
+/// up to 8 are allowed.
 pub fn ops(hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static) -> PoolOps {
     ops_and_store(hook).0
 }
@@ -55,7 +56,11 @@ pub fn ops_and_store(
 fn hooked(
     hook: impl Fn() -> Result<(), PoolError> + Send + Sync + 'static,
 ) -> (Arc<dyn PoolStore>, InMemoryPoolStore) {
-    let specs = vec![PoolSpec::new("agent", 1), PoolSpec::new("merge:*", 1)];
+    let specs = vec![
+        PoolSpec::new("agent", 1),
+        PoolSpec::new("merge:*", 1),
+        PoolSpec::new("wait:*", 0).external(),
+    ];
     let inner = InMemoryPoolStore::new(specs.clone()).expect("valid specs");
     let other = inner.reopen(specs).expect("reopen");
     let lane = PoolKey::new("merge:shop/main");
@@ -68,6 +73,11 @@ fn hooked(
     inner
         .join(&lane, &Holder::queue_item("i2", "merge"), 0, now)
         .expect("join");
+    let checks = PoolKey::new("wait:ci");
+    inner
+        .acquire(&checks, &Holder::run("r3", "checks"), 0, lease, now)
+        .expect("acquire")
+        .expect("an external pool grants at once");
     let hook = Box::new(hook);
     (Arc::new(HookedStore { inner, hook }), other)
 }

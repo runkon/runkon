@@ -35,6 +35,86 @@ fn open_sqlite(sizes: &[(&str, u32)]) -> Arc<dyn PoolStore> {
     Arc::new(store)
 }
 
+/// Opens a fresh store with these specs.
+type OpenSpecs = fn(Vec<PoolSpec>) -> Arc<dyn PoolStore>;
+
+fn open_in_memory_specs(specs: Vec<PoolSpec>) -> Arc<dyn PoolStore> {
+    Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"))
+}
+
+fn open_sqlite_specs(specs: Vec<PoolSpec>) -> Arc<dyn PoolStore> {
+    let conn = rusqlite::Connection::open_in_memory().expect("open in-memory database");
+    let store =
+        SqlitePoolStore::open_checked(Arc::new(Mutex::new(conn)), specs).expect("open_checked");
+    store.migrate().expect("migrate");
+    Arc::new(store)
+}
+
+/// The cases that need specs other than sizes, on every store.
+mod unlimited_pools {
+    #[test]
+    fn in_memory() {
+        super::an_unlimited_pool_is_shown_and_its_size_is_refused(super::open_in_memory_specs);
+    }
+
+    #[test]
+    fn sqlite() {
+        super::an_unlimited_pool_is_shown_and_its_size_is_refused(super::open_sqlite_specs);
+    }
+}
+
+fn an_unlimited_pool_is_shown_and_its_size_is_refused(open: OpenSpecs) {
+    let store = open(vec![
+        PoolSpec::new("agent", 1),
+        PoolSpec::new("ci", 0).external(),
+        PoolSpec::new("net:*", 0).unlimited(),
+    ]);
+    hold(&store, "ci", "r1");
+    hold(&store, "ci", "r2");
+    hold(&store, "net:a", "r3");
+    let pools = PoolOps::new(Arc::clone(&store));
+
+    let kinds: Vec<(String, Option<u32>, bool, bool, usize)> = pools
+        .list(now())
+        .unwrap()
+        .into_iter()
+        .map(|p| {
+            let key = p.key.to_string();
+            (key, p.capacity, p.unlimited, p.external, p.holders.len())
+        })
+        .collect();
+    let kind =
+        |key: &str, capacity: Option<u32>, unlimited: bool, external: bool, holders: usize| {
+            (key.to_string(), capacity, unlimited, external, holders)
+        };
+    assert_eq!(
+        kinds,
+        [
+            kind("agent", Some(1), false, false, 0),
+            kind("ci", None, true, true, 2),
+            kind("net:*", None, true, false, 0),
+            kind("net:a", None, true, false, 1),
+        ]
+    );
+    let ci = pools.get("ci", now()).unwrap();
+    assert_eq!((ci.default_capacity, ci.override_capacity), (None, None));
+    assert_eq!(holder_ids(&ci.holders), ["r1", "r2"]);
+
+    for id in ["ci", "net:*", "net:a", "net:b"] {
+        let refusal = refused(&store, RefusalCode::PoolUnlimited, id, || {
+            pools.set_capacity(id, &places(3), now())
+        });
+        assert!(
+            refusal.message.contains("is unlimited"),
+            "{}",
+            refusal.message
+        );
+        refused(&store, RefusalCode::PoolUnlimited, id, || {
+            pools.reset_capacity(id, now())
+        });
+    }
+}
+
 /// Runs each case on every store.
 macro_rules! on_every_store {
     ($($case:ident),* $(,)?) => {
@@ -116,7 +196,8 @@ fn sized_by(pool: &PoolView) -> Option<&str> {
 
 /// The capacity in force, the default and the override.
 fn sizes(pool: &PoolView) -> (u32, Option<u32>, Option<u32>) {
-    (pool.capacity, pool.default_capacity, pool.override_capacity)
+    let capacity = pool.capacity.expect("a limited pool");
+    (capacity, pool.default_capacity, pool.override_capacity)
 }
 
 fn state(store: &Arc<dyn PoolStore>) -> (Vec<PoolStatus>, Vec<PoolSize>) {
@@ -187,6 +268,8 @@ fn get_shows_a_pool_in_use(open: Open) {
             "key": "merge:shop/main",
             "is_pattern": false,
             "capacity": 1,
+            "unlimited": false,
+            "external": false,
             "default_capacity": 1,
             "override_capacity": null,
             "override_until": null,
@@ -276,11 +359,11 @@ fn setting_a_pattern_returns_every_pool_it_sizes(open: Open) {
         assert_eq!(sizes(pool), (4, Some(1), Some(4)), "{}", pool.key);
         assert_eq!(sized_by(pool), Some("merge:*"), "{}", pool.key);
     }
-    assert_eq!(pools.get("merge:main", now()).unwrap().capacity, 1);
+    assert_eq!(pools.get("merge:main", now()).unwrap().capacity, Some(1));
 
     let reset = pools.reset_capacity("merge:*", now()).unwrap();
     assert_eq!(keys(&reset.pools), ["merge:*", "merge:a", "merge:b"]);
-    assert!(reset.pools.iter().all(|p| p.capacity == 1));
+    assert!(reset.pools.iter().all(|p| p.capacity == Some(1)));
 }
 
 fn setting_an_idle_pool_gives_it_a_size_of_its_own(open: Open) {
@@ -292,7 +375,7 @@ fn setting_an_idle_pool_gives_it_a_size_of_its_own(open: Open) {
     assert_eq!(keys(&set.pools), ["merge:b"]);
     assert_eq!(sizes(&set.pools[0]), (2, None, Some(2)));
     assert_eq!(sized_by(&set.pools[0]), Some("merge:b"));
-    assert_eq!(pools.get("merge:a", now()).unwrap().capacity, 1);
+    assert_eq!(pools.get("merge:a", now()).unwrap().capacity, Some(1));
     assert_eq!(
         keys(&pools.list(now()).unwrap()),
         ["merge:*", "merge:a", "merge:b"]
@@ -378,7 +461,7 @@ fn setting_again_replaces_the_end(open: Open) {
     pools.set_capacity("agent", &request, now()).unwrap();
     let set = pools.set_capacity("agent", &places(3), now()).unwrap();
     assert_eq!(set.pools[0].override_until, None);
-    assert_eq!(pools.get("agent", until).unwrap().capacity, 3);
+    assert_eq!(pools.get("agent", until).unwrap().capacity, Some(3));
 }
 
 fn reset_says_whether_there_was_an_override(open: Open) {
@@ -496,13 +579,17 @@ fn a_capacity_over_the_limit_is_refused(open: Open) {
     });
     assert!(refusal.message.contains('8'), "{}", refusal.message);
     let set = pools.set_capacity("agent", &places(8), now()).unwrap();
-    assert_eq!(set.pools[0].capacity, 8, "the limit itself is allowed");
+    assert_eq!(
+        set.pools[0].capacity,
+        Some(8),
+        "the limit itself is allowed"
+    );
 
     let unlimited = PoolOps::new(store);
     let set = unlimited
         .set_capacity("agent", &places(u32::MAX), now())
         .unwrap();
-    assert_eq!(set.pools[0].capacity, u32::MAX);
+    assert_eq!(set.pools[0].capacity, Some(u32::MAX));
 }
 
 fn refusals_are_checked_in_order(open: Open) {

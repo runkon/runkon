@@ -1,4 +1,5 @@
-//! The `DateTime` fields have date-time string schemas (`utoipa` feature).
+//! The `DateTime` fields have date-time string schemas, and an unlimited pool's capacity is
+//! null (`utoipa` feature).
 
 use runkon_pool::{Place, PoolSize, PoolStatus, Waiter};
 use serde_json::{json, Value};
@@ -28,4 +29,22 @@ fn date_time_fields_are_date_time_strings() {
         assert_eq!(schema["type"], json!(["string", "null"]), "{ty}");
         assert_eq!(schema["format"], "date-time", "{ty}");
     }
+}
+
+#[test]
+fn capacity_is_nullable_and_the_kinds_are_booleans() {
+    let api = serde_json::to_value(Api::openapi()).unwrap();
+    let schema = |ty: &str| api["components"]["schemas"][ty].clone();
+    for ty in ["PoolStatus", "PoolSize"] {
+        let s = schema(ty);
+        assert_eq!(
+            s["properties"]["capacity"]["type"],
+            json!(["integer", "null"]),
+            "{ty}"
+        );
+        for name in ["unlimited", "external"] {
+            assert_eq!(s["properties"][name]["type"], "boolean", "{ty}.{name}");
+        }
+    }
+    assert_eq!(schema("Place")["properties"]["external"]["type"], "boolean");
 }

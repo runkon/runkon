@@ -246,6 +246,8 @@ pub fn execute_foreach(
             // The descendant this run waited on is resumed here and takes its granted
             // place itself.
             state.pools.clear_descendant_grant();
+            // The row is reused, so it opens the step's external wait itself.
+            crate::pools::open_external_wait(state, &row_id);
             row_id
         }
         None => super::insert_step_record(state, &step_key, "foreach", pos, iteration, Some(0))?,

@@ -26,6 +26,27 @@
 //! run ends or suspends, whatever the outcome. With no pool store nothing here does
 //! anything.
 //!
+//! # External pools
+//!
+//! A place in an external pool ([`Place::external`], from
+//! [`PoolSpec::external`](runkon_pool::PoolSpec::external)) means the step waits on an outside
+//! source, such as a pull request's checks. Such a pool is unlimited, so the place is always
+//! granted at once. While the run's own place is external, each step that uses it gets an
+//! `external` wait of the run in [`RunStore`](crate::traits::persistence::RunStore)'s
+//! `workflow_run_waits` ([`RunWaitKind::External`](crate::types::RunWaitKind::External)),
+//! with the step's row and the pool's key as its detail:
+//!
+//! - The boundary notes the hold, and the first step row written after it opens the wait
+//!   ([`open_external_wait`]): a step's row is written after its boundary. A step that
+//!   reuses a row it wrote before (a `foreach` or `call workflow` resumed on its waiting row)
+//!   opens it with that row.
+//! - The next boundary closes it, also when it keeps the place, so each step gets a wait of
+//!   its own (its retries share it). So does giving the place back for any other reason: a step with
+//!   no pool or another one, a gate, and the run's end or suspension, cancelled included.
+//! - A gate place, an inherited place and a place a host holds itself record nothing, nor
+//!   does a run whose store records no waits. A failed write is logged and never fails the
+//!   step.
+//!
 //! # A place held for the run tree
 //!
 //! Apart from its own places, a run tree may work under a place another holder has in some
@@ -61,7 +82,8 @@
 //!   waits. The pool may then hold more places than its size; it grants nobody until it is
 //!   below it again, and a run over the size gives way at its next step boundary.
 //! - Only a place the run holds itself for one agent is given back: not a `parallel`
-//!   block's, a parent's, or the gate place.
+//!   block's, a parent's, the gate place, or one in an unlimited pool, which frees nothing
+//!   (and, for an external pool, would split the step's external wait).
 //! - When the step ends, however it ends, no later report changes anything. A place given
 //!   back by then stays given back: the run holds none, and its next step that needs the
 //!   pool asks for one at its boundary (a retry of the step does so too, before it starts).
@@ -78,8 +100,10 @@ use crate::engine::ExecutionState;
 use crate::engine_error::{EngineError, Result};
 use crate::extensions::ToolCallListener;
 use crate::status::WorkflowRunStatus;
-use crate::traits::persistence::walk_ancestors;
-use crate::types::{GatePlace, PoolKey, RunSuspension, WaitingOn, NO_AGENT_POOL};
+use crate::traits::persistence::{walk_ancestors, WorkflowPersistence};
+use crate::types::{
+    GatePlace, NewRunWait, PoolKey, RunSuspension, RunWaitKind, WaitingOn, NO_AGENT_POOL,
+};
 
 /// The agent pool's key when the host doesn't name one.
 pub const DEFAULT_AGENT_POOL: &str = "agent";
@@ -321,6 +345,20 @@ pub struct RunPools {
     descendant_grant: Option<(String, PoolKey)>,
     /// The run tree's share of its root's gate place.
     gate: GateHold,
+    /// The external wait of the run's own place, if it is in an external pool.
+    external: Arc<Mutex<ExternalWait>>,
+}
+
+/// The `external` wait of a run whose own place is in an external pool: noted at the step
+/// boundary, opened with the first step row written after it, and closed when the place is
+/// given back or at the next boundary.
+#[derive(Debug, Default)]
+struct ExternalWait {
+    /// The external pool the run holds a place in since the last boundary, while no step row
+    /// has opened its wait yet.
+    pending: Option<PoolKey>,
+    /// The id of the open wait row.
+    open: Option<String>,
 }
 
 impl RunPools {
@@ -396,6 +434,7 @@ impl RunPools {
             never_suspend: false,
             descendant_grant: None,
             gate: self.gate.clone(),
+            external: Arc::default(),
         }
     }
 
@@ -450,6 +489,47 @@ impl PlaceRenewer {
 
 fn lock(m: &Mutex<Option<Place>>) -> MutexGuard<'_, Option<Place>> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock_external(state: &ExecutionState) -> MutexGuard<'_, ExternalWait> {
+    state
+        .pools
+        .external
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Close the run's open external wait, if any, and forget a hold no step row has opened yet.
+/// A failed write is logged.
+fn close_external_wait(state: &ExecutionState) {
+    let open = {
+        let mut external = lock_external(state);
+        external.pending = None;
+        external.open.take()
+    };
+    if let Some(wait_id) = open {
+        close_wait_logged(state.persistence.as_ref(), &state.workflow_run_id, &wait_id);
+    }
+}
+
+/// After a boundary: note the hold when the run's own place is in an external pool, so the
+/// step's row opens its external wait.
+fn note_external_hold(state: &ExecutionState) {
+    let place = state.pools.current_place().filter(|place| place.external);
+    if let Some(place) = place {
+        lock_external(state).pending = Some(place.pool);
+    }
+}
+
+/// Open the run's external wait for the step row `step_id`, when the step's boundary noted
+/// a hold in an external pool and no row has opened it yet. Call it once the row is written,
+/// or reused. A store that records no waits gets none, and a failed write is logged.
+pub(crate) fn open_external_wait(state: &ExecutionState, step_id: &str) {
+    let mut external = lock_external(state);
+    let Some(pool) = external.pending.take() else {
+        return;
+    };
+    external.open = open_wait_logged(state, RunWaitKind::External, Some(step_id), &pool);
 }
 
 /// A place's lease: the run's lease TTL, so a dead run's place expires with its lease and
@@ -519,6 +599,8 @@ fn enter_own_pool_in(
     let Some(config) = state.pools.config.clone() else {
         return Ok(None);
     };
+    // The step before this one waited on its outside source until now.
+    close_external_wait(state);
     let pool = match need {
         StepPool::None | StepPool::Declared(None) => None,
         StepPool::Declared(Some(raw)) | StepPool::DeclaredOrAgent(Some(raw)) => {
@@ -545,6 +627,7 @@ fn enter_own_pool_in(
             acquire(state, &config, step_name, pool)?
         }
     }
+    note_external_hold(state);
     Ok(pool)
 }
 
@@ -758,13 +841,30 @@ fn wait_in_process(
 /// Record that the run waits in-process for a place in `pool`: the id of the wait row, or
 /// `None` when the store records no waits or the write failed (logged).
 fn open_pool_wait(state: &ExecutionState, pool: &PoolKey) -> Option<String> {
+    open_wait_logged(state, RunWaitKind::Pool, None, pool)
+}
+
+/// Close the wait [`open_pool_wait`] recorded. A failed write is logged.
+fn close_pool_wait(state: &ExecutionState, wait_id: &str) {
+    close_wait_logged(state.persistence.as_ref(), &state.workflow_run_id, wait_id);
+}
+
+/// Open a run wait of `kind` on `pool`, for `step_id` when the wait belongs to a step row.
+/// The id of the wait row, or `None` when the store records no waits or the write failed
+/// (logged). The one place a pool-related wait is built and opened.
+fn open_wait_logged(
+    state: &ExecutionState,
+    kind: RunWaitKind,
+    step_id: Option<&str>,
+    pool: &PoolKey,
+) -> Option<String> {
     if !state.persistence.records_waits() {
         return None;
     }
-    let wait = crate::types::NewRunWait {
+    let wait = NewRunWait {
         run_id: state.workflow_run_id.clone(),
-        step_id: None,
-        kind: crate::types::RunWaitKind::Pool,
+        step_id: step_id.map(str::to_string),
+        kind,
         detail: pool.as_str().to_string(),
         started_at: chrono::Utc::now(),
     };
@@ -772,7 +872,7 @@ fn open_pool_wait(state: &ExecutionState, pool: &PoolKey) -> Option<String> {
         Ok(id) => id,
         Err(e) => {
             tracing::warn!(
-                "run {}: could not record its wait for pool {pool}: {e}",
+                "run {}: could not record its {kind} wait on pool {pool}: {e}",
                 state.workflow_run_id
             );
             None
@@ -780,16 +880,15 @@ fn open_pool_wait(state: &ExecutionState, pool: &PoolKey) -> Option<String> {
     }
 }
 
-/// Close the wait [`open_pool_wait`] recorded. A failed write is logged.
-fn close_pool_wait(state: &ExecutionState, wait_id: &str) {
-    if let Err(e) = state
-        .persistence
-        .close_run_wait(wait_id, chrono::Utc::now())
-    {
-        tracing::warn!(
-            "run {}: could not close its pool wait {wait_id}: {e}",
-            state.workflow_run_id
-        );
+/// Close the run wait `wait_id` of `run_id` now. A failed write is logged: waits are
+/// reporting data and never fail a run.
+pub(crate) fn close_wait_logged(
+    persistence: &dyn WorkflowPersistence,
+    run_id: &str,
+    wait_id: &str,
+) {
+    if let Err(e) = persistence.close_run_wait(wait_id, chrono::Utc::now()) {
+        tracing::warn!("run {run_id}: could not close its wait {wait_id}: {e}");
     }
 }
 
@@ -816,6 +915,10 @@ pub(crate) fn tool_call_lender(
     if Some(&place.pool) != pool {
         return None;
     }
+    // Giving back a place in an unlimited pool frees nothing.
+    if is_unlimited(config, &place) {
+        return None;
+    }
     Some(Arc::new(ToolCallLender {
         config: Arc::clone(config),
         current: Arc::clone(&state.pools.current),
@@ -827,6 +930,26 @@ pub(crate) fn tool_call_lender(
         run_id: state.workflow_run_id.clone(),
         state: Mutex::default(),
     }))
+}
+
+/// Whether `place`'s pool is unlimited, as the store says now. An external pool always is. A
+/// store that can't be read counts it as limited, and is logged.
+fn is_unlimited(config: &PoolConfig, place: &Place) -> bool {
+    if place.external {
+        return true;
+    }
+    match config.store.sizes(chrono::Utc::now()) {
+        Ok(sizes) => {
+            runkon_pool::PoolSize::sizing(&sizes, &place.pool).is_some_and(|size| size.unlimited)
+        }
+        Err(e) => {
+            tracing::warn!(
+                "could not read pool {} to see whether it is unlimited: {e}",
+                place.pool
+            );
+            false
+        }
+    }
 }
 
 /// Gives a `call` step's own place back while its agent only waits for long tool calls, and
@@ -1060,12 +1183,13 @@ pub(crate) fn adopt_start_place(state: &mut ExecutionState) {
     }
 }
 
-/// Release the run's own place, if it holds one. Errors are logged: places are fenced,
-/// and one left behind expires with its lease.
+/// Release the run's own place, if it holds one, closing its external wait. Errors are
+/// logged: places are fenced, and one left behind expires with its lease.
 pub(crate) fn release_current(state: &ExecutionState) {
     let Some(config) = state.pools.config.as_ref() else {
         return;
     };
+    close_external_wait(state);
     let mut slot = lock(&state.pools.current);
     if let Some(place) = slot.take() {
         match config.store.release(&place) {
@@ -1781,6 +1905,152 @@ mod tests {
         lender.ended("t1");
         assert!(state.pools.current_place().is_none());
         assert!(agent_places(&store).is_empty());
+    }
+
+    #[test]
+    fn an_unlimited_place_gets_no_lender() {
+        let specs = vec![
+            PoolSpec::new("agent", 0).unlimited(),
+            PoolSpec::new("ci", 0).external(),
+        ];
+        let store: Arc<dyn PoolStore> =
+            Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"));
+        let mut state = lending_state(&store);
+        for (step, need) in [
+            ("a", StepPool::DeclaredOrAgent(None)),
+            ("b", StepPool::DeclaredOrAgent(Some("ci"))),
+        ] {
+            let pool = enter_step_in(&mut state, step, need).expect("granted at once");
+            assert!(state.pools.current_place().is_some());
+            assert!(
+                tool_call_lender(&state, step, pool.as_ref(), state.cancellation.clone()).is_none(),
+                "{step}: giving back a place in an unlimited pool frees nothing"
+            );
+        }
+    }
+
+    /// A state with a run in its store, and the pools `agent` (1 place), `ci` (external) and
+    /// `ci-too` (external).
+    fn external_state() -> ExecutionState {
+        use crate::traits::persistence::NewRun;
+        let specs = vec![
+            PoolSpec::new("agent", 1),
+            PoolSpec::new("ci", 0).external(),
+            PoolSpec::new("ci-too", 0).external(),
+        ];
+        let store: Arc<dyn PoolStore> =
+            Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"));
+        let mut state = bare_state();
+        let new = NewRun {
+            workflow_name: "wf".into(),
+            parent_run_id: String::new(),
+            parent_workflow_run_id: None,
+            dry_run: false,
+            trigger: "test".into(),
+            definition_snapshot: None,
+        };
+        let run = state
+            .persistence
+            .create_run(new, chrono::Utc::now())
+            .expect("create_run");
+        state.workflow_run_id = run.id;
+        state
+            .pools
+            .set_config(Arc::new(PoolConfig::new(store, DEFAULT_AGENT_POOL)));
+        state
+    }
+
+    /// The run's waits as `(step, detail, open)`, in the order they were opened.
+    fn external_waits(state: &ExecutionState) -> Vec<(Option<String>, String, bool)> {
+        let waits = state
+            .persistence
+            .run_waits(std::slice::from_ref(&state.workflow_run_id))
+            .expect("run_waits");
+        waits
+            .into_iter()
+            .map(|w| {
+                assert_eq!(w.kind, RunWaitKind::External);
+                (w.step_id, w.detail, w.ended_at.is_none())
+            })
+            .collect()
+    }
+
+    fn wait(step: &str, pool: &str, open: bool) -> (Option<String>, String, bool) {
+        (Some(step.to_string()), pool.to_string(), open)
+    }
+
+    #[test]
+    fn an_external_place_opens_a_wait_with_the_steps_row_until_the_next_boundary() {
+        let mut state = external_state();
+        let ci = StepPool::Declared(Some("ci"));
+        enter_step(&mut state, "a", ci).expect("granted at once");
+        assert!(state.pools.current_place().expect("a place").external);
+        assert!(
+            external_waits(&state).is_empty(),
+            "opened by the step's row"
+        );
+        open_external_wait(&state, "row-a");
+        open_external_wait(&state, "row-a-again");
+        assert_eq!(external_waits(&state), [wait("row-a", "ci", true)]);
+
+        // The next step keeps the place and gets a wait of its own.
+        enter_step(&mut state, "b", ci).expect("kept");
+        open_external_wait(&state, "row-b");
+        assert_eq!(
+            external_waits(&state),
+            [wait("row-a", "ci", false), wait("row-b", "ci", true)]
+        );
+
+        // Another external pool, then a limited one, then none.
+        enter_step(&mut state, "c", StepPool::Declared(Some("ci-too"))).expect("granted");
+        open_external_wait(&state, "row-c");
+        enter_step(&mut state, "d", StepPool::DeclaredOrAgent(None)).expect("granted");
+        open_external_wait(&state, "row-d");
+        assert_eq!(
+            external_waits(&state),
+            [
+                wait("row-a", "ci", false),
+                wait("row-b", "ci", false),
+                wait("row-c", "ci-too", false),
+            ],
+            "a limited pool records nothing"
+        );
+        enter_step(&mut state, "e", ci).expect("granted");
+        open_external_wait(&state, "row-e");
+        enter_step(&mut state, "f", StepPool::None).expect("released");
+        open_external_wait(&state, "row-f");
+        assert_eq!(external_waits(&state).len(), 4);
+        assert!(external_waits(&state).iter().all(|(_, _, open)| !open));
+    }
+
+    #[test]
+    fn the_runs_end_closes_its_external_wait_and_forgets_a_hold_no_row_opened() {
+        let mut state = external_state();
+        enter_step(&mut state, "a", StepPool::Declared(Some("ci"))).expect("granted");
+        open_external_wait(&state, "row-a");
+        release_all(&mut state);
+        assert_eq!(external_waits(&state), [wait("row-a", "ci", false)]);
+
+        enter_step(&mut state, "b", StepPool::Declared(Some("ci"))).expect("granted");
+        release_all(&mut state);
+        open_external_wait(&state, "row-b");
+        assert_eq!(
+            external_waits(&state).len(),
+            1,
+            "a hold given back before its row opens nothing"
+        );
+    }
+
+    #[test]
+    fn a_forked_state_has_no_external_wait_of_its_parent() {
+        let mut state = external_state();
+        enter_step(&mut state, "a", StepPool::Declared(Some("ci"))).expect("granted");
+        let mut child = state.fork_child(state.cancellation.child());
+        open_external_wait(&child, "row-child");
+        assert!(external_waits(&child).is_empty());
+        release_all(&mut child);
+        open_external_wait(&state, "row-a");
+        assert_eq!(external_waits(&state), [wait("row-a", "ci", true)]);
     }
 
     #[test]

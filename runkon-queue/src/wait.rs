@@ -753,7 +753,9 @@ mod tests {
     fn status(places: &[&str], waiters: &[&str]) -> PoolStatus {
         PoolStatus {
             pool: PoolKey::new("agent"),
-            capacity: 1,
+            capacity: Some(1),
+            unlimited: false,
+            external: false,
             default_capacity: Some(1),
             override_capacity: None,
             override_until: None,
@@ -767,6 +769,7 @@ mod tests {
                     generation: 1,
                     lease_until: t0(),
                     granted_at: t0(),
+                    external: false,
                 })
                 .collect(),
             waiters: waiters

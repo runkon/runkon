@@ -467,6 +467,8 @@ fn insert_step_record_with_script(
         None,
         script,
     )?;
+    // A step on an external pool waits on its outside source from here.
+    crate::pools::open_external_wait(state, &step_id);
     emit_step_started(state, step_name);
     Ok(step_id)
 }
@@ -571,6 +573,9 @@ pub(super) fn insert_step_with_status(
         gate,
         None,
     )?;
+    if status != crate::status::WorkflowStepStatus::Skipped {
+        crate::pools::open_external_wait(state, &step_id);
+    }
     let generation = state.expect_lease_generation();
     state.persistence.update_step(
         &step_id,
