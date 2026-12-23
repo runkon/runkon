@@ -632,8 +632,10 @@ fn add_override_until(conn: &Connection, op: &str) -> Result<(), PoolError> {
 /// On a database not yet migrated to version 5 it records the defaults only, so every pool
 /// stays limited there until `migrate` runs.
 fn record_defaults(conn: &Connection, op: &str, specs: &[PoolSpec]) -> Result<(), PoolError> {
-    // One statement for both forms: the version 5 terms are appended only where the columns
-    // exist, so the default-recording rules live in this one place.
+    // Two statement forms, kept apart on purpose. The older one is for a database not yet
+    // migrated to version 5: it has no `unlimited`, `external` or `override_until` columns,
+    // so it can only record the defaults. The version 5 form also records those flags and
+    // clears the override of a key recorded as unlimited.
     let with_unlimited = has_unlimited_columns(conn, op)?;
     let sql = if with_unlimited {
         "INSERT INTO runkon_pool_specs \
