@@ -380,7 +380,7 @@ impl RunOps {
         hook(&root_run, request)?;
         let after = self.stored(&root)?;
         Ok(RunResumed::Host {
-            run: self.view(&after, now),
+            run: Box::new(self.view(&after, now)),
         })
     }
 
@@ -427,7 +427,9 @@ impl RunOps {
         let changed = queue
             .changes
             .retry(&item.id.to_string(), Some(option), now)?;
-        Ok(RunResumed::Runner { changed })
+        Ok(RunResumed::Runner {
+            changed: Box::new(changed),
+        })
     }
 
     /// The gate `step` of `run`, while it waits: its prompt and options, and the answers
@@ -1393,14 +1395,14 @@ pub struct GateAnswered {
 pub enum RunResumed<D = serde_json::Value> {
     /// The run is a queue item's: its parked item was retried, and the runner resumes it.
     Runner {
-        /// The item, as the retry left it.
-        changed: ItemChanged<D>,
+        /// The item, as the retry left it. Boxed: it is much larger than the `Host` variant.
+        changed: Box<ItemChanged<D>>,
     },
     /// The host's hook started the resume.
     Host {
         /// The root of the run's tree, the run that was resumed, as read after the hook
         /// returned.
-        run: RunView,
+        run: Box<RunView>,
     },
 }
 

@@ -271,7 +271,7 @@ fn from_step(step: &str) -> ResumeRun {
 #[track_caller]
 fn by_host(resumed: RunResumed) -> runkon_ops::RunView {
     match resumed {
-        RunResumed::Host { run } => run,
+        RunResumed::Host { run } => *run,
         other => panic!("expected a resume by the host, got {other:?}"),
     }
 }
