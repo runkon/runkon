@@ -83,9 +83,10 @@ fn an_unlimited_pool_is_shown_and_its_size_is_refused(open: OpenSpecs) {
             (key, p.capacity, p.unlimited, p.external, p.holders.len())
         })
         .collect();
-    let kind = |key: &str, capacity: Option<u32>, unlimited: bool, external: bool, holders: usize| {
-        (key.to_string(), capacity, unlimited, external, holders)
-    };
+    let kind =
+        |key: &str, capacity: Option<u32>, unlimited: bool, external: bool, holders: usize| {
+            (key.to_string(), capacity, unlimited, external, holders)
+        };
     assert_eq!(
         kinds,
         [
@@ -103,7 +104,11 @@ fn an_unlimited_pool_is_shown_and_its_size_is_refused(open: OpenSpecs) {
         let refusal = refused(&store, RefusalCode::PoolUnlimited, id, || {
             pools.set_capacity(id, &places(3), now())
         });
-        assert!(refusal.message.contains("is unlimited"), "{}", refusal.message);
+        assert!(
+            refusal.message.contains("is unlimited"),
+            "{}",
+            refusal.message
+        );
         refused(&store, RefusalCode::PoolUnlimited, id, || {
             pools.reset_capacity(id, now())
         });
@@ -574,7 +579,11 @@ fn a_capacity_over_the_limit_is_refused(open: Open) {
     });
     assert!(refusal.message.contains('8'), "{}", refusal.message);
     let set = pools.set_capacity("agent", &places(8), now()).unwrap();
-    assert_eq!(set.pools[0].capacity, Some(8), "the limit itself is allowed");
+    assert_eq!(
+        set.pools[0].capacity,
+        Some(8),
+        "the limit itself is allowed"
+    );
 
     let unlimited = PoolOps::new(store);
     let set = unlimited

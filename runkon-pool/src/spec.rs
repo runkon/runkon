@@ -961,7 +961,11 @@ mod tests {
         let c = unlimited_caps();
         assert_eq!(cap(&c, "ci"), Some(UNLIMITED));
         assert_eq!(cap(&c, "net:a"), Some(UNLIMITED));
-        assert_eq!(cap(&c, "net:limited"), Some(1), "an exact key beats the pattern");
+        assert_eq!(
+            cap(&c, "net:limited"),
+            Some(1),
+            "an exact key beats the pattern"
+        );
         assert!(keeps_place(1000, UNLIMITED));
         let line: Vec<Waiter> = (0..5)
             .map(|i| Waiter {
@@ -971,7 +975,10 @@ mod tests {
             })
             .collect();
         let free = UNLIMITED - 3;
-        assert_eq!(must_wait(&Holder::run("new", "s"), 9, t0(), &line, free), None);
+        assert_eq!(
+            must_wait(&Holder::run("new", "s"), 9, t0(), &line, free),
+            None
+        );
     }
 
     #[test]
@@ -982,11 +989,21 @@ mod tests {
         assert!(!c.is_external(&PoolKey::new("agent"), t0()));
         assert!(!c.is_external(&PoolKey::new("gone"), t0()));
         let statuses = c
-            .statuses(t0(), ["net:a"].map(PoolKey::new), |_| Ok((Vec::new(), Vec::new())))
+            .statuses(t0(), ["net:a"].map(PoolKey::new), |_| {
+                Ok((Vec::new(), Vec::new()))
+            })
             .unwrap();
         let kinds: Vec<_> = statuses
             .iter()
-            .map(|s| (s.pool.as_str(), s.capacity, s.unlimited, s.external, s.default_capacity))
+            .map(|s| {
+                (
+                    s.pool.as_str(),
+                    s.capacity,
+                    s.unlimited,
+                    s.external,
+                    s.default_capacity,
+                )
+            })
             .collect();
         assert_eq!(
             kinds,
@@ -1047,7 +1064,11 @@ mod tests {
         assert_eq!(cap(&c, "agent"), Some(UNLIMITED));
         assert_eq!(c.exact["agent"].override_, None);
         c.record_defaults(&[PoolSpec::new("agent", 2)]);
-        assert_eq!(cap(&c, "agent"), Some(2), "back to limited, with no override");
+        assert_eq!(
+            cap(&c, "agent"),
+            Some(2),
+            "back to limited, with no override"
+        );
     }
 
     #[test]

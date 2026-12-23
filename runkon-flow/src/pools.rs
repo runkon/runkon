@@ -951,7 +951,10 @@ fn is_unlimited(config: &PoolConfig, place: &Place) -> bool {
             runkon_pool::PoolSize::sizing(&sizes, &place.pool).is_some_and(|size| size.unlimited)
         }
         Err(e) => {
-            tracing::warn!("could not read pool {} to see whether it is unlimited: {e}", place.pool);
+            tracing::warn!(
+                "could not read pool {} to see whether it is unlimited: {e}",
+                place.pool
+            );
             false
         }
     }
@@ -1928,8 +1931,7 @@ mod tests {
             let pool = enter_step_in(&mut state, step, need).expect("granted at once");
             assert!(state.pools.current_place().is_some());
             assert!(
-                tool_call_lender(&state, step, pool.as_ref(), state.cancellation.clone())
-                    .is_none(),
+                tool_call_lender(&state, step, pool.as_ref(), state.cancellation.clone()).is_none(),
                 "{step}: giving back a place in an unlimited pool frees nothing"
             );
         }
@@ -1991,7 +1993,10 @@ mod tests {
         let ci = StepPool::Declared(Some("ci"));
         enter_step(&mut state, "a", ci).expect("granted at once");
         assert!(state.pools.current_place().expect("a place").external);
-        assert!(external_waits(&state).is_empty(), "opened by the step's row");
+        assert!(
+            external_waits(&state).is_empty(),
+            "opened by the step's row"
+        );
         open_external_wait(&state, "row-a");
         open_external_wait(&state, "row-a-again");
         assert_eq!(external_waits(&state), [wait("row-a", "ci", true)]);

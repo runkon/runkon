@@ -1791,7 +1791,11 @@ mod tests {
         store.migrate().unwrap();
         assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5]);
         assert!(store.schema_version().unwrap().is_current());
-        assert_eq!(store.status(t0()).unwrap(), before, "every row stays limited");
+        assert_eq!(
+            store.status(t0()).unwrap(),
+            before,
+            "every row stays limited"
+        );
         let fresh = shared();
         held_and_waited(&fresh);
         assert_eq!(spec_columns(&conn), spec_columns(&fresh));
@@ -1863,7 +1867,11 @@ mod tests {
             ));
         }
         assert_eq!(spec_rows(&conn), before);
-        assert_eq!(wake_counts(&conn), vec![0], "nothing raised the wake counter");
+        assert_eq!(
+            wake_counts(&conn),
+            vec![0],
+            "nothing raised the wake counter"
+        );
     }
 
     #[test]
