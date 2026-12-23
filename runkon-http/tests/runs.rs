@@ -432,12 +432,29 @@ async fn a_resume_the_rules_refuse_never_reaches_the_hook() {
         (&cancelling, json!({}), 409, "run_not_resumable", None),
         (&completed, json!({}), 409, "run_ended", Some("completed")),
         (&cancelled, json!({}), 409, "run_ended", Some("cancelled")),
-        (&failed, json!({ "step": "deploy" }), 422, "step_not_found", None),
-        (&failed, json!({ "from": "build" }), 422, "invalid_body", None),
+        (
+            &failed,
+            json!({ "step": "deploy" }),
+            422,
+            "step_not_found",
+            None,
+        ),
+        (
+            &failed,
+            json!({ "from": "build" }),
+            422,
+            "invalid_body",
+            None,
+        ),
     ] {
         let path = format!("/runs/{run}/resume");
         let reply = send(&router, json_request("POST", &path, &body)).await;
-        assert_eq!((reply.status, reply.code()), (status, code), "{}", reply.body);
+        assert_eq!(
+            (reply.status, reply.code()),
+            (status, code),
+            "{}",
+            reply.body
+        );
         assert_eq!(reply.body["status"].as_str(), run_status, "{}", reply.body);
     }
     assert!(calls(&resumes).is_empty());
@@ -472,7 +489,11 @@ async fn a_child_run_resumes_through_its_root_by_the_hook() {
     let (router, resumes) = runs.resuming();
 
     let path = format!("/runs/{child}/resume");
-    let reply = send(&router, json_request("POST", &path, &json!({ "step": "build" }))).await;
+    let reply = send(
+        &router,
+        json_request("POST", &path, &json!({ "step": "build" })),
+    )
+    .await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(reply.body["by"], "host");
     assert_eq!(reply.body["run"]["id"], root.as_str());

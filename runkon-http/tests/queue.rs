@@ -618,7 +618,11 @@ async fn a_queued_run_resumes_through_its_parked_item() {
         reply.body
     );
 
-    let reply = send(&router, json_request("POST", &path, &json!({ "step": "build" }))).await;
+    let reply = send(
+        &router,
+        json_request("POST", &path, &json!({ "step": "build" })),
+    )
+    .await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(reply.body["by"], "runner");
     let resume = &reply.body["changed"]["item"]["phase"]["resume"];
