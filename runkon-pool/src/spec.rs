@@ -556,7 +556,7 @@ mod tests {
     fn statuses_lists_exact_and_stored_pools_once_each() {
         let c = caps(&[("agent", 2), ("check", 1), ("merge:*", 3)]).unwrap();
         let stored = ["merge:a", "agent", "gone"].map(PoolKey::new);
-        let listed: Vec<(String, u32)> = c
+        let listed: Vec<(String, Option<u32>)> = c
             .statuses(t0(), stored, |_| Ok((Vec::new(), Vec::new())))
             .unwrap()
             .into_iter()

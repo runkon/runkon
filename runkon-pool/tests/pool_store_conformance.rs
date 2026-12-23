@@ -112,7 +112,7 @@ mod sqlite {
         assert!(acquire(&second, "d").is_none(), "0 holds every new acquire");
         assert!(second.reset_capacity(&agent, now).expect("reset_capacity"));
         let status = first.status(now).expect("status");
-        assert_eq!(status[0].capacity, 2);
+        assert_eq!(status[0].capacity, Some(2));
         assert_eq!(status[0].default_capacity, Some(2));
         assert_eq!(status[0].override_capacity, None);
         assert_eq!(status[0].places.len(), 3, "no place is taken back");
