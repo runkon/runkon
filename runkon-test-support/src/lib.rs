@@ -11,6 +11,8 @@
 pub mod clock;
 mod flow_store_conformance;
 mod pool_store_conformance;
+#[cfg(unix)]
+pub mod process;
 mod queue_store_conformance;
 mod run_fixtures;
 mod runner_store_conformance;
