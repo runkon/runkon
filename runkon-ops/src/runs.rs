@@ -28,6 +28,9 @@ use crate::queue_changes::{ItemChanged, QueueChanges};
 /// The host's words for a run, or `None` for the default.
 type LabelHook = dyn Fn(&RunView) -> Option<String> + Send + Sync;
 
+/// The host's resume of a run outside the queue: it starts the run's engine.
+type ResumeHook = dyn Fn(&WorkflowRun, &ResumeRun) -> Result<(), OpError> + Send + Sync;
+
 /// How many runs [`RunOps::list`] returns when the query sets no limit.
 pub const DEFAULT_RUN_PAGE: usize = 50;
 
@@ -46,6 +49,9 @@ pub const DEFAULT_RUN_PAGE: usize = 50;
 /// - **The queue is optional.** With [`with_queue`](Self::with_queue), [`resume`](Self::resume)
 ///   resumes a queued run, [`cancel`](Self::cancel) knows whether a runner is live, and
 ///   [`needs_person`](Self::needs_person) lists parked items too.
+/// - **runkon owns the rules, the host owns the process.** With
+///   [`with_resume`](Self::with_resume), [`resume`](Self::resume) checks a run outside the
+///   queue and hands it to the host's hook, which starts its engine.
 ///
 /// # Cost
 ///
@@ -58,6 +64,7 @@ pub struct RunOps {
     pools: Arc<dyn PoolStore>,
     queue: Option<RunQueue>,
     label: Option<Arc<LabelHook>>,
+    resume: Option<Arc<ResumeHook>>,
 }
 
 /// The queue's stores and changes, as [`RunOps`] uses them.
@@ -86,6 +93,7 @@ impl fmt::Debug for RunOps {
         f.debug_struct("RunOps")
             .field("has_queue", &self.queue.is_some())
             .field("has_labels", &self.label.is_some())
+            .field("has_resume", &self.resume.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -99,6 +107,7 @@ impl RunOps {
             pools,
             queue: None,
             label: None,
+            resume: None,
         }
     }
 
@@ -129,6 +138,25 @@ impl RunOps {
         label: impl Fn(&RunView) -> Option<String> + Send + Sync + 'static,
     ) -> Self {
         self.label = Some(Arc::new(label));
+        self
+    }
+
+    /// Resume runs outside the queue with `resume`. Without it, [`resume`](Self::resume)
+    /// refuses such a run as `run_not_queued`.
+    ///
+    /// - It is called after every check has passed, with the root run of the tree as stored
+    ///   and the request as it came, `host` included.
+    /// - It starts the resume (a process, a thread, a job) and returns without waiting for
+    ///   the run to end.
+    /// - The engine it starts takes the run's lease through the engine's own `resume`, so of
+    ///   two resumes one starts.
+    /// - Its error goes back to the caller as it is, and [`RunOps`] changed nothing.
+    #[must_use]
+    pub fn with_resume(
+        mut self,
+        resume: impl Fn(&WorkflowRun, &ResumeRun) -> Result<(), OpError> + Send + Sync + 'static,
+    ) -> Self {
+        self.resume = Some(Arc::new(resume));
         self
     }
 
@@ -255,32 +283,129 @@ impl RunOps {
         })
     }
 
-    /// Resume `run`, a run of a queue item parked with an offer to resume it, from `step`,
-    /// or from the step that stopped it when `None`. It is a
-    /// [`retry`](QueueOps::retry) with [`RetryOption::ResumeFrom`]: the runner resumes the
-    /// run. A run under another one resumes through the root of its tree, which is the
-    /// item's run; `step` is then a step of the root.
+    /// Resume `run`, from `request.step`, or from the step that stopped it when `None`. A
+    /// run under another one resumes through the root of its tree; `step` is then a step of
+    /// the root.
     ///
-    /// Refusals: `run_not_queued`, also when [`RunOps`] has no queue; `run_not_found`;
+    /// - **The root is the current run of an open queue item:** a
+    ///   [`retry`](QueueOps::retry) of the item with [`RetryOption::ResumeFrom`], when it is
+    ///   parked with an offer to resume that run. The runner resumes it, and the result is
+    ///   [`RunResumed::Runner`]. A `host` value is refused: the runner takes none.
+    /// - **Any other run:** the host's hook, set with [`with_resume`](Self::with_resume),
+    ///   when the root is `failed` or `stopped`, or hasn't ended and no engine holds it (its
+    ///   engine is gone). `step`, when given, must be a step of the root. The result is
+    ///   [`RunResumed::Host`], with the root as read after the hook returned.
+    ///
+    /// Refusals: `run_not_found`. On the queue path: `invalid_request` for a `host` value;
     /// `run_not_resumable`, naming the item; the retry's own (`changed_meanwhile`, the
-    /// host's).
+    /// host's). On any other: `run_not_queued`, also when [`RunOps`] has no queue, when there
+    /// is no hook; `run_ended`, with the root's status, for a `completed` or `cancelled`
+    /// root; `run_not_resumable` for a `cancelling` one; `run_held`, with its status, for
+    /// one an engine holds; `step_not_found` for a step the root doesn't have; the hook's.
     pub fn resume(
         &self,
         run: &str,
-        step: Option<String>,
+        request: &ResumeRun,
         now: DateTime<Utc>,
-    ) -> Result<ItemChanged<serde_json::Value>, OpError> {
-        let Some(queue) = &self.queue else {
-            return Err(not_queued(run));
-        };
+    ) -> Result<RunResumed, OpError> {
         let stored = self.stored(run)?;
         let root = self.root(&stored)?;
-        let Some(item) = queue.open_item_of_run(&root)? else {
+        let root_run = if root == run {
+            stored
+        } else {
+            self.stored(&root)?
+        };
+        if let Some(queue) = &self.queue {
+            if let Some(item) = queue.open_item_of_run(&root)? {
+                return self.resume_queued(queue, &item, run, &root, request, now);
+            }
+        }
+        let Some(hook) = &self.resume else {
             return Err(not_queued(run));
         };
+        let about = |refusal: Refusal| -> OpError {
+            let refusal = refusal.about(IdKind::Run, run);
+            if root == run {
+                refusal.into()
+            } else {
+                refusal.about(IdKind::Run, root.as_str()).into()
+            }
+        };
+        match &root_run.status {
+            WorkflowRunStatus::Completed | WorkflowRunStatus::Cancelled => {
+                return Err(about(
+                    Refusal::new(
+                        RefusalCode::RunEnded,
+                        format!("run {root} has ended ({})", root_run.status),
+                    )
+                    .with_status(root_run.status.to_string()),
+                ));
+            }
+            WorkflowRunStatus::Cancelling => {
+                return Err(about(Refusal::new(
+                    RefusalCode::RunNotResumable,
+                    format!("run {root} is being cancelled"),
+                )));
+            }
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped => {}
+            WorkflowRunStatus::Pending
+            | WorkflowRunStatus::Running
+            | WorkflowRunStatus::Waiting
+            | WorkflowRunStatus::NeedsResume => {
+                if is_held(&root_run, now) {
+                    return Err(about(
+                        Refusal::new(
+                            RefusalCode::RunHeld,
+                            format!(
+                                "an engine holds run {root} ({}), so it can't be resumed now",
+                                root_run.status
+                            ),
+                        )
+                        .with_status(root_run.status.to_string()),
+                    ));
+                }
+            }
+        }
+        if let Some(step) = &request.step {
+            if !self.steps(&root)?.iter().any(|row| row.step_name == *step) {
+                return Err(about(
+                    Refusal::new(
+                        RefusalCode::StepNotFound,
+                        format!("run {root} has no step {step}"),
+                    )
+                    .about(IdKind::Step, step.as_str()),
+                ));
+            }
+        }
+        hook(&root_run, request)?;
+        let after = self.stored(&root)?;
+        Ok(RunResumed::Host {
+            run: Box::new(self.view(&after, now)),
+        })
+    }
+
+    /// [`resume`](Self::resume) of a run whose root `root` is the current run of `item`.
+    fn resume_queued(
+        &self,
+        queue: &RunQueue,
+        item: &StoredItem,
+        run: &str,
+        root: &str,
+        request: &ResumeRun,
+        now: DateTime<Utc>,
+    ) -> Result<RunResumed, OpError> {
+        if request.host.is_some() {
+            return Err(Refusal::new(
+                RefusalCode::InvalidRequest,
+                format!("run {root} is resumed by the queue's runner, which takes no host value"),
+            )
+            .about(IdKind::Run, run)
+            .about(IdKind::Item, item.id.to_string())
+            .into());
+        }
         let offered = item.park.as_ref().is_some_and(|park| {
             park.options.iter().any(
-                |option| matches!(option, RetryOption::ResumeFrom { run_id, .. } if *run_id == root),
+                |option| matches!(option, RetryOption::ResumeFrom { run_id, .. } if run_id == root),
             )
         });
         if !offered {
@@ -295,8 +420,16 @@ impl RunOps {
             .about(IdKind::Item, item.id.to_string())
             .into());
         }
-        let option = RetryOption::ResumeFrom { run_id: root, step };
-        queue.changes.retry(&item.id.to_string(), Some(option), now)
+        let option = RetryOption::ResumeFrom {
+            run_id: root.to_string(),
+            step: request.step.clone(),
+        };
+        let changed = queue
+            .changes
+            .retry(&item.id.to_string(), Some(option), now)?;
+        Ok(RunResumed::Runner {
+            changed: Box::new(changed),
+        })
     }
 
     /// The gate `step` of `run`, while it waits: its prompt and options, and the answers
@@ -832,6 +965,11 @@ pub struct ResumeRun {
     /// The step to resume from, by name; `None` re-runs the step that stopped the run.
     #[serde(default)]
     pub step: Option<String>,
+    /// The host's own value for its hook ([`RunOps::with_resume`]), such as a check of its
+    /// own to skip. Opaque to runkon and passed to the hook as it came. Refused for a queued
+    /// run, which the runner resumes.
+    #[serde(default)]
+    pub host: Option<serde_json::Value>,
 }
 
 /// An answer to a gate. Who answers is the caller, not part of the answer.
@@ -1250,6 +1388,24 @@ pub struct GateAnswered {
     pub next: NextWait,
 }
 
+/// What [`RunOps::resume`] did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum RunResumed<D = serde_json::Value> {
+    /// The run is a queue item's: its parked item was retried, and the runner resumes it.
+    Runner {
+        /// The item, as the retry left it. Boxed: it is much larger than the `Host` variant.
+        changed: Box<ItemChanged<D>>,
+    },
+    /// The host's hook started the resume.
+    Host {
+        /// The root of the run's tree, the run that was resumed, as read after the hook
+        /// returned.
+        run: Box<RunView>,
+    },
+}
+
 /// What a run waits for after a gate was answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -1301,7 +1457,9 @@ pub struct PersonTask<D = serde_json::Value> {
 mod schema {
     use std::borrow::Cow;
 
-    use utoipa::openapi::schema::{KnownFormat, ObjectBuilder, Schema, SchemaFormat, Type};
+    use utoipa::openapi::schema::{
+        KnownFormat, ObjectBuilder, OneOfBuilder, Schema, SchemaFormat, Type,
+    };
     use utoipa::openapi::RefOr;
     use utoipa::ToSchema;
 
@@ -1334,6 +1492,66 @@ mod schema {
         fn schemas(schemas: &mut Schemas) {
             collect::<GateView>(schemas);
             collect::<ItemView<D>>(schemas);
+        }
+    }
+
+    /// An object variant of an enum tagged `by`, with `by` the one value `tag`.
+    fn tagged<const N: usize>(
+        tag: &str,
+        fields: [(&str, RefOr<Schema>, bool); N],
+        description: &str,
+    ) -> RefOr<Schema> {
+        let by: RefOr<Schema> = ObjectBuilder::new()
+            .schema_type(Type::String)
+            .enum_values(Some([tag]))
+            .into();
+        let mut object = ObjectBuilder::new()
+            .schema_type(Type::Object)
+            .description(Some(description))
+            .property("by", by)
+            .required("by");
+        for (name, schema, required) in fields {
+            object = object.property(name, schema);
+            if required {
+                object = object.required(name);
+            }
+        }
+        object.into()
+    }
+
+    impl<D: ToSchema> utoipa::PartialSchema for RunResumed<D> {
+        fn schema() -> RefOr<Schema> {
+            let runner = tagged(
+                "runner",
+                [("changed", reference::<ItemChanged<D>>(), true)],
+                "The run is a queue item's: its parked item was retried, and the runner \
+                 resumes it.",
+            );
+            let host = tagged(
+                "host",
+                [("run", reference::<RunView>(), true)],
+                "The host's hook started the resume. `run` is the root of the run's tree, as \
+                 read after the hook returned.",
+            );
+            OneOfBuilder::new()
+                .description(Some(
+                    "What a resume did: the runner resumes a queued run, or the host's hook \
+                     started it.",
+                ))
+                .item(runner)
+                .item(host)
+                .into()
+        }
+    }
+
+    impl<D: ToSchema> ToSchema for RunResumed<D> {
+        fn name() -> Cow<'static, str> {
+            Cow::Borrowed("RunResumed")
+        }
+
+        fn schemas(schemas: &mut Schemas) {
+            collect::<ItemChanged<D>>(schemas);
+            collect::<RunView>(schemas);
         }
     }
 

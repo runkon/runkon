@@ -164,18 +164,30 @@ As built, every change's result also has `runner_live`, so a screen can say that
 | `list` | statuses, workflow, roots only, a cursor and a limit | a page of `RunView`s and the next cursor | `invalid_cursor` |
 | `get` | run id | `RunView` with its steps and child runs | `run_not_found` |
 | `cancel` | run id, reason | the status it has now | `run_not_found`, `run_ended` |
-| `resume` | run id, step | the item that will resume it | `run_not_found`, `run_not_resumable`, `run_not_queued` |
+| `resume` | run id, step, host | `RunResumed`: the item that will resume it, or the run the host's hook resumed | `run_not_found`, `invalid_request`, `run_not_resumable`, `run_not_queued`, `run_ended`, `run_held`, `step_not_found` |
 | `gate` | run id, step id | the gate: prompt, options, feedback so far | `gate_not_waiting` |
 | `answer_gate` | run id, step id, approve or reject, feedback, selections | recorded, and what the run waits for next | `step_id_missing`, `gate_not_waiting` (with its status), `gate_of_other_run`, `gate_not_for_person`, `unknown_selection` |
 | `needs_person` | none | open gates and parked items a person must act on, oldest first | none |
 
 - **`list` needs a new read in `runkon-flow`.** `RunStore` can list active runs only. Add `list_runs(filter, after, limit)`, newest first by id: run ids are ULIDs, so the id is the cursor.
 - **`cancel` needs no new mechanism.** `FlowEngine::cancel_run` only knows runs of its own process, but an engine also watches the stored status, and the queue runner finishes a `cancelling` run that has no engine. The operation writes `cancelling` with the reason. When no runner is live and no engine holds the run, it ends the run itself, with the code the runner uses, which moves where both can call it.
-- **`resume` is for runs of the queue,** where the runner does it: the operation is a `retry` with `ResumeFrom`. Resuming a run outside the queue means starting a process, which is the host's.
+- **`resume`: runkon owns the rules, the host owns the process.** For a run of the queue the runner does it: the operation is a `retry` with `ResumeFrom`. Resuming a run outside the queue means starting a process, which is the host's: `RunOps` decides whether the run can be resumed, and a hook the host gives (`with_resume`) starts it. By the root run of the tree:
+
+  | The run | Answer |
+  |---|---|
+  | `failed` or `stopped` | resumed |
+  | not ended, held by no engine (no owner, or its lease has run out) | resumed: its engine is gone |
+  | the same, held by an engine | refused: `run_held` (409) |
+  | `cancelling` | refused: `run_not_resumable` |
+  | `completed` or `cancelled` | refused: `run_ended`, with the status |
+
+  The hook is called after every check, with the root run and the request, and returns without waiting for the run. The engine it starts takes the lease through its own `resume`, so of two resumes one starts.
 - **An answer names its step,** so it can't land on a later gate of the same run. The check that the step belongs to the run and the write are one step.
 - **`RunView` is a chosen set of fields.** A `WorkflowRun` also has the definition snapshot, inputs, host extensions and lease token. Inputs and the snapshot are separate reads; the lease token is never returned.
 
 As built (#375): `list` also refuses `invalid_limit` (1 to 500, 50 by default); `get` returns `RunDetail` (the `RunView`, its `StepView`s and child runs); `gate` refuses `run_not_found`, `gate_not_found` and `gate_not_waiting`; `answer_gate` also refuses `run_not_found` and `gate_not_found`, and returns `GateAnswered` with `next`, a `NextWait`: another `gate` of the run's tree, the `engine` that holds the run, the `runner`, `runner_stopped` when the run is queued but no runner is live, or the `host`. `resume` refuses `run_not_queued` also when `RunOps` has no queue, and resumes a child through the root of its tree. `answer_gate` answers only a gate that waits for a person: a `pr_approval`, `pr_checks` or `quality` gate is its resolver's to decide, and is refused as `gate_not_for_person`. Every refusal may carry `status`, the status of what it is about. The guarded write is a breaking change of `GateApprovalStore`: `approve_gate` and `reject_gate` take the run id, and return `GateAnswer::OtherRun` or `GateAnswer::NoGate` instead of writing, also for a step that doesn't exist. The cancel code the runner used is `runkon_queue::cancel::RunEnder`, which the runner and `RunOps::cancel` both call. The runs topic of the live updates carries the ids of the runs that changed.
+
+As built (#404): `RunOps::resume` takes a `ResumeRun` and returns `RunResumed`, tagged `by`: `runner` with the `changed` queue item, or `host` with the root `run` as read after the hook returned. `ResumeRun` has an opaque `host` value, passed to the hook as it came; on the queue path it is refused as `invalid_request`, since the runner has nowhere to pass it. A `step` the root run doesn't have is refused as `step_not_found` (422), on the hook path only. Without a hook, a run outside the queue is still refused as `run_not_queued`. An error from the hook is returned as it is. There is no `force`: taking over a run whose lease still holds could put two engines on one run, so a host with a check of its own to skip passes that in `host`. `POST /runs/{run}/resume` takes the same body and gives the same answers.
 
 ### Stats (later)
 

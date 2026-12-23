@@ -1,8 +1,9 @@
 //! The runs' operations, on every store: gate answers that name their run and step, a
-//! cancel in each state a run can be in, a resume through the queue, what needs a person,
+//! cancel in each state a run can be in, a resume through the queue or the host's hook, what
+//! needs a person,
 //! paging, and no lease token in any result.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::dsl::GateKind;
@@ -10,10 +11,10 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
-use runkon_flow::types::{GateWait, WaitingOn, WorkflowRunStep};
+use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 use runkon_ops::{
     AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, QueueOps, Refusal,
-    RefusalCode, RunOps, RunQuery,
+    RefusalCode, ResumeRun, RunOps, RunQuery, RunResumed,
 };
 use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
@@ -125,6 +126,21 @@ impl Setup {
         self.ops().with_queue(self.queue_ops())
     }
 
+    /// The operations with a resume hook that records what it is called with.
+    fn ops_resuming(&self) -> (RunOps, Resumes) {
+        resuming(self.ops())
+    }
+
+    /// [`ops_resuming`](Self::ops_resuming), with the queue.
+    fn ops_with_queue_resuming(&self) -> (RunOps, Resumes) {
+        resuming(self.ops_with_queue())
+    }
+
+    /// A pending step of `run` named `name`.
+    fn insert_step(&self, run: &str, name: &str) -> String {
+        run_fixtures::insert_step(self.runs.as_ref(), run, name, None, now())
+    }
+
     /// A pending run, under `parent` when given.
     fn run_under(&self, parent: Option<&str>) -> String {
         run_fixtures::create_run(self.runs.as_ref(), "ticket-to-pr", parent, now())
@@ -222,6 +238,44 @@ impl Setup {
     }
 }
 
+/// What a resume hook was called with: the run and the request, call by call.
+type Resumes = Arc<Mutex<Vec<(WorkflowRun, ResumeRun)>>>;
+
+/// `ops` with a resume hook that records each call and starts nothing.
+fn resuming(ops: RunOps) -> (RunOps, Resumes) {
+    let resumes: Resumes = Arc::default();
+    let record = Arc::clone(&resumes);
+    let ops = ops.with_resume(move |run, request| {
+        record
+            .lock()
+            .expect("the record")
+            .push((run.clone(), request.clone()));
+        Ok(())
+    });
+    (ops, resumes)
+}
+
+fn calls(resumes: &Resumes) -> Vec<(WorkflowRun, ResumeRun)> {
+    resumes.lock().expect("the record").clone()
+}
+
+/// A resume from `step`.
+fn from_step(step: &str) -> ResumeRun {
+    ResumeRun {
+        step: Some(step.into()),
+        host: None,
+    }
+}
+
+/// The run of a resume that the host's hook took.
+#[track_caller]
+fn by_host(resumed: RunResumed) -> runkon_ops::RunView {
+    match resumed {
+        RunResumed::Host { run } => *run,
+        other => panic!("expected a resume by the host, got {other:?}"),
+    }
+}
+
 /// The refusal of `result`, which must be one.
 #[track_caller]
 fn refusal<T: std::fmt::Debug>(result: Result<T, OpError>) -> Refusal {
@@ -264,6 +318,17 @@ on_every_store!(
     resume_outside_the_queue_is_refused,
     resume_of_a_parked_item_retries_it_from_the_run,
     resume_of_an_item_that_is_not_parked_is_refused,
+    a_failed_run_outside_the_queue_reaches_the_hook,
+    a_stopped_run_outside_the_queue_reaches_the_hook,
+    a_run_whose_lease_ran_out_reaches_the_hook,
+    a_held_run_is_refused_as_held,
+    a_cancelling_run_is_not_resumable,
+    an_ended_run_is_refused_with_its_status,
+    a_step_not_in_the_run_is_refused,
+    a_host_value_for_a_queued_run_is_refused,
+    a_queued_run_takes_the_queue_path_with_a_hook_set,
+    an_error_from_the_hook_reaches_the_caller,
+    a_child_run_resumes_through_its_root_with_the_hook,
     a_gate_in_a_child_run_is_listed_once,
     runs_are_listed_page_by_page,
     get_has_the_steps_and_the_child_runs,
@@ -683,10 +748,13 @@ fn resume_outside_the_queue_is_refused(open: Open) {
     let s = open();
     let run = s.run();
     s.set_status(&run, WorkflowRunStatus::Failed);
-    let refused = refusal(s.ops().resume(&run, None, now()));
+    let refused = refusal(s.ops().resume(&run, &ResumeRun::default(), now()));
     assert_eq!(refused.code, RefusalCode::RunNotQueued);
     // With a queue, but no item runs it.
-    let refused = refusal(s.ops_with_queue().resume(&run, None, now()));
+    let refused = refusal(
+        s.ops_with_queue()
+            .resume(&run, &ResumeRun::default(), now()),
+    );
     assert_eq!(refused.code, RefusalCode::RunNotQueued);
 }
 
@@ -700,10 +768,13 @@ fn resume_of_a_parked_item_retries_it_from_the_run(open: Open) {
     s.park_failed(&item, &run, now());
 
     // Through the child: the tree resumes through its root, the item's run.
-    let changed = s
+    let resumed = s
         .ops_with_queue()
-        .resume(&child, Some("build".into()), now())
+        .resume(&child, &from_step("build"), now())
         .expect("resume");
+    let RunResumed::Runner { changed } = resumed else {
+        panic!("expected a resume by the runner, got {resumed:?}");
+    };
     assert!(changed.item.park.is_none());
     match &changed.item.phase {
         PhaseState::InPhase {
@@ -721,7 +792,10 @@ fn resume_of_an_item_that_is_not_parked_is_refused(open: Open) {
     let run = s.run();
     s.set_status(&run, WorkflowRunStatus::Running);
     let item = s.item_running(1, &run);
-    let refused = refusal(s.ops_with_queue().resume(&run, None, now()));
+    let refused = refusal(
+        s.ops_with_queue()
+            .resume(&run, &ResumeRun::default(), now()),
+    );
     assert_eq!(refused.code, RefusalCode::RunNotResumable);
     assert!(refused.ids.iter().any(|id| id.id == item.id.to_string()));
     // A park that offers no resume of the run.
@@ -730,8 +804,208 @@ fn resume_of_an_item_that_is_not_parked_is_refused(open: Open) {
         it.park_with_options(ParkReason::Held { note: "x".into() }, options, now())
             .expect("park");
     });
-    let refused = refusal(s.ops_with_queue().resume(&run, None, now()));
+    let refused = refusal(
+        s.ops_with_queue()
+            .resume(&run, &ResumeRun::default(), now()),
+    );
     assert_eq!(refused.code, RefusalCode::RunNotResumable);
+}
+
+fn a_failed_run_outside_the_queue_reaches_the_hook(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.insert_step(&run, "build");
+    s.set_status(&run, WorkflowRunStatus::Failed);
+    let (ops, resumes) = s.ops_resuming();
+    let request = ResumeRun {
+        step: Some("build".into()),
+        host: Some(serde_json::json!({ "skip_checks": true })),
+    };
+
+    let view = by_host(ops.resume(&run, &request, now()).expect("resume"));
+    assert_eq!(view.id, run);
+    assert_eq!(view.status, WorkflowRunStatus::Failed);
+    let calls = calls(&resumes);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0.id, run);
+    assert_eq!(calls[0].1, request);
+}
+
+fn a_stopped_run_outside_the_queue_reaches_the_hook(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Stopped);
+    let (ops, resumes) = s.ops_resuming();
+
+    let view = by_host(
+        ops.resume(&run, &ResumeRun::default(), now())
+            .expect("resume"),
+    );
+    assert_eq!(view.status, WorkflowRunStatus::Stopped);
+    let calls = calls(&resumes);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, ResumeRun::default());
+}
+
+fn a_run_whose_lease_ran_out_reaches_the_hook(open: Open) {
+    let s = open();
+    // Running, under a lease that ran out an hour ago: its engine is gone.
+    let running = s.run();
+    s.set_status(&running, WorkflowRunStatus::Running);
+    s.lease(&running, now() - Duration::hours(2), 3600);
+    // Waiting, with no owner.
+    let waiting = s.run();
+    s.set_status(&waiting, WorkflowRunStatus::Waiting);
+    let (ops, resumes) = s.ops_resuming();
+
+    let anywhere = ResumeRun::default();
+    let view = by_host(ops.resume(&running, &anywhere, now()).expect("running"));
+    assert!(!view.held);
+    let view = by_host(ops.resume(&waiting, &anywhere, now()).expect("waiting"));
+    assert_eq!(view.status, WorkflowRunStatus::Waiting);
+    let ids: Vec<String> = calls(&resumes).into_iter().map(|(run, _)| run.id).collect();
+    assert_eq!(ids, vec![running, waiting]);
+}
+
+fn a_held_run_is_refused_as_held(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Running);
+    s.lease(&run, now(), 3600);
+    let (ops, resumes) = s.ops_resuming();
+
+    let refused = refusal(ops.resume(&run, &ResumeRun::default(), now()));
+    assert_eq!(refused.code, RefusalCode::RunHeld);
+    assert_eq!(refused.status.as_deref(), Some("running"));
+    assert!(calls(&resumes).is_empty());
+}
+
+fn a_cancelling_run_is_not_resumable(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Running);
+    s.set_status(&run, WorkflowRunStatus::Cancelling);
+    let (ops, resumes) = s.ops_resuming();
+
+    let refused = refusal(ops.resume(&run, &ResumeRun::default(), now()));
+    assert_eq!(refused.code, RefusalCode::RunNotResumable);
+    assert!(calls(&resumes).is_empty());
+}
+
+fn an_ended_run_is_refused_with_its_status(open: Open) {
+    let s = open();
+    let (ops, resumes) = s.ops_resuming();
+    for (status, text) in [
+        (WorkflowRunStatus::Completed, "completed"),
+        (WorkflowRunStatus::Cancelled, "cancelled"),
+    ] {
+        let run = s.run();
+        s.set_status(&run, status);
+        let refused = refusal(ops.resume(&run, &ResumeRun::default(), now()));
+        assert_eq!(refused.code, RefusalCode::RunEnded);
+        assert_eq!(refused.status.as_deref(), Some(text));
+    }
+    assert!(calls(&resumes).is_empty());
+}
+
+fn a_step_not_in_the_run_is_refused(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.insert_step(&run, "build");
+    s.set_status(&run, WorkflowRunStatus::Failed);
+    let (ops, resumes) = s.ops_resuming();
+
+    let refused = refusal(ops.resume(&run, &from_step("deploy"), now()));
+    assert_eq!(refused.code, RefusalCode::StepNotFound);
+    assert!(refused.ids.iter().any(|id| id.id == "deploy"));
+    assert!(calls(&resumes).is_empty());
+    // A step the run has passes.
+    ops.resume(&run, &from_step("build"), now())
+        .expect("resume");
+    assert_eq!(calls(&resumes).len(), 1);
+}
+
+fn a_host_value_for_a_queued_run_is_refused(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Failed);
+    let item = s.item_running(1, &run);
+    let parked = s.park_failed(&item, &run, now());
+    let (ops, resumes) = s.ops_with_queue_resuming();
+    let request = ResumeRun {
+        step: None,
+        host: Some(serde_json::json!("anything")),
+    };
+
+    let refused = refusal(ops.resume(&run, &request, now()));
+    assert_eq!(refused.code, RefusalCode::InvalidRequest);
+    assert!(refused.ids.iter().any(|id| id.id == item.id.to_string()));
+    let stored = s.queue.get(&item.id).expect("get").expect("stored");
+    assert_eq!(stored.revision, parked.revision);
+    assert!(stored.park.is_some());
+    assert!(calls(&resumes).is_empty());
+}
+
+fn a_queued_run_takes_the_queue_path_with_a_hook_set(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Failed);
+    let item = s.item_running(1, &run);
+    s.park_failed(&item, &run, now());
+    let (ops, resumes) = s.ops_with_queue_resuming();
+
+    let resumed = ops
+        .resume(&run, &ResumeRun::default(), now())
+        .expect("resume");
+    assert!(matches!(resumed, RunResumed::Runner { .. }), "{resumed:?}");
+    assert!(calls(&resumes).is_empty());
+    // An item that isn't parked is refused as before, and the hook isn't called either.
+    let other = s.run();
+    s.set_status(&other, WorkflowRunStatus::Failed);
+    s.item_running(2, &other);
+    let refused = refusal(ops.resume(&other, &ResumeRun::default(), now()));
+    assert_eq!(refused.code, RefusalCode::RunNotResumable);
+    assert!(calls(&resumes).is_empty());
+}
+
+fn an_error_from_the_hook_reaches_the_caller(open: Open) {
+    let s = open();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Failed);
+    let ops = s.ops().with_resume(|_, _| {
+        Err(Refusal::new(RefusalCode::NotAllowed, "the host is shutting down").into())
+    });
+
+    let refused = refusal(ops.resume(&run, &ResumeRun::default(), now()));
+    assert_eq!(refused.code, RefusalCode::NotAllowed);
+    assert_eq!(refused.message, "the host is shutting down");
+    assert_eq!(s.status(&run), WorkflowRunStatus::Failed);
+}
+
+fn a_child_run_resumes_through_its_root_with_the_hook(open: Open) {
+    let s = open();
+    let root = s.run();
+    s.insert_step(&root, "build");
+    s.set_status(&root, WorkflowRunStatus::Failed);
+    let child = s.run_under(Some(&root));
+    s.insert_step(&child, "lint");
+    s.set_status(&child, WorkflowRunStatus::Failed);
+    let (ops, resumes) = s.ops_resuming();
+
+    // A step only the child has is not a step of the root.
+    let refused = refusal(ops.resume(&child, &from_step("lint"), now()));
+    assert_eq!(refused.code, RefusalCode::StepNotFound);
+    assert!(calls(&resumes).is_empty());
+
+    let view = by_host(
+        ops.resume(&child, &from_step("build"), now())
+            .expect("resume"),
+    );
+    assert_eq!(view.id, root);
+    let calls = calls(&resumes);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0.id, root);
+    assert_eq!(calls[0].1, from_step("build"));
 }
 
 // ---------------------------------------------------------------------------------------

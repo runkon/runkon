@@ -204,6 +204,11 @@ pub enum RefusalCode {
     RunNotResumable,
     /// The run isn't the run of a queue item, so only its host can resume it.
     RunNotQueued,
+    /// An engine holds the run: it has an owner whose lease hasn't run out, so it can't be
+    /// resumed now. The refusal's `status` is the run's.
+    RunHeld,
+    /// The run has no step with the name.
+    StepNotFound,
     /// The cursor isn't a run id.
     InvalidCursor,
     /// The page size is 0 or over the store's limit.
@@ -254,6 +259,8 @@ impl RefusalCode {
             Self::RunEnded => "run_ended",
             Self::RunNotResumable => "run_not_resumable",
             Self::RunNotQueued => "run_not_queued",
+            Self::RunHeld => "run_held",
+            Self::StepNotFound => "step_not_found",
             Self::InvalidCursor => "invalid_cursor",
             Self::InvalidLimit => "invalid_limit",
             Self::GateNotFound => "gate_not_found",
@@ -286,6 +293,7 @@ impl RefusalCode {
             | Self::RunEnded
             | Self::RunNotResumable
             | Self::RunNotQueued
+            | Self::RunHeld
             | Self::GateNotWaiting => RefusalKind::Conflict,
             Self::InvalidPoolId
             | Self::InvalidUntil
@@ -301,6 +309,7 @@ impl RefusalCode {
             | Self::GateOfOtherRun
             | Self::GateNotForPerson
             | Self::StepIdMissing
+            | Self::StepNotFound
             | Self::UnknownSelection => RefusalKind::Invalid,
         }
     }
@@ -384,6 +393,8 @@ mod tests {
             RefusalCode::RunEnded,
             RefusalCode::RunNotResumable,
             RefusalCode::RunNotQueued,
+            RefusalCode::RunHeld,
+            RefusalCode::StepNotFound,
             RefusalCode::InvalidCursor,
             RefusalCode::InvalidLimit,
             RefusalCode::GateNotFound,
@@ -426,6 +437,8 @@ mod tests {
             (RefusalCode::RunEnded, RefusalKind::Conflict),
             (RefusalCode::RunNotResumable, RefusalKind::Conflict),
             (RefusalCode::RunNotQueued, RefusalKind::Conflict),
+            (RefusalCode::RunHeld, RefusalKind::Conflict),
+            (RefusalCode::StepNotFound, RefusalKind::Invalid),
             (RefusalCode::InvalidCursor, RefusalKind::Invalid),
             (RefusalCode::InvalidLimit, RefusalKind::Invalid),
             (RefusalCode::GateNotFound, RefusalKind::NotFound),
