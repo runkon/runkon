@@ -39,7 +39,7 @@ use crate::placement::{first_unstarted, reposition_moves, EnqueueBatch, Placemen
 use crate::remember::RememberedResult;
 use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
-    acquire_runner_on, hold_log_change, GateDeath, HoldLogEntry, Pause, PauseAllow, PoolHold,
+    acquire_runner_on, hold_log_plan, GateDeath, HoldLogEntry, Pause, PauseAllow, PoolHold,
     RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
@@ -1940,12 +1940,19 @@ fn log_holds(
     after: &[PoolHold],
     now: DateTime<Utc>,
 ) -> Result<(), QueueError> {
-    let (opened, closed) = hold_log_change(before, after);
-    if (opened.is_empty() && closed.is_empty()) || !has_table(conn, op, HOLD_LOG_TABLE)? {
+    if before == after || !has_table(conn, op, HOLD_LOG_TABLE)? {
         return Ok(());
     }
+    let mut stmt = conn
+        .prepare("SELECT pool FROM runkon_queue_hold_log WHERE ended_at IS NULL")
+        .map_err(db_err(op, "read the open hold log entries"))?;
+    let open_pools = stmt
+        .query_map([], |row| row.get::<_, String>(0).map(PoolKey::new))
+        .and_then(|rows| rows.collect::<rusqlite::Result<Vec<PoolKey>>>())
+        .map_err(db_err(op, "read the open hold log entries"))?;
+    let plan = hold_log_plan(before, after, &open_pools);
     let now = sqlite_time(now);
-    for pool in closed {
+    for pool in plan.close {
         conn.execute(
             "UPDATE runkon_queue_hold_log SET ended_at = ?2 \
              WHERE pool = ?1 AND ended_at IS NULL",
@@ -1953,11 +1960,10 @@ fn log_holds(
         )
         .map_err(db_err(op, "close a hold log entry"))?;
     }
-    for hold in opened {
+    for hold in plan.open {
         conn.execute(
             "INSERT INTO runkon_queue_hold_log (id, pool, reason, since) \
-             SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM runkon_queue_hold_log \
-             WHERE pool = ?2 AND ended_at IS NULL)",
+             VALUES (?1, ?2, ?3, ?4)",
             params![
                 ulid::Ulid::new().to_string(),
                 hold.pool.as_str(),

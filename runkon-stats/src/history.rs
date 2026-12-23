@@ -130,6 +130,18 @@ pub trait HistorySource: Send + Sync {
     fn ended_runs(&self, q: &HistoryQuery) -> Result<EndedRuns, StatsError>;
     /// One run, in any status; `None` when there is no such run.
     fn run(&self, run_id: &str) -> Result<Option<RunSummary>, StatsError>;
+    /// These runs, in any status, by id; an id with no run has no entry. A source that can
+    /// read several runs at once overrides this; the default calls [`run`](Self::run) for
+    /// each id.
+    fn runs(&self, run_ids: &[String]) -> Result<HashMap<String, RunSummary>, StatsError> {
+        let mut out = HashMap::with_capacity(run_ids.len());
+        for id in run_ids {
+            if let Some(run) = self.run(id)? {
+                out.insert(id.clone(), run);
+            }
+        }
+        Ok(out)
+    }
     /// Every step row of a run, every attempt and iteration.
     fn steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, StatsError>;
     /// The runs a run started directly (not their children), dismissed ones included.

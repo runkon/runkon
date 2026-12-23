@@ -64,12 +64,11 @@ pub fn run_set_times(
             limit: opts.max_set_roots,
         });
     }
-    let mut roots = Vec::with_capacity(ids.len());
-    for id in ids {
-        roots.push(
-            src.run(id)?
-                .ok_or_else(|| StatsError::RunNotFound(id.clone()))?,
-        );
+    let wanted: Vec<String> = ids.iter().map(|id| (*id).clone()).collect();
+    let mut found = src.runs(&wanted)?;
+    let mut roots = Vec::with_capacity(wanted.len());
+    for id in wanted {
+        roots.push(found.remove(&id).ok_or(StatsError::RunNotFound(id))?);
     }
     let runs = collect_runs(src, roots, opts, Some(opts.max_set_runs))?;
     let facts = load_facts(src, runs)?;

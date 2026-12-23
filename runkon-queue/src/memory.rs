@@ -13,7 +13,7 @@ use crate::placement::{first_unstarted, reposition_moves, EnqueueBatch, Placemen
 use crate::remember::RememberedResult;
 use crate::remove::{remove_blocks, ItemRevision, RemoveOutcome};
 use crate::runner_store::{
-    acquire_runner_on, hold_log_change, GateDeath, HoldLogEntry, Pause, PoolHold, RunnerBeat,
+    acquire_runner_on, hold_log_plan, GateDeath, HoldLogEntry, Pause, PoolHold, RunnerBeat,
     RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
 use crate::schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
@@ -53,8 +53,14 @@ struct RunnerTables {
 impl RunnerTables {
     /// Log the change of the stored holds from `before` to `after` at `now`.
     fn log_holds(&mut self, before: &[PoolHold], after: &[PoolHold], now: DateTime<Utc>) {
-        let (opened, closed) = hold_log_change(before, after);
-        for pool in closed {
+        let open_pools: Vec<PoolKey> = self
+            .hold_log
+            .iter()
+            .filter(|e| e.ended_at.is_none())
+            .map(|e| e.pool.clone())
+            .collect();
+        let plan = hold_log_plan(before, after, &open_pools);
+        for pool in plan.close {
             for entry in self
                 .hold_log
                 .iter_mut()
@@ -63,14 +69,7 @@ impl RunnerTables {
                 entry.ended_at = Some(now);
             }
         }
-        for hold in opened {
-            if self
-                .hold_log
-                .iter()
-                .any(|e| e.pool == hold.pool && e.ended_at.is_none())
-            {
-                continue;
-            }
+        for hold in plan.open {
             self.hold_log.push(HoldLogEntry {
                 id: ulid::Ulid::new().to_string(),
                 pool: hold.pool.clone(),

@@ -110,6 +110,15 @@ fn list_runs_query(
                 params.push(Value::Text(parent.clone()));
             }
         }
+        if let Some((name, value)) = &filter.input {
+            // `json_valid` first: a malformed `inputs` value is a non-match, not an error.
+            conditions.push(
+                "CASE WHEN json_valid(inputs) THEN EXISTS (SELECT 1 FROM json_each(inputs) \
+                 WHERE json_each.key = ? AND json_each.value = ?) ELSE 0 END",
+            );
+            params.push(Value::Text(name.clone()));
+            params.push(Value::Text(value.clone()));
+        }
         if let Some(after) = after {
             conditions.push("id < ?");
             params.push(Value::Text(after.to_string()));
@@ -867,7 +876,6 @@ fn has_waits_table(conn: &Connection) -> Result<bool, EngineError> {
 const WAIT_COLUMNS: &str = "id, run_id, step_id, kind, detail, started_at, ended_at";
 
 /// The most run ids one `run_waits` query binds; more are read in chunks.
-const WAIT_ID_CHUNK: usize = 500;
 
 /// A `workflow_run_waits` row read with [`WAIT_COLUMNS`].
 fn row_to_run_wait(row: &rusqlite::Row) -> rusqlite::Result<RunWaitRow> {
@@ -1944,6 +1952,22 @@ impl RunStore for SqliteWorkflowPersistence {
         Ok(out)
     }
 
+    fn get_runs(&self, run_ids: &[String]) -> Result<Vec<RunSummary>, EngineError> {
+        let conn = self.lock()?;
+        let mut out = query_in_chunks(
+            &conn,
+            &format!(
+                "SELECT {} FROM workflow_runs WHERE id IN ({{in}})",
+                *RUN_SUMMARY_COLUMNS
+            ),
+            run_ids,
+            row_to_listed_run_without_usage,
+        )?;
+        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
+    }
+
     fn update_run_status(
         &self,
         run_id: &str,
@@ -2120,25 +2144,14 @@ impl RunStore for SqliteWorkflowPersistence {
         if !has_waits_table(&conn)? {
             return Ok(Vec::new());
         }
-        let mut rows = Vec::new();
-        for chunk in run_ids.chunks(WAIT_ID_CHUNK) {
-            let mut stmt = conn
-                .prepare(&run_waits_query(chunk.len()))
-                .map_err(db_err)?;
-            let found = stmt
-                .query_map(rusqlite::params_from_iter(chunk), row_to_run_wait)
-                .map_err(db_err)?;
-            for row in found {
-                rows.push(row.map_err(db_err)?);
-            }
-        }
-        if run_ids.len() > WAIT_ID_CHUNK {
-            rows.sort_by(|a, b| {
-                a.started_at
-                    .cmp(&b.started_at)
-                    .then_with(|| a.id.cmp(&b.id))
-            });
-        }
+        let mut rows = query_in_chunks(
+            &conn,
+            &run_waits_sql(),
+            run_ids,
+            row_to_run_wait,
+        )?;
+        // Each chunk is read apart, so order the whole.
+        rows.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
         Ok(rows)
     }
 
@@ -2154,14 +2167,10 @@ impl RunStore for SqliteWorkflowPersistence {
     }
 }
 
-/// The query [`RunStore::run_waits`] runs for `n` run ids. It reads through
-/// `idx_workflow_run_waits_run`.
-fn run_waits_query(n: usize) -> String {
-    let placeholders = vec!["?"; n].join(", ");
-    format!(
-        "SELECT {WAIT_COLUMNS} FROM workflow_run_waits WHERE run_id IN ({placeholders}) \
-         ORDER BY started_at, id"
-    )
+/// The query [`RunStore::run_waits`] runs, `{in}` standing for the run ids. It reads
+/// through `idx_workflow_run_waits_run`.
+fn run_waits_sql() -> String {
+    format!("SELECT {WAIT_COLUMNS} FROM workflow_run_waits WHERE run_id IN ({{in}})")
 }
 
 /// Reopen a `failed` or `stopped` run, fenced, in one savepoint. With `now` (from
@@ -3037,7 +3046,6 @@ mod tests {
         create_canonical_schema, record_version, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL,
         LEGACY_ROLE_CHECK, LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, PRE_257_ROLE_CHECK,
         ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
-        WAIT_ID_CHUNK,
     };
     use crate::engine_error::EngineError;
     use crate::traits::persistence::prelude::*;
@@ -6020,6 +6028,52 @@ mod tests {
         assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
     }
 
+    /// `RunFilter::input_equals` keeps the runs whose input matches exactly, in each
+    /// status branch, and a run with malformed or no inputs is a non-match, not an error.
+    #[test]
+    fn list_runs_filters_by_input() {
+        use crate::traits::persistence::RunFilter;
+        let (p, a) = make_run_db();
+        let mk = |name: &str| {
+            p.create_run(
+                NewRun {
+                    workflow_name: name.to_string(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".to_string(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap()
+            .id
+        };
+        let (b, c, d) = (mk("wf"), mk("wf"), mk("wf"));
+        let inputs = |v: &str| HashMap::from([("repo".to_string(), v.to_string())]);
+        p.set_run_inputs(&a, &inputs("x"));
+        p.set_run_inputs(&b, &inputs("y"));
+        p.set_run_inputs(&c, &inputs("x"));
+        p.lock()
+            .unwrap()
+            .execute("UPDATE workflow_runs SET inputs = '{oops' WHERE id = ?1", [&d])
+            .unwrap();
+        let ids = |filter: &RunFilter| -> Vec<String> {
+            p.list_runs(filter, None, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(ids(&RunFilter::new().input_equals("repo", "x")), vec![c.clone(), a.clone()]);
+        assert!(ids(&RunFilter::new().input_equals("repo", "z")).is_empty());
+        assert!(ids(&RunFilter::new().input_equals("other", "x")).is_empty());
+        let both = RunFilter::new()
+            .input_equals("repo", "x")
+            .statuses([WorkflowRunStatus::Pending, WorkflowRunStatus::Running]);
+        assert_eq!(ids(&both), vec![c, a]);
+    }
+
     /// More run ids than one query binds are read in chunks, still in order.
     #[test]
     fn run_waits_reads_more_ids_than_one_chunk() {
@@ -6027,7 +6081,7 @@ mod tests {
         let mut ids = Vec::new();
         {
             let c = p.lock().unwrap();
-            for i in 0..(WAIT_ID_CHUNK + 20) {
+            for i in 0..(USAGE_ID_CHUNK + 20) {
                 let id = format!("run-{i:04}");
                 c.execute(
                     "INSERT INTO workflow_runs (id, workflow_name, parent_workflow_run_id) \
@@ -6113,7 +6167,11 @@ mod tests {
     fn run_waits_searches_the_run_index() {
         let (conn, ids) = history_db();
         let params: Vec<String> = ids[100..103].to_vec();
-        let plan = plan_lines(&conn, &super::run_waits_query(params.len()), &params);
+        let plan = plan_lines(
+            &conn,
+            &super::run_waits_sql().replace("{in}", &vec!["?"; params.len()].join(", ")),
+            &params,
+        );
         assert!(
             plan.iter()
                 .any(|l| l.starts_with("SEARCH workflow_run_waits")

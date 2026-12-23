@@ -617,6 +617,9 @@ pub struct RunFilter {
     pub parent: RunParent,
     /// Whether dismissed runs count. `false` (the default) leaves them out.
     pub include_dismissed: bool,
+    /// An input a run must have, as `(name, value)`: the run's `inputs` map holds `name`
+    /// with exactly `value`. `None` means any inputs.
+    pub input: Option<(String, String)>,
 }
 
 impl RunFilter {
@@ -654,6 +657,14 @@ impl RunFilter {
     /// Whether dismissed runs count. They are left out unless this is `true`.
     pub fn include_dismissed(mut self, include: bool) -> Self {
         self.include_dismissed = include;
+        self
+    }
+
+    /// Only runs whose input `name` is exactly `value`. The store matches it, so a page
+    /// holds only matching runs; it reads no index, so a rare match still reads the
+    /// runs between.
+    pub fn input_equals(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.input = Some((name.into(), value.into()));
         self
     }
 }
@@ -777,6 +788,26 @@ pub trait RunStore: Send + Sync {
                 if last_page {
                     break;
                 }
+            }
+        }
+        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
+    }
+
+    /// The runs with these ids, in any status and dismissed or not, in one read where the
+    /// backend can: a reader that follows many run ids asks for them all at once. An id
+    /// with no run is left out. Each run appears once, ordered by id, newest first. The
+    /// summaries need not carry usage totals (their `cost_usd` and token fields may be
+    /// `None`).
+    ///
+    /// The default calls [`get_run`](Self::get_run) for each id. The built-in stores read
+    /// all the ids together.
+    fn get_runs(&self, run_ids: &[String]) -> Result<Vec<RunSummary>, EngineError> {
+        let mut out = Vec::new();
+        for id in run_ids {
+            if let Some(run) = self.get_run(id)? {
+                out.push(RunSummary::from(&run));
             }
         }
         out.sort_by(|a, b| b.id.cmp(&a.id));

@@ -50,7 +50,7 @@
 /// for runs made in the same millisecond, the refused limits and cursors, and the
 /// definition snapshot left out with its flag set, and step usage: rows written and read
 /// back, a write for a missing run refused, `run_usage` sums with and without child runs,
-/// and each listed run's own totals, and run waits: rows opened, read back and closed
+/// and each listed run's own totals, `get_runs` for several ids, and run waits: rows opened, read back and closed
 /// once, a pool wait opened by `set_run_waiting` and closed by a status write (never on an
 /// ancestor), and the gap before a resume written by `reopen_ended_run_at` only when it
 /// reopens the run. With `newer_schema`, it checks that a
@@ -1039,6 +1039,32 @@ macro_rules! flow_store_conformance {
                     page(p, &RunFilter::new(), None, 10),
                     newest_first(&[&root_a, &root_b, &child_a1, &child_b, &child_a2, &grandchild])
                 );
+            }
+
+            /// `get_runs` reads several runs in one call, newest first, each once, leaving
+            /// out an id with no run.
+            #[test]
+            fn get_runs_reads_several_runs() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let a = listed_run(p, "wf", None, None, clock.now());
+                let b = listed_run(p, "wf", Some(&a), None, clock.now());
+                let _c = listed_run(p, "wf", None, None, clock.now());
+
+                let ids = |wanted: &[&str]| -> Vec<String> {
+                    let wanted: Vec<String> = wanted.iter().map(|id| id.to_string()).collect();
+                    p.get_runs(&wanted)
+                        .expect("get_runs")
+                        .into_iter()
+                        .map(|r| r.id)
+                        .collect()
+                };
+                assert_eq!(
+                    ids(&[&a, "01ARZ3NDEKTSV4RRFFQ69G5FAV", &b, &a]),
+                    newest_first(&[&a, &b])
+                );
+                assert!(ids(&[]).is_empty());
             }
 
             /// `child_runs` lists the direct children of every run asked for in one call,

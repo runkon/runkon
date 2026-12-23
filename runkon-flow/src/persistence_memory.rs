@@ -628,6 +628,12 @@ impl RunStore for InMemoryWorkflowPersistence {
                     .as_deref()
                     .is_none_or(|name| r.workflow_name == name)
             })
+            .filter(|r| {
+                filter
+                    .input
+                    .as_ref()
+                    .is_none_or(|(name, value)| r.inputs.get(name) == Some(value))
+            })
             .filter(|r| match &filter.parent {
                 RunParent::Any => true,
                 RunParent::RootsOnly => r.parent_workflow_run_id.is_none(),
@@ -674,6 +680,18 @@ impl RunStore for InMemoryWorkflowPersistence {
                     .as_deref()
                     .is_some_and(|parent| parents.contains(parent))
             })
+            .collect();
+        runs.sort_by(|a, b| b.id.cmp(&a.id));
+        Ok(runs.into_iter().map(RunSummary::from).collect())
+    }
+
+    fn get_runs(&self, run_ids: &[String]) -> Result<Vec<RunSummary>, EngineError> {
+        let wanted: std::collections::HashSet<&str> = run_ids.iter().map(String::as_str).collect();
+        let store = self.lock()?;
+        let mut runs: Vec<&WorkflowRun> = store
+            .runs
+            .values()
+            .filter(|r| wanted.contains(r.id.as_str()))
             .collect();
         runs.sort_by(|a, b| b.id.cmp(&a.id));
         Ok(runs.into_iter().map(RunSummary::from).collect())
@@ -1345,6 +1363,30 @@ mod tests {
             definition_snapshot: None,
             parent_workflow_run_id: None,
         }
+    }
+
+    #[test]
+    fn list_runs_filters_by_input() {
+        use crate::traits::persistence::RunFilter;
+        let store = InMemoryWorkflowPersistence::new();
+        let now = chrono::Utc::now();
+        let a = store.create_run(make_new_run("wf"), now).unwrap().id;
+        let b = store.create_run(make_new_run("wf"), now).unwrap().id;
+        let _none = store.create_run(make_new_run("wf"), now).unwrap().id;
+        let inputs = |v: &str| HashMap::from([("repo".to_string(), v.to_string())]);
+        store.set_run_inputs(&a, &inputs("x"));
+        store.set_run_inputs(&b, &inputs("y"));
+        let listed = |name: &str, value: &str| -> Vec<String> {
+            store
+                .list_runs(&RunFilter::new().input_equals(name, value), None, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.id)
+                .collect()
+        };
+        assert_eq!(listed("repo", "x"), vec![a]);
+        assert!(listed("repo", "z").is_empty());
+        assert!(listed("other", "x").is_empty());
     }
 
     fn make_new_step(run_id: &str, name: &str) -> NewStep {

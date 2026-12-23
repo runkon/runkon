@@ -136,7 +136,7 @@ impl HoldLogEntry {
 /// How the hold log changes when the stored holds go from `before` to `after`: the holds
 /// whose pool entered (each pool once, its first hold), and the pools that left. A pool in
 /// both keeps its entry, whatever its reason.
-pub(crate) fn hold_log_change<'a>(
+fn hold_log_change<'a>(
     before: &[PoolHold],
     after: &'a [PoolHold],
 ) -> (Vec<&'a PoolHold>, Vec<PoolKey>) {
@@ -154,6 +154,33 @@ pub(crate) fn hold_log_change<'a>(
         }
     }
     (opened, closed)
+}
+
+/// What a write does to the hold log: the pools whose open entries it closes, and the
+/// holds it opens an entry for.
+#[derive(Debug, PartialEq)]
+pub(crate) struct HoldLogPlan<'a> {
+    /// Pools that left: close their open entries.
+    pub close: Vec<PoolKey>,
+    /// Pools that entered and have no open entry: open one entry for each.
+    pub open: Vec<&'a PoolHold>,
+}
+
+/// The hold log's write rule, one decision for every backend: when the stored holds go
+/// from `before` to `after`, close the open entry of each pool that left, and open an
+/// entry for each pool that entered unless it already has an open one (`open_pools` are
+/// the pools with an open entry now). A backend only applies the plan.
+pub(crate) fn hold_log_plan<'a>(
+    before: &[PoolHold],
+    after: &'a [PoolHold],
+    open_pools: &[PoolKey],
+) -> HoldLogPlan<'a> {
+    let (opened, close) = hold_log_change(before, after);
+    let open = opened
+        .into_iter()
+        .filter(|hold| !open_pools.contains(&hold.pool))
+        .collect();
+    HoldLogPlan { close, open }
 }
 
 /// One item whose start the host holds ([`QueueHost::may_start`](crate::QueueHost::may_start),
@@ -762,6 +789,16 @@ mod tests {
             opened.is_empty() && closed.is_empty(),
             "unchanged holds write nothing"
         );
+    }
+
+    #[test]
+    fn the_hold_log_plan_skips_a_pool_that_is_already_open() {
+        let after = [hold("b", "limit"), hold("c", "limit")];
+        let plan = hold_log_plan(&[hold("a", "limit")], &after, &[PoolKey::new("c")]);
+        assert_eq!(plan.close, vec![PoolKey::new("a")]);
+        assert_eq!(plan.open, vec![&after[0]], "c has an open entry already");
+        let plan = hold_log_plan(&[hold("a", "limit")], &after, &[]);
+        assert_eq!(plan.open, vec![&after[0], &after[1]]);
     }
 
     #[test]

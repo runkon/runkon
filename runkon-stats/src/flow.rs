@@ -28,12 +28,13 @@ const ENDED: [WorkflowRunStatus; 4] = [
 
 /// The [`HistorySource`] over any runkon-flow store, the SQLite and in-memory ones
 /// included. It reads only through the store traits ([`list_runs`], `get_steps`,
-/// `run_waits`, `child_runs`, `get_steps_many` and `run_usage_many`), never through SQL.
+/// `run_waits`, `child_runs`, `get_runs`, `get_steps_many` and `run_usage_many`), never through SQL.
 ///
-/// - **Ended runs** are read a page of [`list_runs`] at a time, newest first, and the read
-///   stops at the first of: `max_runs` runs kept, a run whose id (a ULID, which carries
+/// - **Ended runs** are read a page of [`list_runs`] at a time, newest first, the scope
+///   matched by the store ([`RunFilter::input_equals`]), and the read stops at the first of: `max_runs` runs kept, a run whose id (a ULID, which carries
 ///   the time the run was created) is older than `since`, or `scan_cap` runs scanned,
-///   which marks the result truncated. A run started before `since` is left out too.
+///   which marks the result truncated. The store reads no index for a scope, so a rare
+///   scope still reads the runs between its matches, up to `scan_cap`. A run started before `since` is left out too.
 /// - **Waits** are the store's `workflow_run_waits` rows; trust is lower when the store
 ///   doesn't record them.
 /// - **Costs** are each run's summed usage, its descendants included; a run with no cost
@@ -131,6 +132,10 @@ impl HistorySource for FlowHistory {
         if q.roots_only {
             filter = filter.roots_only();
         }
+        if let Some(scope) = &q.scope {
+            // The store matches the scope, so a page holds only runs in it.
+            filter = filter.input_equals(scope.input.clone(), scope.value.clone());
+        }
         let since_ms = q.since.timestamp_millis();
         let mut after: Option<String> = None;
         let mut scanned = 0usize;
@@ -153,9 +158,6 @@ impl HistorySource for FlowHistory {
                 if started.is_none_or(|t| t < q.since) {
                     continue;
                 }
-                if q.scope.as_ref().is_some_and(|s| !s.matches(&run)) {
-                    continue;
-                }
                 out.runs.push(run);
                 if out.runs.len() >= q.max_runs {
                     return Ok(out);
@@ -171,25 +173,24 @@ impl HistorySource for FlowHistory {
         Ok(self.store.get_run(run_id)?.as_ref().map(RunSummary::from))
     }
 
+    fn runs(&self, run_ids: &[String]) -> Result<HashMap<String, RunSummary>, StatsError> {
+        if run_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        Ok(self
+            .store
+            .get_runs(run_ids)?
+            .into_iter()
+            .map(|run| (run.id.clone(), run))
+            .collect())
+    }
+
     fn steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, StatsError> {
         Ok(self.store.get_steps(run_id)?)
     }
 
     fn children(&self, run_id: &str) -> Result<Vec<RunSummary>, StatsError> {
-        let filter = RunFilter::new().children_of(run_id).include_dismissed(true);
-        let mut out = Vec::new();
-        let mut after: Option<String> = None;
-        loop {
-            let page = self
-                .store
-                .list_runs(&filter, after.as_deref(), LIST_RUNS_LIMIT)?;
-            let last_page = page.len() < LIST_RUNS_LIMIT;
-            after = page.last().map(|run| run.id.clone());
-            out.extend(page);
-            if last_page {
-                return Ok(out);
-            }
-        }
+        Ok(self.store.child_runs(&[run_id.to_string()])?)
     }
 
     fn children_of(
