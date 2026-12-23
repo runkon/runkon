@@ -70,7 +70,8 @@ impl PoolOps {
     }
 
     /// Label holders and waiters with `label`. Where it returns `None`, the label is the
-    /// holder's kind and id, such as `run 01J…`.
+    /// holder's kind and id, such as `run 01J…`, and for a process outside any run its own
+    /// label (`process <id>` when that is empty).
     ///
     /// It is called for every holder and waiter in every view, after the store call has
     /// returned. So it must be quick: read the host's own data, never the network.
@@ -265,10 +266,18 @@ impl PoolOps {
     fn holder_view(&self, holder: &Holder, since: DateTime<Utc>) -> HolderView {
         let label = self.label.as_ref().and_then(|label| label(holder));
         HolderView {
-            label: label.unwrap_or_else(|| format!("{} {}", holder.kind(), holder.id())),
+            label: label.unwrap_or_else(|| default_label(holder)),
             holder: holder.clone(),
             since,
         }
+    }
+}
+
+/// A holder's label when the host gives none: its kind and id, or a process's own label.
+fn default_label(holder: &Holder) -> String {
+    match holder {
+        Holder::Process { label, .. } if !label.is_empty() => label.clone(),
+        _ => format!("{} {}", holder.kind(), holder.id()),
     }
 }
 
@@ -449,9 +458,10 @@ impl PoolRef {
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[non_exhaustive]
 pub struct HolderView {
-    /// The run or queue item, with its step or phase.
+    /// The run, queue item or process outside any run (`kind: "process"`), with its step,
+    /// phase or label.
     pub holder: Holder,
-    /// The host's name for it, else its kind and id.
+    /// The host's name for it, else its kind and id, or a process's own label.
     pub label: String,
     /// When it got its place, or when it began to wait. Renewing a place doesn't change it.
     pub since: DateTime<Utc>,

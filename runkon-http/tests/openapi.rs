@@ -539,6 +539,15 @@ fn an_items_detail_has_the_hosts_schema() {
 }
 
 #[test]
+fn the_holder_schema_has_the_process_kind() {
+    for api in descriptions() {
+        let holder = &api["components"]["schemas"]["Holder"];
+        assert!(holder.is_object(), "the Holder schema is described");
+        assert!(holder.to_string().contains("\"process\""), "{holder}");
+    }
+}
+
+#[test]
 fn the_descriptions_have_the_crates_version_and_every_schema() {
     for api in descriptions() {
         assert_eq!(api["info"]["version"], env!("CARGO_PKG_VERSION"));

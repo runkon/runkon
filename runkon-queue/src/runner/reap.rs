@@ -212,7 +212,7 @@ where
         if self
             .stores
             .pools
-            .join(pool, &holder, priority, now)
+            .join(pool, &holder, priority, None, now)
             .map_err(pool_err)?
         {
             self.notify(vec![QueueEvent::PoolWaiting {

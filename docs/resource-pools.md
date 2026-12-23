@@ -210,6 +210,54 @@ out of a run's working time:
   their time.
 - A failed write is logged and never fails the step, as for every wait.
 
+## A process outside any run
+
+A host may want a process that isn't a workflow run to take a place: a script that wraps one
+command (a UI test suite that needs the one simulator, say), started by an agent's tool call
+or by a person in a terminal. It waits in line with the runs, holds the place while the
+command runs, and loses it when the process dies. Its holder is `Holder::process(id, label)`:
+`id` is the host's (unique among live processes), and `label`, such as the command, is shown
+with it and isn't part of its identity.
+
+```rust
+let me = Holder::process(process_id, "make ui-test");
+let simulator = PoolKey::new("simulator");
+let lease = Duration::seconds(30);
+pools.join(&simulator, &me, priority, Some(lease), now)?;
+let place = loop {
+    if let Some(place) = pools.acquire(&simulator, &me, priority, lease, now)? {
+        break place;
+    }
+    sleep(5s);
+    if !pools.renew_wait(&simulator, &me, lease, now)? {
+        // Reaped from the line (it slept past its lease): ask again, or stop.
+    }
+};
+// Run the command, renewing the place every few seconds, then give it back.
+```
+
+- **It lives by its leases.** A process waiter has a lease too (`Waiter::lease_until`):
+  `join` needs `Some(lease)` for a process (and `None` for a run or queue item), and
+  `renew_wait` and each `acquire` while it waits move it on, keeping its priority and
+  `waiting_since`. `reap_expired` removes a waiter whose lease ran out, in the same step as the
+  expired places, so a process that dies leaves the line. A run or queue item waiter has no
+  lease and is never removed this way.
+- **It takes its place itself.** `acquire` grants it only when fewer waiters than the free
+  places rank ahead of it, by priority and then `waiting_since`, as for any holder. Its
+  wrapper polls `acquire` every few seconds.
+- **The queue runner leaves it alone.** Its grant pass never grants, drops or ends a process.
+  When it reaches a process waiter it grants nobody behind it in that pool, and leaves the
+  free place for the process's next `acquire`.
+- **A reaped place stays lost.** A process that slept past its place's lease gets
+  `Fenced::Stale` from `renew`, which never takes a place, so the pool never holds more than
+  its capacity because of it. It waits in line again with `acquire`, or stops: the host
+  decides. `reinstate` is for work already going inside a run, not for this.
+- **Views show it.** runkon-ops and runkon-http show it as `kind: "process"` with its `id` and
+  `label`, labelled by its own label unless the host's label hook names it.
+- **SQLite needs `migrate`** to pool schema version 6, which rebuilds the place and waiter
+  tables so `holder_kind` allows `process`, and adds the waiters' `lease_until`. Until then
+  every call with a process holder fails with an error naming `migrate`.
+
 ## Pool ids
 
 A pool key is whatever the host chose and may contain a `/`, so it can't go into a URL path as
@@ -480,6 +528,7 @@ An `always` step in a child run may wait while its ancestors hold places.
 ## What the host owns
 
 - **Granting places** to waiting runs (`grantable`, then `acquire`) and resuming them.
-- **Reaping**: call `reap_expired` periodically so a dead run's place is freed.
+- **Reaping**: call `reap_expired` periodically so a dead run's place is freed, and a dead
+  process's waiter row with it.
 - **Cancelling a suspended run**: no engine owns it, so `FlowEngine::cancel_run` can't
   reach it. Set its status yourself and call `cancel_wait` for its waiter row.

@@ -114,7 +114,7 @@ where
                 let joined = self
                     .stores
                     .pools
-                    .join(&gate.pool, &gate.holder, gate.priority, now)
+                    .join(&gate.pool, &gate.holder, gate.priority, None, now)
                     .map_err(pool_err)?;
                 // A run not suspended yet may still find the pool free; once it suspends,
                 // `report_suspensions` says so.

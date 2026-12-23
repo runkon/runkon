@@ -148,6 +148,7 @@ on_every_store!(
     refusals_are_checked_in_order,
     since_stays_through_a_renewal_and_is_new_after_a_transfer,
     labels_come_from_the_host_or_are_the_kind_and_id,
+    a_process_is_shown_with_its_kind_and_label,
 );
 
 fn now() -> DateTime<Utc> {
@@ -662,6 +663,39 @@ fn labels_come_from_the_host_or_are_the_kind_and_id(open: Open) {
     };
     assert_eq!(labels(&view.holders), ["Ticket of r1", "run r2"]);
     assert_eq!(labels(&view.waiters), ["queue_item i1", "Ticket of r3"]);
+}
+
+fn a_process_is_shown_with_its_kind_and_label(open: Open) {
+    let store = open(&[("simulator", 1)]);
+    let tests = Holder::process("p1", "ui tests");
+    let unlabelled = Holder::process("p2", "");
+    assert!(take(&store, "simulator", &tests, now()).is_some());
+    assert!(take(&store, "simulator", &unlabelled, now()).is_none());
+    let pools = PoolOps::new(Arc::clone(&store));
+
+    let view = pools.get("simulator", now()).unwrap();
+    assert_eq!(view.holders[0].holder, tests);
+    assert_eq!(view.holders[0].label, "ui tests");
+    assert_eq!(view.waiters[0].holder, unlabelled);
+    assert_eq!(
+        view.waiters[0].label, "process p2",
+        "an empty label falls back"
+    );
+
+    let json = serde_json::to_value(&view.holders[0]).unwrap();
+    assert_eq!(
+        json["holder"],
+        serde_json::json!({ "kind": "process", "id": "p1", "label": "ui tests" })
+    );
+    assert_eq!(json["label"], "ui tests");
+
+    // The host's label still wins.
+    let labelled = PoolOps::new(store).with_labels(|holder| match holder {
+        Holder::Process { id, .. } => Some(format!("Script {id}")),
+        _ => None,
+    });
+    let view = labelled.get("simulator", now()).unwrap();
+    assert_eq!(view.holders[0].label, "Script p1");
 }
 
 #[test]

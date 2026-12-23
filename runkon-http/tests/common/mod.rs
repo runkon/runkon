@@ -71,7 +71,7 @@ fn hooked(
         .expect("acquire")
         .expect("a place is free");
     inner
-        .join(&lane, &Holder::queue_item("i2", "merge"), 0, now)
+        .join(&lane, &Holder::queue_item("i2", "merge"), 0, None, now)
         .expect("join");
     let checks = PoolKey::new("wait:ci");
     inner
@@ -574,9 +574,20 @@ impl PoolStore for HookedStore {
         pool: &PoolKey,
         holder: &Holder,
         priority: i64,
+        lease: Option<Duration>,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
-        self.inner.join(pool, holder, priority, now)
+        self.inner.join(pool, holder, priority, lease, now)
+    }
+
+    fn renew_wait(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
+        self.inner.renew_wait(pool, holder, lease, now)
     }
 
     fn transfer(

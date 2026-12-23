@@ -778,6 +778,7 @@ mod tests {
                     holder: Holder::queue_item(*id, "run"),
                     priority: 0,
                     waiting_since: t0(),
+                    lease_until: None,
                 })
                 .collect(),
         }
@@ -851,6 +852,7 @@ mod tests {
             holder: Holder::run(me.to_string(), "step"),
             priority: 0,
             waiting_since: t0(),
+            lease_until: None,
         });
         assert_eq!(place_in_line(&s, &me), Some(line(None)));
     }

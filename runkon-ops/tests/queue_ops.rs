@@ -243,7 +243,7 @@ impl Setup {
     fn join(&self, pool: &str, item: &StoredItem, phase: &str) {
         let holder = Holder::queue_item(item.id.to_string(), phase);
         self.pools
-            .join(&PoolKey::new(pool), &holder, item.position, now())
+            .join(&PoolKey::new(pool), &holder, item.position, None, now())
             .expect("join");
     }
 }
@@ -1110,7 +1110,24 @@ impl PoolStore for CountedPools {
         unreachable!("a write")
     }
 
-    fn join(&self, _: &PoolKey, _: &Holder, _: i64, _: DateTime<Utc>) -> Result<bool, PoolError> {
+    fn join(
+        &self,
+        _: &PoolKey,
+        _: &Holder,
+        _: i64,
+        _: Option<Duration>,
+        _: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
+        unreachable!("a write")
+    }
+
+    fn renew_wait(
+        &self,
+        _: &PoolKey,
+        _: &Holder,
+        _: Duration,
+        _: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
         unreachable!("a write")
     }
 

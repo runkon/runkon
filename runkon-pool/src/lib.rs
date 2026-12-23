@@ -1,8 +1,8 @@
 //! Pools of places that runs and queue items take and give back, with leases and fencing.
 //!
 //! A pool limits how many holders use something at once: agent steps, simulators, a merge
-//! lane per target branch. A holder ([`Holder`]: a workflow run at a step, or a queue item
-//! in a phase) calls [`PoolStore::acquire`]; it gets a [`Place`] when the pool has room
+//! lane per target branch. A holder ([`Holder`]: a workflow run at a step, a queue item
+//! in a phase, or a process outside any run, such as a script that wraps one command) calls [`PoolStore::acquire`]; it gets a [`Place`] when the pool has room
 //! and no better-ranked holder is waiting, and otherwise joins the pool's waiters. A place
 //! has a lease the holder [`renew`](PoolStore::renew)s and finally
 //! [`release`](PoolStore::release)s; a place whose lease runs out is freed by
@@ -27,7 +27,8 @@
 //!
 //! The [`wake`] module has a stored wake-up signal: a counter, one per database, that the
 //! stores raise in the same transaction as each event that can let something start (here a
-//! place released or reaped, or a pool's size set or reset). The queue runner waits on it
+//! place released or reaped, an expired process waiter reaped, or a pool's size set or
+//! reset). The queue runner waits on it
 //! with [`WakeWatch`] instead of only polling. SQLite keeps it in `runkon_wake`
 //! (`create_wake_table`, `raise_wake`, `SqliteWakeSignal`); the in-memory stores share a
 //! [`WakeCounter`] given to their `with_wake`.
