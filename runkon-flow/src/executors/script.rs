@@ -2809,15 +2809,18 @@ mod tests {
     fn a_cancel_written_to_the_store_stops_a_running_script() {
         use crate::cancellation_reason::CancellationReason as R;
         use crate::status::WorkflowRunStatus;
+        use crate::traits::persistence::RunStatusWrite;
         let reason = cancel_mid_script(|p, run_id, _| {
-            p.update_run_status(
-                run_id,
-                WorkflowRunStatus::Cancelling,
-                None,
-                None,
-                chrono::Utc::now(),
-            )
-            .expect("mark cancelling");
+            let write = p
+                .update_run_status(
+                    run_id,
+                    WorkflowRunStatus::Cancelling,
+                    None,
+                    None,
+                    chrono::Utc::now(),
+                )
+                .expect("mark cancelling");
+            assert_eq!(write, RunStatusWrite::Applied);
         });
         assert_eq!(reason, R::UserRequested(None));
     }
