@@ -1,12 +1,12 @@
-//! The `DateTime` fields have date-time string schemas, and an unlimited pool's capacity is
-//! null (`utoipa` feature).
+//! The `DateTime` fields have date-time string schemas, an unlimited pool's capacity is
+//! null, and a holder may be a process (`utoipa` feature).
 
-use runkon_pool::{Place, PoolSize, PoolStatus, Waiter};
+use runkon_pool::{Holder, Place, PoolSize, PoolStatus, Waiter};
 use serde_json::{json, Value};
 use utoipa::OpenApi;
 
 #[derive(OpenApi)]
-#[openapi(components(schemas(Place, PoolSize, PoolStatus, Waiter)))]
+#[openapi(components(schemas(Holder, Place, PoolSize, PoolStatus, Waiter)))]
 struct Api;
 
 #[test]
@@ -47,4 +47,23 @@ fn capacity_is_nullable_and_the_kinds_are_booleans() {
         }
     }
     assert_eq!(schema("Place")["properties"]["external"]["type"], "boolean");
+}
+
+#[test]
+fn a_holder_may_be_a_process_and_a_waiter_has_an_optional_lease() {
+    let api = serde_json::to_value(Api::openapi()).unwrap();
+    let schemas = &api["components"]["schemas"];
+    let variants = schemas["Holder"]["oneOf"]
+        .as_array()
+        .expect("one schema per kind");
+    let process = variants
+        .iter()
+        .find(|v| v.to_string().contains("\"process\""))
+        .expect("a process variant");
+    for field in ["id", "label"] {
+        assert_eq!(process["properties"][field]["type"], "string", "{field}");
+    }
+    let lease = &schemas["Waiter"]["properties"]["lease_until"];
+    assert_eq!(lease["type"], json!(["string", "null"]));
+    assert_eq!(lease["format"], "date-time");
 }

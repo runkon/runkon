@@ -11,7 +11,9 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::Router;
-use common::{disk_error, empty, json_request, ops, request, send, working_ops, Fixed};
+use common::{
+    disk_error, empty, json_request, ops, ops_and_store, request, send, working_ops, Fixed,
+};
 use futures_util::stream::poll_fn;
 use runkon_http::{
     read_only, with_changes, Action, Actor, Denied, ErrorBody, HttpConfig, Operation, PoolList,
@@ -63,6 +65,32 @@ async fn the_pools_are_listed() {
         );
         assert_eq!(checks.holders[0].label, "run r3");
     }
+}
+
+#[tokio::test]
+async fn a_process_holder_is_shown_with_its_kind_and_label() {
+    use runkon_pool::{Holder, PoolKey, PoolStore};
+
+    let (ops, store) = ops_and_store(|| Ok(()));
+    store
+        .acquire(
+            &PoolKey::new("agent"),
+            &Holder::process("p1", "ui tests"),
+            0,
+            chrono::Duration::minutes(5),
+            chrono::Utc::now(),
+        )
+        .expect("acquire")
+        .expect("a place is free");
+    let router = read_only(ops, HttpConfig::default());
+    let reply = send(&router, get("/pools/agent")).await;
+    assert_eq!(reply.status, 200);
+    let holder = &reply.body["holders"][0];
+    assert_eq!(
+        holder["holder"],
+        json!({ "kind": "process", "id": "p1", "label": "ui tests" })
+    );
+    assert_eq!(holder["label"], "ui tests");
 }
 
 #[tokio::test]

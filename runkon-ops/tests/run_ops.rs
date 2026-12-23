@@ -629,7 +629,7 @@ fn a_cancel_ends_a_suspended_run_and_frees_its_places(open: Open) {
         .expect("acquire")
         .expect("granted");
     s.pools
-        .join(&merge, &Holder::run(&child, "merge"), 0, now())
+        .join(&merge, &Holder::run(&child, "merge"), 0, None, now())
         .expect("join");
 
     let cancelled = ops.cancel(&run, "no longer wanted", now()).expect("cancel");

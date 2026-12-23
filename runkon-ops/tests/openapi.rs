@@ -179,6 +179,12 @@ fn the_schemas_match_the_json() {
     );
     let since = &schemas["HolderView"]["properties"]["since"];
     assert_eq!(since["format"], "date-time");
+    // A holder may be a process outside any run.
+    assert!(
+        schemas["Holder"].to_string().contains("\"process\""),
+        "{}",
+        schemas["Holder"]
+    );
     let required = &schemas["SetCapacity"]["required"];
     assert_eq!(*required, serde_json::json!(["capacity"]));
 

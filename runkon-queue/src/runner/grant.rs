@@ -59,7 +59,7 @@ impl Reread {
         self.in_line
             .extend(holders.filter_map(|holder| match holder {
                 Holder::Run { run_id, .. } => Some(run_id.clone()),
-                Holder::QueueItem { .. } => None,
+                Holder::QueueItem { .. } | Holder::Process { .. } => None,
             }));
     }
 
@@ -275,8 +275,8 @@ where
     /// [`reposition`](crate::QueueStore::reposition)). An item in line for the place its run
     /// gave back at a gate keeps its gate priority, ahead of every answer
     /// ([`QueueItem::line_priority`](crate::QueueItem)), and the host isn't asked about it.
-    /// Waiters of no queue item are left alone. Returns whether any priority changed; each
-    /// failure is logged.
+    /// Waiters of no queue item, processes outside any run among them, are left alone.
+    /// Returns whether any priority changed; each failure is logged.
     fn reconcile_priorities(
         &self,
         items: &[StoredItem],
@@ -294,7 +294,7 @@ where
                 .flat_map(|s| &s.waiters)
                 .filter_map(|w| match &w.holder {
                     Holder::Run { run_id, .. } => Some(run_id.as_str()),
-                    Holder::QueueItem { .. } => None,
+                    Holder::QueueItem { .. } | Holder::Process { .. } => None,
                 });
         // Taken out so the memory isn't locked during the run store's reads.
         let known = std::mem::take(&mut self.memory().waiter_roots);
@@ -315,6 +315,8 @@ where
                     Holder::Run { run_id, .. } => {
                         roots.get(run_id).and_then(|root| by_run.get(root.as_str()))
                     }
+                    // A process outside any run belongs to no item: its priority is its own.
+                    Holder::Process { .. } => None,
                 };
                 let Some(item) = item else {
                     continue;
@@ -326,6 +328,8 @@ where
                         // The engine waits for a gate place as the item, so this shouldn't
                         // happen; the host isn't asked about the gate pool either way.
                         Holder::Run { .. } => item.position,
+                        // A process has no item, so it never gets here.
+                        Holder::Process { .. } => continue,
                     }
                 } else {
                     let ranking = rankings
@@ -491,7 +495,7 @@ where
         if self
             .stores
             .pools
-            .join(&pool, &holder, priority, now)
+            .join(&pool, &holder, priority, None, now)
             .map_err(pool_err)?
         {
             self.notify(vec![QueueEvent::PoolWaiting {
@@ -620,6 +624,10 @@ where
     /// first one that can't be granted so no later holder overtakes it. An item passed over
     /// (the host holds it, its start failed for now, or it left the phase) leaves its place
     /// to the next in line, so the line is read again; each holder is tried once per poll.
+    ///
+    /// A process outside any run ([`Holder::Process`]) is never granted, dropped or ended
+    /// here: it takes its place itself with `acquire`. The pass stops at it, so nobody
+    /// behind it in this pool is granted, and the free place is left for the process.
     fn grant_pool(
         &self,
         status: &PoolStatus,
@@ -658,6 +666,8 @@ where
                         let waiter = (&status.pool, &holder, priority);
                         self.grant_item(waiter, item_id, phase, now, report)?
                     }
+                    // Its own `acquire` takes the place; nobody overtakes it.
+                    Holder::Process { .. } => Next::StopPool,
                 };
                 match next {
                     Next::Continue => {}
@@ -777,7 +787,9 @@ where
             // Back in line. Should the join fail, `rejoin_orphans` (for a run's place) or
             // `line_up_answered` (for an item's) does it next poll.
             self.release_place(Some(&place))?;
-            pools.join(pool, holder, priority, now).map_err(pool_err)?;
+            pools
+                .join(pool, holder, priority, None, now)
+                .map_err(pool_err)?;
             return Ok(Next::Continue);
         }
         report.resumed.push(root.to_string());

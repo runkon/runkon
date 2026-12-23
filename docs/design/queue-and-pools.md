@@ -114,10 +114,12 @@ pub struct PoolSpec {
     pub capacity: u32,
 }
 
-/// Who holds or waits for a place: a workflow run (and the step it holds for), or a queue item's phase.
+/// Who holds or waits for a place: a workflow run (and the step it holds for), a queue item's phase, or a
+/// process outside any run, such as a script that wraps one command (#408).
 pub enum Holder {
     Run { run_id: String, step: String },
     QueueItem { item_id: String, phase: String },
+    Process { id: String, label: String },   // label stored in holder_part; not part of the identity
 }
 
 pub struct Place {
@@ -143,9 +145,14 @@ pub trait PoolStore: Send + Sync {
     fn renew(&self, place: &Place, lease: Duration) -> Result<()>;        // fenced by token + generation
     fn release(&self, place: &Place) -> Result<()>;                        // fenced; a stale holder's release is a no-op
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<()>;
+    /// Join the line without a grant. A process gives a waiter lease (`Some`), a run or queue item none (#408).
+    fn join(&self, pool: &PoolKey, holder: &Holder, priority: i64, lease: Option<Duration>, now: DateTime<Utc>) -> Result<bool>;
+    /// Keep a waiting process in line: extend its waiter lease. `false` once it no longer waits (#408).
+    fn renew_wait(&self, pool: &PoolKey, holder: &Holder, lease: Duration, now: DateTime<Utc>) -> Result<bool>;
     /// For the scheduler: holders that are next in line in a pool with a free place.
     fn grantable(&self, pool: &PoolKey, now: DateTime<Utc>) -> Result<Vec<Holder>>;
     /// Places whose lease ran out: returned to the pool, holders reported so the host can resume or fail them.
+    /// Process waiters whose waiter lease ran out leave the line in the same step.
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>>;
     /// Per pool: capacity (in force, default, override and its time limit), what sizes it, holders, waiters.
     fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>>;
@@ -158,14 +165,15 @@ pub trait PoolStore: Send + Sync {
 - **Capacity** is stored per key or pattern as a default and an optional override (#302, which updates decision 3). The `PoolSpec`s the host passes in from its config are recorded as defaults at each open (the last open wins); `set_capacity` and `reset_capacity` change the override live. An override may have a time limit, after which every call ignores it (#367). The capacity in force is the override, else the default, read inside each call's atomic step so every process agrees. A key that matches a pattern (`merge:*`) gets that pattern's size.
 - **Fairness:** waiters are granted in priority order, then by when they started waiting. The queue passes its item order as the priority, so a pool never lets a later ticket overtake an earlier one.
 - **Leases and fencing** copy the model runkon-flow already uses for runs (`owner_token`, `lease_until`, `generation`, the #193 fence). A holder that dies stops renewing, its place returns to the pool by `reap_expired`, and a late `release` or `renew` from it does nothing.
+- **A process outside any run** (`Holder::Process`, #408) waits in line with the runs and takes its place itself with `acquire`, which it polls while renewing its waiter lease with `renew_wait`. The queue runner never grants, drops or ends it: its grant pass stops at a process waiter, granting nobody behind it in that pool. It lives by its leases, so a process that dies leaves the line, or its place, at the next `reap_expired`. A `renew` after its place was reaped is `Stale` and takes no place: it waits in line again or stops.
 - **The first backend is SQLite,** behind the `sqlite` feature, with its tables (`runkon_pool_places`, `runkon_pool_waiters`, `runkon_pool_specs`) and migrations inside it (see *Storage boundary*).
 
 ### Tables (backend-neutral)
 
 | Table | Columns | Keys and rules |
 |---|---|---|
-| `runkon_pool_places` | `pool`, `holder_kind`, `holder_id`, `holder_part` (step or phase), `token`, `generation`, `lease_until`, `granted_at` | unique (`pool`, `holder_kind`, `holder_id`); `acquire` adds a row only below `capacity` per `pool`, checked inside the call; `reinstate` may go over it |
-| `runkon_pool_waiters` | `pool`, `holder_kind`, `holder_id`, `holder_part`, `priority`, `waiting_since` | unique (`pool`, `holder_kind`, `holder_id`); index on (`pool`, `priority`, `waiting_since`) for grant order |
+| `runkon_pool_places` | `pool`, `holder_kind` (`run`, `queue_item` or `process`), `holder_id`, `holder_part` (step, phase or label), `token`, `generation`, `lease_until`, `granted_at` | unique (`pool`, `holder_kind`, `holder_id`); `acquire` adds a row only below `capacity` per `pool`, checked inside the call; `reinstate` may go over it |
+| `runkon_pool_waiters` | `pool`, `holder_kind`, `holder_id`, `holder_part`, `priority`, `waiting_since`, `lease_until` (null except for a process) | unique (`pool`, `holder_kind`, `holder_id`); index on (`pool`, `priority`, `waiting_since`) for grant order; a row whose `lease_until` passed is reaped |
 | `runkon_pool_specs` | `key` (a key or a pattern), `default_capacity`, `override_capacity`, `override_until` | unique (`key`); at least one capacity set; the capacity in force is the override while it has no `override_until` or that is after `now`, else the default |
 | `runkon_pool_schema_versions` | `version`, `description`, `applied_at` | one row per applied migration |
 
