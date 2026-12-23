@@ -1,0 +1,33 @@
+workflow hook-release-test {
+  meta {
+    title       = "Hook: release tests (runkon)"
+    description = "runkon's release tests: the workspace tests with the Release workflow's features, and cargo publish --dry-run as CI's Publish dry run job runs it. Base hook point of release; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  inputs {
+    version default = ""
+    release_branch default = ""
+    default_branch default = ""
+    start_sha default = ""
+    repo default = ""
+  }
+
+  // Each step is named release-test-* and puts its one-line result in its context: release
+  // shows them in the PR, the notes and the gate. A failure fails the run before the version
+  // commit is pushed. A dry run runs no cargo. The steps build the workspace, so their
+  // timeouts are generous.
+  script release-test-suite {
+    run     = ".conductor/scripts/release-test-suite.sh"
+    env     = { DRY_RUN = "{{dry_run}}" }
+    timeout = 5400
+  }
+
+  script release-test-publish {
+    run     = ".conductor/scripts/release-test-publish.sh"
+    env     = { DRY_RUN = "{{dry_run}}" }
+    timeout = 3600
+  }
+}

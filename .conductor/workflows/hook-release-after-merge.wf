@@ -1,0 +1,32 @@
+workflow hook-release-after-merge {
+  meta {
+    title       = "Hook: after the release merge (runkon)"
+    description = "runkon's publish after the release merge: starts release.yml on the default branch with the version, waits for it, and marks the GitHub release as the latest. Base hook point of release; not part of the pipeline base."
+    trigger     = "manual"
+    targets     = ["worktree"]
+    group       = "Hooks"
+  }
+
+  inputs {
+    version default = ""
+    release_branch default = ""
+    default_branch default = ""
+    start_sha default = ""
+    repo default = ""
+    pr_number default = ""
+    pr_url default = ""
+    head_sha default = ""
+    merge_commit default = ""
+  }
+
+  // release.yml tests, tags, publishes to crates.io, creates the GitHub release and closes the
+  // milestone; a failure stops the run with the run's URL. Safe to resume: an existing release
+  // isn't published again, and a run already going on the merge commit is waited on. Exports
+  // release_manual_step (check that the milestone closed), which release-done prints. A dry
+  // run calls nothing. release.yml runs the full test pre-flight first, so the timeout is long.
+  script release-publish {
+    run     = ".conductor/scripts/release-publish.sh"
+    env     = { VERSION = "{{version}}" DEFAULT_BRANCH = "{{default_branch}}" REPO = "{{repo}}" MERGE_COMMIT = "{{merge_commit}}" DRY_RUN = "{{dry_run}}" }
+    timeout = 5400
+  }
+}
