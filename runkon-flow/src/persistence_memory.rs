@@ -22,8 +22,8 @@ use crate::traits::persistence::{
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
-    FanOutItemRow, GateWait, RunSummary, StepUsage, StepUsageRow, UsageTotals, WaitingOn,
-    WorkflowRun, WorkflowRunStep,
+    FanOutItemRow, GateWait, NewRunWait, RunSummary, RunWaitKind, RunWaitRow, StepUsage,
+    StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 use runkon_pool::{wake, WakeCounter};
 
@@ -39,6 +39,8 @@ struct InMemoryStore {
     fan_out_order: Vec<String>,
     /// `workflow_step_usage` rows, in insertion order.
     usage: Vec<StepUsageRow>,
+    /// `workflow_run_waits` rows, in insertion order.
+    waits: Vec<RunWaitRow>,
 }
 
 /// In-memory implementation of `WorkflowPersistence` for test isolation.
@@ -69,6 +71,7 @@ impl InMemoryWorkflowPersistence {
                 fan_out_index: HashMap::new(),
                 fan_out_order: Vec::new(),
                 usage: Vec::new(),
+                waits: Vec::new(),
             }),
             fail_get_fan_out_items: AtomicBool::new(false),
             fail_get_steps: AtomicBool::new(false),
@@ -185,6 +188,16 @@ impl InMemoryWorkflowPersistence {
         let mut store = self.store.lock().unwrap();
         if let Some(run) = store.runs.get_mut(run_id) {
             run.dismissed = dismissed;
+        }
+    }
+
+    /// Test helper: set the `inputs` of `run_id`, as a host does when it starts a run.
+    /// Nothing in the store traits writes them.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn set_run_inputs(&self, run_id: &str, inputs: &HashMap<String, String>) {
+        let mut store = self.store.lock().unwrap();
+        if let Some(run) = store.runs.get_mut(run_id) {
+            run.inputs = inputs.clone();
         }
     }
 
@@ -324,6 +337,7 @@ impl InMemoryStore {
         if is_terminal {
             run.ended_at = Some(now.clone());
         }
+        self.close_pool_waits(run_id, &now);
         if settle {
             for step in self
                 .steps
@@ -337,6 +351,90 @@ impl InMemoryStore {
         }
         recompute_ancestor_waits(self, run_id)?;
         Ok(RunStatusWrite::Applied)
+    }
+
+    /// Close every open `pool` wait of `run_id` at `now`.
+    fn close_pool_waits(&mut self, run_id: &str, now: &str) {
+        for wait in self
+            .waits
+            .iter_mut()
+            .filter(|w| w.run_id == run_id && w.kind == RunWaitKind::Pool && w.ended_at.is_none())
+        {
+            wait.ended_at = Some(now.to_string());
+        }
+    }
+
+    /// Open a `pool` wait for `run_id` when `waiting_on` is the run's own pool wait and
+    /// the run has no open one.
+    fn open_pool_wait(&mut self, run_id: &str, waiting_on: &WaitingOn) {
+        let WaitingOn::Resource {
+            run_id: waiting_run,
+            pool,
+            since,
+            ..
+        } = waiting_on
+        else {
+            return;
+        };
+        let open = self
+            .waits
+            .iter()
+            .any(|w| w.run_id == run_id && w.kind == RunWaitKind::Pool && w.ended_at.is_none());
+        if waiting_run != run_id || open {
+            return;
+        }
+        self.waits.push(RunWaitRow {
+            id: ulid::Ulid::new().to_string(),
+            run_id: run_id.to_string(),
+            step_id: None,
+            kind: RunWaitKind::Pool,
+            detail: pool.as_str().to_string(),
+            started_at: since.clone(),
+            ended_at: None,
+        });
+    }
+
+    /// Reopen a `failed` or `stopped` run, fenced. With `now`, also write the closed
+    /// `stopped` wait from the run's old `ended_at` to `now` and close its open `pool`
+    /// waits.
+    fn reopen_run(
+        &mut self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        now: Option<DateTime<Utc>>,
+    ) -> Result<bool, EngineError> {
+        let Some(run) = self.fenced_run(run_id, token, generation)? else {
+            return Err(lease_lost());
+        };
+        if !matches!(
+            run.status,
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+        ) {
+            return Ok(false);
+        }
+        let ended = (run.status.to_string(), run.ended_at.take());
+        run.status = WorkflowRunStatus::Running;
+        run.error = None;
+        run.result_summary = None;
+        run.waiting_on = None;
+        if let Some(now) = now {
+            let now = now.to_rfc3339();
+            if let (status, Some(ended_at)) = ended {
+                self.waits.push(RunWaitRow {
+                    id: ulid::Ulid::new().to_string(),
+                    run_id: run_id.to_string(),
+                    step_id: None,
+                    kind: RunWaitKind::Stopped,
+                    detail: status,
+                    started_at: ended_at,
+                    ended_at: Some(now.clone()),
+                });
+            }
+            self.close_pool_waits(run_id, &now);
+        }
+        recompute_ancestor_waits(self, run_id)?;
+        Ok(true)
     }
 
     /// The run, when `token` and `generation` still hold its lease; `Ok(None)` on a
@@ -517,10 +615,16 @@ impl RunStore for InMemoryWorkflowPersistence {
         limit: usize,
     ) -> Result<Vec<RunSummary>, EngineError> {
         let after = check_list_args(after, limit)?;
+        let created_floor = filter.created_since_floor();
         let store = self.lock()?;
         let mut runs: Vec<&WorkflowRun> = store
             .runs
             .values()
+            .filter(|r| {
+                created_floor
+                    .as_deref()
+                    .is_none_or(|floor| r.id.as_str() >= floor)
+            })
             .filter(|r| after.as_deref().is_none_or(|after| r.id.as_str() < after))
             .filter(|r| filter.include_dismissed || !r.dismissed)
             .filter(|r| filter.statuses.is_empty() || filter.statuses.contains(&r.status))
@@ -529,6 +633,12 @@ impl RunStore for InMemoryWorkflowPersistence {
                     .workflow_name
                     .as_deref()
                     .is_none_or(|name| r.workflow_name == name)
+            })
+            .filter(|r| {
+                filter
+                    .input
+                    .as_ref()
+                    .is_none_or(|(name, value)| r.inputs.get(name) == Some(value))
             })
             .filter(|r| match &filter.parent {
                 RunParent::Any => true,
@@ -562,6 +672,35 @@ impl RunStore for InMemoryWorkflowPersistence {
                 summary
             })
             .collect())
+    }
+
+    fn child_runs(&self, parent_ids: &[String]) -> Result<Vec<RunSummary>, EngineError> {
+        let parents: std::collections::HashSet<&str> =
+            parent_ids.iter().map(String::as_str).collect();
+        let store = self.lock()?;
+        let mut runs: Vec<&WorkflowRun> = store
+            .runs
+            .values()
+            .filter(|r| {
+                r.parent_workflow_run_id
+                    .as_deref()
+                    .is_some_and(|parent| parents.contains(parent))
+            })
+            .collect();
+        runs.sort_by(|a, b| b.id.cmp(&a.id));
+        Ok(runs.into_iter().map(RunSummary::from).collect())
+    }
+
+    fn get_runs(&self, run_ids: &[String]) -> Result<Vec<RunSummary>, EngineError> {
+        let wanted: std::collections::HashSet<&str> = run_ids.iter().map(String::as_str).collect();
+        let store = self.lock()?;
+        let mut runs: Vec<&WorkflowRun> = store
+            .runs
+            .values()
+            .filter(|r| wanted.contains(r.id.as_str()))
+            .collect();
+        runs.sort_by(|a, b| b.id.cmp(&a.id));
+        Ok(runs.into_iter().map(RunSummary::from).collect())
     }
 
     fn update_run_status(
@@ -607,23 +746,7 @@ impl RunStore for InMemoryWorkflowPersistence {
         token: &str,
         generation: i64,
     ) -> Result<bool, EngineError> {
-        let mut store = self.lock()?;
-        let Some(run) = store.fenced_run(run_id, token, generation)? else {
-            return Err(lease_lost());
-        };
-        if !matches!(
-            run.status,
-            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
-        ) {
-            return Ok(false);
-        }
-        run.status = WorkflowRunStatus::Running;
-        run.ended_at = None;
-        run.error = None;
-        run.result_summary = None;
-        run.waiting_on = None;
-        recompute_ancestor_waits(&mut *store, run_id)?;
-        Ok(true)
+        self.lock()?.reopen_run(run_id, token, generation, None)
     }
 
     fn set_run_waiting(
@@ -646,6 +769,7 @@ impl RunStore for InMemoryWorkflowPersistence {
             {
                 run.status = WorkflowRunStatus::Waiting;
                 run.waiting_on = Some(waiting_on.clone());
+                store.open_pool_wait(run_id, waiting_on);
                 recompute_ancestor_waits(&mut *store, run_id)?;
                 wake::raise(self.wake.as_ref());
                 Ok(true)
@@ -673,6 +797,71 @@ impl RunStore for InMemoryWorkflowPersistence {
             }
             _ => Ok(false),
         }
+    }
+
+    fn records_waits(&self) -> bool {
+        true
+    }
+
+    fn open_run_wait(&self, wait: NewRunWait) -> Result<Option<String>, EngineError> {
+        let mut store = self.lock()?;
+        if !store.runs.contains_key(&wait.run_id) {
+            return Err(run_not_found(&wait.run_id));
+        }
+        let id = ulid::Ulid::new().to_string();
+        store.waits.push(RunWaitRow {
+            id: id.clone(),
+            run_id: wait.run_id,
+            step_id: wait.step_id,
+            kind: wait.kind,
+            detail: wait.detail,
+            started_at: wait.started_at.to_rfc3339(),
+            ended_at: None,
+        });
+        Ok(Some(id))
+    }
+
+    fn close_run_wait(&self, wait_id: &str, now: DateTime<Utc>) -> Result<bool, EngineError> {
+        let mut store = self.lock()?;
+        match store
+            .waits
+            .iter_mut()
+            .find(|w| w.id == wait_id && w.ended_at.is_none())
+        {
+            Some(wait) => {
+                wait.ended_at = Some(now.to_rfc3339());
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn run_waits(&self, run_ids: &[String]) -> Result<Vec<RunWaitRow>, EngineError> {
+        let store = self.lock()?;
+        let ids: std::collections::HashSet<&str> = run_ids.iter().map(String::as_str).collect();
+        let mut rows: Vec<RunWaitRow> = store
+            .waits
+            .iter()
+            .filter(|w| ids.contains(w.run_id.as_str()))
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(rows)
+    }
+
+    fn reopen_ended_run_at(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EngineError> {
+        self.lock()?
+            .reopen_run(run_id, token, generation, Some(now))
     }
 }
 
@@ -814,6 +1003,27 @@ impl StepStore for InMemoryWorkflowPersistence {
             .collect();
         steps.sort_by_key(|s| s.position);
         Ok(steps)
+    }
+
+    fn get_steps_many(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<WorkflowRunStep>>, EngineError> {
+        if self.fail_get_steps.load(Ordering::Relaxed) {
+            return Err(EngineError::Workflow("injected get_steps failure".into()));
+        }
+        let store = self.lock()?;
+        let mut out: HashMap<String, Vec<WorkflowRunStep>> =
+            run_ids.iter().map(|id| (id.clone(), Vec::new())).collect();
+        for step in store.steps.values() {
+            if let Some(rows) = out.get_mut(&step.workflow_run_id) {
+                rows.push(step.clone());
+            }
+        }
+        for rows in out.values_mut() {
+            rows.sort_by_key(|s| s.position);
+        }
+        Ok(out)
     }
 
     fn set_step_progress(

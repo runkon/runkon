@@ -64,6 +64,8 @@ Indexes:
 - `(parent_workflow_run_id, id)`: `list_runs` for roots only (an empty parent) or for the children of one run, in id order.
 - `(status, id)`: `list_runs` with statuses, in id order. Several statuses are read one at a time, each up to the limit, and merged, so a page doesn't read every matching run.
 
+`RunFilter::input_equals` is matched on the `inputs` JSON of each run the other filters leave (`json_each`), with no index of its own: a rare input value still reads the runs between its matches, so a reader bounds the scan with `RunFilter::created_since`. A run with malformed `inputs` doesn't match. `created_since` is `id >= ?` on the run id (a ULID, which carries the creation time): a range read of the primary key that never touches runs before the window.
+
 The primary key on `id` serves `list_runs` with no other filter: it reads the newest ids first and stops at the limit, and with a cursor it starts at the cursor.
 
 ### Listing runs
@@ -171,9 +173,35 @@ Index: `run_id`, for a run's rows (`StepStore::step_usage`), a run tree's sums (
 
 When rows are written: the engine writes one after an agent step attempt's terminal update (a `call` agent, an `on_fail` agent, a `parallel` branch), from the executor's metric metadata, when the attempt reports any token or cost value. A failed attempt writes none; a retried step that then completes writes one row, with the number of its completed attempt. Script, gate and `foreach` steps write none, and neither does a `call workflow` step: its child run's own agent steps write theirs in the child run. Usage is reporting data: the write isn't fenced by the lease, and a failed write is logged and never fails the step or the run.
 
-Reading it back: `StepStore::step_usage(run_id)` gives a run's rows in order of `recorded_at`, then `id`. `run_usage(run_id, include_children)` sums a run's rows and, with `include_children`, its descendants' by `parent_workflow_run_id`, walked breadth-first at most 64 levels down; deeper runs are left out with a warning. Each sum is of the non-null values, null when every value is null; a run (or tree) with no rows has no usage at all. The three methods have defaults on `StepStore` (the write does nothing; the reads give nothing), so a host's own store compiles unchanged.
+Reading it back: `StepStore::step_usage(run_id)` gives a run's rows in order of `recorded_at`, then `id`. `run_usage(run_id, include_children)` sums a run's rows and, with `include_children`, its descendants' by `parent_workflow_run_id`, walked breadth-first at most 64 levels down; deeper runs are left out with a warning. Each sum is of the non-null values, null when every value is null; a run (or tree) with no rows has no usage at all. The three methods have defaults on `StepStore` (the write does nothing; the reads give nothing), so a host's own store compiles unchanged. `run_usage_many(run_ids, include_children)` does the same for several runs in one pass (the SQLite backend reads the trees' edges a level at a time and each run's usage in chunked `IN` lists), and `get_steps_many(run_ids)` and `RunStore::child_runs(parent_ids)` read the step rows and the direct children of several runs at once; each has a default that calls the single-run method for every id.
 
 A host that runs its own migrations on these tables (`from_shared_connection`) adds the table and its index from `CANONICAL_SCHEMA_DDL`. Until it does, the SQLite store lists runs with no totals, reads no usage, and the engine logs a warning for each usage write it can't make.
+
+## `workflow_run_waits`
+
+One row per wait of a run that isn't a gate: time the run spent waiting for a pool place, on an outside source, or stopped before a resume. A reader of run history takes these out of a run's working time. Gate waits are not recorded here: a gate's own step row holds its times. Added in schema version 9.
+
+| Column | Type | Null | Default | Meaning |
+|---|---|---|---|---|
+| `id` | id | no | | Primary key. |
+| `run_id` | id | no | | The run that waited. References `workflow_runs.id` with `ON DELETE CASCADE`: deleting a run deletes its wait rows. A write for a run that doesn't exist is refused. |
+| `step_id` | id | yes | | The `workflow_run_steps.id` of the step that waited, when its row existed when the wait began. Not a foreign key. Null for pool waits: a step takes its place before its row is written. |
+| `kind` | enum | no | | `pool` (waiting for a place in a resource pool), `external` (waiting on an outside source) or `stopped` (the gap between a run's end and its resume). |
+| `detail` | text | no | | The pool's key for `pool`, the source for `external`, and the status the run had ended with (`failed` or `stopped`) for `stopped`. |
+| `started_at` | timestamp | no | | When the wait began, from the caller's clock: a pool wait's `since`, a gap's old `ended_at`. |
+| `ended_at` | timestamp | yes | | When it ended, from the caller's `now`; null while it lasts. |
+
+Index: `run_id`, for the rows of a set of runs (`RunStore::run_waits`).
+
+When rows are written, each in the same transaction as the write it belongs to:
+
+- **Pool waits.** `set_run_waiting` with a `WaitingOn::Resource` wait of the run itself opens a `pool` row from the wait's `since`, unless the run has an open one already. An ancestor that shows the wait of a descendant gets no row. An applied `update_run_status` or `update_run_status_fenced` closes the run's open `pool` rows at its `now`: the resume's `running` write, a cancel, an end. The engine also records the wait of a step in an `always` block, which waits in-process for its place instead of suspending (`open_run_wait`, then `close_run_wait` however the wait ends), and closes any `pool` row still open when it resumes the run.
+- **Resume gaps.** `reopen_ended_run_at`, which `FlowEngine::resume` calls, writes a closed `stopped` row from the run's old `ended_at` to its `now` when it reopens a `failed` or `stopped` run. A completed or cancelled run isn't reopened and gets none. The older `reopen_ended_run` writes no row.
+- **External waits.** Written through `open_run_wait` and `close_run_wait`. Nothing in runkon writes them yet; the kind is there for steps that hold an external source.
+
+Waits are reporting data: `open_run_wait` and `close_run_wait` aren't fenced by the lease, and the engine logs a failed write without failing the step or the run. The five methods (`records_waits`, `open_run_wait`, `close_run_wait`, `run_waits`, `reopen_ended_run_at`) have defaults on `RunStore` (no rows, `records_waits() == false`), so a host's own store compiles unchanged.
+
+A host that runs its own migrations on these tables (`from_shared_connection`) adds the table and its index from `CANONICAL_SCHEMA_DDL`. Until it does, the SQLite store reports `records_waits() == false`, reads no waits, refuses `open_run_wait`, and every other write works as before.
 
 ## The wake counter
 
@@ -201,5 +229,6 @@ Versions so far:
 | 6 | Add the nullable `workflow_run_steps.script_file` and `script_layer` columns. Only columns the table lacks are added; no existing column or row changes. A host that runs its own migrations on these tables adds the two columns itself (`script_file TEXT NULL`, `script_layer TEXT NULL`) before running this build: the SQLite store reads them with every step and writes them when a script step's attempt starts. |
 | 7 | Create `runkon_wake`, the wake counter, with its one row at 0, unless the pool or queue migration created it already. |
 | 8 | Create `workflow_step_usage` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
+| 9 | Create `workflow_run_waits` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
 
 The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
