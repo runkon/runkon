@@ -1,8 +1,9 @@
-//! The queue's routes: `GET /queue` and `GET /queue/{item}`, and the changes, and an
-//! item's base conflict as they show it.
+//! The queue's routes: `GET /queue` and `GET /queue/{item}`, and the changes, an item's
+//! base conflict as they show it, and the resume of a queued run.
 
 mod common;
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::Router;
@@ -13,15 +14,18 @@ use common::{
     PARKED_ITEM,
 };
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::WorkflowPersistence;
 use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation, Ops};
 use runkon_ops::{ItemText, NoAdd, OpsHost, PoolOps, QueueOps, RunOps};
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
 use runkon_queue::{
-    InMemoryQueueStore, ItemId, NewItem, Pause, PhaseDef, Phases, QueueItem, QueueStore,
-    RunnerStore, RunnerStores,
+    Fenced, InMemoryQueueStore, ItemId, NewItem, ParkReason, Pause, PhaseDef, PhaseName,
+    PhaseState, PhaseStep, Phases, QueueItem, QueueStore, RunnerStore, RunnerStores,
 };
 use serde_json::{json, Value};
+
+runkon_test_support::run_fixtures!();
 
 fn get(path: &str) -> axum::http::Request<axum::body::Body> {
     empty(request("GET", path))
@@ -530,4 +534,96 @@ async fn an_item_with_a_base_conflict_shows_it_and_needs_no_person() {
     let reply = send(&router, get("/needs-person")).await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(reply.body["tasks"], json!([]));
+}
+
+// ---------------------------------------------------------------------------------------
+// The resume of a queued run
+
+/// A run under a queue item's run resumes through the root, by a retry of the item: never
+/// through the host's hook, and with no host value.
+#[tokio::test]
+async fn a_queued_run_resumes_through_its_parked_item() {
+    let queue = Arc::new(InMemoryQueueStore::new());
+    let specs = vec![PoolSpec::new("agent", 1), PoolSpec::new("merge:*", 1)];
+    let pools: Arc<dyn PoolStore> = Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"));
+    let runs: Arc<dyn WorkflowPersistence> = Arc::new(InMemoryWorkflowPersistence::new());
+    let stores = RunnerStores {
+        queue: queue.clone(),
+        runner: queue.clone(),
+        pools: Arc::clone(&pools),
+        runs: Arc::clone(&runs),
+    };
+    let now = Utc::now();
+    let run = run_fixtures::create_run(runs.as_ref(), "ticket-to-pr", None, now);
+    run_fixtures::set_status(runs.as_ref(), &run, WorkflowRunStatus::Failed, now);
+    let child = run_fixtures::create_run(runs.as_ref(), "review", Some(&run), now);
+    run_fixtures::set_status(runs.as_ref(), &child, WorkflowRunStatus::Failed, now);
+
+    // An item in its phase, running the run.
+    let plan = phases().plan(&[]).expect("a plan");
+    let new = NewItem::new(Ticket { number: 1 }, plan);
+    let mut item = queue
+        .enqueue(new.encode().expect("encode"), now)
+        .expect("enqueue");
+    let mut phase = PhaseState::in_phase("run", PhaseStep::Running);
+    if let PhaseState::InPhase { run_id, .. } = &mut phase {
+        *run_id = Some(run.clone());
+    }
+    item.phase = phase;
+    let Fenced::Applied(mut item) = queue.update(&item, now).expect("update") else {
+        panic!("stale");
+    };
+
+    let hooked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&hooked);
+    let run_ops = RunOps::new(Arc::clone(&runs), Arc::clone(&pools))
+        .with_queue(QueueOps::new(stores.clone(), phases(), Tickets))
+        .with_resume(move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    let ops = Ops::from(PoolOps::new(Arc::clone(&pools)))
+        .with_queue(QueueOps::new(stores, phases(), Tickets))
+        .with_runs(run_ops);
+    let router = with_changes(ops, HttpConfig::default(), Fixed::yes());
+    let path = format!("/runs/{child}/resume");
+
+    // Not parked: nothing to resume.
+    let reply = send(&router, json_request("POST", &path, &json!({}))).await;
+    assert_eq!(
+        (reply.status, reply.code()),
+        (409, "run_not_resumable"),
+        "{}",
+        reply.body
+    );
+
+    // Parked because its run failed, which offers to resume the run.
+    let reason = ParkReason::Failed {
+        phase: Some(PhaseName::new("run")),
+        run_id: Some(run.clone()),
+        error: "the build broke".into(),
+    };
+    item.park(reason, now).expect("park");
+    let Fenced::Applied(_) = queue.update(&item, now).expect("update") else {
+        panic!("stale");
+    };
+
+    // The runner takes no host value.
+    let body = json!({ "step": "build", "host": { "skip_checks": true } });
+    let reply = send(&router, json_request("POST", &path, &body)).await;
+    assert_eq!(
+        (reply.status, reply.code()),
+        (422, "invalid_request"),
+        "{}",
+        reply.body
+    );
+
+    let reply = send(&router, json_request("POST", &path, &json!({ "step": "build" }))).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["by"], "runner");
+    let resume = &reply.body["changed"]["item"]["phase"]["resume"];
+    assert_eq!(resume["run_id"], run.as_str());
+    assert_eq!(resume["step"], "build");
+    assert_eq!(reply.body["changed"]["item"]["park"], json!(null));
+    assert_eq!(hooked.load(Ordering::SeqCst), 0);
 }

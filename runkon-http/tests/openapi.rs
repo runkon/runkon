@@ -636,6 +636,23 @@ fn assert_run_routes(ops: &Ops) {
     }
     let answer = &api["paths"]["/runs/{run}/gates/{step}"]["post"]["responses"]["409"];
     assert!(!answer.is_null(), "a second answer is described");
+
+    // A resume is the runner's or the host's, and its refusals include the hook path's.
+    let resume = &api["paths"]["/runs/{run}/resume"]["post"]["responses"];
+    let done = &resume["200"]["content"]["application/json"]["schema"]["$ref"];
+    assert_eq!(*done, "#/components/schemas/RunResumed");
+    assert!(schemas["RunResumed"]["oneOf"].is_array());
+    for (status, code) in [
+        ("409", "run_not_queued"),
+        ("409", "run_held"),
+        ("409", "run_ended"),
+        ("409", "run_not_resumable"),
+        ("422", "step_not_found"),
+        ("422", "invalid_request"),
+    ] {
+        let examples = &resume[status]["content"]["application/json"]["examples"];
+        assert!(examples[code].is_object(), "{status} {code}: {examples}");
+    }
 }
 
 #[test]

@@ -83,7 +83,7 @@
 //! | `GET /runs` | [`RunOps::list`], with `?status=`, `?workflow=`, `?roots=true`, `?after=` and `?limit=` | [`RunPage`] |
 //! | `GET /runs/{run}` | [`RunOps::get`] | [`RunDetail`] |
 //! | `POST /runs/{run}/cancel` | [`RunOps::cancel`] with a [`CancelRun`] | [`Cancelled`] |
-//! | `POST /runs/{run}/resume` | [`RunOps::resume`] with a [`ResumeRun`] | [`ItemChanged`] |
+//! | `POST /runs/{run}/resume` | [`RunOps::resume`] with a [`ResumeRun`] | [`RunResumed`] |
 //! | `GET /runs/{run}/gates/{step}` | [`RunOps::gate`] | [`GateView`] |
 //! | `POST /runs/{run}/gates/{step}` | [`RunOps::answer_gate`] with an [`AnswerGate`], by the [`Actor`] | [`GateAnswered`] |
 //! | `GET /needs-person` | [`RunOps::needs_person`] | [`NeedsPerson`] |
@@ -322,6 +322,7 @@
 //! [`CancelRun`]: runkon_ops::CancelRun
 //! [`Cancelled`]: runkon_ops::Cancelled
 //! [`ResumeRun`]: runkon_ops::ResumeRun
+//! [`RunResumed`]: runkon_ops::RunResumed
 //! [`GateView`]: runkon_ops::GateView
 //! [`AnswerGate`]: runkon_ops::AnswerGate
 //! [`GateAnswered`]: runkon_ops::GateAnswered
@@ -400,8 +401,9 @@ impl Ops {
     /// resume, the gates and `GET /needs-person` (see [Routes](crate#routes)), and the `runs`
     /// topic of the live updates. Without this there are no run routes.
     ///
-    /// Give `runs` the queue too ([`RunOps::with_queue`]) for the resume and for parked items
-    /// in `GET /needs-person`.
+    /// Give `runs` the queue too ([`RunOps::with_queue`]) for the resume of queued runs and
+    /// for parked items in `GET /needs-person`, and a resume hook ([`RunOps::with_resume`])
+    /// for the resume of any other run.
     #[must_use]
     pub fn with_runs(mut self, runs: RunOps) -> Self {
         self.runs = Some(runs);
