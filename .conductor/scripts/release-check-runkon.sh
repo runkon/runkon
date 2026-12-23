@@ -47,6 +47,7 @@ join() { awk -v sep="$1" 'NF { printf "%s%s", (n++ ? sep : ""), $0 } END { if (n
 
 reasons=()
 passed=()
+milestone_missing=0  # set by check 1 when the milestone list has no such title; check 5 reads it
 
 # 1. The milestone: it must exist, and have no open issue. gh issue list --milestone with an
 #    unknown title fails, so the milestone's existence is checked on its own first.
@@ -54,6 +55,7 @@ if ! milestones=$(gh api --paginate "${API_REPO}/milestones?state=all&per_page=1
        --jq '.[].title' 2>&1); then
   reasons+=("could not list the milestones: $(printf '%s' "${milestones}" | tail -n 1)")
 elif ! grep -qxF -- "${VERSION}" <<< "${milestones}"; then
+  milestone_missing=1
   reasons+=("no milestone titled ${VERSION}")
 elif ! issues=$(gh issue list ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} --milestone "${VERSION}" \
          --state open --limit 200 --json number,title 2>&1); then
@@ -163,8 +165,7 @@ if ! allowed=$(rr_issue_numbers "${allow_raw}" 2>&1); then
 fi
 allowed=$(printf '%s\n' "${allowed}" | awk 'NF && !seen[$0]++')
 
-if [ "${#host_repos[@]}" -gt 0 ] && ! grep -qxF -- "no milestone titled ${VERSION}" \
-    <<< "$(printf '%s\n' ${reasons[@]+"${reasons[@]}"})"; then
+if [ "${#host_repos[@]}" -gt 0 ] && [ "${milestone_missing}" -eq 0 ]; then
   if ! all=$(gh issue list ${REPO_ARGS[@]+"${REPO_ARGS[@]}"} --milestone "${VERSION}" \
          --state all --limit 200 --json number,title,labels </dev/null 2>&1); then
     reasons+=("could not list milestone ${VERSION}'s issues: $(printf '%s' "${all}" | tail -n 1)")
