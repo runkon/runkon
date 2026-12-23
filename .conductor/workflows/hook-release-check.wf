@@ -1,27 +1,30 @@
 workflow hook-release-check {
   meta {
     title       = "Hook: release check (runkon)"
-    description = "runkon's release check: no open issue in the version's milestone, no PR open into the release branch, and scripts/release/changelog.sh --check passes. Base hook point of release; not part of the pipeline base."
+    description = "runkon's release check: no open issue in the version's milestone, no PR open into the release branch, scripts/release/changelog.sh --check passes, each host in .conductor/release-hosts.toml has a success status on the released commit, and each milestone issue is paired with a host issue, labelled no-host-use or allowed by allow_unvalidated. Base hook point of release; not part of the pipeline base."
     trigger     = "manual"
     targets     = ["worktree"]
     group       = "Hooks"
   }
 
   // What release passes to its hooks. A child doesn't see the parent's variables, so a hook
-  // declares all five; this one reads three.
+  // declares all five; this one reads three. allow_unvalidated is its own: issue numbers to
+  // publish before a host uses them. release doesn't pass it, so in a release run the script
+  // also reads release-allow-unvalidated in the worktree's git directory (docs/releasing.md).
   inputs {
     version default = ""
     release_branch default = ""
     default_branch default = ""
     start_sha default = ""
     repo default = ""
+    allow_unvalidated default = ""
   }
 
-  // Collects every reason, then refuses with FLOW_STOP. A missing milestone or a failed gh call
-  // is a reason, never a pass. Read-only, so it also runs in a dry run.
+  // Collects every reason, then refuses with FLOW_STOP. A missing milestone, a missing host
+  // status or a failed gh call is a reason, never a pass. Read-only, so it also runs in a dry run.
   script release-check-runkon {
     run     = ".conductor/scripts/release-check-runkon.sh"
-    env     = { VERSION = "{{version}}" RELEASE_BRANCH = "{{release_branch}}" REPO = "{{repo}}" DRY_RUN = "{{dry_run}}" }
+    env     = { VERSION = "{{version}}" RELEASE_BRANCH = "{{release_branch}}" REPO = "{{repo}}" DRY_RUN = "{{dry_run}}" ALLOW_UNVALIDATED = "{{allow_unvalidated}}" }
     timeout = 300
   }
 }

@@ -1,0 +1,12 @@
+# The paired hosts whose validation a runkon release needs (#426). hook-release-check reads, for
+# each [[host]], the GitHub commit status with its status_context on the commit being released,
+# and wants each runkon issue in the milestone to block an issue in a listed host's paired
+# milestone. See docs/releasing.md, "Paired hosts".
+#
+# Public hosts only: a test checks that each repo here is public. A private host may post its own
+# status context on runkon's commits; the check shows it, but never requires it, and this file
+# never names it.
+
+[[host]]
+repo = "devinrosen/conductor-ai"
+status_context = "conductor/paired-integration"

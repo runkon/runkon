@@ -80,3 +80,67 @@ rr_fragment_count() {
   shopt -u nullglob
   echo "${#frags[@]}"
 }
+
+# rr_release_hosts FILE — the hosts in FILE (.conductor/release-hosts.toml, #426), one
+# `repo<TAB>status_context` line per [[host]] table. Reads only what the file needs: [[host]]
+# tables, `key = "string"` lines, comments and blank lines. Fails, with an error on stderr, on
+# a missing file, an unknown table or key, an entry missing repo or status_context, or a repo
+# that isn't owner/name. A file with no [[host]] prints nothing and succeeds.
+rr_release_hosts() {
+  local file="$1"
+  [ -f "${file}" ] || { echo "error: ${file} not found" >&2; return 1; }
+  awk '
+    function fail(msg) { printf "error: %s:%d: %s\n", FILENAME, NR, msg > "/dev/stderr"; bad = 1; exit 1 }
+    function flush() {
+      if (!open) return
+      if (repo == "") { printf "error: %s: a [[host]] has no repo\n", FILENAME > "/dev/stderr"; bad = 1; exit 1 }
+      if (ctx == "") { printf "error: %s: host %s has no status_context\n", FILENAME, repo > "/dev/stderr"; bad = 1; exit 1 }
+      printf "%s\t%s\n", repo, ctx
+      open = 0; repo = ""; ctx = ""
+    }
+    {
+      line = $0
+      sub(/^[ \t]+/, "", line); sub(/[ \t\r]+$/, "", line)
+      if (line == "" || line ~ /^#/) next
+      if (line ~ /^\[\[[ \t]*host[ \t]*\]\]([ \t]*#.*)?$/) { flush(); open = 1; next }
+      if (line ~ /^\[/) fail("unknown table: " line)
+      if (line !~ /^[A-Za-z0-9_-]+[ \t]*=[ \t]*"[^"\\]*"([ \t]*#.*)?$/) fail("not a key = \"string\" line: " line)
+      if (!open) fail("a key outside a [[host]] table: " line)
+      key = line; sub(/[ \t]*=.*/, "", key)
+      val = line; sub(/^[^"]*"/, "", val); sub(/".*/, "", val)
+      if (key == "repo") {
+        if (val !~ /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/) fail("repo is not owner/name: " val)
+        repo = val
+      } else if (key == "status_context") {
+        if (val == "") fail("status_context is empty")
+        ctx = val
+      } else fail("unknown key: " key)
+    }
+    END { if (!bad) flush(); exit bad }
+  ' "${file}"
+}
+
+# rr_issue_numbers TEXT — the issue numbers in TEXT, one per line: tokens separated by
+# whitespace or commas, each a number with an optional leading `#` (`#12, 13 #14`). Fails on a
+# token that isn't one.
+rr_issue_numbers() {
+  local tok
+  for tok in $(printf '%s' "${1:-}" | tr ',\r\n\t' '    '); do
+    tok="${tok#\#}"
+    [[ "${tok}" =~ ^[0-9]+$ ]] || { echo "error: not an issue number: ${tok}" >&2; return 1; }
+    printf '%s\n' "$((10#${tok}))"
+  done
+}
+
+# rr_released_sha VERSION — the commit being released: HEAD, or HEAD~1 when HEAD is the
+# version commit `release: VERSION`, which only changes versions. Fails when that HEAD has no
+# parent.
+rr_released_sha() {
+  local subject
+  subject=$(git log -1 --format=%s HEAD 2>/dev/null) || return 1
+  if [ "${subject}" = "release: ${1:-}" ]; then
+    git rev-parse --verify -q 'HEAD~1^{commit}' || { echo "error: HEAD is 'release: ${1:-}' with no commit before it" >&2; return 1; }
+  else
+    git rev-parse --verify -q 'HEAD^{commit}'
+  fi
+}
