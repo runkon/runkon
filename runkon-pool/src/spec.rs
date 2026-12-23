@@ -666,7 +666,8 @@ mod tests {
         let mut c = caps(&[("agent", 2), ("merge:*", 1)]).unwrap();
         c.set_override(&PoolKey::new("agent"), 5, None, t0())
             .unwrap();
-        let listed: Vec<(String, Option<u32>, Option<u32>, Option<u32>)> = c
+        type Listed = Vec<(String, Option<u32>, Option<u32>, Option<u32>)>;
+        let listed: Listed = c
             .statuses(t0(), ["merge:a", "gone"].map(PoolKey::new), |_| {
                 Ok((Vec::new(), Vec::new()))
             })

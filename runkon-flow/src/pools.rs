@@ -1972,7 +1972,7 @@ mod tests {
     fn external_waits(state: &ExecutionState) -> Vec<(Option<String>, String, bool)> {
         let waits = state
             .persistence
-            .run_waits(&[state.workflow_run_id.clone()])
+            .run_waits(std::slice::from_ref(&state.workflow_run_id))
             .expect("run_waits");
         waits
             .into_iter()

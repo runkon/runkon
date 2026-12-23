@@ -3796,7 +3796,8 @@ fn a_step_on_an_external_pool_records_an_external_wait_of_its_own(p: Arc<dyn Wor
     let h = Harness::new(Arc::clone(&p), &store, &[]);
     let run = h.new_run("wf", None);
     // What each step saw of the run's open external waits, as `(step row, pool)`.
-    let open: Arc<Mutex<HashMap<String, Vec<(Option<String>, String)>>>> = Arc::default();
+    type OpenWaits = Arc<Mutex<HashMap<String, Vec<(Option<String>, String)>>>>;
+    let open: OpenWaits = Arc::default();
     for step in ["a", "b", "c", "d"] {
         let (open, p, run_id) = (Arc::clone(&open), Arc::clone(&p), run.id.clone());
         h.probe.during(step, move |_| {
