@@ -132,8 +132,10 @@ impl PoolOps {
     /// own, which stays until it ends or is reset.
     ///
     /// Refusals, checked in this order: `invalid_pool_id`, `capacity_too_large`,
-    /// `unknown_pool`, `invalid_until`. A key with a `*` that isn't last can't have a size, so
-    /// it is `invalid_pool_id`.
+    /// `unknown_pool`, `invalid_until`, `pool_unlimited`. A key with a `*` that isn't last
+    /// can't have a size, so it is `invalid_pool_id`. An unlimited pool, a pattern stored as
+    /// unlimited and a pool an unlimited pattern sizes have no size to set, so they are
+    /// `pool_unlimited`.
     pub fn set_capacity(
         &self,
         pool: &str,
@@ -169,7 +171,7 @@ impl PoolOps {
     /// by a pattern: reset the pattern, which [`PoolView::sized_by`] names.
     ///
     /// Refusals: `invalid_pool_id` (as for [`set_capacity`](Self::set_capacity)),
-    /// `unknown_pool`.
+    /// `unknown_pool`, `pool_unlimited` (as for [`set_capacity`](Self::set_capacity)).
     pub fn reset_capacity(&self, pool: &str, now: DateTime<Utc>) -> Result<CapacityReset, OpError> {
         let key = parse_sizable(pool)?;
         let before = self.read_known(&key, pool, now)?;
@@ -241,6 +243,8 @@ impl PoolOps {
             key: status.pool.clone(),
             is_pattern: status.pool.is_pattern(),
             capacity: status.capacity,
+            unlimited: status.unlimited,
+            external: status.external,
             default_capacity: status.default_capacity,
             override_capacity: status.override_capacity,
             override_until: status.override_until,
@@ -301,6 +305,8 @@ fn idle_view(key: &PoolKey, size: &PoolSize) -> PoolView {
         key: key.clone(),
         is_pattern: key.is_pattern(),
         capacity: size.capacity,
+        unlimited: size.unlimited,
+        external: size.external,
         default_capacity: size.default_capacity,
         override_capacity: size.override_capacity,
         override_until: size.override_until,
@@ -355,6 +361,11 @@ fn refused_or_failed(error: PoolError, pool: &str) -> OpError {
         .about(IdKind::Pool, pool)
         .into(),
         PoolError::InvalidSpec(reason) => invalid_pool_id(pool, &reason),
+        error @ PoolError::Unlimited(_) => {
+            Refusal::new(RefusalCode::PoolUnlimited, error.to_string())
+                .about(IdKind::Pool, pool)
+                .into()
+        }
         other => OpError::failed(other),
     }
 }
@@ -387,8 +398,17 @@ pub struct PoolView {
     /// gets, and it never has holders or waiters itself.
     pub is_pattern: bool,
     /// The number of places: the override if there is one, else the default. 0 when nothing
-    /// sizes the pool any more. There may be more holders than this.
-    pub capacity: u32,
+    /// sizes the pool any more, and `None` (`null`) when the pool is unlimited. There may be
+    /// more holders than this.
+    pub capacity: Option<u32>,
+    /// The pool has no limit: every holder gets a place at once, and nobody waits. Its size
+    /// can't be set.
+    #[serde(default)]
+    pub unlimited: bool,
+    /// The pool is external (and so unlimited): its holders wait on an outside source, such
+    /// as a pull request's checks. A host may label it "Waiting on outside sources".
+    #[serde(default)]
+    pub external: bool,
     /// The configured size of the key or pattern in `sized_by`.
     pub default_capacity: Option<u32>,
     /// The size set live on the key or pattern in `sized_by`, while it counts.

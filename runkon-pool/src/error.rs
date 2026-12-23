@@ -14,6 +14,11 @@ pub enum PoolError {
     #[error("unknown pool {0}: no pool spec matches it")]
     UnknownPool(PoolKey),
 
+    /// `set_capacity` or `reset_capacity` on an unlimited pool: a key or pattern recorded
+    /// as unlimited, or a concrete key an unlimited pattern sizes. Nothing changed.
+    #[error("pool {0} is unlimited: its size can't be set")]
+    Unlimited(PoolKey),
+
     /// The specs passed at open are invalid (a duplicate key, or a `*` that isn't last).
     #[error("invalid pool spec: {0}")]
     InvalidSpec(String),

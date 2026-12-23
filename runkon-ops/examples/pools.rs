@@ -93,10 +93,15 @@ fn run(pools: &PoolOps, command: &[&str]) -> Result<(), Box<dyn Error>> {
 
 fn print(pools: &[PoolView]) {
     for pool in pools {
+        let capacity = match pool.capacity {
+            Some(capacity) => capacity.to_string(),
+            None if pool.external => "unlimited (external)".to_string(),
+            None => "unlimited".to_string(),
+        };
         let places = if pool.is_pattern {
-            format!("{} each", pool.capacity)
+            format!("{capacity} each")
         } else {
-            format!("{}/{} taken", pool.holders.len(), pool.capacity)
+            format!("{}/{capacity} taken", pool.holders.len())
         };
         let mut line = format!("{:<24} {places}", pool.id.as_str());
         if let Some(by) = pool.sized_by.as_ref().filter(|by| by.id != pool.id) {

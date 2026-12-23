@@ -13,8 +13,8 @@ The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/
 |---|---|---|
 | `GET /pools` | every pool in use, and every configured key and pattern | none |
 | `GET /pools/{pool}` | one pool or pattern | `unknown_pool`, `invalid_pool_id` |
-| `PUT /pools/{pool}/capacity` | set a size: `{"capacity": 2, "until": "2027-01-01T12:00:00Z"}`, where `until` is optional | `unknown_pool`, `invalid_pool_id`, `invalid_until`, `capacity_too_large` |
-| `DELETE /pools/{pool}/capacity` | clear it, so the default applies again | `unknown_pool`, `invalid_pool_id` |
+| `PUT /pools/{pool}/capacity` | set a size: `{"capacity": 2, "until": "2027-01-01T12:00:00Z"}`, where `until` is optional | `unknown_pool`, `invalid_pool_id`, `invalid_until`, `capacity_too_large`, `pool_unlimited` |
+| `DELETE /pools/{pool}/capacity` | clear it, so the default applies again | `unknown_pool`, `invalid_pool_id`, `pool_unlimited` |
 | `GET /queue` | the runner, whether the queue is busy, the pause, and the open items with what each waits for; `?items=all` for done items too | none (`invalid_query` for another `items`) |
 | `GET /queue/{item}` | one item, open or done | `item_not_found`, `invalid_item_id` |
 | `POST /queue` | add the host's items as one block: `{"items": [...], "place": "first"}`, where `place` is optional (by default behind every item) | `invalid_request`, `anchor_not_found`, `invalid_placement` |

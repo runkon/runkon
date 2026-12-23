@@ -69,6 +69,7 @@ impl PoolState {
             generation: self.next_generation(),
             lease_until,
             granted_at: now,
+            external: false,
         };
         self.places.insert(key, place.clone());
         place
@@ -194,9 +195,10 @@ impl PoolStore for InMemoryPoolStore {
         let capacity = capacities.capacity_for(pool, now)?;
         let state = pools.entry(pool.clone()).or_default();
         if let Some(place) = state.places.get(&holder_key(holder)) {
-            return Ok(Some(place.clone()));
+            return Ok(Some(capacities.mark(place.clone(), now)));
         }
-        Ok(state.grant_or_join(pool, holder, priority, capacity, lease_until, now))
+        let place = state.grant_or_join(pool, holder, priority, capacity, lease_until, now);
+        Ok(place.map(|p| capacities.mark(p, now)))
     }
 
     fn reacquire(
@@ -219,12 +221,13 @@ impl PoolStore for InMemoryPoolStore {
         if let Some(place) = state.places.get_mut(&key) {
             if keeps {
                 place.holder = holder.clone();
-                return Ok(Some(place.clone()));
+                return Ok(Some(capacities.mark(place.clone(), now)));
             }
             // The other places still fill the pool, so the holder joins the line below.
             state.places.remove(&key);
         }
-        Ok(state.grant_or_join(pool, holder, priority, capacity, lease_until, now))
+        let place = state.grant_or_join(pool, holder, priority, capacity, lease_until, now);
+        Ok(place.map(|p| capacities.mark(p, now)))
     }
 
     fn reinstate(
@@ -246,9 +249,9 @@ impl PoolStore for InMemoryPoolStore {
             place.lease_until = lease_until;
             let place = place.clone();
             state.waiters.remove(&key);
-            return Ok(place);
+            return Ok(capacities.mark(place, now));
         }
-        Ok(state.grant(pool, holder, lease_until, now))
+        Ok(capacities.mark(state.grant(pool, holder, lease_until, now), now))
     }
 
     fn renew(
@@ -259,10 +262,11 @@ impl PoolStore for InMemoryPoolStore {
     ) -> Result<Fenced<Place>, PoolError> {
         let lease_until = spec::lease_until(now, lease)?;
         let mut guard = self.lock()?;
-        Ok(match current_place(&mut guard.pools, place) {
+        let State { capacities, pools } = &mut *guard;
+        Ok(match current_place(pools, place) {
             Some(current) => {
                 current.lease_until = lease_until;
-                Fenced::Applied(current.clone())
+                Fenced::Applied(capacities.mark(current.clone(), now))
             }
             None => Fenced::Stale,
         })
@@ -323,7 +327,7 @@ impl PoolStore for InMemoryPoolStore {
     ) -> Result<Fenced<Place>, PoolError> {
         let lease_until = spec::lease_until(now, lease)?;
         let mut guard = self.lock()?;
-        let pools = &mut guard.pools;
+        let State { capacities, pools } = &mut *guard;
         if current_place(pools, place).is_none() {
             return Ok(Fenced::Stale);
         }
@@ -347,9 +351,10 @@ impl PoolStore for InMemoryPoolStore {
             generation,
             lease_until,
             granted_at: spec::truncate(now),
+            external: false,
         };
         state.places.insert(to_key, moved.clone());
-        Ok(Fenced::Applied(moved))
+        Ok(Fenced::Applied(capacities.mark(moved, now)))
     }
 
     fn cancel_wait(&self, pool: &PoolKey, holder: &Holder) -> Result<bool, PoolError> {
@@ -391,7 +396,8 @@ impl PoolStore for InMemoryPoolStore {
         let Some(state) = guard.pools.get(pool) else {
             return Ok(Vec::new());
         };
-        let free = state.free(capacity) as usize;
+        // An unlimited pool's capacity never fills, so every waiter is grantable.
+        let free = usize::try_from(state.free(capacity)).unwrap_or(usize::MAX);
         Ok(state
             .waiters_in_order()
             .into_iter()
@@ -403,7 +409,7 @@ impl PoolStore for InMemoryPoolStore {
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError> {
         let now = spec::truncate(now);
         let mut guard = self.lock()?;
-        let pools = &mut guard.pools;
+        let State { capacities, pools } = &mut *guard;
         let mut reaped = Vec::new();
         for state in pools.values_mut() {
             let expired: Vec<HolderKey> = state
@@ -417,7 +423,7 @@ impl PoolStore for InMemoryPoolStore {
                 .filter_map(|k| state.places.remove(k))
                 .collect();
             in_pool.sort_by(|a, b| a.token.cmp(&b.token));
-            reaped.extend(in_pool);
+            reaped.extend(in_pool.into_iter().map(|p| capacities.mark(p, now)));
         }
         pools.retain(|_, state| !state.is_empty());
         if !reaped.is_empty() {

@@ -154,6 +154,62 @@ store.reset_capacity(&PoolKey::new("merge:*"), Utc::now())?;
   refuses to open a migrated database, but one that already had it open goes on: it ignores
   time limits, and its `set_capacity` leaves an earlier override's time limit in place.
 
+## Unlimited and external pools
+
+Some pools need no limit: their holders wait on something outside the host, such as a pull
+request's CI checks, a network service or another system's answer, and a pool is how a host
+shows who waits on what. A spec can make its key or pattern **unlimited**, or **external**,
+which implies unlimited:
+
+```rust
+let specs = vec![
+    PoolSpec::new("agent", 4),
+    // Steps that wait on outside sources.
+    PoolSpec::new("ci:*", 0).external(),
+    // No limit, and nothing outside: holders are only listed.
+    PoolSpec::new("lane:*", 0).unlimited(),
+];
+```
+
+- **Every holder gets a place at once.** `acquire` and `reacquire` grant at once, nobody
+  waits, and a holder keeps its place however many others hold one. The pool still lists its
+  holders, so `status` shows each one, its step and since when it holds (`granted_at`).
+  `grantable` names every waiter left in line, as from when the pool was limited.
+- **Statuses say so.** `PoolStatus` and `PoolSize` report `capacity: None`, `unlimited: true`
+  and `external` for an external pool, with no default or override. A host can label an
+  external pool's card "Waiting on outside sources". Every `Place` a store returns has
+  `external` set, from the specs in force.
+- **Its size can't be set.** `set_capacity` and `reset_capacity` refuse a key or pattern
+  stored as unlimited, and a concrete key an unlimited pattern sizes, with
+  `PoolError::Unlimited` ("pool … is unlimited: its size can't be set"), and change nothing. A
+  limited key under an unlimited pattern, or a new pattern, can still be sized. runkon-ops
+  refuses the same as `pool_unlimited`.
+- **The spec decides.** The last open wins here too: an open that records a key as unlimited
+  clears the override it had, which could neither count nor be reset there, and a later open
+  that lists it as limited makes it limited again, with no override. `capacity` is ignored for
+  an unlimited spec; pass 0.
+- **SQLite needs `migrate`** to pool schema version 5, which adds the `unlimited` and
+  `external` columns to `runkon_pool_specs`. Until then every pool there is limited, an
+  unlimited or external spec included.
+
+**The external wait.** A run whose own place is in an external pool waits on an outside
+source, not working, so runkon-flow records it as an `external` wait of the run in
+`workflow_run_waits`, the table [`runkon-stats`](../runkon-stats/README.md) reads to take waits
+out of a run's working time:
+
+- Each step that uses the place gets a wait of its own, with the step's row and the pool's
+  key as its detail. It opens when the step's row is written, after its
+  [boundary](#the-step-boundary), and closes at the next boundary (also when that step keeps
+  the place) or when the run gives the place back: a gate, the run's end or suspension, a
+  cancel. A step's retries share its wait.
+- A wait an engine that died left open is closed when the run starts again, so that downtime
+  counts as waiting outside.
+- A place a host acquires itself (a queue item's phase), the gate place and a place a child
+  run inherits from its parent record nothing: only the run that holds the place does. Nor do
+  gates that wait on outside sources (PR checks and the like): their gate rows already give
+  their time.
+- A failed write is logged and never fails the step, as for every wait.
+
 ## Pool ids
 
 A pool key is whatever the host chose and may contain a `/`, so it can't go into a URL path as
@@ -254,6 +310,9 @@ its `pool_priority`, from that moment on, in the pool's normal order.
   same.
 - If the store fails, the step fails as it does when asking for a place fails.
 
+A step whose place is in an [external pool](#unlimited-and-external-pools) gets an `external`
+wait from its row until the next boundary.
+
 A `parallel` or `foreach` step's place is taken before the block and kept until the next
 step's check, so it is held for the whole block. The calls in a `parallel` block take no
 place of their own. A `parallel` block with no call left to run, because each one completed
@@ -299,7 +358,9 @@ outlast its tool's timeout and the model's prompt cache.
 **Which places.** Only a place the run holds itself for one agent: that of an agent `call`
 step, in the pool the step needs. A `parallel` block's place (one place for several agents),
 a parent's or `foreach`'s place a child uses, and the gate place are never given back. Nor
-is anything for scripts, gates and `call workflow` steps.
+is anything for scripts, gates and `call workflow` steps, nor a place in an
+[unlimited pool](#unlimited-and-external-pools): giving it back frees nothing, and for an
+external pool it would split the step's external wait.
 
 **The host's part.** The engine only hears about tool calls the agent executor reports. For
 such a step it puts a `ToolCallReporter` in `ActionParams.extensions`; an executor reports

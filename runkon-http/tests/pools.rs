@@ -50,9 +50,18 @@ async fn the_pools_are_listed() {
         assert_eq!(reply.status, 200);
         assert_eq!(reply.headers["content-type"], "application/json");
         let list: PoolList = read(reply.body);
-        assert_eq!(keys(&list.pools), ["agent", "merge:*", "merge:shop/main"]);
+        assert_eq!(
+            keys(&list.pools),
+            ["agent", "merge:*", "merge:shop/main", "wait:*", "wait:ci"]
+        );
         assert_eq!(list.pools[2].holders[0].label, "run r1");
         assert_eq!(list.pools[2].waiters[0].label, "queue_item i2");
+        let checks = &list.pools[4];
+        assert_eq!(
+            (checks.capacity, checks.unlimited, checks.external),
+            (None, true, true)
+        );
+        assert_eq!(checks.holders[0].label, "run r3");
     }
 }
 
@@ -101,7 +110,7 @@ async fn a_size_is_set_and_reset() {
     assert_eq!(reply.status, 200);
     let set: CapacitySet = read(reply.body);
     assert_eq!(keys(&set.pools), ["merge:*", "merge:shop/main"]);
-    assert!(set.pools.iter().all(|pool| pool.capacity == 2));
+    assert!(set.pools.iter().all(|pool| pool.capacity == Some(2)));
     assert!(set.pools[0].override_until.is_some());
 
     for had_override in [true, false] {
@@ -110,7 +119,32 @@ async fn a_size_is_set_and_reset() {
         assert_eq!(reply.status, 200);
         let reset: CapacityReset = read(reply.body);
         assert_eq!(reset.had_override, had_override);
-        assert!(reset.pools.iter().all(|pool| pool.capacity == 1));
+        assert!(reset.pools.iter().all(|pool| pool.capacity == Some(1)));
+    }
+}
+
+#[tokio::test]
+async fn an_unlimited_pool_has_a_null_capacity_and_no_size_to_set() {
+    let router = api();
+    let reply = send(&router, get("/pools/wait:ci")).await;
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["capacity"], Value::Null);
+    assert_eq!(reply.body["unlimited"], true);
+    assert_eq!(reply.body["external"], true);
+
+    for (method, path) in [
+        ("PUT", "/pools/wait:*/capacity"),
+        ("PUT", "/pools/wait:ci/capacity"),
+        ("DELETE", "/pools/wait:ci/capacity"),
+    ] {
+        let call = if method == "PUT" {
+            json_request(method, path, &json!({ "capacity": 2 }))
+        } else {
+            empty(request(method, path))
+        };
+        let reply = send(&router, call).await;
+        assert_eq!(reply.body["code"], "pool_unlimited", "{method} {path}");
+        assert_eq!(reply.status, 422, "{method} {path}");
     }
 }
 

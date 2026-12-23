@@ -132,7 +132,7 @@ fn requests(method: &str, path: &str) -> Vec<Request<Body>> {
         empty(request(method, &format!("{agent}?items=all"))),
     ];
     let targets: Vec<String> = if path.contains("{pool}") {
-        ["agent", "merge:*", "merge:shop~2Fmain", "merg:*", "a~2"]
+        ["agent", "merge:*", "merge:shop~2Fmain", "wait:ci", "merg:*", "a~2"]
             .map(at)
             .to_vec()
     } else if path.contains("{item}") {

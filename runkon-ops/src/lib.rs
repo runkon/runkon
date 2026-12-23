@@ -44,7 +44,7 @@
 //! let request = SetCapacity { capacity: 2, until: Some(now + Duration::hours(1)) };
 //! let set = pools.set_capacity("merge:*", &request, now)?;
 //! assert_eq!(set.pools[1].id.as_str(), "merge:shop~2Fmain");
-//! assert_eq!(set.pools[1].capacity, 2);
+//! assert_eq!(set.pools[1].capacity, Some(2));
 //! assert_eq!(set.pools[1].holders[0].label, "Fix the cart");
 //!
 //! // A typo is refused, and creates no pool.

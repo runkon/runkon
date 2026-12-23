@@ -561,8 +561,9 @@ impl FlowEngine {
         }
 
         // The status write above ends a pool wait the run was suspended on. Close any wait
-        // still open, as from a store whose status write doesn't.
-        close_open_pool_waits(state.persistence.as_ref(), &state.workflow_run_id);
+        // still open, as from a store whose status write doesn't, and an external wait an
+        // engine that died left open: the run holds no place yet.
+        close_open_waits(state.persistence.as_ref(), &state.workflow_run_id);
 
         // A run started with a place (a queue item's, handed to the run that starts its
         // phase) takes it over now, before its first step needs the pool.
@@ -1350,9 +1351,11 @@ impl Drop for FlowEngine {
     }
 }
 
-/// Close the open `pool` waits of `run_id` at the current time: the run is running again.
-/// Waits are reporting data, so a failed read or write is logged and never fails the run.
-fn close_open_pool_waits(persistence: &dyn WorkflowPersistence, run_id: &str) {
+/// Close the open `pool` and `external` waits of `run_id` at the current time: the run is
+/// running again, and holds no place yet. An `external` wait left open is one an engine that
+/// died never closed, so its downtime counts as waiting outside. Waits are reporting data, so
+/// a failed read or write is logged and never fails the run.
+fn close_open_waits(persistence: &dyn WorkflowPersistence, run_id: &str) {
     if !persistence.records_waits() {
         return;
     }
@@ -1364,13 +1367,20 @@ fn close_open_pool_waits(persistence: &dyn WorkflowPersistence, run_id: &str) {
         }
     };
     let now = chrono::Utc::now();
+    let closes = |kind: crate::types::RunWaitKind| {
+        matches!(
+            kind,
+            crate::types::RunWaitKind::Pool | crate::types::RunWaitKind::External
+        )
+    };
     for wait in waits
         .iter()
-        .filter(|w| w.kind == crate::types::RunWaitKind::Pool && w.ended_at.is_none())
+        .filter(|w| closes(w.kind) && w.ended_at.is_none())
     {
         if let Err(e) = persistence.close_run_wait(&wait.id, now) {
             tracing::warn!(
-                "run {run_id}: could not close its pool wait {}: {e}",
+                "run {run_id}: could not close its {} wait {}: {e}",
+                wait.kind,
                 wait.id
             );
         }
