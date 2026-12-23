@@ -14,6 +14,11 @@ use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+/// The variable that gives every script step the run's script endings
+/// ([`RunContext::script_extensions`](crate::traits::run_context::RunContext::script_extensions)),
+/// space-separated and defaults first. A step's own `env` may set it.
+const SCRIPT_EXTENSIONS_ENV: &str = "RUNKON_SCRIPT_EXTENSIONS";
+
 /// Variables that neither workflow inputs nor the `env = { ... }` block may
 /// set: overriding them would change what the script loads or who it acts as.
 const SENSITIVE_ENV_VARS: &[&str] = &[
@@ -1113,7 +1118,8 @@ fn layered_script_cmd(
         None,
     );
     let Some(found) =
-        crate::dsl::resolve_run(&node.run, working_dir, &layers).map_err(|e| e.to_string())?
+        crate::dsl::resolve_run(&node.run, working_dir, &layers, ctx.script_extensions())
+            .map_err(|e| e.to_string())?
     else {
         tracing::debug!(
             "script '{}': '{}' is left to the shell; running as written",
@@ -1293,6 +1299,14 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         }
         env_vars.insert(name, v.clone());
     }
+
+    // The run's script endings, for code that finds sibling scripts by name the way the
+    // engine does. Set after the provider and the inputs, so only the step's `env` below
+    // can override it.
+    env_vars.insert(
+        SCRIPT_EXTENSIONS_ENV.to_string(),
+        state.run_ctx.script_extensions().to_string(),
+    );
 
     // Inject explicit env vars from the workflow `env = { ... }` block.
     // Template variables (e.g. `{{prior_output}}`) are substituted using the raw
@@ -3543,6 +3557,111 @@ mod tests {
         assert_ne!(step.status, WorkflowStepStatus::Completed);
         let err = step.result_text.clone().unwrap_or_default();
         assert!(err.contains("x.sh") && err.contains("x.py"), "{err}");
+    }
+
+    // ---- extra script endings and RUNKON_SCRIPT_EXTENSIONS (#412) ----
+
+    #[cfg(unix)]
+    fn kts_exts() -> crate::dsl::ScriptExtensions {
+        crate::dsl::ScriptExtensions::with_extras(["kts"]).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_extra_ending_in_the_run_context_runs_the_file() {
+        let wd = tempfile::tempdir().unwrap();
+        // The shebang, not the ending, decides the interpreter.
+        write_exec(wd.path(), "scripts/x.kts", "#!/bin/sh\necho from-kts\n");
+        let ctx = NoopRunContext::default()
+            .with_working_dir(wd.path())
+            .with_script_extensions(kts_exts());
+        let (res, steps) = exec_rows(ctx, "scripts/x");
+        assert!(res.is_ok(), "{res:?}");
+        let step = &steps[0];
+        assert_eq!(step.status, WorkflowStepStatus::Completed);
+        let out = step.context_out.clone().unwrap_or_default();
+        assert!(out.contains("from-kts"), "{out}");
+        let expected = wd.path().join("scripts/x.kts").canonicalize().unwrap();
+        assert_eq!(
+            step.script_file.as_deref(),
+            Some(expected.to_string_lossy().as_ref())
+        );
+        assert_eq!(step.script_layer.as_deref(), Some("worktree"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_the_extra_ending_the_file_is_not_found() {
+        let wd = tempfile::tempdir().unwrap();
+        write_exec(wd.path(), "scripts/x.kts", "#!/bin/sh\necho from-kts\n");
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (res, steps) = exec_rows(ctx, "scripts/x");
+        assert!(res.is_err());
+        let step = &steps[0];
+        assert_ne!(step.status, WorkflowStepStatus::Completed);
+        let err = step.result_text.clone().unwrap_or_default();
+        assert!(err.contains("not found"), "{err}");
+        let out = step.context_out.clone().unwrap_or_default();
+        assert!(!out.contains("from-kts"), "{out}");
+    }
+
+    #[cfg(unix)]
+    fn exec_node_with_ctx(
+        ctx: NoopRunContext,
+        node: &ScriptNode,
+    ) -> (Result<()>, Vec<crate::types::WorkflowRunStep>) {
+        let (persistence, run_id) = make_persistence();
+        let mut state =
+            crate::test_helpers::make_test_execution_state(persistence.clone(), run_id.clone());
+        state.run_ctx = Arc::new(ctx) as Arc<dyn crate::traits::run_context::RunContext>;
+        let res = execute_script(&mut state, node, 0);
+        (res, persistence.get_steps(&run_id).unwrap())
+    }
+
+    #[cfg(unix)]
+    const ECHO_EXTS: &str = "echo \"[$RUNKON_SCRIPT_EXTENSIONS]\"";
+
+    #[cfg(unix)]
+    #[test]
+    fn every_script_step_sees_the_default_and_extra_endings() {
+        let wd = tempfile::tempdir().unwrap();
+        let ctx = NoopRunContext::default()
+            .with_working_dir(wd.path())
+            .with_script_extensions(kts_exts());
+        let (res, steps) = exec_rows(ctx, ECHO_EXTS);
+        assert!(res.is_ok(), "{res:?}");
+        let out = steps[0].context_out.clone().unwrap_or_default();
+        let want = format!("[{} kts]", crate::dsl::SCRIPT_ENDINGS.join(" "));
+        assert!(out.contains(&want), "want {want} in {out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_default_run_context_gives_the_default_endings() {
+        let wd = tempfile::tempdir().unwrap();
+        let ctx = NoopRunContext::default().with_working_dir(wd.path());
+        let (res, steps) = exec_rows(ctx, ECHO_EXTS);
+        assert!(res.is_ok(), "{res:?}");
+        let out = steps[0].context_out.clone().unwrap_or_default();
+        let want = format!("[{}]", crate::dsl::SCRIPT_ENDINGS.join(" "));
+        assert!(out.contains(&want), "want {want} in {out}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_steps_env_overrides_the_script_extensions_variable() {
+        let wd = tempfile::tempdir().unwrap();
+        let ctx = NoopRunContext::default()
+            .with_working_dir(wd.path())
+            .with_script_extensions(kts_exts());
+        let mut node = make_node("layered", ECHO_EXTS);
+        node.env
+            .insert("RUNKON_SCRIPT_EXTENSIONS".to_string(), "custom".to_string());
+        let (res, steps) = exec_node_with_ctx(ctx, &node);
+        assert!(res.is_ok(), "{res:?}");
+        let out = steps[0].context_out.clone().unwrap_or_default();
+        assert!(out.contains("[custom]"), "{out}");
+        assert!(!out.contains("kts"), "{out}");
     }
 
     #[test]

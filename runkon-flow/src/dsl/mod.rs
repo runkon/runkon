@@ -7,6 +7,7 @@ mod script_utils;
 #[cfg(test)]
 pub(crate) use script_utils::looks_like_script_path;
 pub(crate) use script_utils::resolve_run;
+pub(crate) use script_utils::DEFAULT_SCRIPT_EXTENSIONS;
 mod types;
 pub(crate) mod validation;
 
@@ -22,8 +23,8 @@ pub use parser::parse_workflow_str;
 pub use script_utils::{default_skills_dir, make_layered_script_resolver, make_script_resolver};
 pub use script_utils::{
     find_script, make_layered_script_lookup, resolve_script_path, resolve_script_path_checked,
-    script_search_layers, script_search_roots, ResolvedScript, ScriptLayer, ScriptLookupError,
-    SCRIPT_ENDINGS,
+    script_search_layers, script_search_roots, ResolvedScript, ScriptExtensionError,
+    ScriptExtensions, ScriptLayer, ScriptLookupError, SCRIPT_ENDINGS,
 };
 pub(crate) use types::effective_require_output;
 #[allow(unused_imports)]

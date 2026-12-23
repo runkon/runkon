@@ -1267,6 +1267,7 @@ workflow wf {{
             repo.path(),
             &fb,
             std::path::Path::new(".conductor"),
+            &crate::dsl::ScriptExtensions::default(),
         );
         let report = super::check_script_steps(&script_wf(".conductor/scripts/verify"), &lookup);
         assert!(report.is_ok(), "{:?}", report.errors);
@@ -1296,6 +1297,7 @@ workflow wf {{
             repo.path(),
             &fb,
             std::path::Path::new(".conductor"),
+            &crate::dsl::ScriptExtensions::default(),
         );
         let report = super::check_script_steps(&script_wf("scripts/verify"), &lookup);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
@@ -1318,6 +1320,7 @@ workflow wf {{
             repo.path(),
             &fb,
             std::path::Path::new(".conductor"),
+            &crate::dsl::ScriptExtensions::default(),
         );
         let report = super::check_script_steps(&script_wf("scripts/verify"), &lookup);
         assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
@@ -1327,6 +1330,41 @@ workflow wf {{
             "{msg}"
         );
         assert!(msg.contains("scripts/verify"), "{msg}");
+    }
+
+    #[test]
+    fn check_script_steps_finds_an_extra_ending_only_with_it() {
+        use crate::dsl::{make_layered_script_lookup, ScriptExtensions, ScriptLayer};
+        let repo = tempfile::tempdir().unwrap();
+        write_script(repo.path(), "scripts/x.kts");
+        let fb = crate::lookup::FallbackRoots::default();
+        let config = std::path::Path::new(".conductor");
+        let kts = ScriptExtensions::with_extras(["kts"]).unwrap();
+        let lookup = make_layered_script_lookup(repo.path(), repo.path(), &fb, config, &kts);
+        let report = super::check_script_steps(&script_wf("scripts/x"), &lookup);
+        assert!(report.is_ok(), "{:?}", report.errors);
+        assert_eq!(report.targets.len(), 1);
+        assert_eq!(report.targets[0].layer, ScriptLayer::Worktree);
+        assert_eq!(
+            report.targets[0].file,
+            repo.path().join("scripts/x.kts").canonicalize().unwrap()
+        );
+
+        let lookup = make_layered_script_lookup(
+            repo.path(),
+            repo.path(),
+            &fb,
+            config,
+            &ScriptExtensions::default(),
+        );
+        let report = super::check_script_steps(&script_wf("scripts/x"), &lookup);
+        assert_eq!(report.errors.len(), 1, "{:?}", report.errors);
+        assert!(
+            report.errors[0].message.contains("'scripts/x' not found"),
+            "{}",
+            report.errors[0].message
+        );
+        assert!(report.targets.is_empty());
     }
 
     #[test]
@@ -1354,6 +1392,7 @@ workflow wf {{
             repo.path(),
             &fb,
             std::path::Path::new(".conductor"),
+            &crate::dsl::ScriptExtensions::default(),
         );
         for run in ["make", "x.sh", "echo hi", "python3.11", "/nonexistent/tool"] {
             let report = super::check_script_steps(&script_wf(run), &lookup);
