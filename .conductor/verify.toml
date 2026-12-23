@@ -12,8 +12,9 @@ paths = [".conductor/scripts/detect-db-migrations.sh", ".conductor/scripts/tests
 run = ".conductor/scripts/tests/detect-db-migrations.test.sh"
 
 # The release hooks' fixture test (#410), as CI's pipeline-scripts job runs it: the hook scripts,
-# their shared lib, the test itself, the real changelog.sh, which the check cases run, and
-# release.yml, whose test features the test-suite case compares.
+# their shared lib, the test itself, the real changelog.sh, which the check cases run,
+# release.yml, whose test features the test-suite case compares, and release-hosts.toml, whose
+# repos the public-host case checks.
 [[test_when]]
 paths = [
   ".conductor/scripts/release-*.sh",
@@ -21,6 +22,7 @@ paths = [
   ".conductor/tests/**",
   "scripts/release/changelog.sh",
   ".github/workflows/release.yml",
+  ".conductor/release-hosts.toml",
 ]
 run = ".conductor/tests/release-hooks.test.sh"
 
