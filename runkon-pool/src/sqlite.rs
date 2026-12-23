@@ -33,13 +33,15 @@ use crate::spec::{self, Capacities, Entry, Override};
 use crate::store::PoolStore;
 use crate::types::{Fenced, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
 
-/// The pool tables and their indexes, as [`SchemaStore::migrate`] creates them.
-///
-/// Capacity is stored in `runkon_pool_specs`, but the capacity rule (at most `capacity`
-/// places per pool) is enforced inside `acquire`, which reads it in the same transaction
-/// as the count, not by a constraint here.
-pub const POOL_SCHEMA_DDL: &str = "
-CREATE TABLE IF NOT EXISTS runkon_pool_places (
+/// The places table as `CREATE TABLE <name>`, once for [`POOL_SCHEMA_DDL`] and once for the
+/// version 6 rebuild.
+macro_rules! places_table {
+    ($create:literal, $name:literal) => {
+        concat!(
+            $create,
+            " ",
+            $name,
+            " (
     pool        TEXT    NOT NULL,
     holder_kind TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item', 'process')),
     holder_id   TEXT    NOT NULL,
@@ -49,11 +51,19 @@ CREATE TABLE IF NOT EXISTS runkon_pool_places (
     lease_until TEXT    NOT NULL,
     granted_at  TEXT    NOT NULL,
     PRIMARY KEY (pool, holder_kind, holder_id)
-);
-CREATE INDEX IF NOT EXISTS idx_runkon_pool_places_lease_until
-    ON runkon_pool_places (lease_until);
+);"
+        )
+    };
+}
 
-CREATE TABLE IF NOT EXISTS runkon_pool_waiters (
+/// The waiters table as `CREATE TABLE <name>`, shared like [`places_table`].
+macro_rules! waiters_table {
+    ($create:literal, $name:literal) => {
+        concat!(
+            $create,
+            " ",
+            $name,
+            " (
     pool          TEXT    NOT NULL,
     holder_kind   TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item', 'process')),
     holder_id     TEXT    NOT NULL,
@@ -62,11 +72,49 @@ CREATE TABLE IF NOT EXISTS runkon_pool_waiters (
     waiting_since TEXT    NOT NULL,
     lease_until   TEXT,
     PRIMARY KEY (pool, holder_kind, holder_id)
-);
-CREATE INDEX IF NOT EXISTS idx_runkon_pool_waiters_grant_order
-    ON runkon_pool_waiters (pool, priority, waiting_since);
+);"
+        )
+    };
+}
 
-CREATE TABLE IF NOT EXISTS runkon_pool_schema_versions (
+/// The index on the places' leases, shared like [`places_table`].
+macro_rules! places_index {
+    ($create:literal) => {
+        concat!(
+            $create,
+            " idx_runkon_pool_places_lease_until
+    ON runkon_pool_places (lease_until);"
+        )
+    };
+}
+
+/// The index on the waiters' grant order, shared like [`places_table`].
+macro_rules! waiters_index {
+    ($create:literal) => {
+        concat!(
+            $create,
+            " idx_runkon_pool_waiters_grant_order
+    ON runkon_pool_waiters (pool, priority, waiting_since);"
+        )
+    };
+}
+
+/// The pool tables and their indexes, as [`SchemaStore::migrate`] creates them.
+///
+/// Capacity is stored in `runkon_pool_specs`, but the capacity rule (at most `capacity`
+/// places per pool) is enforced inside `acquire`, which reads it in the same transaction
+/// as the count, not by a constraint here.
+pub const POOL_SCHEMA_DDL: &str = concat!(
+    "\n",
+    places_table!("CREATE TABLE IF NOT EXISTS", "runkon_pool_places"),
+    "\n",
+    places_index!("CREATE INDEX IF NOT EXISTS"),
+    "\n\n",
+    waiters_table!("CREATE TABLE IF NOT EXISTS", "runkon_pool_waiters"),
+    "\n",
+    waiters_index!("CREATE INDEX IF NOT EXISTS"),
+    "\n\n",
+    "CREATE TABLE IF NOT EXISTS runkon_pool_schema_versions (
     version     INTEGER PRIMARY KEY,
     description TEXT    NOT NULL,
     applied_at  TEXT    NOT NULL
@@ -81,7 +129,8 @@ CREATE TABLE IF NOT EXISTS runkon_pool_specs (
     external          INTEGER NOT NULL DEFAULT 0 CHECK (external IN (0, 1)),
     CHECK (default_capacity IS NOT NULL OR override_capacity IS NOT NULL)
 );
-";
+"
+);
 
 /// The pool schema versions [`SchemaStore::migrate`] records, each with its description.
 /// [`POOL_SCHEMA_DDL`] creates every table with `IF NOT EXISTS`, so migrating a version 1
@@ -110,48 +159,32 @@ fn rebuild_holder_tables(conn: &Connection, op: &str) -> Result<(), PoolError> {
     if has_waiter_lease(conn, op)? {
         return Ok(());
     }
-    conn.execute_batch(
-        "CREATE TABLE runkon_pool_places_new (
-             pool        TEXT    NOT NULL,
-             holder_kind TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item', 'process')),
-             holder_id   TEXT    NOT NULL,
-             holder_part TEXT    NOT NULL,
-             token       TEXT    NOT NULL,
-             generation  INTEGER NOT NULL,
-             lease_until TEXT    NOT NULL,
-             granted_at  TEXT    NOT NULL,
-             PRIMARY KEY (pool, holder_kind, holder_id)
-         );
-         INSERT INTO runkon_pool_places_new
-             (pool, holder_kind, holder_id, holder_part, token, generation, lease_until,
-              granted_at)
-             SELECT pool, holder_kind, holder_id, holder_part, token, generation, lease_until,
-                    granted_at
-             FROM runkon_pool_places;
-         DROP TABLE runkon_pool_places;
-         ALTER TABLE runkon_pool_places_new RENAME TO runkon_pool_places;
-         CREATE INDEX idx_runkon_pool_places_lease_until
-             ON runkon_pool_places (lease_until);
-
-         CREATE TABLE runkon_pool_waiters_new (
-             pool          TEXT    NOT NULL,
-             holder_kind   TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item', 'process')),
-             holder_id     TEXT    NOT NULL,
-             holder_part   TEXT    NOT NULL,
-             priority      INTEGER NOT NULL,
-             waiting_since TEXT    NOT NULL,
-             lease_until   TEXT,
-             PRIMARY KEY (pool, holder_kind, holder_id)
-         );
-         INSERT INTO runkon_pool_waiters_new
-             (pool, holder_kind, holder_id, holder_part, priority, waiting_since, lease_until)
-             SELECT pool, holder_kind, holder_id, holder_part, priority, waiting_since, NULL
-             FROM runkon_pool_waiters;
-         DROP TABLE runkon_pool_waiters;
-         ALTER TABLE runkon_pool_waiters_new RENAME TO runkon_pool_waiters;
-         CREATE INDEX idx_runkon_pool_waiters_grant_order
-             ON runkon_pool_waiters (pool, priority, waiting_since);",
-    )
+    conn.execute_batch(concat!(
+        places_table!("CREATE TABLE", "runkon_pool_places_new"),
+        "
+        INSERT INTO runkon_pool_places_new
+            (pool, holder_kind, holder_id, holder_part, token, generation, lease_until,
+             granted_at)
+            SELECT pool, holder_kind, holder_id, holder_part, token, generation, lease_until,
+                   granted_at
+            FROM runkon_pool_places;
+        DROP TABLE runkon_pool_places;
+        ALTER TABLE runkon_pool_places_new RENAME TO runkon_pool_places;
+        ",
+        places_index!("CREATE INDEX"),
+        "
+        ",
+        waiters_table!("CREATE TABLE", "runkon_pool_waiters_new"),
+        "
+        INSERT INTO runkon_pool_waiters_new
+            (pool, holder_kind, holder_id, holder_part, priority, waiting_since, lease_until)
+            SELECT pool, holder_kind, holder_id, holder_part, priority, waiting_since, NULL
+            FROM runkon_pool_waiters;
+        DROP TABLE runkon_pool_waiters;
+        ALTER TABLE runkon_pool_waiters_new RENAME TO runkon_pool_waiters;
+        ",
+        waiters_index!("CREATE INDEX"),
+    ))
     .map_err(db_err(op, "rebuild the place and waiter tables"))
 }
 
@@ -169,18 +202,21 @@ fn has_waiter_lease(conn: &Connection, op: &str) -> Result<bool, PoolError> {
 
 /// Refuse a [`Holder::Process`] on a database not yet migrated to version 6, whose tables
 /// can't store one, with a clear error instead of a failed CHECK. Other holders pass.
+/// Returns whether the waiters have the `lease_until` column, probed once for the caller to
+/// pass on to [`add_waiter`].
 fn refuse_process_before_migration(
     conn: &Connection,
     op: &str,
     holder: &Holder,
-) -> Result<(), PoolError> {
-    if holder.is_process() && !has_waiter_lease(conn, op)? {
+) -> Result<bool, PoolError> {
+    let has_lease = has_waiter_lease(conn, op)?;
+    if holder.is_process() && !has_lease {
         return Err(PoolError::backend(format!(
             "SQLite pool store: {op}: the pool schema is older than version 6, which \
              process holders need: run SchemaStore::migrate first"
         )));
     }
-    Ok(())
+    Ok(has_lease)
 }
 
 /// The wake counter's table, `runkon_wake`: one row (`id` 1) whose `count` only goes up.
@@ -500,51 +536,39 @@ fn remove_waiter(
 /// unless it is there already: its row then keeps its priority and `waiting_since`, and only
 /// a process's lease moves to `lease_until`. Returns whether a row was added.
 ///
-/// On a database not yet migrated to version 6 (no `lease_until` column) the row has no
-/// lease; the callers refuse a process holder there first.
+/// On a database not yet migrated to version 6 (`has_lease` false: no `lease_until` column)
+/// the row has no lease; the callers refuse a process holder there first.
+#[allow(clippy::too_many_arguments)]
 fn add_waiter(
     tx: &Transaction<'_>,
     op: &str,
     pool: &PoolKey,
     holder: &Holder,
     priority: i64,
+    has_lease: bool,
     lease_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<bool, PoolError> {
-    if !has_waiter_lease(tx, op)? {
-        let added = tx
-            .execute(
-                "INSERT OR IGNORE INTO runkon_pool_waiters \
-                 (pool, holder_kind, holder_id, holder_part, priority, waiting_since) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    pool.as_str(),
-                    holder.kind(),
-                    holder.id(),
-                    holder.part(),
-                    priority,
-                    sqlite_time(now),
-                ],
-            )
-            .map_err(db_err(op, "join the waiters"))?;
-        return Ok(added > 0);
-    }
     let lease = lease_until.map(sqlite_time);
+    let (lease_column, lease_param) = if has_lease {
+        (", lease_until", ", ?7")
+    } else {
+        ("", "")
+    };
+    let sql = format!(
+        "INSERT OR IGNORE INTO runkon_pool_waiters \
+         (pool, holder_kind, holder_id, holder_part, priority, waiting_since{lease_column}) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6{lease_param})"
+    );
+    let waiting_since = sqlite_time(now);
+    let (pool_name, kind, id, part) = (pool.as_str(), holder.kind(), holder.id(), holder.part());
+    let mut values: Vec<&dyn rusqlite::ToSql> =
+        vec![&pool_name, &kind, &id, &part, &priority, &waiting_since];
+    if has_lease {
+        values.push(&lease);
+    }
     let added = tx
-        .execute(
-            "INSERT OR IGNORE INTO runkon_pool_waiters \
-             (pool, holder_kind, holder_id, holder_part, priority, waiting_since, lease_until) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![
-                pool.as_str(),
-                holder.kind(),
-                holder.id(),
-                holder.part(),
-                priority,
-                sqlite_time(now),
-                lease,
-            ],
-        )
+        .execute(&sql, values.as_slice())
         .map_err(db_err(op, "join the waiters"))?;
     if added == 0 && lease.is_some() {
         set_waiter_lease(tx, op, pool, holder, lease)?;
@@ -623,6 +647,7 @@ fn grant_or_join(
     holder: &Holder,
     priority: i64,
     capacity: u32,
+    has_lease: bool,
     lease_until: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<Place>, PoolError> {
@@ -632,7 +657,7 @@ fn grant_or_join(
     if spec::must_wait(holder, priority, now, waiter_lease, &waiters, free).is_none() {
         return grant_place(tx, op, pool, holder, lease_until, now).map(Some);
     }
-    add_waiter(tx, op, pool, holder, priority, waiter_lease, now)?;
+    add_waiter(tx, op, pool, holder, priority, has_lease, waiter_lease, now)?;
     Ok(None)
 }
 
@@ -1114,14 +1139,24 @@ impl PoolStore for SqlitePoolStore {
         let tx = immediate(&conn, &op)?;
         // An unknown pool returns here, and dropping the transaction rolls it back.
         let (capacities, capacity) = self.capacity_of(&tx, &op, pool, now)?;
-        refuse_process_before_migration(&tx, &op, holder)?;
+        let has_lease = refuse_process_before_migration(&tx, &op, holder)?;
 
         if let Some(place) = place_of(&tx, &op, pool, holder)? {
             tx.commit().map_err(db_err(&op, "commit"))?;
             return Ok(Some(capacities.mark(place, now)));
         }
 
-        let place = grant_or_join(&tx, &op, pool, holder, priority, capacity, lease_until, now)?;
+        let place = grant_or_join(
+            &tx,
+            &op,
+            pool,
+            holder,
+            priority,
+            capacity,
+            has_lease,
+            lease_until,
+            now,
+        )?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(place.map(|p| capacities.mark(p, now)))
     }
@@ -1141,7 +1176,7 @@ impl PoolStore for SqlitePoolStore {
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
         let (capacities, capacity) = self.capacity_of(&tx, &op, pool, now)?;
-        refuse_process_before_migration(&tx, &op, holder)?;
+        let has_lease = refuse_process_before_migration(&tx, &op, holder)?;
 
         if let Some(held) = place_of(&tx, &op, pool, holder)? {
             if spec::keeps_place(place_count(&tx, &op, pool)?, capacity) {
@@ -1169,7 +1204,17 @@ impl PoolStore for SqlitePoolStore {
             .map_err(db_err(&op, "delete the place"))?;
         }
 
-        let place = grant_or_join(&tx, &op, pool, holder, priority, capacity, lease_until, now)?;
+        let place = grant_or_join(
+            &tx,
+            &op,
+            pool,
+            holder,
+            priority,
+            capacity,
+            has_lease,
+            lease_until,
+            now,
+        )?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(place.map(|p| capacities.mark(p, now)))
     }
@@ -1188,7 +1233,7 @@ impl PoolStore for SqlitePoolStore {
         let tx = immediate(&conn, &op)?;
         // Only whether the pool is known: its size doesn't matter here.
         let (capacities, _) = self.capacity_of(&tx, &op, pool, now)?;
-        refuse_process_before_migration(&tx, &op, holder)?;
+        refuse_process_before_migration(&tx, &op, holder).map(|_| ())?;
         let place = match place_of(&tx, &op, pool, holder)? {
             Some(held) => {
                 tx.execute(
@@ -1295,12 +1340,21 @@ impl PoolStore for SqlitePoolStore {
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
         self.capacity_of(&tx, &op, pool, now)?;
-        refuse_process_before_migration(&tx, &op, holder)?;
+        let has_lease = refuse_process_before_migration(&tx, &op, holder)?;
         if place_of(&tx, &op, pool, holder)?.is_some() {
             tx.commit().map_err(db_err(&op, "commit"))?;
             return Ok(false);
         }
-        let added = add_waiter(&tx, &op, pool, holder, priority, waiter_lease, now)?;
+        let added = add_waiter(
+            &tx,
+            &op,
+            pool,
+            holder,
+            priority,
+            has_lease,
+            waiter_lease,
+            now,
+        )?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(added)
     }
@@ -1317,7 +1371,7 @@ impl PoolStore for SqlitePoolStore {
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
         self.capacity_of(&tx, &op, pool, now)?;
-        refuse_process_before_migration(&tx, &op, holder)?;
+        refuse_process_before_migration(&tx, &op, holder).map(|_| ())?;
         let renewed = set_waiter_lease(&tx, &op, pool, holder, Some(sqlite_time(until)))?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(renewed)
@@ -1334,7 +1388,7 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("transfer in pool {}", place.pool);
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        refuse_process_before_migration(&tx, &op, to)?;
+        refuse_process_before_migration(&tx, &op, to).map(|_| ())?;
         let current = place_of(&tx, &op, &place.pool, &place.holder)?;
         if !current.is_some_and(|c| c.token == place.token && c.generation == place.generation) {
             tx.commit().map_err(db_err(&op, "commit"))?;
