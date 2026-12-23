@@ -731,7 +731,11 @@ impl<'a> CancelWatch<'a> {
             token.cancel(CancellationReason::LeaseLost);
         }
         if token.is_cancelled() {
-            return Some(token.reason().unwrap_or(CancellationReason::ParentCancelled));
+            return Some(
+                token
+                    .reason()
+                    .unwrap_or(CancellationReason::ParentCancelled),
+            );
         }
         if self.last_store_check.elapsed() < CANCEL_STORE_POLL {
             return None;
