@@ -15,6 +15,138 @@ pub const SCRIPT_ENDINGS: &[&str] = &[
     "tcl", "r", "jl", "nu", "ps1", "swift", "exs", "groovy", "awk",
 ];
 
+/// The endings a script found by its name without the ending may have, as a run uses
+/// them: the defaults in [`SCRIPT_ENDINGS`] plus the extras a host adds.
+///
+/// Extras only add: the list stays an allowlist, so a stray file such as the
+/// `verify.sh-E` that `sed -i -E` leaves behind never counts as a script. Every extra is
+/// checked when the value is built ([`ScriptExtensions::with_extras`]), so a lookup never
+/// meets a bad one. Endings are kept in lower case and compared ignoring ASCII case.
+///
+/// A host with extras returns them from
+/// [`RunContext::script_extensions`](crate::traits::run_context::RunContext::script_extensions)
+/// and passes the same value to [`make_layered_script_lookup`] or [`find_script`], so a
+/// check agrees with the run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptExtensions {
+    /// Only the extras not in [`SCRIPT_ENDINGS`]: lower case, without repeats, in the
+    /// order given.
+    extras: Vec<String>,
+}
+
+/// The default list, for the run context's default and the functions that keep using
+/// [`SCRIPT_ENDINGS`].
+pub(crate) static DEFAULT_SCRIPT_EXTENSIONS: ScriptExtensions =
+    ScriptExtensions { extras: Vec::new() };
+
+impl ScriptExtensions {
+    /// The default endings plus `extras`.
+    ///
+    /// An extra that is empty, or has a `.`, `/` or whitespace, is refused with a
+    /// [`ScriptExtensionError`] naming it (the first bad one, in the order given). An
+    /// extra already on the list, ignoring ASCII case, is accepted and not repeated.
+    pub fn with_extras<I, S>(extras: I) -> Result<Self, ScriptExtensionError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut out: Vec<String> = Vec::new();
+        for extra in extras {
+            let value = extra.as_ref();
+            if value.is_empty() {
+                return Err(ScriptExtensionError::Empty);
+            }
+            if value.contains('.') {
+                return Err(ScriptExtensionError::HasDot {
+                    value: value.to_string(),
+                });
+            }
+            if value.contains('/') {
+                return Err(ScriptExtensionError::HasSlash {
+                    value: value.to_string(),
+                });
+            }
+            if value.chars().any(char::is_whitespace) {
+                return Err(ScriptExtensionError::HasWhitespace {
+                    value: value.to_string(),
+                });
+            }
+            let lower = value.to_ascii_lowercase();
+            if !SCRIPT_ENDINGS.contains(&lower.as_str()) && !out.contains(&lower) {
+                out.push(lower);
+            }
+        }
+        Ok(Self { extras: out })
+    }
+
+    /// Whether `ending` (without the dot) is on the list, ignoring ASCII case.
+    pub fn contains(&self, ending: &str) -> bool {
+        self.iter().any(|e| e.eq_ignore_ascii_case(ending))
+    }
+
+    /// Every ending on the list: the defaults in [`SCRIPT_ENDINGS`] order, then the
+    /// extras in the order given.
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        SCRIPT_ENDINGS
+            .iter()
+            .copied()
+            .chain(self.extras.iter().map(String::as_str))
+    }
+
+    /// The extras added to the defaults: lower case, without repeats and without the
+    /// ones already in [`SCRIPT_ENDINGS`].
+    pub fn extras(&self) -> &[String] {
+        &self.extras
+    }
+}
+
+/// The list space-separated, defaults first: the value of `RUNKON_SCRIPT_EXTENSIONS`.
+impl std::fmt::Display for ScriptExtensions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, ending) in self.iter().enumerate() {
+            if i > 0 {
+                f.write_str(" ")?;
+            }
+            f.write_str(ending)?;
+        }
+        Ok(())
+    }
+}
+
+/// Why [`ScriptExtensions::with_extras`] refused an extra. Each message names the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptExtensionError {
+    /// The extra is empty.
+    Empty,
+    /// The extra has a `.`; give it without the dot (`kts`, not `.kts`).
+    HasDot { value: String },
+    /// The extra has a `/`.
+    HasSlash { value: String },
+    /// The extra has whitespace.
+    HasWhitespace { value: String },
+}
+
+impl std::fmt::Display for ScriptExtensionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("script extension '' is empty"),
+            Self::HasDot { value } => write!(
+                f,
+                "script extension '{value}' contains '.'; give it without the dot"
+            ),
+            Self::HasSlash { value } => {
+                write!(f, "script extension '{value}' contains '/'")
+            }
+            Self::HasWhitespace { value } => {
+                // Debug quoting shows a tab or newline, which plain quotes would hide.
+                write!(f, "script extension {value:?} contains whitespace")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ScriptExtensionError {}
+
 /// The layer a script search root belongs to, in search order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ScriptLayer {
@@ -171,11 +303,14 @@ pub(crate) fn uses_ending_lookup(run: &str) -> bool {
 }
 
 /// The files in `candidate`'s folder named `<name>.<ending>`, where `<name>` is
-/// `candidate`'s file name and `<ending>` is one segment in [`SCRIPT_ENDINGS`]. Only
+/// `candidate`'s file name and `<ending>` is one segment in `exts`. Only
 /// files and symlinks to files count; a symlink that can't be followed counts too, so
 /// that containment reports it instead of the lookup skipping it. Sorted. A missing
 /// folder has none.
-fn ending_matches(candidate: &Path) -> Result<Vec<PathBuf>, ScriptLookupError> {
+fn ending_matches(
+    candidate: &Path,
+    exts: &ScriptExtensions,
+) -> Result<Vec<PathBuf>, ScriptLookupError> {
     let (Some(dir), Some(stem)) = (
         candidate.parent(),
         candidate.file_name().and_then(|n| n.to_str()),
@@ -209,10 +344,7 @@ fn ending_matches(candidate: &Path) -> Result<Vec<PathBuf>, ScriptLookupError> {
         else {
             continue;
         };
-        if ending.is_empty()
-            || ending.contains('.')
-            || !SCRIPT_ENDINGS.contains(&ending.to_ascii_lowercase().as_str())
-        {
+        if ending.is_empty() || ending.contains('.') || !exts.contains(ending) {
             continue;
         }
         let path = entry.path();
@@ -238,12 +370,13 @@ fn ending_matches(candidate: &Path) -> Result<Vec<PathBuf>, ScriptLookupError> {
 /// Absolute and `..` values are `Ok(None)`. Per root, in order: the exact
 /// `root/run` (present on disk, a dangling symlink included) is the hit; for a `run` that
 /// [`uses_ending_lookup`], a folder at `root/run` is skipped and otherwise the one file
-/// matching by ending is the hit, and two or more are [`ScriptLookupError::Ambiguous`].
+/// matching by an ending in `exts` is the hit, and two or more are [`ScriptLookupError::Ambiguous`].
 /// The first root with a hit wins. Every hit must stay inside its root
 /// ([`crate::lookup::contain_path`]), or it is [`ScriptLookupError::Invalid`].
 fn find_in_roots(
     run: &str,
     search_roots: &[&Path],
+    exts: &ScriptExtensions,
 ) -> Result<Option<(usize, PathBuf, PathBuf)>, ScriptLookupError> {
     if !is_root_relative_script(run) {
         return Ok(None);
@@ -262,7 +395,7 @@ fn find_in_roots(
         if !by_ending {
             continue;
         }
-        let mut matches = ending_matches(&candidate)?;
+        let mut matches = ending_matches(&candidate, exts)?;
         match matches.len() {
             0 => continue,
             1 => {
@@ -295,7 +428,7 @@ fn resolve_script_candidate(
     run: &str,
     search_roots: &[&Path],
 ) -> Result<Option<(PathBuf, PathBuf)>, String> {
-    find_in_roots(run, search_roots)
+    find_in_roots(run, search_roots, &DEFAULT_SCRIPT_EXTENSIONS)
         .map(|hit| hit.map(|(_, candidate, canonical)| (candidate, canonical)))
         .map_err(|e| e.to_string())
 }
@@ -310,7 +443,9 @@ fn resolve_script_candidate(
 /// [`resolve_script_path_checked`] to get the cause.
 ///
 /// A `run` that contains a `/` and has no ending (`scripts/verify`) also finds
-/// `scripts/verify.<ending>`; see [`find_script`] for the rules.
+/// `scripts/verify.<ending>` for one ending in [`SCRIPT_ENDINGS`]; see [`find_script`] for
+/// the rules. A host's extra endings aren't used here; call [`find_script`] with its
+/// [`ScriptExtensions`] for those.
 pub fn resolve_script_path(run: &str, search_roots: &[&Path]) -> Option<PathBuf> {
     resolve_script_candidate(run, search_roots)
         .ok()
@@ -334,17 +469,20 @@ pub fn resolve_script_path_checked(
 pub(crate) fn find_script_opt(
     run: &str,
     layers: &[(PathBuf, ScriptLayer)],
+    exts: &ScriptExtensions,
 ) -> Result<Option<ResolvedScript>, ScriptLookupError> {
     let roots: Vec<&Path> = layers.iter().map(|(p, _)| p.as_path()).collect();
-    Ok(find_in_roots(run, &roots)?.map(|(i, candidate, path)| {
-        let (root, layer) = &layers[i];
-        ResolvedScript {
-            candidate,
-            path,
-            root: root.clone(),
-            layer: *layer,
-        }
-    }))
+    Ok(
+        find_in_roots(run, &roots, exts)?.map(|(i, candidate, path)| {
+            let (root, layer) = &layers[i];
+            ResolvedScript {
+                candidate,
+                path,
+                root: root.clone(),
+                layer: *layer,
+            }
+        }),
+    )
 }
 
 /// Find the file a script step's `run` names, searching `layers` in order (as built by
@@ -353,7 +491,10 @@ pub(crate) fn find_script_opt(
 /// - A `run` with an ending (`scripts/verify.sh`, `x.sh`) is exactly that file, as
 ///   always.
 /// - A `run` that contains a `/` and has no ending (`scripts/verify`) finds
-///   `scripts/verify` or `scripts/verify.<ending>`, for one ending in [`SCRIPT_ENDINGS`].
+///   `scripts/verify` or `scripts/verify.<ending>`, for one ending in `exts` (the
+///   defaults in [`SCRIPT_ENDINGS`] plus a host's extras; pass
+///   `&ScriptExtensions::default()` for the defaults, or the run context's
+///   `script_extensions()` so the answer is the run's).
 ///   In one folder the exact file wins over files with an ending; two files with an
 ///   ending are [`ScriptLookupError::Ambiguous`], naming both. Hidden files, folders,
 ///   and names with two endings (`verify.sh.bak`, `verify.test.sh`) never match. The
@@ -365,13 +506,14 @@ pub(crate) fn find_script_opt(
 pub fn find_script(
     run: &str,
     layers: &[(PathBuf, ScriptLayer)],
+    exts: &ScriptExtensions,
 ) -> Result<ResolvedScript, ScriptLookupError> {
     if Path::new(run).is_absolute() {
         return Err(ScriptLookupError::Absolute {
             run: run.to_string(),
         });
     }
-    find_script_opt(run, layers)?.ok_or_else(|| ScriptLookupError::NotFound {
+    find_script_opt(run, layers, exts)?.ok_or_else(|| ScriptLookupError::NotFound {
         run: run.to_string(),
         searched: layers.iter().map(|(root, _)| root.join(run)).collect(),
     })
@@ -413,7 +555,7 @@ pub fn make_script_resolver(
                 run: run.to_string(),
             }
         } else {
-            match find_in_roots(run, &root_refs) {
+            match find_in_roots(run, &root_refs, &DEFAULT_SCRIPT_EXTENSIONS) {
                 Ok(Some((_, candidate, _))) => return Ok(candidate),
                 Ok(None) => ScriptLookupError::NotFound {
                     run: run.to_string(),
@@ -457,6 +599,7 @@ pub(crate) fn resolve_run(
     run: &str,
     working_dir: &Path,
     layers: &[(PathBuf, ScriptLayer)],
+    exts: &ScriptExtensions,
 ) -> Result<Option<ResolvedScript>, ScriptLookupError> {
     let by_ending = uses_ending_lookup(run);
     let written = working_dir.join(run);
@@ -469,7 +612,7 @@ pub(crate) fn resolve_run(
             layer: ScriptLayer::Worktree,
         }));
     }
-    match find_script_opt(run, layers)? {
+    match find_script_opt(run, layers, exts)? {
         None if by_ending || looks_like_script_path(run) => Err(ScriptLookupError::NotFound {
             run: run.to_string(),
             searched: layers.iter().map(|(root, _)| root.join(run)).collect(),
@@ -553,15 +696,22 @@ pub fn make_layered_script_resolver(
 /// does: the same layers (worktree, repo, fallback roots; the run doesn't search a skills
 /// dir) and the same rules for what is a shell command. `Ok(Some(_))` is the file the
 /// step runs, with its layer; `Ok(None)` is a `run` left to the shell.
+///
+/// `exts` is the endings a `run` without one may have; pass the run context's
+/// `script_extensions()` so the check finds the file the run does, or
+/// `&ScriptExtensions::default()` for the defaults in [`SCRIPT_ENDINGS`]. The closure
+/// keeps its own copy.
 pub fn make_layered_script_lookup(
     working_dir: &Path,
     repo_path: &Path,
     fallback: &FallbackRoots,
     config_dir: &Path,
+    exts: &ScriptExtensions,
 ) -> impl Fn(&str) -> Result<Option<ResolvedScript>, ScriptLookupError> {
     let layers = script_search_layers(working_dir, repo_path, fallback, config_dir, None);
     let working_dir = working_dir.to_path_buf();
-    move |run| resolve_run(run, &working_dir, &layers)
+    let exts = exts.clone();
+    move |run| resolve_run(run, &working_dir, &layers, &exts)
 }
 
 #[cfg(test)]
@@ -716,6 +866,7 @@ mod tests {
             let hit = find_script(
                 "scripts/x",
                 &layers(&[(root.path(), ScriptLayer::Worktree)]),
+                &ScriptExtensions::default(),
             )
             .unwrap();
             assert_eq!(found_name(&hit), name);
@@ -737,7 +888,12 @@ mod tests {
         touch(root.path(), "scripts/x");
         touch(root.path(), "scripts/x.sh");
         touch(root.path(), "scripts/x.py");
-        let hit = find_script("scripts/x", &layers(&[(root.path(), ScriptLayer::Repo)])).unwrap();
+        let hit = find_script(
+            "scripts/x",
+            &layers(&[(root.path(), ScriptLayer::Repo)]),
+            &ScriptExtensions::default(),
+        )
+        .unwrap();
         assert_eq!(found_name(&hit), "x");
     }
 
@@ -754,6 +910,7 @@ mod tests {
                 (repo.path(), ScriptLayer::Repo),
                 (base.path(), ScriptLayer::Fallback(0)),
             ]),
+            &ScriptExtensions::default(),
         )
         .unwrap();
         assert_eq!(found_name(&hit), "x.py");
@@ -768,6 +925,7 @@ mod tests {
                 (repo.path(), ScriptLayer::Repo),
                 (base.path(), ScriptLayer::Fallback(0)),
             ]),
+            &ScriptExtensions::default(),
         )
         .unwrap();
         assert_eq!(found_name(&hit), "x");
@@ -788,6 +946,7 @@ mod tests {
                 (root.path(), ScriptLayer::Worktree),
                 (later.path(), ScriptLayer::Repo),
             ]),
+            &ScriptExtensions::default(),
         )
         .unwrap_err();
         assert!(
@@ -828,13 +987,13 @@ mod tests {
         }
         std::fs::create_dir_all(root.path().join("scripts/x.sh")).unwrap();
         let l = layers(&[(root.path(), ScriptLayer::Worktree)]);
-        let err = find_script("scripts/x", &l).unwrap_err();
+        let err = find_script("scripts/x", &l, &ScriptExtensions::default()).unwrap_err();
         assert!(matches!(err, ScriptLookupError::NotFound { .. }), "{err:?}");
 
         // A folder named exactly `x` is skipped too, and the real script still found.
         std::fs::create_dir_all(root.path().join("scripts/x")).unwrap();
         touch(root.path(), "scripts/x.py");
-        let hit = find_script("scripts/x", &l).unwrap();
+        let hit = find_script("scripts/x", &l, &ScriptExtensions::default()).unwrap();
         assert_eq!(found_name(&hit), "x.py");
     }
 
@@ -845,6 +1004,7 @@ mod tests {
         let hit = find_script(
             "scripts/x",
             &layers(&[(root.path(), ScriptLayer::Worktree)]),
+            &ScriptExtensions::default(),
         )
         .unwrap();
         assert_eq!(found_name(&hit), "x.PY");
@@ -870,6 +1030,7 @@ mod tests {
                 (root.path(), ScriptLayer::Worktree),
                 (later.path(), ScriptLayer::Repo),
             ]),
+            &ScriptExtensions::default(),
         )
         .unwrap_err();
         assert!(matches!(err, ScriptLookupError::Invalid(_)), "{err:?}");
@@ -893,6 +1054,7 @@ mod tests {
         let hit = find_script(
             "scripts/x",
             &layers(&[(root.path(), ScriptLayer::Worktree)]),
+            &ScriptExtensions::default(),
         )
         .unwrap();
         assert_eq!(found_name(&hit), "x.py");
@@ -908,11 +1070,11 @@ mod tests {
         touch(root.path(), "scripts/x.sh.py");
         let l = layers(&[(root.path(), ScriptLayer::Worktree)]);
         assert!(matches!(
-            find_script("scripts/x.sh", &l),
+            find_script("scripts/x.sh", &l, &ScriptExtensions::default()),
             Err(ScriptLookupError::NotFound { .. })
         ));
         touch(root.path(), "scripts/x.sh");
-        let hit = find_script("scripts/x.sh", &l).unwrap();
+        let hit = find_script("scripts/x.sh", &l, &ScriptExtensions::default()).unwrap();
         assert_eq!(found_name(&hit), "x.sh");
     }
 
@@ -923,11 +1085,11 @@ mod tests {
         touch(root.path(), "x.sh");
         let l = layers(&[(root.path(), ScriptLayer::Worktree)]);
         assert!(matches!(
-            find_script("make", &l),
+            find_script("make", &l, &ScriptExtensions::default()),
             Err(ScriptLookupError::NotFound { .. })
         ));
         assert!(matches!(
-            find_script("x", &l),
+            find_script("x", &l, &ScriptExtensions::default()),
             Err(ScriptLookupError::NotFound { .. })
         ));
         assert!(!uses_ending_lookup("make"));
@@ -944,8 +1106,12 @@ mod tests {
     #[test]
     fn absolute_run_is_its_own_error() {
         let root = tempfile::tempdir().unwrap();
-        let err =
-            find_script("/bin/sh", &layers(&[(root.path(), ScriptLayer::Worktree)])).unwrap_err();
+        let err = find_script(
+            "/bin/sh",
+            &layers(&[(root.path(), ScriptLayer::Worktree)]),
+            &ScriptExtensions::default(),
+        )
+        .unwrap_err();
         assert!(matches!(err, ScriptLookupError::Absolute { .. }), "{err:?}");
     }
 
@@ -984,8 +1150,13 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         touch(base.path(), ".conductor/scripts/verify.py");
         let fb = FallbackRoots::new([base.path()]).unwrap();
-        let lookup =
-            make_layered_script_lookup(repo.path(), repo.path(), &fb, Path::new(".conductor"));
+        let lookup = make_layered_script_lookup(
+            repo.path(),
+            repo.path(),
+            &fb,
+            Path::new(".conductor"),
+            &ScriptExtensions::default(),
+        );
         let hit = lookup(".conductor/scripts/verify")
             .unwrap()
             .expect("a script name, not a shell command");
@@ -997,5 +1168,161 @@ mod tests {
                 .canonicalize()
                 .unwrap()
         );
+    }
+
+    // ---- extra script endings a host adds (#412) ----
+
+    fn kts() -> ScriptExtensions {
+        ScriptExtensions::with_extras(["kts"]).unwrap()
+    }
+
+    #[test]
+    fn with_extras_lowercases_and_skips_repeats_and_defaults() {
+        let exts = ScriptExtensions::with_extras(["KTS", "sh", "SH", "kts", "nim"]).unwrap();
+        assert_eq!(exts.extras(), ["kts".to_string(), "nim".to_string()]);
+        assert!(exts.contains("kts") && exts.contains("KTS") && exts.contains("Sh"));
+        assert!(!exts.contains("foo"));
+        let all: Vec<&str> = exts.iter().collect();
+        let mut want: Vec<&str> = SCRIPT_ENDINGS.to_vec();
+        want.extend(["kts", "nim"]);
+        assert_eq!(all, want);
+        assert_eq!(exts.to_string(), want.join(" "));
+
+        let default = ScriptExtensions::default();
+        assert!(default.extras().is_empty());
+        assert_eq!(default.to_string(), SCRIPT_ENDINGS.join(" "));
+        assert_eq!(default, DEFAULT_SCRIPT_EXTENSIONS);
+        assert_eq!(ScriptExtensions::with_extras(["SH"]).unwrap(), default);
+    }
+
+    #[test]
+    fn empty_extra_is_refused() {
+        let err = ScriptExtensions::with_extras(["kts", ""]).unwrap_err();
+        assert_eq!(err, ScriptExtensionError::Empty);
+        assert!(err.to_string().contains("''"), "{err}");
+    }
+
+    #[test]
+    fn extra_with_a_dot_is_refused_naming_it() {
+        let err = ScriptExtensions::with_extras([".kts"]).unwrap_err();
+        assert_eq!(
+            err,
+            ScriptExtensionError::HasDot {
+                value: ".kts".into()
+            }
+        );
+        assert!(err.to_string().contains("'.kts'"), "{err}");
+    }
+
+    #[test]
+    fn extra_with_a_slash_is_refused_naming_it() {
+        let err = ScriptExtensions::with_extras(["a/b"]).unwrap_err();
+        assert_eq!(
+            err,
+            ScriptExtensionError::HasSlash {
+                value: "a/b".into()
+            }
+        );
+        assert!(err.to_string().contains("'a/b'"), "{err}");
+    }
+
+    #[test]
+    fn extra_with_whitespace_is_refused_naming_it() {
+        let err = ScriptExtensions::with_extras(["k ts"]).unwrap_err();
+        assert_eq!(
+            err,
+            ScriptExtensionError::HasWhitespace {
+                value: "k ts".into()
+            }
+        );
+        assert!(err.to_string().contains("\"k ts\""), "{err}");
+        let err = ScriptExtensions::with_extras(["k\tts"]).unwrap_err();
+        assert_eq!(
+            err,
+            ScriptExtensionError::HasWhitespace {
+                value: "k\tts".into()
+            }
+        );
+        assert!(err.to_string().contains("\"k\\tts\""), "{err}");
+    }
+
+    #[test]
+    fn an_extra_ending_resolves_and_is_not_found_without_it() {
+        let root = tempfile::tempdir().unwrap();
+        touch(root.path(), "scripts/x.kts");
+        let l = layers(&[(root.path(), ScriptLayer::Worktree)]);
+        let hit = find_script("scripts/x", &l, &kts()).unwrap();
+        assert_eq!(found_name(&hit), "x.kts");
+        let err = find_script("scripts/x", &l, &ScriptExtensions::default()).unwrap_err();
+        assert!(matches!(err, ScriptLookupError::NotFound { .. }), "{err:?}");
+        // The default-list string functions don't see the extra.
+        assert_eq!(resolve_script_path("scripts/x", &[root.path()]), None);
+    }
+
+    #[test]
+    fn extras_only_add_every_default_still_resolves() {
+        let exts = kts();
+        for ending in SCRIPT_ENDINGS {
+            let root = tempfile::tempdir().unwrap();
+            touch(root.path(), &format!("scripts/x.{ending}"));
+            touch(root.path(), "scripts/x.foo");
+            let hit = find_script(
+                "scripts/x",
+                &layers(&[(root.path(), ScriptLayer::Worktree)]),
+                &exts,
+            )
+            .unwrap();
+            assert_eq!(found_name(&hit), format!("x.{ending}"));
+        }
+        // A file whose ending is on neither list is ignored.
+        let root = tempfile::tempdir().unwrap();
+        touch(root.path(), "scripts/x.foo");
+        let err = find_script(
+            "scripts/x",
+            &layers(&[(root.path(), ScriptLayer::Worktree)]),
+            &exts,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ScriptLookupError::NotFound { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_default_and_an_extra_match_in_one_folder_are_ambiguous() {
+        let root = tempfile::tempdir().unwrap();
+        touch(root.path(), "scripts/x.sh");
+        touch(root.path(), "scripts/x.kts");
+        let l = layers(&[(root.path(), ScriptLayer::Worktree)]);
+        let err = find_script("scripts/x", &l, &kts()).unwrap_err();
+        assert!(
+            matches!(&err, ScriptLookupError::Ambiguous { matches, .. } if matches.len() == 2),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("x.sh") && msg.contains("x.kts"), "{msg}");
+        // Without the extra, only `x.sh` matches.
+        let hit = find_script("scripts/x", &l, &ScriptExtensions::default()).unwrap();
+        assert_eq!(found_name(&hit), "x.sh");
+    }
+
+    #[test]
+    fn layered_lookup_uses_the_extras_it_was_given() {
+        let repo = tempfile::tempdir().unwrap();
+        touch(repo.path(), ".conductor/scripts/verify.kts");
+        let fb = FallbackRoots::default();
+        let config = Path::new(".conductor");
+        let with = make_layered_script_lookup(repo.path(), repo.path(), &fb, config, &kts());
+        let hit = with(".conductor/scripts/verify").unwrap().unwrap();
+        assert_eq!(found_name(&hit), "verify.kts");
+        let without = make_layered_script_lookup(
+            repo.path(),
+            repo.path(),
+            &fb,
+            config,
+            &ScriptExtensions::default(),
+        );
+        assert!(matches!(
+            without(".conductor/scripts/verify"),
+            Err(ScriptLookupError::NotFound { .. })
+        ));
     }
 }

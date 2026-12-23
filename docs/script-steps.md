@@ -54,7 +54,8 @@ ending, such as `scripts/verify`, finds `scripts/verify` or `scripts/verify.<end
   (`runkon_flow::dsl::SCRIPT_ENDINGS`). So backups (`verify.sh.bak`, `verify.old`),
   names with two endings (`verify.test.sh`) and data files (`verify.md`, `verify.toml`,
   `verify.json`) never match. A script in a language not on the list is run by naming its
-  ending in `run`.
+  ending in `run`, or found by name when the host adds its ending (see
+  [Adding script endings](#adding-script-endings)).
 - **Hidden files and folders never match.** `.verify.sh` doesn't, and neither does a
   folder named `verify` or `verify.sh`.
 - **The `/` is required.** `run = "verify"` is a shell command, as before, so a
@@ -68,6 +69,13 @@ and copied fallback roots drop the bit, and Windows has none. If it counted, a r
 override that lost its `+x` would silently fall through to a shared script, and the wrong
 script would run. As it is, `validate` reports a matched file that isn't executable, with
 a `chmod +x` hint, and the run fails at the file.
+
+**`RUNKON_SCRIPT_EXTENSIONS`.** Every script step gets the run's endings in this
+variable: space-separated, lower case, without dots, the default ones first and then any
+the host added (`sh bash zsh … groovy awk kts`). Code that finds sibling scripts by name
+the same way, such as a shell library, can read it instead of keeping its own copy of
+the list. A value the step's own `env` sets wins; the host's env provider and workflow
+inputs can't change it.
 
 **Staying inside the folder.** A match, exact or by ending, must stay inside the folder
 it was found in. A symlink that points out of it is an error, never skipped.
@@ -190,11 +198,11 @@ those 10 s.
 
 ## For hosts
 
-### Checking and recording the script
+### Checking the script
 
 `runkon_flow::dsl::check_script_steps(def, &lookup)` checks a workflow's script steps
 with the run's lookup. Build `lookup` with `make_layered_script_lookup(working_dir,
-repo_path, fallback, config_dir)`, which decides each `run` as the run does: the same
+repo_path, fallback, config_dir, &exts)`, which decides each `run` as the run does: the same
 folders, and the same rules for what is a shell command. It returns a `ScriptStepReport`:
 
 - `errors`: a script name with no match (`Script step 'x': 'run' not found. Searched: …`),
@@ -205,12 +213,45 @@ folders, and the same rules for what is a shell command. It returns a `ScriptSte
 
 Templated `run` values (`{{…}}`) are only known at run time and are skipped.
 Neither the run nor `check_script_steps` searches a skills dir: a script that exists
-only in a skills dir fails both. `find_script(run, &layers)` with
-`script_search_layers(…)` looks up a single name.
+only in a skills dir fails both. `find_script(run, &layers, &exts)` with
+`script_search_layers(…)` looks up a single name. `exts` is the run's endings
+(`RunContext::script_extensions()`), so the check finds the file the run does; pass
+`&ScriptExtensions::default()` for the default list.
 
 The older string resolvers (`validate_script_steps`, `make_script_resolver`,
 `make_layered_script_resolver` and `default_skills_dir`) are deprecated; use the
 functions above instead.
+
+### Adding script endings
+
+A host can add endings to the default list, so a language that isn't on it (Kotlin
+script `kts`, for example) can be found by name without a runkon release:
+
+```rust
+use runkon_flow::dsl::ScriptExtensions;
+
+let exts = ScriptExtensions::with_extras(["kts"])?;
+```
+
+`with_extras` checks each extra when the value is built, so a lookup never meets a bad
+one. An extra that is empty, or has a `.`, `/` or whitespace, is refused with a
+`ScriptExtensionError` that names it (`Empty`, `HasDot`, `HasSlash`, `HasWhitespace`);
+give `kts`, not `.kts`. An extra already on the list is accepted and not repeated, case
+is ignored, and the list is kept in lower case.
+
+Extras only add: the list can't be replaced. It is a safety rule that keeps stray files
+from counting as scripts. A `sed -i -E` leaves `verify.sh-E` behind, a copy of the
+original with its execute bit, and a rule such as "any executable `NAME.<x>`" would match
+it.
+
+The run gets the list from `RunContext::script_extensions()`, which returns the default
+list unless the host overrides it, the way it gets `fallback_roots()`. Pass the same value
+to `make_layered_script_lookup` or `find_script`, so `check_script_steps` gives the run's
+answer. Every script step sees the list in `RUNKON_SCRIPT_EXTENSIONS`. The string
+functions `resolve_script_path` and `resolve_script_path_checked`, and the deprecated
+resolvers, use the default list.
+
+### Recording the script
 
 Each script attempt's step row records the file it ran and its layer, in two nullable
 columns of `workflow_run_steps`, read on `WorkflowRunStep`:
