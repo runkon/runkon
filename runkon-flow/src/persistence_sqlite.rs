@@ -875,8 +875,6 @@ fn has_waits_table(conn: &Connection) -> Result<bool, EngineError> {
 /// The column list the wait reads use, in [`row_to_run_wait`]'s order.
 const WAIT_COLUMNS: &str = "id, run_id, step_id, kind, detail, started_at, ended_at";
 
-/// The most run ids one `run_waits` query binds; more are read in chunks.
-
 /// A `workflow_run_waits` row read with [`WAIT_COLUMNS`].
 fn row_to_run_wait(row: &rusqlite::Row) -> rusqlite::Result<RunWaitRow> {
     let kind: String = row.get("kind")?;
