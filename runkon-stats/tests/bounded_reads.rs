@@ -111,12 +111,20 @@ fn the_history_read_stops_at_max_runs_and_at_the_scan_cap() {
     let ended = src.ended_runs(&q).unwrap();
     assert_eq!((ended.runs.len(), ended.truncated), (5, false));
 
-    // No run is in scope `b`: the read gives up after `scan_cap` runs.
+    // The store matches the scope, so the scan cap counts the runs in scope: with 60 in
+    // scope `a`, a cap of 25 stops the read there, short of `max_runs`.
+    let mut q = HistoryQuery::new(WORKFLOW, Some(Scope::new("project", "a")), &opts, fx.now());
+    q.scan_cap = 25;
+    let ended = src.ended_runs(&q).unwrap();
+    assert_eq!(ended.runs.len(), 25);
+    assert!(ended.truncated, "stopped at the scan cap");
+
+    // No run is in scope `b`: the store gives none, so the read ends untruncated.
     let mut q = HistoryQuery::new(WORKFLOW, Some(Scope::new("project", "b")), &opts, fx.now());
     q.scan_cap = 25;
     let ended = src.ended_runs(&q).unwrap();
     assert!(ended.runs.is_empty());
-    assert!(ended.truncated, "stopped at the scan cap");
+    assert!(!ended.truncated);
 
     // With a cap above the history, the read reaches the end and isn't truncated.
     q.scan_cap = 1_000;

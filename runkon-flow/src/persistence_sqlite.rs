@@ -6060,23 +6060,26 @@ mod tests {
                 [&d],
             )
             .unwrap();
+        // Ids made in one millisecond have no set order, so compare sorted.
         let ids = |filter: &RunFilter| -> Vec<String> {
-            p.list_runs(filter, None, 10)
+            let mut ids: Vec<String> = p
+                .list_runs(filter, None, 10)
                 .unwrap()
                 .into_iter()
                 .map(|r| r.id)
-                .collect()
+                .collect();
+            ids.sort();
+            ids
         };
-        assert_eq!(
-            ids(&RunFilter::new().input_equals("repo", "x")),
-            vec![c.clone(), a.clone()]
-        );
+        let mut want = vec![c.clone(), a.clone()];
+        want.sort();
+        assert_eq!(ids(&RunFilter::new().input_equals("repo", "x")), want);
         assert!(ids(&RunFilter::new().input_equals("repo", "z")).is_empty());
         assert!(ids(&RunFilter::new().input_equals("other", "x")).is_empty());
         let both = RunFilter::new()
             .input_equals("repo", "x")
             .statuses([WorkflowRunStatus::Pending, WorkflowRunStatus::Running]);
-        assert_eq!(ids(&both), vec![c, a]);
+        assert_eq!(ids(&both), want);
     }
 
     /// More run ids than one query binds are read in chunks, still in order.
