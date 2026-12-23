@@ -960,7 +960,10 @@ fn a_queued_run_takes_the_queue_path_with_a_hook_set(open: Open) {
     assert!(matches!(resumed, RunResumed::Runner { .. }), "{resumed:?}");
     assert!(calls(&resumes).is_empty());
     // An item that isn't parked is refused as before, and the hook isn't called either.
-    let refused = refusal(ops.resume(&run, &ResumeRun::default(), now()));
+    let other = s.run();
+    s.set_status(&other, WorkflowRunStatus::Failed);
+    s.item_running(2, &other);
+    let refused = refusal(ops.resume(&other, &ResumeRun::default(), now()));
     assert_eq!(refused.code, RefusalCode::RunNotResumable);
     assert!(calls(&resumes).is_empty());
 }
