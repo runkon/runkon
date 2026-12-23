@@ -2,7 +2,8 @@
 //!
 //! Every check runs with runkon-pool's `InMemoryPoolStore`, and those of a pool's size at the
 //! step boundary (#386) with its `SqlitePoolStore` too. The checks that suspend and resume a
-//! run also run against both workflow backends (in-memory and SQLite).
+//! run also run against both workflow backends (in-memory and SQLite), and so do those of the
+//! `external` wait a step on an external pool records (#416).
 
 mod common;
 
@@ -34,7 +35,10 @@ use runkon_flow::traits::persistence::prelude::*;
 use runkon_flow::traits::persistence::{GateAnswer, GateStepInfo, NewRun, NewStep, StepUpdate};
 use runkon_flow::traits::run_context::RunContext;
 use runkon_flow::traits::script_env_provider::NoOpScriptEnvProvider;
-use runkon_flow::types::{GatePlace, WaitingOn, WorkflowResult, WorkflowRun, NO_AGENT_POOL};
+use runkon_flow::types::{
+    GatePlace, NewRunWait, RunWaitKind, RunWaitRow, WaitingOn, WorkflowResult, WorkflowRun,
+    NO_AGENT_POOL,
+};
 use runkon_flow::{
     CancellationReason, ChildRunInput, FlowEngine, FlowEngineBuilder, ItemProviderRegistry,
     LongToolCalls, RunCancellationCause, ToolCallReporter,
@@ -98,6 +102,9 @@ against_both_backends!(
     a_suspending_root_gives_back_its_grandchilds_place,
     a_suspending_root_gives_back_its_childs_place_when_it_last_waited_for_its_own,
     a_suspending_run_leaves_the_place_of_an_unrelated_waiting_run,
+    a_step_on_an_external_pool_records_an_external_wait_of_its_own,
+    cancelling_a_run_on_an_external_pool_closes_its_wait,
+    a_run_start_closes_an_external_wait_a_dead_engine_left_open,
 );
 
 // ---------------------------------------------------------------------------
@@ -3738,4 +3745,166 @@ against_both_pool_stores!(a_cancelled_script_step_is_killed_and_frees_its_place)
 #[test]
 fn a_cancelled_script_step_is_killed_and_frees_its_place_in_sqlite() {
     a_cancelled_script_step_is_killed_and_frees_its_place_on(sqlite(), pool_store);
+}
+
+// ---------------------------------------------------------------------------
+// External pools (#416)
+// ---------------------------------------------------------------------------
+
+/// The agent pool with one place, and the external pool `ci`.
+fn external_pool_store() -> Pools {
+    let specs = vec![PoolSpec::new("agent", 1), PoolSpec::new("ci", 0).external()];
+    Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"))
+}
+
+/// The run's `external` waits, in the order they were opened.
+fn external_waits(p: &Arc<dyn WorkflowPersistence>, run_id: &str) -> Vec<RunWaitRow> {
+    let mut waits: Vec<RunWaitRow> = p
+        .run_waits(&[run_id.to_string()])
+        .expect("run_waits")
+        .into_iter()
+        .filter(|w| w.kind == RunWaitKind::External)
+        .collect();
+    waits.sort_by(|a, b| a.started_at.cmp(&b.started_at).then(a.id.cmp(&b.id)));
+    waits
+}
+
+/// The id of the run's row of `step`.
+fn step_id(h: &Harness, run_id: &str, step: &str) -> String {
+    h.steps(run_id)
+        .into_iter()
+        .find(|s| s.step_name == step)
+        .map(|s| s.id)
+        .expect("the step has a row")
+}
+
+/// Each step on the external pool gets an `external` wait with its own row and the pool's key,
+/// open while it runs and closed at the next boundary (also when the next step keeps the
+/// place) or at the run's end. A step on a limited pool, or with none, records nothing.
+fn a_step_on_an_external_pool_records_an_external_wait_of_its_own(p: Arc<dyn WorkflowPersistence>) {
+    let store = external_pool_store();
+    let def = make_def(
+        "wf",
+        vec![
+            call("a", Some("ci")),
+            call("b", Some("ci")),
+            call("c", None),
+            script("s", "true", None),
+            call("d", Some("ci")),
+        ],
+    );
+    let h = Harness::new(Arc::clone(&p), &store, &[]);
+    let run = h.new_run("wf", None);
+    // What each step saw of the run's open external waits, as `(step row, pool)`.
+    type OpenWaits = Arc<Mutex<HashMap<String, Vec<(Option<String>, String)>>>>;
+    let open: OpenWaits = Arc::default();
+    for step in ["a", "b", "c", "d"] {
+        let (open, p, run_id) = (Arc::clone(&open), Arc::clone(&p), run.id.clone());
+        h.probe.during(step, move |_| {
+            let seen = external_waits(&p, &run_id)
+                .into_iter()
+                .filter(|w| w.ended_at.is_none())
+                .map(|w| (w.step_id, w.detail))
+                .collect();
+            open.lock().unwrap().insert(step.to_string(), seen);
+        });
+    }
+    let mut state = h.state(&run.id, "wf");
+    let result = h.engine.run(&def, &mut state).expect("run");
+    assert!(result.all_succeeded, "{result:?}");
+
+    let row = |step: &str| Some(step_id(&h, &run.id, step));
+    let open = open.lock().unwrap();
+    for step in ["a", "b", "d"] {
+        assert_eq!(open[step], [(row(step), "ci".to_string())], "{step}");
+    }
+    assert!(open["c"].is_empty(), "the agent pool is limited");
+
+    let waits = external_waits(&p, &run.id);
+    let recorded: Vec<(Option<String>, &str, bool)> = waits
+        .iter()
+        .map(|w| (w.step_id.clone(), w.detail.as_str(), w.ended_at.is_some()))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (row("a"), "ci", true),
+            (row("b"), "ci", true),
+            (row("d"), "ci", true),
+        ],
+        "one wait per step, each closed"
+    );
+    assert!(places(&store).is_empty());
+}
+
+/// A run cancelled while a step holds an external place closes the step's wait.
+fn cancelling_a_run_on_an_external_pool_closes_its_wait(p: Arc<dyn WorkflowPersistence>) {
+    let store = external_pool_store();
+    let h = Harness::new(Arc::clone(&p), &store, &[]);
+    let def = make_def("wf", vec![call("cancel", Some("ci"))]);
+    let run = h.new_run("wf", None);
+    *h.probe.cancel_run.lock().unwrap() = Some(run.id.clone());
+    let mut state = h.state(&run.id, "wf");
+    let _ = h.engine.run(&def, &mut state);
+    assert_eq!(h.run(&run.id).status, WorkflowRunStatus::Cancelled);
+    let waits = external_waits(&p, &run.id);
+    assert_eq!(waits.len(), 1, "{waits:?}");
+    assert_eq!(waits[0].step_id, Some(step_id(&h, &run.id, "cancel")));
+    assert!(waits[0].ended_at.is_some(), "the cancel closed it");
+    assert!(places(&store).is_empty());
+}
+
+/// An `external` wait left open by an engine that died is closed when the run starts again.
+fn a_run_start_closes_an_external_wait_a_dead_engine_left_open(p: Arc<dyn WorkflowPersistence>) {
+    let store = external_pool_store();
+    let h = Harness::new(Arc::clone(&p), &store, &[]);
+    let run = h.new_run("wf", None);
+    let stale = NewRunWait {
+        run_id: run.id.clone(),
+        step_id: None,
+        kind: RunWaitKind::External,
+        detail: "ci".to_string(),
+        started_at: chrono::Utc::now(),
+    };
+    p.open_run_wait(stale)
+        .expect("open_run_wait")
+        .expect("the store records waits");
+    let mut state = h.state(&run.id, "wf");
+    let def = make_def("wf", vec![call("a", None)]);
+    let result = h.engine.run(&def, &mut state).expect("run");
+    assert!(result.all_succeeded);
+    let waits = external_waits(&p, &run.id);
+    assert_eq!(waits.len(), 1);
+    assert!(waits[0].ended_at.is_some(), "closed at the run's start");
+}
+
+/// The external pool works on the SQLite pool store too: one wait per step, each closed.
+#[test]
+fn an_external_pool_on_the_sqlite_pool_store_records_its_waits() {
+    let store = SqlitePoolStore::open(
+        Path::new(":memory:"),
+        vec![PoolSpec::new("agent", 1), PoolSpec::new("ci", 0).external()],
+    )
+    .expect("open");
+    store.migrate().expect("migrate");
+    let store: Pools = Arc::new(store);
+    let p = memory();
+    let h = Harness::new(Arc::clone(&p), &store, &[]);
+    let (run_id, result) = h.start(&make_def(
+        "wf",
+        vec![call("a", Some("ci")), call("b", Some("ci"))],
+    ));
+    assert!(result.all_succeeded);
+    let steps: Vec<Option<String>> = external_waits(&p, &run_id)
+        .into_iter()
+        .inspect(|w| assert!(w.ended_at.is_some() && w.detail == "ci"))
+        .map(|w| w.step_id)
+        .collect();
+    assert_eq!(
+        steps,
+        [
+            Some(step_id(&h, &run_id, "a")),
+            Some(step_id(&h, &run_id, "b"))
+        ]
+    );
 }

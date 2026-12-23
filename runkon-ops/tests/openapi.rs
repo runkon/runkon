@@ -142,6 +142,7 @@ fn the_schemas_match_the_json() {
             "invalid_pool_id",
             "invalid_until",
             "capacity_too_large",
+            "pool_unlimited",
             "item_not_found",
             "invalid_item_id",
             "anchor_not_found",

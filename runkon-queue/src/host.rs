@@ -952,6 +952,7 @@ mod tests {
             generation: 1,
             lease_until: crate::test_util::t0(),
             granted_at: crate::test_util::t0(),
+            external: false,
         };
         let gate_place = GatePlace {
             pool: PoolKey::new("merge"),
@@ -1020,6 +1021,7 @@ mod tests {
                 generation: 1,
                 lease_until: crate::test_util::t0(),
                 granted_at: crate::test_util::t0(),
+                external: false,
             }),
             agent_pool: None,
             pool_priority: 0,

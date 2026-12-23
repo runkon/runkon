@@ -212,7 +212,9 @@ where
                 return;
             }
             let taken = u32::try_from(status.places.len()).unwrap_or(u32::MAX);
-            if status.capacity <= taken || status.waiters.is_empty() {
+            // An unlimited pool (no capacity) is never full.
+            let full = status.capacity.is_some_and(|capacity| capacity <= taken);
+            if full || status.waiters.is_empty() {
                 continue;
             }
             if self.hold_active(&status.pool, now) {

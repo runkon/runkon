@@ -19,15 +19,27 @@ pub(crate) struct Override {
     pub(crate) until: Option<DateTime<Utc>>,
 }
 
+/// The capacity [`Capacities::capacity_for`] gives an unlimited pool: the stores' grant
+/// rules treat it as a pool that never fills, so every holder is granted at once, nobody
+/// waits, and [`grantable`](crate::PoolStore::grantable) returns every waiter left in line.
+pub(crate) const UNLIMITED: u32 = u32::MAX;
+
 /// One key's or pattern's stored capacity: a default (from the specs of the latest open
 /// that listed it) and an optional override (from `set_capacity`). A stored entry always
-/// has at least one of the two. An override past its time limit stays stored and is ignored:
+/// has at least one of the two. An entry the latest open recorded as unlimited (or
+/// external, which implies it) has no size: its default is stored as 0 and an override
+/// on it is ignored. An override past its time limit stays stored and is ignored:
 /// expiry is worked out from the caller's `now` and never written, so a read needs no write
 /// and both backends agree whatever order the callers' times come in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct Entry {
     pub(crate) default: Option<u32>,
     pub(crate) override_: Option<Override>,
+    /// The pools it sizes have no limit.
+    pub(crate) unlimited: bool,
+    /// The pools it sizes are external: holding one is a wait for an outside source.
+    /// Implies `unlimited`.
+    pub(crate) external: bool,
 }
 
 impl Entry {
@@ -38,9 +50,31 @@ impl Entry {
             .filter(|o| o.until.is_none_or(|until| truncate(now) < until))
     }
 
-    /// The capacity in force at `now`: the live override if there is one, else the default.
+    /// The capacity in force at `now`: [`UNLIMITED`] for an unlimited entry, else the live
+    /// override if there is one, else the default.
     fn in_force(&self, now: DateTime<Utc>) -> Option<u32> {
+        if self.unlimited {
+            return Some(UNLIMITED);
+        }
         self.live_override(now).map(|o| o.capacity).or(self.default)
+    }
+
+    /// The capacity in force as reported: `None` for an unlimited entry.
+    fn reported(&self, now: DateTime<Utc>) -> Option<u32> {
+        if self.unlimited {
+            None
+        } else {
+            self.in_force(now)
+        }
+    }
+
+    /// The default and live override as reported: neither for an unlimited entry.
+    fn reported_parts(&self, now: DateTime<Utc>) -> (Option<u32>, Option<Override>) {
+        if self.unlimited {
+            (None, None)
+        } else {
+            (self.default, self.live_override(now))
+        }
     }
 }
 
@@ -81,6 +115,10 @@ impl Capacities {
             if entry.default.is_none() && entry.override_.is_none() {
                 continue;
             }
+            let entry = Entry {
+                unlimited: entry.unlimited || entry.external,
+                ..entry
+            };
             *capacities.entry_mut(&key) = entry;
         }
         capacities
@@ -111,19 +149,49 @@ impl Capacities {
         &mut self.patterns[at].1
     }
 
-    /// Record `specs` as defaults: an upsert of each spec's default that keeps any
-    /// override, and leaves entries the specs don't list as they are.
+    /// Record `specs` as defaults: an upsert of each spec's default and kind that keeps
+    /// any override, and leaves entries the specs don't list as they are. The one exception:
+    /// a key recorded as unlimited loses its override, which could neither count nor be
+    /// reset there.
     pub(crate) fn record_defaults(&mut self, specs: &[PoolSpec]) {
         for spec in specs {
-            self.entry_mut(spec.key.as_str()).default = Some(spec.capacity);
+            let unlimited = spec.is_unlimited();
+            let entry = self.entry_mut(spec.key.as_str());
+            entry.default = Some(spec.capacity);
+            entry.unlimited = unlimited;
+            entry.external = spec.external;
+            if unlimited {
+                entry.override_ = None;
+            }
         }
+    }
+
+    /// The entry stored under `key` itself, exact or pattern.
+    fn own_entry(&self, key: &PoolKey) -> Option<&Entry> {
+        if key.is_pattern() {
+            self.patterns.iter().find(|(p, _)| p == key).map(|(_, e)| e)
+        } else {
+            self.exact.get(key.as_str())
+        }
+    }
+
+    /// [`PoolError::Unlimited`] when `key`'s size can't be set or reset at `now`: its own
+    /// entry is unlimited, or it is a concrete key that an unlimited entry sizes.
+    fn refuse_unlimited(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<(), PoolError> {
+        let own = self.own_entry(key).is_some_and(|e| e.unlimited);
+        let sized = !key.is_pattern() && self.winner(key, now).is_some_and(|(_, e)| e.unlimited);
+        if own || sized {
+            return Err(PoolError::Unlimited(key.clone()));
+        }
+        Ok(())
     }
 
     /// Replace `key`'s override with `capacity` until `until`, creating its entry if it has
     /// none.
     ///
-    /// Errors: [`PoolError::InvalidSpec`] for a bad key, and [`PoolError::InvalidUntil`].
-    /// Neither changes anything.
+    /// Errors, checked in this order: [`PoolError::InvalidSpec`] for a bad key,
+    /// [`PoolError::InvalidUntil`], and [`PoolError::Unlimited`] for a key whose own entry is
+    /// unlimited or a concrete key an unlimited entry sizes. None changes anything.
     pub(crate) fn set_override(
         &mut self,
         key: &PoolKey,
@@ -133,6 +201,7 @@ impl Capacities {
     ) -> Result<(), PoolError> {
         key.validate()?;
         let until = override_until(until, now)?;
+        self.refuse_unlimited(key, now)?;
         self.entry_mut(key.as_str()).override_ = Some(Override { capacity, until });
         Ok(())
     }
@@ -140,13 +209,15 @@ impl Capacities {
     /// Clear `key`'s override, returning whether it had one that counted at `now`. One past
     /// its time limit is removed too. An entry left with no default is removed.
     ///
-    /// Errors: [`PoolError::InvalidSpec`] for a bad key.
+    /// Errors: [`PoolError::InvalidSpec`] for a bad key, and [`PoolError::Unlimited`] as
+    /// for [`set_override`](Self::set_override). Neither changes anything.
     pub(crate) fn clear_override(
         &mut self,
         key: &PoolKey,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
         key.validate()?;
+        self.refuse_unlimited(key, now)?;
         let text = key.as_str();
         let entry = if key.is_pattern() {
             self.patterns
@@ -194,9 +265,9 @@ impl Capacities {
         resolve_sizing(pool, exact, patterns)
     }
 
-    /// The capacity in force for a concrete key at `now`: the winning entry's override, else its
-    /// default (exact beats pattern, the longest pattern wins), else
-    /// [`PoolError::UnknownPool`].
+    /// The capacity in force for a concrete key at `now`: [`UNLIMITED`] when the winning
+    /// entry is unlimited, else its override, else its default (exact beats pattern, the
+    /// longest pattern wins), else [`PoolError::UnknownPool`].
     pub(crate) fn capacity_for(
         &self,
         pool: &PoolKey,
@@ -207,6 +278,18 @@ impl Capacities {
             .ok_or_else(|| PoolError::UnknownPool(pool.clone()))
     }
 
+    /// Whether the entry that sizes a concrete key at `now` is external. `false` for a pool
+    /// nothing sizes, so it never errors.
+    pub(crate) fn is_external(&self, pool: &PoolKey, now: DateTime<Utc>) -> bool {
+        self.winner(pool, now).is_some_and(|(_, e)| e.external)
+    }
+
+    /// `place` with its `external` flag set from the capacities in force at `now`.
+    pub(crate) fn mark(&self, mut place: Place, now: DateTime<Utc>) -> Place {
+        place.external = self.is_external(&place.pool, now);
+        place
+    }
+
     /// What `sizes` reports at `now`: every entry, exact or pattern, with a capacity in
     /// force, in key order, each with its default and live override.
     pub(crate) fn sizes(&self, now: DateTime<Utc>) -> Vec<PoolSize> {
@@ -215,11 +298,14 @@ impl Capacities {
         let mut sizes: Vec<PoolSize> = exact
             .chain(patterns)
             .filter_map(|(key, entry)| {
-                let live = entry.live_override(now);
+                entry.in_force(now)?;
+                let (default, live) = entry.reported_parts(now);
                 Some(PoolSize {
                     key,
-                    capacity: entry.in_force(now)?,
-                    default_capacity: entry.default,
+                    capacity: entry.reported(now),
+                    unlimited: entry.unlimited,
+                    external: entry.external,
+                    default_capacity: default,
                     override_capacity: live.map(|o| o.capacity),
                     override_until: live.and_then(|o| o.until),
                 })
@@ -232,7 +318,9 @@ impl Capacities {
     /// What `status` reports at `now`: every exact-key entry with a capacity in force and
     /// every pool in `stored` (those with places or waiters), in key order, each with the
     /// capacity in force, the entry that sizes it and that entry's default and live
-    /// override. A stored pool that no entry matches has capacity 0 and none of these.
+    /// override. A stored pool that no entry matches has capacity 0 and none of these. An
+    /// unlimited pool has no capacity, default or override. Each place's `external` flag is
+    /// set from the entry that sizes its pool.
     /// `load` returns a pool's places (ordered by holder) and waiters (in grant order).
     pub(crate) fn statuses(
         &self,
@@ -249,16 +337,25 @@ impl Capacities {
         keys.extend(stored);
         keys.into_iter()
             .map(|pool| {
-                let (places, waiters) = load(&pool)?;
+                let (mut places, waiters) = load(&pool)?;
                 let (sized_by, entry) = self
                     .winner(&pool, now)
                     .map(|(key, entry)| (key.clone(), *entry))
                     .unzip();
                 let entry = entry.unwrap_or_default();
-                let live = entry.live_override(now);
+                for place in &mut places {
+                    place.external = entry.external;
+                }
+                let (default, live) = entry.reported_parts(now);
                 Ok(PoolStatus {
-                    capacity: entry.in_force(now).unwrap_or(0),
-                    default_capacity: entry.default,
+                    capacity: if entry.unlimited {
+                        None
+                    } else {
+                        Some(entry.in_force(now).unwrap_or(0))
+                    },
+                    unlimited: entry.unlimited,
+                    external: entry.external,
+                    default_capacity: default,
                     override_capacity: live.map(|o| o.capacity),
                     override_until: live.and_then(|o| o.until),
                     sized_by,
@@ -370,7 +467,8 @@ pub(crate) fn must_wait(
 }
 
 /// Whether a holder that asks again with `reacquire` keeps its place: the pool, with
-/// `taken` places of which one is the holder's, isn't over its `capacity`. One that doesn't
+/// `taken` places of which one is the holder's, isn't over its `capacity` (always so for
+/// an unlimited pool, whose capacity is [`UNLIMITED`]). One that doesn't
 /// gives the place back and asks as a holder with none.
 pub(crate) fn keeps_place(taken: u32, capacity: u32) -> bool {
     taken <= capacity
@@ -458,14 +556,14 @@ mod tests {
     fn statuses_lists_exact_and_stored_pools_once_each() {
         let c = caps(&[("agent", 2), ("check", 1), ("merge:*", 3)]).unwrap();
         let stored = ["merge:a", "agent", "gone"].map(PoolKey::new);
-        let listed: Vec<(String, u32)> = c
+        let listed: Vec<(String, Option<u32>)> = c
             .statuses(t0(), stored, |_| Ok((Vec::new(), Vec::new())))
             .unwrap()
             .into_iter()
             .map(|s| (s.pool.to_string(), s.capacity))
             .collect();
         let expected = [("agent", 2), ("check", 1), ("gone", 0), ("merge:a", 3)];
-        assert_eq!(listed, expected.map(|(k, n)| (k.to_string(), n)));
+        assert_eq!(listed, expected.map(|(k, n)| (k.to_string(), Some(n))));
     }
 
     #[test]
@@ -544,7 +642,12 @@ mod tests {
                 capacity,
                 until: None,
             });
-            (key.to_string(), Entry { default, override_ })
+            let entry = Entry {
+                default,
+                override_,
+                ..Entry::default()
+            };
+            (key.to_string(), entry)
         };
         let c = Capacities::from_rows([
             row("merge:*", Some(1), None),
@@ -563,7 +666,8 @@ mod tests {
         let mut c = caps(&[("agent", 2), ("merge:*", 1)]).unwrap();
         c.set_override(&PoolKey::new("agent"), 5, None, t0())
             .unwrap();
-        let listed: Vec<(String, u32, Option<u32>, Option<u32>)> = c
+        type Listed = Vec<(String, Option<u32>, Option<u32>, Option<u32>)>;
+        let listed: Listed = c
             .statuses(t0(), ["merge:a", "gone"].map(PoolKey::new), |_| {
                 Ok((Vec::new(), Vec::new()))
             })
@@ -581,9 +685,9 @@ mod tests {
         assert_eq!(
             listed,
             vec![
-                ("agent".to_string(), 5, Some(2), Some(5)),
-                ("gone".to_string(), 0, None, None),
-                ("merge:a".to_string(), 1, Some(1), None),
+                ("agent".to_string(), Some(5), Some(2), Some(5)),
+                ("gone".to_string(), Some(0), None, None),
+                ("merge:a".to_string(), Some(1), Some(1), None),
             ]
         );
     }
@@ -597,10 +701,14 @@ mod tests {
         let status = statuses.into_iter().find(|s| s.pool == pool).unwrap();
         assert_eq!(
             c.capacity_for(&pool, now).ok(),
-            status.sized_by.as_ref().map(|_| status.capacity),
+            status
+                .sized_by
+                .as_ref()
+                .map(|_| status.capacity.unwrap_or(UNLIMITED)),
             "status and acquire agree"
         );
-        (status.capacity, status.sized_by.map(|k| k.to_string()))
+        let capacity = status.capacity.expect("a limited pool");
+        (capacity, status.sized_by.map(|k| k.to_string()))
     }
 
     #[test]
@@ -645,8 +753,8 @@ mod tests {
                 .statuses(now, [], |_| Ok((Vec::new(), Vec::new())))
                 .unwrap()
                 .remove(0);
-            assert_eq!(c.capacity_for(&agent, now).unwrap(), s.capacity);
-            (s.capacity, s.override_capacity, s.override_until)
+            assert_eq!(Some(c.capacity_for(&agent, now).unwrap()), s.capacity);
+            (s.capacity.unwrap(), s.override_capacity, s.override_until)
         };
         let live = (2, Some(2), Some(until));
         assert_eq!(at(t0()), live);
@@ -687,7 +795,9 @@ mod tests {
         }
         let size = |key: &str, default_capacity: Option<u32>, live: bool| PoolSize {
             key: PoolKey::new(key),
-            capacity: if live { 5 } else { default_capacity.unwrap() },
+            capacity: Some(if live { 5 } else { default_capacity.unwrap() }),
+            unlimited: false,
+            external: false,
             default_capacity,
             override_capacity: live.then_some(5),
             override_until: live.then_some(until),
@@ -835,5 +945,157 @@ mod tests {
         assert!(keeps_place(2, 2));
         assert!(!keeps_place(3, 2));
         assert!(!keeps_place(1, 0));
+    }
+
+    fn unlimited_caps() -> Capacities {
+        Capacities::new(vec![
+            PoolSpec::new("agent", 2),
+            PoolSpec::new("ci", 0).external(),
+            PoolSpec::new("net:*", 0).unlimited(),
+            PoolSpec::new("net:limited", 1),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn an_unlimited_pool_never_fills() {
+        let c = unlimited_caps();
+        assert_eq!(cap(&c, "ci"), Some(UNLIMITED));
+        assert_eq!(cap(&c, "net:a"), Some(UNLIMITED));
+        assert_eq!(
+            cap(&c, "net:limited"),
+            Some(1),
+            "an exact key beats the pattern"
+        );
+        assert!(keeps_place(1000, UNLIMITED));
+        let line: Vec<Waiter> = (0..5)
+            .map(|i| Waiter {
+                holder: Holder::run(format!("w{i}"), "s"),
+                priority: 0,
+                waiting_since: t0(),
+            })
+            .collect();
+        let free = UNLIMITED - 3;
+        assert_eq!(
+            must_wait(&Holder::run("new", "s"), 9, t0(), &line, free),
+            None
+        );
+    }
+
+    #[test]
+    fn external_implies_unlimited_and_is_reported() {
+        let c = unlimited_caps();
+        assert!(c.is_external(&PoolKey::new("ci"), t0()));
+        assert!(!c.is_external(&PoolKey::new("net:a"), t0()));
+        assert!(!c.is_external(&PoolKey::new("agent"), t0()));
+        assert!(!c.is_external(&PoolKey::new("gone"), t0()));
+        let statuses = c
+            .statuses(t0(), ["net:a"].map(PoolKey::new), |_| {
+                Ok((Vec::new(), Vec::new()))
+            })
+            .unwrap();
+        let kinds: Vec<_> = statuses
+            .iter()
+            .map(|s| {
+                (
+                    s.pool.as_str(),
+                    s.capacity,
+                    s.unlimited,
+                    s.external,
+                    s.default_capacity,
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("agent", Some(2), false, false, Some(2)),
+                ("ci", None, true, true, None),
+                ("net:a", None, true, false, None),
+                ("net:limited", Some(1), false, false, Some(1)),
+            ]
+        );
+        let sizes: Vec<_> = c
+            .sizes(t0())
+            .into_iter()
+            .map(|s| (s.key.to_string(), s.capacity, s.unlimited, s.external))
+            .collect();
+        assert_eq!(
+            sizes,
+            [
+                ("agent".to_string(), Some(2), false, false),
+                ("ci".to_string(), None, true, true),
+                ("net:*".to_string(), None, true, false),
+                ("net:limited".to_string(), Some(1), false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_unlimited_size_is_never_set_or_reset() {
+        let mut c = unlimited_caps();
+        for key in ["ci", "net:*", "net:a"] {
+            let key = PoolKey::new(key);
+            assert!(
+                matches!(c.set_override(&key, 3, None, t0()), Err(PoolError::Unlimited(k)) if k == key),
+                "{key}"
+            );
+            assert!(
+                matches!(c.clear_override(&key, t0()), Err(PoolError::Unlimited(k)) if k == key),
+                "{key}"
+            );
+        }
+        assert_eq!(cap(&c, "net:a"), Some(UNLIMITED), "nothing changed");
+        assert!(!c.exact.contains_key("net:a"));
+        // A limited exact key under an unlimited pattern, and a new pattern, may be sized.
+        c.set_override(&PoolKey::new("net:limited"), 4, None, t0())
+            .unwrap();
+        c.set_override(&PoolKey::new("net:sub*"), 2, None, t0())
+            .unwrap();
+        assert_eq!(cap(&c, "net:limited"), Some(4));
+        assert_eq!(cap(&c, "net:sub1"), Some(2), "the longer pattern wins");
+    }
+
+    #[test]
+    fn an_open_recording_a_key_as_unlimited_clears_its_override_and_a_later_one_limits_it() {
+        let mut c = caps(&[("agent", 1)]).unwrap();
+        c.set_override(&PoolKey::new("agent"), 4, None, t0())
+            .unwrap();
+        c.record_defaults(&[PoolSpec::new("agent", 0).unlimited()]);
+        assert_eq!(cap(&c, "agent"), Some(UNLIMITED));
+        assert_eq!(c.exact["agent"].override_, None);
+        c.record_defaults(&[PoolSpec::new("agent", 2)]);
+        assert_eq!(
+            cap(&c, "agent"),
+            Some(2),
+            "back to limited, with no override"
+        );
+    }
+
+    #[test]
+    fn statuses_mark_places_external() {
+        let c = unlimited_caps();
+        let place = |pool: &str| Place {
+            pool: PoolKey::new(pool),
+            holder: Holder::run("r", "s"),
+            token: "t".into(),
+            generation: 1,
+            lease_until: t0(),
+            granted_at: t0(),
+            external: false,
+        };
+        let statuses = c
+            .statuses(t0(), [], |key| Ok((vec![place(key.as_str())], Vec::new())))
+            .unwrap();
+        let marked: Vec<_> = statuses
+            .iter()
+            .map(|s| (s.pool.as_str(), s.places[0].external))
+            .collect();
+        assert_eq!(
+            marked,
+            [("agent", false), ("ci", true), ("net:limited", false)]
+        );
+        assert!(c.mark(place("ci"), t0()).external);
+        assert!(!c.mark(place("net:a"), t0()).external);
     }
 }

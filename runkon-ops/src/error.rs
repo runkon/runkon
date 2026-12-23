@@ -158,6 +158,9 @@ pub enum RefusalCode {
     InvalidUntil,
     /// The capacity is over the host's limit.
     CapacityTooLarge,
+    /// The pool is unlimited (an unlimited or external pool, or one an unlimited pattern
+    /// sizes), so it has no size to set or reset.
+    PoolUnlimited,
     /// No queue item has the id.
     ItemNotFound,
     /// The text isn't the id of a queue item.
@@ -230,6 +233,7 @@ impl RefusalCode {
             Self::InvalidPoolId => "invalid_pool_id",
             Self::InvalidUntil => "invalid_until",
             Self::CapacityTooLarge => "capacity_too_large",
+            Self::PoolUnlimited => "pool_unlimited",
             Self::ItemNotFound => "item_not_found",
             Self::InvalidItemId => "invalid_item_id",
             Self::AnchorNotFound => "anchor_not_found",
@@ -286,6 +290,7 @@ impl RefusalCode {
             Self::InvalidPoolId
             | Self::InvalidUntil
             | Self::CapacityTooLarge
+            | Self::PoolUnlimited
             | Self::InvalidItemId
             | Self::InvalidPlacement
             | Self::InvalidAfter
@@ -358,6 +363,7 @@ mod tests {
             RefusalCode::InvalidPoolId,
             RefusalCode::InvalidUntil,
             RefusalCode::CapacityTooLarge,
+            RefusalCode::PoolUnlimited,
             RefusalCode::ItemNotFound,
             RefusalCode::InvalidItemId,
             RefusalCode::AnchorNotFound,
@@ -399,6 +405,7 @@ mod tests {
             (RefusalCode::InvalidPoolId, RefusalKind::Invalid),
             (RefusalCode::InvalidUntil, RefusalKind::Invalid),
             (RefusalCode::CapacityTooLarge, RefusalKind::Invalid),
+            (RefusalCode::PoolUnlimited, RefusalKind::Invalid),
             (RefusalCode::ItemNotFound, RefusalKind::NotFound),
             (RefusalCode::InvalidItemId, RefusalKind::Invalid),
             (RefusalCode::AnchorNotFound, RefusalKind::NotFound),

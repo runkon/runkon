@@ -30,6 +30,17 @@
 //!   [`reacquire`](PoolStore::reacquire). A capacity of 0 makes every new `acquire` wait.
 //!   Only [`reinstate`](PoolStore::reinstate) grants a place over capacity; nobody
 //!   else is then granted until the count is below it.
+//! - **Unlimited and external pools.** A spec may record its key as unlimited, or as
+//!   external, which implies it ([`PoolSpec::unlimited`](crate::PoolSpec::unlimited),
+//!   [`PoolSpec::external`](crate::PoolSpec::external)). An unlimited pool never fills:
+//!   `acquire` and `reacquire` grant at once, nobody waits, and `grantable` names every
+//!   waiter left in line. Its status and size report `capacity: None` and `unlimited`, with
+//!   no default or override. `set_capacity` and `reset_capacity` refuse a key whose own
+//!   entry is unlimited, or a concrete key an unlimited entry sizes, with
+//!   [`PoolError::Unlimited`]. The one exception to "an open never touches an override":
+//!   an open that records a key as unlimited clears its override, and a later open that
+//!   records it as limited makes it limited again. Every [`Place`] a method returns has
+//!   [`Place::external`] set from the specs in force in the same atomic step.
 //! - **Time limits.** An override with an `until` counts while the caller's `now` (truncated)
 //!   is before it, and no longer at exactly `until`. From then on every method, reads
 //!   included, works as if the override were cleared, with no other call needed. A backend
@@ -250,7 +261,8 @@ pub trait PoolStore: Send + Sync {
     ) -> Result<bool, PoolError>;
 
     /// The waiters next in line for `pool`'s free places: the first `capacity − places`
-    /// waiters in grant order, or none when the pool is full. Reads only; the host
+    /// waiters in grant order (every waiter, for an unlimited pool), or none when the pool
+    /// is full. Reads only; the host
     /// grants each by calling `acquire` for it. `now` decides which overrides still count.
     ///
     /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`.
@@ -269,7 +281,7 @@ pub trait PoolStore: Send + Sync {
     /// through the concrete keys in use. A default a later open no longer lists stays in
     /// force and is listed. An override past its time limit is reported as none. A pool that
     /// holds rows but that nothing stored matches is listed with capacity 0 and `None` for
-    /// the rest.
+    /// the rest. An unlimited pool has capacity `None`.
     fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError>;
 
     /// Every stored key and pattern with its own size, ordered by key, also when no pool it
@@ -298,12 +310,14 @@ pub trait PoolStore: Send + Sync {
     /// `acquire` waits until the count is below the new capacity. 0 is allowed: every
     /// new `acquire` waits. A key with no default becomes known, and is
     /// [`PoolError::UnknownPool`] again once its override ends, unless a pattern matches it.
-    /// An open never changes an override.
+    /// An open never changes an override, except to clear one on a key it records as
+    /// unlimited.
     ///
-    /// Errors: [`PoolError::InvalidSpec`] for an empty key or a `*` that isn't last, and
-    /// [`PoolError::InvalidUntil`] for an `until` that isn't after `now` (both truncated to
-    /// whole microseconds) or is past the year 9999. Neither changes anything, an earlier
-    /// override included.
+    /// Errors: [`PoolError::InvalidSpec`] for an empty key or a `*` that isn't last,
+    /// [`PoolError::Unlimited`] for a key or pattern stored as unlimited or a concrete key an
+    /// unlimited pattern sizes, and [`PoolError::InvalidUntil`] for an `until` that isn't
+    /// after `now` (both truncated to whole microseconds) or is past the year 9999. None
+    /// changes anything, an earlier override included.
     fn set_capacity(
         &self,
         key: &PoolKey,
@@ -318,7 +332,8 @@ pub trait PoolStore: Send + Sync {
     /// override's time limit has passed. A key left with no default is forgotten, and is
     /// [`PoolError::UnknownPool`] again unless a pattern matches it.
     ///
-    /// Errors: [`PoolError::InvalidSpec`] for an empty key or a `*` that isn't last,
-    /// changing nothing.
+    /// Errors: [`PoolError::InvalidSpec`] for an empty key or a `*` that isn't last, and
+    /// [`PoolError::Unlimited`] as for [`set_capacity`](Self::set_capacity), changing
+    /// nothing.
     fn reset_capacity(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<bool, PoolError>;
 }

@@ -15,7 +15,10 @@
 //! time limit passes or [`PoolStore::reset_capacity`] clears it. Every call reads the stored
 //! capacity, so every process on one database agrees. A key is a concrete key (`agent`) or a
 //! pattern (`merge:*`) that gives each concrete key it matches its own capacity;
-//! [`PoolStatus::sized_by`] names the one that sizes a pool. [`PoolStore::status`] reports the
+//! [`PoolStatus::sized_by`] names the one that sizes a pool. A spec can make its pools
+//! [`unlimited`](PoolSpec::unlimited) (every acquire is granted at once, and the size can't
+//! be set) or [`external`](PoolSpec::external) (unlimited, and holding a place is a wait for
+//! an outside source, which [`Place::external`] reports). [`PoolStore::status`] reports the
 //! pools, and [`PoolStore::sizes`] every stored key and pattern, also one no pool uses.
 //! [`PoolKey::id`] turns a key into a [`PoolId`], which fits in a URL path. The `runkon-ops`
 //! crate has the operations a person runs on pools, with labels, checks and refusals.

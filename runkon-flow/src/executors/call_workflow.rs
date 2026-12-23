@@ -395,6 +395,8 @@ pub fn execute_call_workflow(
                     // The descendant this run waited on is resumed here and takes its
                     // granted place itself.
                     state.pools.clear_descendant_grant();
+                    // The row is reused, so it opens the step's external wait itself.
+                    crate::pools::open_external_wait(state, row_id);
                     row_id.clone()
                 }
                 None => super::insert_step_record(
