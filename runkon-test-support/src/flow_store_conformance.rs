@@ -1041,6 +1041,72 @@ macro_rules! flow_store_conformance {
                 );
             }
 
+            /// An input filter keeps the runs whose input has exactly that value, alone and
+            /// with a status filter; a run without the input is a non-match.
+            #[test]
+            fn list_runs_filters_by_input() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let a = new_run(p, None, clock.now());
+                let b = new_run(p, None, clock.now());
+                let c = new_run(p, None, clock.now());
+                let _no_inputs = new_run(p, None, clock.now());
+                let inputs = |v: &str| {
+                    ::std::collections::HashMap::from([("repo".to_string(), v.to_string())])
+                };
+                store.set_run_inputs(&a, &inputs("x"));
+                store.set_run_inputs(&b, &inputs("y"));
+                store.set_run_inputs(&c, &inputs("x"));
+
+                assert_eq!(
+                    page(p, &RunFilter::new().input_equals("repo", "x"), None, 10),
+                    newest_first(&[&a, &c])
+                );
+                assert!(page(p, &RunFilter::new().input_equals("repo", "z"), None, 10).is_empty());
+                assert!(page(p, &RunFilter::new().input_equals("other", "x"), None, 10).is_empty());
+                let both = RunFilter::new()
+                    .input_equals("repo", "x")
+                    .statuses([WorkflowRunStatus::Pending, WorkflowRunStatus::Running]);
+                assert_eq!(page(p, &both, None, 10), newest_first(&[&a, &c]));
+                let none = RunFilter::new()
+                    .input_equals("repo", "x")
+                    .statuses([WorkflowRunStatus::Completed]);
+                assert!(page(p, &none, None, 10).is_empty());
+            }
+
+            /// `created_since` keeps the runs created at or after the time, and combines
+            /// with the other filters.
+            #[test]
+            fn list_runs_filters_by_created_since() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let wait = || std::thread::sleep(std::time::Duration::from_millis(5));
+                let old_a = new_run(p, None, clock.now());
+                let old_b = listed_run(p, "other", None, None, clock.now());
+                wait();
+                let since = ::chrono::Utc::now();
+                wait();
+                let new_a = new_run(p, None, clock.now());
+                let new_b = listed_run(p, "other", None, None, clock.now());
+
+                assert_eq!(
+                    page(p, &RunFilter::new().created_since(since), None, 10),
+                    newest_first(&[&new_a, &new_b])
+                );
+                assert_eq!(
+                    page(p, &RunFilter::new(), None, 10),
+                    newest_first(&[&old_a, &old_b, &new_a, &new_b])
+                );
+                assert_eq!(
+                    page(p, &RunFilter::new().created_since(since).workflow_name("wf"), None, 10),
+                    std::slice::from_ref(&new_a)
+                );
+                let later = ::chrono::Utc::now() + ::chrono::Duration::hours(1);
+                assert!(page(p, &RunFilter::new().created_since(later), None, 10).is_empty());
+            }
+
             /// `get_runs` reads several runs in one call, newest first, each once, leaving
             /// out an id with no run.
             #[test]

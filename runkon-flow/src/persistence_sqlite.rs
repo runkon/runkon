@@ -88,6 +88,7 @@ fn list_runs_query(
     use rusqlite::types::Value;
     // `limit` is at most LIST_RUNS_LIMIT, checked by the caller, so it fits an i64.
     let limit = Value::Integer(limit as i64);
+    let created_floor = filter.created_since_floor();
     let mut params: Vec<Value> = Vec::new();
     let mut select = |status: Option<&str>| {
         let mut conditions: Vec<&str> = Vec::new();
@@ -109,6 +110,10 @@ fn list_runs_query(
                 conditions.push("parent_workflow_run_id = ?");
                 params.push(Value::Text(parent.clone()));
             }
+        }
+        if let Some(floor) = &created_floor {
+            conditions.push("id >= ?");
+            params.push(Value::Text(floor.clone()));
         }
         if let Some((name, value)) = &filter.input {
             // `json_valid` first: a malformed `inputs` value is a non-match, not an error.
@@ -3046,9 +3051,8 @@ mod tests {
         ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
     };
     use crate::engine_error::EngineError;
-    use crate::status::WorkflowRunStatus;
     use crate::traits::persistence::prelude::*;
-    use crate::traits::persistence::{GateAnswer, NewRun, RunStatusWrite};
+    use crate::traits::persistence::{GateAnswer, RunStatusWrite};
 
     fn steps_sql(conn: &rusqlite::Connection) -> String {
         conn.query_row(
@@ -5684,6 +5688,47 @@ mod tests {
         }
     }
 
+    /// `created_since` is a range on the primary key: with an input and a status filter
+    /// too, the read still starts at the window's edge and never scans the table.
+    #[test]
+    fn list_runs_created_since_searches_the_primary_key() {
+        use crate::status::WorkflowRunStatus;
+        use crate::traits::persistence::RunFilter;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_canonical_schema(&conn).unwrap();
+        for i in 0..2000usize {
+            conn.execute(
+                "INSERT INTO workflow_runs \
+                 (id, workflow_name, parent_run_id, status, started_at, inputs) \
+                 VALUES (?1, 'wf', '', 'completed', '2026-01-01T00:00:00Z', '{\"repo\":\"x\"}')",
+                rusqlite::params![ulid::Ulid::from_parts(1_000 + i as u64, 0).to_string()],
+            )
+            .unwrap();
+        }
+        let since = chrono::DateTime::from_timestamp_millis(2_000).unwrap();
+        let filters = [
+            RunFilter::new().created_since(since),
+            RunFilter::new()
+                .created_since(since)
+                .workflow_name("wf")
+                .statuses([WorkflowRunStatus::Completed])
+                .input_equals("repo", "x"),
+        ];
+        for filter in filters {
+            let plan = list_runs_plan(&conn, &filter, None);
+            assert!(
+                !plan.iter().any(|(_, l)| is_full_scan(l)),
+                "{filter:?}: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|(_, l)| l.starts_with("SEARCH workflow_runs") && l.contains("id>?")),
+                "{filter:?}: expected a range on the id: {plan:?}"
+            );
+        }
+    }
+
     /// The page's usage totals come from one grouped read of `workflow_step_usage` that
     /// searches its `run_id` index: never a full scan of the table, and no subquery run
     /// once per run.
@@ -6027,59 +6072,24 @@ mod tests {
         assert!(matches!(err, EngineError::Persistence(_)), "{err:?}");
     }
 
-    /// `RunFilter::input_equals` keeps the runs whose input matches exactly, in each
-    /// status branch, and a run with malformed or no inputs is a non-match, not an error.
+    /// A run with malformed `inputs` is a non-match of `RunFilter::input_equals`, not an
+    /// error. (The matching itself is in the shared conformance cases.)
     #[test]
-    fn list_runs_filters_by_input() {
+    fn list_runs_input_filter_skips_malformed_inputs() {
         use crate::traits::persistence::RunFilter;
         let (p, a) = make_run_db();
-        let mk = |name: &str| {
-            p.create_run(
-                NewRun {
-                    workflow_name: name.to_string(),
-                    parent_run_id: String::new(),
-                    dry_run: false,
-                    trigger: "manual".to_string(),
-                    definition_snapshot: None,
-                    parent_workflow_run_id: None,
-                },
-                chrono::Utc::now(),
-            )
-            .unwrap()
-            .id
-        };
-        let (b, c, d) = (mk("wf"), mk("wf"), mk("wf"));
-        let inputs = |v: &str| HashMap::from([("repo".to_string(), v.to_string())]);
-        p.set_run_inputs(&a, &inputs("x"));
-        p.set_run_inputs(&b, &inputs("y"));
-        p.set_run_inputs(&c, &inputs("x"));
+        p.set_run_inputs(&a, &HashMap::from([("repo".to_string(), "x".to_string())]));
         p.lock()
             .unwrap()
             .execute(
                 "UPDATE workflow_runs SET inputs = '{oops' WHERE id = ?1",
-                [&d],
+                [&a],
             )
             .unwrap();
-        // Ids made in one millisecond have no set order, so compare sorted.
-        let ids = |filter: &RunFilter| -> Vec<String> {
-            let mut ids: Vec<String> = p
-                .list_runs(filter, None, 10)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.id)
-                .collect();
-            ids.sort();
-            ids
-        };
-        let mut want = vec![c.clone(), a.clone()];
-        want.sort();
-        assert_eq!(ids(&RunFilter::new().input_equals("repo", "x")), want);
-        assert!(ids(&RunFilter::new().input_equals("repo", "z")).is_empty());
-        assert!(ids(&RunFilter::new().input_equals("other", "x")).is_empty());
-        let both = RunFilter::new()
-            .input_equals("repo", "x")
-            .statuses([WorkflowRunStatus::Pending, WorkflowRunStatus::Running]);
-        assert_eq!(ids(&both), want);
+        let listed = p
+            .list_runs(&RunFilter::new().input_equals("repo", "x"), None, 10)
+            .unwrap();
+        assert!(listed.is_empty());
     }
 
     /// More run ids than one query binds are read in chunks, still in order.

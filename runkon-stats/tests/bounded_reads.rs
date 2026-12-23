@@ -142,6 +142,26 @@ fn the_history_read_stops_at_max_runs_and_at_the_scan_cap() {
     assert_eq!(ids, sorted);
 }
 
+/// The window reaches the store: runs created before `since` are never read, even for a
+/// scope with no match in the window.
+#[test]
+fn the_store_reads_no_run_from_before_the_window() {
+    let fx = memory();
+    sixty_runs(&fx);
+    let src = fx.src();
+    let opts = StatsOptions::default();
+    let mut q = HistoryQuery::new(WORKFLOW, Some(Scope::new("project", "a")), &opts, fx.now());
+    // The runs' ids carry the real clock; a window that opens after it holds none of them.
+    q.since = chrono::Utc::now() + chrono::Duration::hours(1);
+    q.scan_cap = 1;
+    let ended = src.ended_runs(&q).unwrap();
+    assert!(ended.runs.is_empty());
+    assert!(
+        !ended.truncated,
+        "no in-window run was read, so the cap isn't reached"
+    );
+}
+
 #[test]
 fn a_run_set_over_the_limits_is_refused_before_reading_runs() {
     let fx = memory();

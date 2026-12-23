@@ -620,6 +620,9 @@ pub struct RunFilter {
     /// An input a run must have, as `(name, value)`: the run's `inputs` map holds `name`
     /// with exactly `value`. `None` means any inputs.
     pub input: Option<(String, String)>,
+    /// A lower bound on when a run was created: only runs made at or after this time.
+    /// `None` means no bound.
+    pub created_since: Option<DateTime<Utc>>,
 }
 
 impl RunFilter {
@@ -666,6 +669,22 @@ impl RunFilter {
     pub fn input_equals(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
         self.input = Some((name.into(), value.into()));
         self
+    }
+
+    /// Only runs created at or after `since`. A run's id is a ULID that carries its
+    /// creation time to the millisecond, so a store applies this as a lower bound on the
+    /// id (`id >= floor`), which reads the primary key from the window's edge and never
+    /// the runs before it.
+    pub fn created_since(mut self, since: DateTime<Utc>) -> Self {
+        self.created_since = Some(since);
+        self
+    }
+
+    /// The smallest run id a run created at [`created_since`](Self::created_since) can
+    /// have: the ULID of that millisecond with a zero random part. `None` without a bound.
+    pub fn created_since_floor(&self) -> Option<String> {
+        let ms = u64::try_from(self.created_since?.timestamp_millis()).unwrap_or(0);
+        Some(ulid::Ulid::from_parts(ms, 0).to_string())
     }
 }
 

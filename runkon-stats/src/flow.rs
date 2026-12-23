@@ -30,11 +30,14 @@ const ENDED: [WorkflowRunStatus; 4] = [
 /// included. It reads only through the store traits ([`list_runs`], `get_steps`,
 /// `run_waits`, `child_runs`, `get_runs`, `get_steps_many` and `run_usage_many`), never through SQL.
 ///
-/// - **Ended runs** are read a page of [`list_runs`] at a time, newest first, the scope
-///   matched by the store ([`RunFilter::input_equals`]), and the read stops at the first of: `max_runs` runs kept, a run whose id (a ULID, which carries
-///   the time the run was created) is older than `since`, or `scan_cap` runs scanned,
-///   which marks the result truncated. The store reads no index for a scope, so a rare
-///   scope still reads the runs between its matches, up to `scan_cap`. A run started before `since` is left out too.
+/// - **Ended runs** are read a page of [`list_runs`] at a time, newest first. The store
+///   matches the window and the scope ([`RunFilter::created_since`] and
+///   [`RunFilter::input_equals`]), so it reads only runs created since `since` and a page
+///   holds only runs in scope. The read stops at the first of: `max_runs` runs kept, the
+///   end of the window, or `scan_cap` in-scope runs read, which marks the result
+///   truncated. The scope reads no index, so a rare scope still reads the runs of the
+///   window between its matches, but never one from before it. A run started before
+///   `since` is left out too.
 /// - **Waits** are the store's `workflow_run_waits` rows; trust is lower when the store
 ///   doesn't record them.
 /// - **Costs** are each run's summed usage, its descendants included; a run with no cost
@@ -132,6 +135,9 @@ impl HistorySource for FlowHistory {
         if q.roots_only {
             filter = filter.roots_only();
         }
+        // The store reads only runs created in the window: its ids are ULIDs, so this
+        // is a bound on the primary key, however rare the scope.
+        filter = filter.created_since(q.since);
         if let Some(scope) = &q.scope {
             // The store matches the scope, so a page holds only runs in it.
             filter = filter.input_equals(scope.input.clone(), scope.value.clone());
@@ -151,7 +157,7 @@ impl HistorySource for FlowHistory {
             for run in page {
                 scanned += 1;
                 if id_millis(&run.id).is_some_and(|ms| ms < since_ms) {
-                    // Every later run was created earlier still.
+                    // Past the window's edge; the store's bound should have stopped here.
                     return Ok(out);
                 }
                 let started = WorkflowRun::parse_stored_time(&run.started_at);

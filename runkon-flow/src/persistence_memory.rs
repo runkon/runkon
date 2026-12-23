@@ -615,10 +615,16 @@ impl RunStore for InMemoryWorkflowPersistence {
         limit: usize,
     ) -> Result<Vec<RunSummary>, EngineError> {
         let after = check_list_args(after, limit)?;
+        let created_floor = filter.created_since_floor();
         let store = self.lock()?;
         let mut runs: Vec<&WorkflowRun> = store
             .runs
             .values()
+            .filter(|r| {
+                created_floor
+                    .as_deref()
+                    .is_none_or(|floor| r.id.as_str() >= floor)
+            })
             .filter(|r| after.as_deref().is_none_or(|after| r.id.as_str() < after))
             .filter(|r| filter.include_dismissed || !r.dismissed)
             .filter(|r| filter.statuses.is_empty() || filter.statuses.contains(&r.status))
@@ -1363,30 +1369,6 @@ mod tests {
             definition_snapshot: None,
             parent_workflow_run_id: None,
         }
-    }
-
-    #[test]
-    fn list_runs_filters_by_input() {
-        use crate::traits::persistence::RunFilter;
-        let store = InMemoryWorkflowPersistence::new();
-        let now = chrono::Utc::now();
-        let a = store.create_run(make_new_run("wf"), now).unwrap().id;
-        let b = store.create_run(make_new_run("wf"), now).unwrap().id;
-        let _none = store.create_run(make_new_run("wf"), now).unwrap().id;
-        let inputs = |v: &str| HashMap::from([("repo".to_string(), v.to_string())]);
-        store.set_run_inputs(&a, &inputs("x"));
-        store.set_run_inputs(&b, &inputs("y"));
-        let listed = |name: &str, value: &str| -> Vec<String> {
-            store
-                .list_runs(&RunFilter::new().input_equals(name, value), None, 10)
-                .unwrap()
-                .into_iter()
-                .map(|r| r.id)
-                .collect()
-        };
-        assert_eq!(listed("repo", "x"), vec![a]);
-        assert!(listed("repo", "z").is_empty());
-        assert!(listed("other", "x").is_empty());
     }
 
     fn make_new_step(run_id: &str, name: &str) -> NewStep {
