@@ -69,6 +69,10 @@ cargo run -p runkon-ops --example pools
 RUNKON_TOKEN=secret cargo run -p runkon-http --example token_host
 ```
 
+## Releasing
+
+A release is `conductor workflow run release` from a worktree of the release branch (`release/X.Y.Z-alpha`): conductor's `release` workflow with runkon's release hooks in `.conductor/workflows/`. [docs/releasing.md](docs/releasing.md) has the commands, what each hook does, and the steps by hand.
+
 ## License
 
 Dual-licensed under either of:
