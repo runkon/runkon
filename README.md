@@ -72,7 +72,7 @@ RUNKON_TOKEN=secret cargo run -p runkon-http --example token_host
 
 ## Releasing
 
-A release is `conductor workflow run release` from a worktree of the release branch (`release/X.Y.Z-alpha`): conductor's `release` workflow with runkon's release hooks in `.conductor/workflows/`. [docs/releasing.md](docs/releasing.md) has the commands, what each hook does, and the steps by hand.
+A release is `conductor workflow run release` from a worktree of the release branch (`release/X.Y.Z-alpha`): conductor's `release` workflow with runkon's release hooks in `.conductor/workflows/`. [docs/releasing.md](docs/releasing.md) has the commands, what each hook does, and the steps by hand. [docs/milestones.md](docs/milestones.md) says how a ticket is split and its umbrella marked.
 
 ## License
 
