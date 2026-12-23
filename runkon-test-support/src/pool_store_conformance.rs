@@ -66,6 +66,9 @@
 /// unlimited and external pools granting every `acquire` and `reacquire` at once with no
 /// waiters, listing every holder with no capacity, naming every waiter grantable, refusing
 /// `set_capacity` and `reset_capacity` and marking their places `external`;
+/// process holders waiting in line with runs, joining with a waiter lease, renewing it
+/// with `renew_wait` or `acquire`, being reaped once it runs out (never a waiter with no
+/// lease), and renewing a reaped place as `Stale` without taking one;
 /// idempotent migration; with `reopen`, stores
 /// opened with different specs enforcing the stored capacity, the last open's defaults
 /// winning without touching an override, a dropped default staying and a time limit holding
@@ -744,14 +747,14 @@ macro_rules! pool_store_conformance {
                 let clock = FakeClock::new();
                 let t0 = clock.now();
 
-                assert!(p.join(&key("agent"), &run("a"), 5, t0).expect("join"));
+                assert!(p.join(&key("agent"), &run("a"), 5, None, t0).expect("join"));
                 let status = pool_status(p, "agent", clock.now());
                 assert!(status.places.is_empty(), "join never grants");
                 assert_eq!(status.waiters.len(), 1);
                 assert_eq!(status.waiters[0].priority, 5);
                 assert_eq!(status.waiters[0].waiting_since, t0);
 
-                assert!(!p.join(&key("agent"), &run("a"), 1, clock.advance(5)).expect("join"));
+                assert!(!p.join(&key("agent"), &run("a"), 1, None, clock.advance(5)).expect("join"));
                 let status = pool_status(p, "agent", clock.now());
                 assert_eq!(status.waiters[0].priority, 5, "the first row is kept");
                 assert_eq!(status.waiters[0].waiting_since, t0);
@@ -759,12 +762,12 @@ macro_rules! pool_store_conformance {
                 assert_eq!(grantable_ids(p, "agent", clock.now()), vec!["a".to_string()]);
                 let place = granted(p, "agent", &run("a"), clock.now());
                 assert!(pool_status(p, "agent", clock.now()).waiters.is_empty());
-                assert!(!p.join(&key("agent"), &run("a"), 0, clock.now()).expect("join"));
+                assert!(!p.join(&key("agent"), &run("a"), 0, None, clock.now()).expect("join"));
                 assert!(pool_status(p, "agent", clock.now()).waiters.is_empty(), "a holder doesn't wait");
                 assert_eq!(pool_status(p, "agent", clock.now()).places, vec![place]);
 
                 assert!(matches!(
-                    p.join(&key("nope"), &run("a"), 0, clock.now()),
+                    p.join(&key("nope"), &run("a"), 0, None, clock.now()),
                     Err(PoolError::UnknownPool(_))
                 ));
             }
@@ -839,7 +842,7 @@ macro_rules! pool_store_conformance {
                 let run_holder = Holder::run("run-1", "<start>");
 
                 let place = granted(p, "agent", &item, clock.now());
-                assert!(p.join(&key("agent"), &run_holder, 0, clock.now()).expect("join"));
+                assert!(p.join(&key("agent"), &run_holder, 0, None, clock.now()).expect("join"));
                 let now = clock.advance(10);
                 let moved = p
                     .transfer(&place, &run_holder, lease(), now)
@@ -949,9 +952,9 @@ macro_rules! pool_store_conformance {
                 let p: &dyn PoolStore = &store;
                 let clock = FakeClock::new();
                 let first = clock.now();
-                assert!(p.join(&key("agent"), &run("first"), 0, first).expect("join"));
+                assert!(p.join(&key("agent"), &run("first"), 0, None, first).expect("join"));
                 let now = clock.advance(1);
-                assert!(p.join(&key("agent"), &run("a"), 5, now).expect("join"));
+                assert!(p.join(&key("agent"), &run("a"), 5, None, now).expect("join"));
 
                 let a = p
                     .reinstate(&key("agent"), &run("a"), lease(), now)
@@ -1365,7 +1368,7 @@ macro_rules! pool_store_conformance {
                 granted(p, "agent", &run("b"), last);
                 assert_eq!(pool_status(p, "agent", last).override_until, Some(until));
                 assert_eq!(capacities(p, "agent", last), (3, Some(1), Some(3)));
-                assert!(p.join(&key("agent"), &run("c"), 0, last).expect("join"));
+                assert!(p.join(&key("agent"), &run("c"), 0, None, last).expect("join"));
                 assert_eq!(grantable_ids(p, "agent", last), ["c"]);
 
                 for later in [until, until + ::chrono::Duration::days(30)] {
@@ -1437,7 +1440,7 @@ macro_rules! pool_store_conformance {
                     Err(PoolError::UnknownPool(_))
                 ));
                 assert!(matches!(
-                    p.join(&simulator, &run("c"), 0, until),
+                    p.join(&simulator, &run("c"), 0, None, until),
                     Err(PoolError::UnknownPool(_))
                 ));
                 assert!(matches!(
@@ -1920,13 +1923,249 @@ macro_rules! pool_store_conformance {
                 let p: &dyn PoolStore = &store;
                 let now = FakeClock::new().now();
                 for id in ["a", "b", "c"] {
-                    assert!(p.join(&key("ci"), &run(id), 0, now).expect("join"));
+                    assert!(p.join(&key("ci"), &run(id), 0, None, now).expect("join"));
                 }
                 assert_eq!(grantable_ids(p, "ci", now), ["a", "b", "c"]);
                 assert!(p.set_priority(&key("ci"), &run("c"), -1, now).expect("set_priority"));
                 assert_eq!(grantable_ids(p, "ci", now), ["c", "a", "b"]);
                 assert!(granted(p, "ci", &run("b"), now).external);
                 assert_eq!(grantable_ids(p, "ci", now), ["c", "a"]);
+            }
+
+            fn process(id: &str) -> Holder {
+                Holder::process(id, "ui tests")
+            }
+
+            fn waiter_ids(p: &dyn PoolStore, pool: &str, now: Time) -> Vec<String> {
+                let waiters = pool_status(p, pool, now).waiters;
+                ids(&waiters.into_iter().map(|w| w.holder).collect::<Vec<_>>())
+            }
+
+            /// A process waits in line with runs by priority and `waiting_since`, is
+            /// shown with its kind and label, and takes its place with `acquire` only
+            /// when its turn has come.
+            #[test]
+            fn a_process_waits_in_line_with_runs_and_is_granted_in_order() {
+                let store = ($make_store)(specs(&[("simulator", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let t0 = clock.now();
+                let secs = ::chrono::Duration::seconds;
+
+                let first = granted(p, "simulator", &run("holder"), t0);
+                assert_eq!(acquire(p, "simulator", &run("r1"), 0, t0 + secs(1)), None);
+                assert_eq!(acquire(p, "simulator", &process("p"), 0, t0 + secs(2)), None);
+                assert_eq!(acquire(p, "simulator", &run("r2"), 0, t0 + secs(3)), None);
+                let status = pool_status(p, "simulator", t0 + secs(3));
+                assert_eq!(waiter_ids(p, "simulator", t0), ["r1", "p", "r2"]);
+                let waiter = &status.waiters[1];
+                assert_eq!(waiter.holder, process("p"));
+                assert_eq!((waiter.holder.kind(), waiter.holder.part()), ("process", "ui tests"));
+                assert_eq!(waiter.lease_until, Some(t0 + secs(2) + lease()));
+                assert_eq!(status.waiters[0].lease_until, None, "a run's wait has no lease");
+
+                let now = clock.advance(10);
+                assert!(p.release(&first).expect("release").is_applied());
+                assert_eq!(grantable_ids(p, "simulator", now), ["r1"]);
+                assert_eq!(acquire(p, "simulator", &process("p"), 0, now), None, "r1 is ahead");
+                let r1 = granted(p, "simulator", &run("r1"), now);
+                assert!(p.release(&r1).expect("release").is_applied());
+                assert_eq!(grantable_ids(p, "simulator", now), ["p"]);
+                assert_eq!(acquire(p, "simulator", &run("r2"), 0, now), None, "p is ahead");
+                let place = granted(p, "simulator", &process("p"), now);
+                assert_eq!(place.holder, process("p"));
+                assert_eq!(waiter_ids(p, "simulator", now), ["r2"]);
+                assert_eq!(pool_status(p, "simulator", now).places, vec![place]);
+            }
+
+            /// `join` takes a waiter lease from a process, and none from a run or a queue
+            /// item; a lease that doesn't fit is refused and changes nothing. A second
+            /// `join` keeps the process's row and moves its lease on.
+            #[test]
+            fn join_takes_a_waiter_lease_only_for_a_process() {
+                let store = ($make_store)(specs(&[("simulator", 0)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let t0 = clock.now();
+                let pool = key("simulator");
+                let some = Some(lease());
+                for (holder, lease) in [
+                    (process("p"), None),
+                    (process("p"), Some(::chrono::Duration::zero())),
+                    (run("r"), some),
+                    (Holder::queue_item("q", "merge"), some),
+                ] {
+                    assert!(
+                        matches!(p.join(&pool, &holder, 0, lease, t0), Err(PoolError::InvalidLease(_))),
+                        "{holder:?} {lease:?}"
+                    );
+                }
+                assert!(pool_status(p, "simulator", t0).waiters.is_empty(), "nothing changed");
+                assert!(matches!(
+                    p.join(&key("nope"), &process("p"), 0, some, t0),
+                    Err(PoolError::UnknownPool(_))
+                ));
+
+                assert!(p.join(&pool, &process("p"), 4, some, t0).expect("join"));
+                let waiter = pool_status(p, "simulator", t0).waiters.remove(0);
+                assert_eq!(waiter.lease_until, Some(t0 + lease()));
+
+                let later = clock.advance(5);
+                assert!(!p.join(&pool, &process("p"), 9, some, later).expect("join"));
+                let again = pool_status(p, "simulator", later).waiters.remove(0);
+                assert_eq!((again.priority, again.waiting_since), (4, t0), "the row is kept");
+                assert_eq!(again.lease_until, Some(later + lease()), "the lease moves on");
+            }
+
+            /// `renew_wait` extends a waiting process's lease and nothing else, returns
+            /// `false` for a process that isn't waiting, and refuses a run.
+            #[test]
+            fn renew_wait_extends_a_waiting_process_lease() {
+                let store = ($make_store)(specs(&[("simulator", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let t0 = clock.now();
+                let pool = key("simulator");
+                let place = granted(p, "simulator", &run("holder"), t0);
+                assert!(p.join(&pool, &process("p"), 2, Some(lease()), t0).expect("join"));
+                assert!(p.join(&pool, &run("r"), 3, None, t0).expect("join"));
+
+                let now = clock.advance(30);
+                assert!(p.renew_wait(&pool, &process("p"), lease(), now).expect("renew_wait"));
+                let waiter = pool_status(p, "simulator", now).waiters.remove(0);
+                assert_eq!(waiter.holder, process("p"));
+                assert_eq!((waiter.priority, waiter.waiting_since), (2, t0));
+                assert_eq!(waiter.lease_until, Some(now + lease()));
+
+                assert!(!p.renew_wait(&pool, &process("other"), lease(), now).expect("renew_wait"));
+                for holder in [run("r"), Holder::queue_item("q", "merge")] {
+                    assert!(matches!(
+                        p.renew_wait(&pool, &holder, lease(), now),
+                        Err(PoolError::InvalidLease(_))
+                    ));
+                }
+                assert!(matches!(
+                    p.renew_wait(&pool, &process("p"), ::chrono::Duration::zero(), now),
+                    Err(PoolError::InvalidLease(_))
+                ));
+                assert!(matches!(
+                    p.renew_wait(&key("nope"), &process("p"), lease(), now),
+                    Err(PoolError::UnknownPool(_))
+                ));
+                assert_eq!(
+                    pool_status(p, "simulator", now).waiters[0].lease_until,
+                    Some(now + lease()),
+                    "a refused renew_wait changes nothing"
+                );
+
+                assert!(p.release(&place).expect("release").is_applied());
+                granted(p, "simulator", &process("p"), now);
+                assert!(
+                    !p.renew_wait(&pool, &process("p"), lease(), now).expect("renew_wait"),
+                    "a process with a place isn't waiting"
+                );
+            }
+
+            /// A waiting process that asks again with `acquire` keeps its priority and
+            /// `waiting_since`, and its waiter lease moves on, so polling keeps it in line.
+            #[test]
+            fn acquire_refreshes_a_waiting_process_lease() {
+                let store = ($make_store)(specs(&[("simulator", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let t0 = clock.now();
+                granted(p, "simulator", &run("holder"), t0);
+                assert_eq!(acquire(p, "simulator", &process("p"), 3, t0), None);
+                let now = clock.advance(10);
+                assert_eq!(acquire(p, "simulator", &process("p"), 9, now), None);
+                let waiter = pool_status(p, "simulator", now).waiters.remove(0);
+                assert_eq!((waiter.priority, waiter.waiting_since), (3, t0));
+                assert_eq!(waiter.lease_until, Some(now + lease()));
+                // Past the first lease (and the holder's place), not the refreshed one.
+                let past_first = t0 + lease() + ::chrono::Duration::seconds(1);
+                p.reap_expired(past_first).expect("reap");
+                assert_eq!(
+                    waiter_ids(p, "simulator", past_first),
+                    ["p"],
+                    "the refreshed lease holds"
+                );
+            }
+
+            /// `reap_expired` removes a process waiter whose lease ran out (it holds at
+            /// exactly `lease_until`), and never a run or queue item waiter, however long
+            /// it has waited.
+            #[test]
+            fn reap_expired_removes_expired_process_waiters_only() {
+                let store = ($make_store)(specs(&[("simulator", 0)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let t0 = clock.now();
+                let pool = key("simulator");
+                let short = ::chrono::Duration::seconds(30);
+                assert!(p.join(&pool, &run("r"), 0, None, t0).expect("join"));
+                assert!(p.join(&pool, &Holder::queue_item("q", "merge"), 0, None, t0).expect("join"));
+                assert!(p.join(&pool, &process("p"), 0, Some(short), t0).expect("join"));
+
+                assert!(p.reap_expired(t0 + short).expect("reap").is_empty());
+                assert_eq!(waiter_ids(p, "simulator", t0), ["p", "q", "r"], "a lease holds at its end");
+                let after = t0 + short + ::chrono::Duration::microseconds(1);
+                assert!(p.reap_expired(after).expect("reap").is_empty(), "no place is returned");
+                assert_eq!(waiter_ids(p, "simulator", after), ["q", "r"]);
+                let years = after + ::chrono::Duration::days(3650);
+                p.reap_expired(years).expect("reap");
+                assert_eq!(waiter_ids(p, "simulator", years), ["q", "r"], "no lease, no reap");
+                assert!(!p.renew_wait(&pool, &process("p"), lease(), years).expect("renew_wait"));
+            }
+
+            /// A process whose place was reaped (it slept past its lease) gets `Stale` from
+            /// `renew`, which takes no place: the pool never holds more than its capacity.
+            #[test]
+            fn a_reaped_process_place_renews_stale_and_takes_no_place() {
+                let store = ($make_store)(specs(&[("simulator", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let t0 = clock.now();
+                let place = granted(p, "simulator", &process("p"), t0);
+                assert_eq!(acquire(p, "simulator", &run("r"), 0, t0), None);
+
+                let after = place.lease_until + ::chrono::Duration::seconds(1);
+                assert_eq!(p.reap_expired(after).expect("reap"), vec![place.clone()]);
+                assert_eq!(p.renew(&place, lease(), after).expect("renew"), Fenced::Stale);
+                assert!(pool_status(p, "simulator", after).places.is_empty());
+
+                let taken = granted(p, "simulator", &run("r"), after);
+                assert_eq!(p.renew(&place, lease(), after).expect("renew"), Fenced::Stale);
+                let status = pool_status(p, "simulator", after);
+                assert_eq!(status.places, vec![taken]);
+                assert!(status.places.len() <= 1, "within capacity");
+                assert_eq!(
+                    acquire(p, "simulator", &process("p"), 0, after),
+                    None,
+                    "it waits in line again"
+                );
+            }
+
+            /// A run behind a process waiter isn't next in line until the process's waiter
+            /// is reaped; then `grantable` names the run.
+            #[test]
+            fn a_run_behind_a_reaped_process_waiter_is_grantable() {
+                let store = ($make_store)(specs(&[("simulator", 1)]));
+                let p: &dyn PoolStore = &store;
+                let clock = FakeClock::new();
+                let t0 = clock.now();
+                let pool = key("simulator");
+                let short = ::chrono::Duration::seconds(30);
+                let place = granted(p, "simulator", &run("holder"), t0);
+                assert!(p.join(&pool, &process("p"), 0, Some(short), t0).expect("join"));
+                assert!(p.join(&pool, &run("r"), 0, None, clock.advance(1)).expect("join"));
+                assert!(p.release(&place).expect("release").is_applied());
+                assert_eq!(grantable_ids(p, "simulator", clock.now()), ["p"]);
+                assert_eq!(acquire(p, "simulator", &run("r"), 0, clock.now()), None);
+
+                let after = clock.advance(60);
+                p.reap_expired(after).expect("reap");
+                assert_eq!(grantable_ids(p, "simulator", after), ["r"]);
+                granted(p, "simulator", &run("r"), after);
             }
 
             $($extra)*

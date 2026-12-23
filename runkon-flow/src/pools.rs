@@ -2155,8 +2155,18 @@ mod tests {
             self.check()?;
             self.inner.release(place)
         }
-        fn join(&self, p: &PoolKey, h: &Holder, pr: i64, n: Now) -> Pr<bool> {
-            self.inner.join(p, h, pr, n)
+        fn join(
+            &self,
+            p: &PoolKey,
+            h: &Holder,
+            pr: i64,
+            l: Option<chrono::Duration>,
+            n: Now,
+        ) -> Pr<bool> {
+            self.inner.join(p, h, pr, l, n)
+        }
+        fn renew_wait(&self, p: &PoolKey, h: &Holder, l: chrono::Duration, n: Now) -> Pr<bool> {
+            self.inner.renew_wait(p, h, l, n)
         }
         fn transfer(
             &self,

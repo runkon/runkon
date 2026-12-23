@@ -398,6 +398,59 @@ pub(crate) fn lease_until(now: DateTime<Utc>, lease: Duration) -> Result<DateTim
     Ok(truncate(until))
 }
 
+/// The waiter lease a holder that `acquire` or `reacquire` puts in line gets: the call's
+/// `now + lease` (`lease_until`, already checked) for a process, `None` for a run or a
+/// queue item.
+pub(crate) fn waiter_lease(holder: &Holder, lease_until: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    holder.is_process().then_some(lease_until)
+}
+
+/// The waiter lease `join` gives `holder`: `now + lease` for a process, which must give one,
+/// and `None` for a run or a queue item, which must not. Otherwise, or for a lease that
+/// [`lease_until`] refuses, [`PoolError::InvalidLease`].
+pub(crate) fn join_lease(
+    holder: &Holder,
+    lease: Option<Duration>,
+    now: DateTime<Utc>,
+) -> Result<Option<DateTime<Utc>>, PoolError> {
+    match (holder.is_process(), lease) {
+        (true, Some(lease)) => lease_until(now, lease).map(Some),
+        (false, None) => Ok(None),
+        (true, None) => Err(PoolError::InvalidLease(format!(
+            "process {} must give a waiter lease to join the line",
+            holder.id()
+        ))),
+        (false, Some(_)) => Err(PoolError::InvalidLease(format!(
+            "{} {} has no waiter lease; give None",
+            holder.kind(),
+            holder.id()
+        ))),
+    }
+}
+
+/// The waiter lease `renew_wait` sets: `now + lease` for a process, and
+/// [`PoolError::InvalidLease`] for a run or a queue item, or for a lease [`lease_until`]
+/// refuses.
+pub(crate) fn renew_wait_lease(
+    holder: &Holder,
+    lease: Duration,
+    now: DateTime<Utc>,
+) -> Result<DateTime<Utc>, PoolError> {
+    if !holder.is_process() {
+        return Err(PoolError::InvalidLease(format!(
+            "{} {} has no waiter lease to renew",
+            holder.kind(),
+            holder.id()
+        )));
+    }
+    lease_until(now, lease)
+}
+
+/// Whether a waiter's lease ran out before `now`. A waiter with no lease never expires.
+pub(crate) fn waiter_expired(waiter: &Waiter, now: DateTime<Utc>) -> bool {
+    waiter.lease_until.is_some_and(|until| until < now)
+}
+
 /// The time limit of an override set at `now`, truncated, or [`PoolError::InvalidUntil`]
 /// when it isn't after `now` (truncated too) or is past the year 9999.
 pub(crate) fn override_until(
@@ -446,15 +499,18 @@ pub(crate) fn may_take(candidate: &Waiter, waiters: &[Waiter], free: u32) -> boo
 
 /// For a `holder` with no place: `None` when it may take one of the `free` places now,
 /// else the waiter row it stands in line with, which is the row it has among `waiters`, or
-/// a new one with `priority`, waiting since `now`.
+/// a new one with `priority`, waiting since `now`. Either way the row's lease is
+/// `lease_until` (from [`waiter_lease`]): a waiting process's lease moves on, and its
+/// `priority` and `waiting_since` stay.
 pub(crate) fn must_wait(
     holder: &Holder,
     priority: i64,
     now: DateTime<Utc>,
+    lease_until: Option<DateTime<Utc>>,
     waiters: &[Waiter],
     free: u32,
 ) -> Option<Waiter> {
-    let candidate = waiters
+    let mut candidate = waiters
         .iter()
         .find(|w| w.holder.same_as(holder))
         .cloned()
@@ -462,7 +518,9 @@ pub(crate) fn must_wait(
             holder: holder.clone(),
             priority,
             waiting_since: now,
+            lease_until: None,
         });
+    candidate.lease_until = lease_until;
     (!may_take(&candidate, waiters, free)).then_some(candidate)
 }
 
@@ -893,6 +951,7 @@ mod tests {
             holder: Holder::run(id, "s"),
             priority,
             waiting_since: t0 + Duration::seconds(secs),
+            lease_until: None,
         };
         let mut ws = [w("d", 1, 0), w("c", 0, 5), w("b", 0, 1), w("a", 0, 1)];
         ws.sort_by(grant_order);
@@ -907,6 +966,7 @@ mod tests {
             holder: Holder::run(id, "s"),
             priority,
             waiting_since: t0,
+            lease_until: None,
         };
         let line = vec![w("a", 0), w("b", 5)];
         assert!(!may_take(&w("new", 9), &line, 1));
@@ -923,9 +983,10 @@ mod tests {
             holder: Holder::run(id, "s"),
             priority,
             waiting_since: t0(),
+            lease_until: None,
         };
         let line = vec![row("a", 0), row("b", 5)];
-        let ask = |id: &str, free| must_wait(&Holder::run(id, "next"), 9, now, &line, free);
+        let ask = |id: &str, free| must_wait(&Holder::run(id, "next"), 9, now, None, &line, free);
         assert_eq!(ask("a", 1), None);
         assert_eq!(ask("b", 1), Some(row("b", 5)));
         assert_eq!(
@@ -934,9 +995,77 @@ mod tests {
                 holder: Holder::run("new", "next"),
                 priority: 9,
                 waiting_since: now,
+                lease_until: None,
             })
         );
         assert_eq!(ask("new", 3), None);
+    }
+
+    #[test]
+    fn must_wait_moves_a_waiting_process_lease_on() {
+        let now = t0() + Duration::seconds(1);
+        let until = now + Duration::seconds(30);
+        let process = Waiter {
+            holder: Holder::process("p", "ui tests"),
+            priority: 2,
+            waiting_since: t0(),
+            lease_until: Some(t0() + Duration::seconds(5)),
+        };
+        let line = vec![
+            Waiter {
+                holder: Holder::run("a", "s"),
+                priority: 0,
+                waiting_since: t0(),
+                lease_until: None,
+            },
+            process.clone(),
+        ];
+        let waits = must_wait(&process.holder, 9, now, Some(until), &line, 1);
+        assert_eq!(
+            waits,
+            Some(Waiter {
+                lease_until: Some(until),
+                ..process
+            }),
+            "priority and waiting_since stay"
+        );
+    }
+
+    #[test]
+    fn waiter_leases_fit_the_holder_kind() {
+        let process = Holder::process("p", "l");
+        let run = Holder::run("r", "s");
+        let lease = Duration::seconds(30);
+        assert_eq!(
+            join_lease(&process, Some(lease), t0()).unwrap(),
+            Some(t0() + lease)
+        );
+        assert_eq!(join_lease(&run, None, t0()).unwrap(), None);
+        for bad in [
+            join_lease(&process, None, t0()),
+            join_lease(&run, Some(lease), t0()),
+            join_lease(&process, Some(Duration::zero()), t0()),
+        ] {
+            assert!(matches!(bad, Err(PoolError::InvalidLease(_))), "{bad:?}");
+        }
+        assert_eq!(waiter_lease(&run, t0() + lease), None);
+        assert_eq!(waiter_lease(&process, t0() + lease), Some(t0() + lease));
+        assert!(renew_wait_lease(&run, lease, t0()).is_err());
+        assert_eq!(renew_wait_lease(&process, lease, t0()).unwrap(), t0() + lease);
+    }
+
+    #[test]
+    fn only_a_waiter_with_a_lease_expires() {
+        let mut w = Waiter {
+            holder: Holder::run("r", "s"),
+            priority: 0,
+            waiting_since: t0() - Duration::days(365),
+            lease_until: None,
+        };
+        assert!(!waiter_expired(&w, t0()));
+        w.lease_until = Some(t0());
+        assert!(!waiter_expired(&w, t0()), "a lease holds at exactly its end");
+        assert!(waiter_expired(&w, t0() + Duration::microseconds(1)));
     }
 
     #[test]
@@ -973,11 +1102,12 @@ mod tests {
                 holder: Holder::run(format!("w{i}"), "s"),
                 priority: 0,
                 waiting_since: t0(),
+                lease_until: None,
             })
             .collect();
         let free = UNLIMITED - 3;
         assert_eq!(
-            must_wait(&Holder::run("new", "s"), 9, t0(), &line, free),
+            must_wait(&Holder::run("new", "s"), 9, t0(), None, &line, free),
             None
         );
     }

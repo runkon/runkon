@@ -41,7 +41,7 @@ use crate::types::{Fenced, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatu
 pub const POOL_SCHEMA_DDL: &str = "
 CREATE TABLE IF NOT EXISTS runkon_pool_places (
     pool        TEXT    NOT NULL,
-    holder_kind TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item')),
+    holder_kind TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item', 'process')),
     holder_id   TEXT    NOT NULL,
     holder_part TEXT    NOT NULL,
     token       TEXT    NOT NULL,
@@ -55,11 +55,12 @@ CREATE INDEX IF NOT EXISTS idx_runkon_pool_places_lease_until
 
 CREATE TABLE IF NOT EXISTS runkon_pool_waiters (
     pool          TEXT    NOT NULL,
-    holder_kind   TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item')),
+    holder_kind   TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item', 'process')),
     holder_id     TEXT    NOT NULL,
     holder_part   TEXT    NOT NULL,
     priority      INTEGER NOT NULL,
     waiting_since TEXT    NOT NULL,
+    lease_until   TEXT,
     PRIMARY KEY (pool, holder_kind, holder_id)
 );
 CREATE INDEX IF NOT EXISTS idx_runkon_pool_waiters_grant_order
@@ -86,14 +87,101 @@ CREATE TABLE IF NOT EXISTS runkon_pool_specs (
 /// [`POOL_SCHEMA_DDL`] creates every table with `IF NOT EXISTS`, so migrating a version 1
 /// database adds only `runkon_pool_specs`, with every column. A version 2 database has that
 /// table without `override_until`, which [`add_override_until`] adds, and a version 2 to 4
-/// one has it without `unlimited` and `external`, which [`add_unlimited_columns`] adds.
-const MIGRATIONS: [(i64, &str); 5] = [
+/// one has it without `unlimited` and `external`, which [`add_unlimited_columns`] adds. A
+/// version 1 to 5 database has holder tables whose `holder_kind` allows no `process` and
+/// whose waiters have no `lease_until`, which [`rebuild_holder_tables`] rebuilds.
+const MIGRATIONS: [(i64, &str); 6] = [
     (1, "pool tables"),
     (2, "pool capacities"),
     (3, "capacity time limits"),
     (4, "the wake counter"),
     (5, "unlimited and external pools"),
+    (6, "process holders and waiter leases"),
 ];
+
+/// Rebuild `runkon_pool_places` and `runkon_pool_waiters` as version 6 has them, when the
+/// waiters have no `lease_until` (a version 1 to 5 database): `holder_kind` allows
+/// `process` in both, and the waiters gain a nullable `lease_until`. SQLite can't change a
+/// CHECK constraint in place, so each table is created anew, every row copied over, the old
+/// table dropped and the new one renamed, and its index made again. Every waiter keeps no
+/// lease. Run it inside `migrate`'s transaction, after [`POOL_SCHEMA_DDL`]; on a version 6
+/// database it does nothing.
+fn rebuild_holder_tables(conn: &Connection, op: &str) -> Result<(), PoolError> {
+    if has_waiter_lease(conn, op)? {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TABLE runkon_pool_places_new (
+             pool        TEXT    NOT NULL,
+             holder_kind TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item', 'process')),
+             holder_id   TEXT    NOT NULL,
+             holder_part TEXT    NOT NULL,
+             token       TEXT    NOT NULL,
+             generation  INTEGER NOT NULL,
+             lease_until TEXT    NOT NULL,
+             granted_at  TEXT    NOT NULL,
+             PRIMARY KEY (pool, holder_kind, holder_id)
+         );
+         INSERT INTO runkon_pool_places_new
+             (pool, holder_kind, holder_id, holder_part, token, generation, lease_until,
+              granted_at)
+             SELECT pool, holder_kind, holder_id, holder_part, token, generation, lease_until,
+                    granted_at
+             FROM runkon_pool_places;
+         DROP TABLE runkon_pool_places;
+         ALTER TABLE runkon_pool_places_new RENAME TO runkon_pool_places;
+         CREATE INDEX idx_runkon_pool_places_lease_until
+             ON runkon_pool_places (lease_until);
+
+         CREATE TABLE runkon_pool_waiters_new (
+             pool          TEXT    NOT NULL,
+             holder_kind   TEXT    NOT NULL CHECK (holder_kind IN ('run', 'queue_item', 'process')),
+             holder_id     TEXT    NOT NULL,
+             holder_part   TEXT    NOT NULL,
+             priority      INTEGER NOT NULL,
+             waiting_since TEXT    NOT NULL,
+             lease_until   TEXT,
+             PRIMARY KEY (pool, holder_kind, holder_id)
+         );
+         INSERT INTO runkon_pool_waiters_new
+             (pool, holder_kind, holder_id, holder_part, priority, waiting_since, lease_until)
+             SELECT pool, holder_kind, holder_id, holder_part, priority, waiting_since, NULL
+             FROM runkon_pool_waiters;
+         DROP TABLE runkon_pool_waiters;
+         ALTER TABLE runkon_pool_waiters_new RENAME TO runkon_pool_waiters;
+         CREATE INDEX idx_runkon_pool_waiters_grant_order
+             ON runkon_pool_waiters (pool, priority, waiting_since);",
+    )
+    .map_err(db_err(op, "rebuild the place and waiter tables"))
+}
+
+/// Whether `runkon_pool_waiters` has the `lease_until` column (the database was migrated to
+/// version 6 or later, so `holder_kind` allows `process` too). `false` when the table is
+/// missing.
+fn has_waiter_lease(conn: &Connection, op: &str) -> Result<bool, PoolError> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('runkon_pool_waiters')          WHERE name = 'lease_until')",
+        [],
+        |r| r.get(0),
+    )
+    .map_err(db_err(op, "look for the waiter lease column"))
+}
+
+/// Refuse a [`Holder::Process`] on a database not yet migrated to version 6, whose tables
+/// can't store one, with a clear error instead of a failed CHECK. Other holders pass.
+fn refuse_process_before_migration(
+    conn: &Connection,
+    op: &str,
+    holder: &Holder,
+) -> Result<(), PoolError> {
+    if holder.is_process() && !has_waiter_lease(conn, op)? {
+        return Err(PoolError::backend(format!(
+            "SQLite pool store: {op}: the pool schema is older than version 6, which \
+             process holders need: run SchemaStore::migrate first"
+        )));
+    }
+    Ok(())
+}
 
 /// The wake counter's table, `runkon_wake`: one row (`id` 1) whose `count` only goes up.
 /// The pool, queue and workflow migrations all create it, so each database has one
@@ -245,7 +333,7 @@ fn generation_to_sql(generation: u64, op: &str) -> Result<i64, PoolError> {
 }
 
 type PlaceRow = (String, String, String, String, String, i64, String, String);
-type WaiterRow = (String, String, String, i64, String);
+type WaiterRow = (String, String, String, i64, String, Option<String>);
 
 fn place_from(row: PlaceRow) -> Result<Place, PoolError> {
     let (pool, kind, id, part, token, generation, lease_until, granted_at) = row;
@@ -264,12 +352,13 @@ fn place_from(row: PlaceRow) -> Result<Place, PoolError> {
 }
 
 fn waiter_from(pool: &PoolKey, row: WaiterRow) -> Result<Waiter, PoolError> {
-    let (kind, id, part, priority, waiting_since) = row;
+    let (kind, id, part, priority, waiting_since, lease_until) = row;
     let at = format!("waiter row of {kind} {id:?} in pool {pool}");
     Ok(Waiter {
         holder: holder_from(&kind, id, part, &at)?,
         priority,
         waiting_since: parse_time(&waiting_since, &at)?,
+        lease_until: lease_until.map(|t| parse_time(&t, &at)).transpose()?,
     })
 }
 
@@ -286,8 +375,16 @@ fn read_place_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlaceRow> {
     ))
 }
 
+/// A waiter row selected as `{WAITER_COLUMNS}, lease_until`, by position.
 fn read_waiter_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<WaiterRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    Ok((
+        r.get(0)?,
+        r.get(1)?,
+        r.get(2)?,
+        r.get(3)?,
+        r.get(4)?,
+        r.get(5)?,
+    ))
 }
 
 /// Every row `sql` returns, read with `map`.
@@ -399,21 +496,45 @@ fn remove_waiter(
     Ok(())
 }
 
-/// Put `holder` in `pool`'s line at `now` (truncated), unless it is there already: its row
-/// then keeps its priority and `waiting_since`. Returns whether a row was added.
+/// Put `holder` in `pool`'s line at `now` (truncated) with the waiter lease `lease_until`,
+/// unless it is there already: its row then keeps its priority and `waiting_since`, and only
+/// a process's lease moves to `lease_until`. Returns whether a row was added.
+///
+/// On a database not yet migrated to version 6 (no `lease_until` column) the row has no
+/// lease; the callers refuse a process holder there first.
 fn add_waiter(
     tx: &Transaction<'_>,
     op: &str,
     pool: &PoolKey,
     holder: &Holder,
     priority: i64,
+    lease_until: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> Result<bool, PoolError> {
+    if !has_waiter_lease(tx, op)? {
+        let added = tx
+            .execute(
+                "INSERT OR IGNORE INTO runkon_pool_waiters \
+                 (pool, holder_kind, holder_id, holder_part, priority, waiting_since) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    pool.as_str(),
+                    holder.kind(),
+                    holder.id(),
+                    holder.part(),
+                    priority,
+                    sqlite_time(now),
+                ],
+            )
+            .map_err(db_err(op, "join the waiters"))?;
+        return Ok(added > 0);
+    }
+    let lease = lease_until.map(sqlite_time);
     let added = tx
         .execute(
             "INSERT OR IGNORE INTO runkon_pool_waiters \
-             (pool, holder_kind, holder_id, holder_part, priority, waiting_since) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (pool, holder_kind, holder_id, holder_part, priority, waiting_since, lease_until) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 pool.as_str(),
                 holder.kind(),
@@ -421,10 +542,33 @@ fn add_waiter(
                 holder.part(),
                 priority,
                 sqlite_time(now),
+                lease,
             ],
         )
         .map_err(db_err(op, "join the waiters"))?;
+    if added == 0 && lease.is_some() {
+        set_waiter_lease(tx, op, pool, holder, lease)?;
+    }
     Ok(added > 0)
+}
+
+/// Set the `lease_until` of `holder`'s waiter row in `pool`, returning whether it has one.
+/// Only for a database migrated to version 6.
+fn set_waiter_lease(
+    tx: &Transaction<'_>,
+    op: &str,
+    pool: &PoolKey,
+    holder: &Holder,
+    lease: Option<String>,
+) -> Result<bool, PoolError> {
+    let changed = tx
+        .execute(
+            "UPDATE runkon_pool_waiters SET lease_until = ?4 \
+             WHERE pool = ?1 AND holder_kind = ?2 AND holder_id = ?3",
+            params![pool.as_str(), holder.kind(), holder.id(), lease],
+        )
+        .map_err(db_err(op, "renew the waiter lease"))?;
+    Ok(changed > 0)
 }
 
 /// Give `holder`, which has no place in `pool`, a new one, granted at `now` (truncated), and
@@ -468,8 +612,9 @@ fn grant_place(
 }
 
 /// Grant `holder`, which has no place in `pool`, one if there is room and its turn has come,
-/// and otherwise put it in line, keeping a waiter row it has. `capacity` was read in the same
-/// transaction, and `now` is truncated.
+/// and otherwise put it in line, keeping a waiter row it has. A process's waiter row gets
+/// `lease_until` as its lease. `capacity` was read in the same transaction, and `now` is
+/// truncated.
 #[allow(clippy::too_many_arguments)]
 fn grant_or_join(
     tx: &Transaction<'_>,
@@ -483,32 +628,39 @@ fn grant_or_join(
 ) -> Result<Option<Place>, PoolError> {
     let waiters = waiters_in(tx, op, pool)?;
     let free = capacity.saturating_sub(place_count(tx, op, pool)?);
-    if spec::must_wait(holder, priority, now, &waiters, free).is_none() {
+    let waiter_lease = spec::waiter_lease(holder, lease_until);
+    if spec::must_wait(holder, priority, now, waiter_lease, &waiters, free).is_none() {
         return grant_place(tx, op, pool, holder, lease_until, now).map(Some);
     }
-    add_waiter(tx, op, pool, holder, priority, now)?;
+    add_waiter(tx, op, pool, holder, priority, waiter_lease, now)?;
     Ok(None)
 }
 
 /// The waiters that `filter` (a `WHERE` clause, or nothing for all of them) selects, by
-/// pool, each pool's in grant order. One query.
+/// pool, each pool's in grant order. One query, besides the look for the lease column: on
+/// a database not yet migrated to version 6 no waiter has a lease.
 fn waiters_by_pool(
     conn: &Connection,
     op: &str,
     filter: &str,
     params: impl Params,
 ) -> Result<BTreeMap<PoolKey, Vec<Waiter>>, PoolError> {
+    let lease = if has_waiter_lease(conn, op)? {
+        "lease_until"
+    } else {
+        "NULL"
+    };
     let rows = query_all(
         conn,
         op,
         "read waiters",
         // `pool` comes last, after the columns `read_waiter_row` reads by position.
         &format!(
-            "SELECT {WAITER_COLUMNS}, pool FROM runkon_pool_waiters {filter} \
+            "SELECT {WAITER_COLUMNS}, {lease}, pool FROM runkon_pool_waiters {filter} \
              ORDER BY pool, priority, waiting_since, holder_id, holder_kind"
         ),
         params,
-        |r| Ok((r.get::<_, String>(5)?, read_waiter_row(r)?)),
+        |r| Ok((r.get::<_, String>(6)?, read_waiter_row(r)?)),
     )?;
     let mut by_pool = BTreeMap::<PoolKey, Vec<Waiter>>::new();
     for (pool, row) in rows {
@@ -805,7 +957,10 @@ fn deferred<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, PoolE
 /// was opened with. On one not yet migrated to version 3 (no time limits), it sizes them by
 /// the stored capacities. On both, `set_capacity` and `reset_capacity` fail until
 /// [`SchemaStore::migrate`] has run. On one not yet migrated to version 5, every stored
-/// pool is limited, an unlimited or external spec included, until `migrate` runs.
+/// pool is limited, an unlimited or external spec included, until `migrate` runs. On one not
+/// yet migrated to version 6, no waiter has a lease and every call with a
+/// [`Holder::Process`] fails with [`PoolError::Backend`] until `migrate` runs; runs and
+/// queue items work as before.
 ///
 /// ```rust,no_run
 /// use runkon_pool::{PoolSpec, SchemaStore, SqlitePoolStore};
@@ -959,6 +1114,7 @@ impl PoolStore for SqlitePoolStore {
         let tx = immediate(&conn, &op)?;
         // An unknown pool returns here, and dropping the transaction rolls it back.
         let (capacities, capacity) = self.capacity_of(&tx, &op, pool, now)?;
+        refuse_process_before_migration(&tx, &op, holder)?;
 
         if let Some(place) = place_of(&tx, &op, pool, holder)? {
             tx.commit().map_err(db_err(&op, "commit"))?;
@@ -985,6 +1141,7 @@ impl PoolStore for SqlitePoolStore {
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
         let (capacities, capacity) = self.capacity_of(&tx, &op, pool, now)?;
+        refuse_process_before_migration(&tx, &op, holder)?;
 
         if let Some(held) = place_of(&tx, &op, pool, holder)? {
             if spec::keeps_place(place_count(&tx, &op, pool)?, capacity) {
@@ -1031,6 +1188,7 @@ impl PoolStore for SqlitePoolStore {
         let tx = immediate(&conn, &op)?;
         // Only whether the pool is known: its size doesn't matter here.
         let (capacities, _) = self.capacity_of(&tx, &op, pool, now)?;
+        refuse_process_before_migration(&tx, &op, holder)?;
         let place = match place_of(&tx, &op, pool, holder)? {
             Some(held) => {
                 tx.execute(
@@ -1128,20 +1286,41 @@ impl PoolStore for SqlitePoolStore {
         pool: &PoolKey,
         holder: &Holder,
         priority: i64,
+        lease: Option<Duration>,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
+        let waiter_lease = spec::join_lease(holder, lease, now)?;
         let now = spec::truncate(now);
         let op = format!("join in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
         self.capacity_of(&tx, &op, pool, now)?;
+        refuse_process_before_migration(&tx, &op, holder)?;
         if place_of(&tx, &op, pool, holder)?.is_some() {
             tx.commit().map_err(db_err(&op, "commit"))?;
             return Ok(false);
         }
-        let added = add_waiter(&tx, &op, pool, holder, priority, now)?;
+        let added = add_waiter(&tx, &op, pool, holder, priority, waiter_lease, now)?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(added)
+    }
+
+    fn renew_wait(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
+        let until = spec::renew_wait_lease(holder, lease, now)?;
+        let op = format!("renew_wait in pool {pool}");
+        let conn = self.lock()?;
+        let tx = immediate(&conn, &op)?;
+        self.capacity_of(&tx, &op, pool, now)?;
+        refuse_process_before_migration(&tx, &op, holder)?;
+        let renewed = set_waiter_lease(&tx, &op, pool, holder, Some(sqlite_time(until)))?;
+        tx.commit().map_err(db_err(&op, "commit"))?;
+        Ok(renewed)
     }
 
     fn transfer(
@@ -1155,6 +1334,7 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("transfer in pool {}", place.pool);
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        refuse_process_before_migration(&tx, &op, to)?;
         let current = place_of(&tx, &op, &place.pool, &place.holder)?;
         if !current.is_some_and(|c| c.token == place.token && c.generation == place.generation) {
             tx.commit().map_err(db_err(&op, "commit"))?;
@@ -1287,7 +1467,18 @@ impl PoolStore for SqlitePoolStore {
                 params![now],
             )
             .map_err(db_err(op, "delete expired places"))?;
-        if deleted > 0 {
+        // A process waiter whose lease ran out leaves the line; one with no lease never does.
+        let waiters_deleted = if has_waiter_lease(&tx, op)? {
+            tx.execute(
+                "DELETE FROM runkon_pool_waiters \
+                 WHERE lease_until IS NOT NULL AND lease_until < ?1",
+                params![now],
+            )
+            .map_err(db_err(op, "delete expired waiters"))?
+        } else {
+            0
+        };
+        if deleted > 0 || waiters_deleted > 0 {
             raise_wake_in(&tx, op)?;
         }
         tx.commit().map_err(db_err(op, "commit"))?;
@@ -1380,11 +1571,13 @@ impl SchemaStore for SqlitePoolStore {
     }
 
     /// Refuse a newer schema, then create the tables (the wake counter's `runkon_wake`
-    /// included) and the columns an older version lacks, record versions 1 to 5 and record
+    /// included) and the columns an older version lacks, record versions 1 to 6 and record
     /// the store's specs as the default capacities, in one transaction. A version 1 database
     /// gains `runkon_pool_specs`, a version 2 one its `override_until` column, with no time
     /// limit on the overrides it holds, and a version 2 to 4 one its `unlimited` and
-    /// `external` columns, every row staying limited. Each keeps its places, waiters and
+    /// `external` columns, every row staying limited. A version 1 to 5 one has its place and
+    /// waiter tables rebuilt so they take process holders, and its waiters gain
+    /// `lease_until`, none of them with a lease. Each keeps its places, waiters and
     /// capacities. Idempotent.
     fn migrate(&self) -> Result<(), PoolError> {
         let op = "migrate";
@@ -1395,6 +1588,7 @@ impl SchemaStore for SqlitePoolStore {
             .map_err(db_err(op, "create the tables"))?;
         add_override_until(&tx, op)?;
         add_unlimited_columns(&tx, op)?;
+        rebuild_holder_tables(&tx, op)?;
         create_wake_table(&tx).map_err(db_err(op, "create the wake counter"))?;
         for (version, description) in MIGRATIONS {
             tx.execute(
@@ -1479,8 +1673,8 @@ mod tests {
         store.migrate().unwrap();
         store.migrate().unwrap();
         assert_eq!(table_count(&conn), 4);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5]);
-        assert_eq!(POOL_SCHEMA_VERSION, 5);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(POOL_SCHEMA_VERSION, 6);
         assert!(store.schema_version().unwrap().is_current());
     }
 
@@ -1573,7 +1767,7 @@ mod tests {
         assert_eq!(wake_counts(&conn), vec![0]);
         assert_eq!(store.sizes(t0()).unwrap(), sizes);
         assert_eq!(table_count(&conn), 4);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5]);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5, 6]);
         assert!(store.schema_version().unwrap().is_current());
         assert_eq!(spec_rows(&conn), vec![("agent".to_string(), Some(1), None)]);
         let after = store.status(t0()).unwrap();
@@ -1679,7 +1873,7 @@ mod tests {
         store.migrate().unwrap();
         store.migrate().unwrap();
         assert_eq!(wake_counts(&conn), vec![0]);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5]);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5, 6]);
         assert!(store.schema_version().unwrap().is_current());
         assert_eq!(store.status(t0()).unwrap(), before, "everything is kept");
         assert_eq!(
@@ -1734,7 +1928,7 @@ mod tests {
 
         store.migrate().unwrap();
         assert_eq!(wake_counts(&conn), vec![0]);
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5]);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5, 6]);
         assert!(store.schema_version().unwrap().is_current());
         assert_eq!(store.status(t0()).unwrap(), before, "everything is kept");
     }
@@ -1790,7 +1984,7 @@ mod tests {
 
         store.migrate().unwrap();
         store.migrate().unwrap();
-        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5]);
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5, 6]);
         assert!(store.schema_version().unwrap().is_current());
         assert_eq!(
             store.status(t0()).unwrap(),
@@ -1844,6 +2038,174 @@ mod tests {
             (Some(1), false),
             "a later open makes it limited again"
         );
+    }
+
+    /// A version 5 database: [`version_4_database`] with `unlimited` and `external` and the
+    /// version row of 5, and so the holder tables as version 1 made them. Besides `a`'s place
+    /// and `b`'s wait in `agent`, a queue item holds a place in `check` and another waits.
+    fn version_5_database() -> Arc<Mutex<Connection>> {
+        let conn = version_4_database();
+        conn.lock()
+            .unwrap()
+            .execute_batch(
+                "ALTER TABLE runkon_pool_specs ADD COLUMN \
+                     unlimited INTEGER NOT NULL DEFAULT 0 CHECK (unlimited IN (0, 1));
+                 ALTER TABLE runkon_pool_specs ADD COLUMN \
+                     external INTEGER NOT NULL DEFAULT 0 CHECK (external IN (0, 1));
+                 INSERT INTO runkon_pool_schema_versions (version, description, applied_at)
+                     VALUES (5, 'unlimited and external pools', '2031-01-01T00:00:00.000000Z');
+                 INSERT INTO runkon_pool_places
+                     VALUES ('check', 'queue_item', 'q1', 'merge', 'token-q', 1,
+                             '2031-01-01T00:01:00.000000Z', '2031-01-01T00:00:00.000000Z');
+                 INSERT INTO runkon_pool_waiters
+                     VALUES ('check', 'queue_item', 'q2', 'merge', 3,
+                             '2031-01-01T00:00:05.000000Z');",
+            )
+            .unwrap();
+        conn
+    }
+
+    /// The columns of `table`, in order: name, type and whether it is required.
+    fn table_columns(conn: &Arc<Mutex<Connection>>, table: &str) -> Vec<(String, String, bool)> {
+        query_all(
+            &conn.lock().unwrap(),
+            "test",
+            "read the columns",
+            "SELECT name, type, \"notnull\" FROM pragma_table_info(?1) ORDER BY cid",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    }
+
+    /// The pool tables' indexes, by name, each with its table.
+    fn pool_indexes(conn: &Arc<Mutex<Connection>>) -> Vec<(String, String)> {
+        query_all(
+            &conn.lock().unwrap(),
+            "test",
+            "read the indexes",
+            "SELECT name, tbl_name FROM sqlite_master \
+             WHERE type = 'index' AND name LIKE 'idx_runkon_pool_%' ORDER BY name",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap()
+    }
+
+    fn process() -> Holder {
+        Holder::process("p1", "ui tests")
+    }
+
+    #[test]
+    fn an_unmigrated_version_5_database_refuses_process_holders_and_still_serves_runs() {
+        let conn = version_5_database();
+        let store = SqlitePoolStore::open_checked(Arc::clone(&conn), vec![]).unwrap();
+        assert_eq!(store.schema_version().unwrap().stored, Some(5));
+        let agent = PoolKey::new("agent");
+        let lease = Duration::seconds(60);
+
+        let status = store.status(t0()).unwrap();
+        assert_eq!(status[0].waiters[0].holder, Holder::run("b", "step"));
+        assert!(status.iter().flat_map(|s| &s.waiters).all(|w| w.lease_until.is_none()));
+        let before = status;
+
+        for msg in [
+            message(store.acquire(&agent, &process(), 0, lease, t0())),
+            message(store.reacquire(&agent, &process(), 0, lease, t0())),
+            message(store.reinstate(&agent, &process(), lease, t0())),
+            message(store.join(&agent, &process(), 0, Some(lease), t0())),
+            message(store.renew_wait(&agent, &process(), lease, t0())),
+        ] {
+            assert!(msg.contains("older than version 6"), "{msg}");
+            assert!(msg.contains("SchemaStore::migrate"), "{msg}");
+        }
+        assert_eq!(store.status(t0()).unwrap(), before, "nothing changed");
+
+        // Runs and queue items work as before, and the reap leaves every waiter.
+        assert!(store
+            .join(&agent, &Holder::run("c", "step"), 0, None, t0())
+            .unwrap());
+        assert!(store.reap_expired(t0()).unwrap().is_empty());
+        assert_eq!(store.status(t0()).unwrap()[0].waiters.len(), 2);
+    }
+
+    #[test]
+    fn migrate_rebuilds_a_version_5_database_and_keeps_every_row() {
+        let conn = version_5_database();
+        let store = SqlitePoolStore::open_checked(Arc::clone(&conn), vec![]).unwrap();
+        let before = store.status(t0()).unwrap();
+        assert_eq!(
+            before.iter().map(|s| s.places.len()).sum::<usize>(),
+            2,
+            "{before:?}"
+        );
+        assert_eq!(before.iter().map(|s| s.waiters.len()).sum::<usize>(), 2);
+
+        store.migrate().unwrap();
+        store.migrate().unwrap();
+        assert_eq!(version_rows(&conn), vec![1, 2, 3, 4, 5, 6]);
+        assert!(store.schema_version().unwrap().is_current());
+        assert_eq!(store.status(t0()).unwrap(), before, "every row is kept");
+        assert!(store
+            .status(t0())
+            .unwrap()
+            .iter()
+            .flat_map(|s| &s.waiters)
+            .all(|w| w.lease_until.is_none()));
+
+        let fresh = shared();
+        held_and_waited(&fresh);
+        for table in ["runkon_pool_places", "runkon_pool_waiters", "runkon_pool_specs"] {
+            assert_eq!(
+                table_columns(&conn, table),
+                table_columns(&fresh, table),
+                "{table}"
+            );
+        }
+        assert_eq!(pool_indexes(&conn), pool_indexes(&fresh));
+        assert_eq!(
+            pool_indexes(&conn),
+            [
+                ("idx_runkon_pool_places_lease_until", "runkon_pool_places"),
+                ("idx_runkon_pool_waiters_grant_order", "runkon_pool_waiters"),
+            ]
+            .map(|(i, t)| (i.to_string(), t.to_string()))
+        );
+
+        // A process now takes a place and waits.
+        let check = PoolKey::new("check");
+        let lease = Duration::seconds(30);
+        assert!(store.join(&check, &process(), 9, Some(lease), t0()).unwrap());
+        let waiters = &store.status(t0()).unwrap()[1].waiters;
+        assert_eq!(waiters[1].holder, process());
+        assert_eq!(waiters[1].lease_until, Some(t0() + lease));
+        let simulator = PoolKey::new("simulator");
+        store.set_capacity(&simulator, 1, None, t0()).unwrap();
+        let place = store
+            .acquire(&simulator, &process(), 0, lease, t0())
+            .unwrap()
+            .expect("an empty pool");
+        assert_eq!(place.holder, process());
+    }
+
+    #[test]
+    fn reap_removes_expired_process_waiters_and_raises_the_wake_counter() {
+        let conn = shared();
+        let store = held_and_waited(&conn);
+        let agent = PoolKey::new("agent");
+        let lease = Duration::seconds(30);
+        assert!(store.join(&agent, &process(), 0, Some(lease), t0()).unwrap());
+        let at = t0() + Duration::seconds(31);
+        // `a`'s place, with a 60-second lease, outlives the process's waiter lease.
+        assert!(store.reap_expired(at).unwrap().is_empty());
+        assert_eq!(wake_counts(&conn), vec![1]);
+        let waiters = &store.status(at).unwrap()[0].waiters;
+        assert_eq!(
+            waiters.iter().map(|w| w.holder.clone()).collect::<Vec<_>>(),
+            [Holder::run("b", "step")]
+        );
+        assert!(store.reap_expired(at).unwrap().is_empty());
+        assert_eq!(wake_counts(&conn), vec![1], "nothing more to reap");
     }
 
     #[test]
@@ -2069,7 +2431,7 @@ mod tests {
         ));
         assert_eq!(
             version_rows(&conn),
-            vec![1, 2, 3, 4, 5, POOL_SCHEMA_VERSION + 1]
+            vec![1, 2, 3, 4, 5, 6, POOL_SCHEMA_VERSION + 1]
         );
     }
 

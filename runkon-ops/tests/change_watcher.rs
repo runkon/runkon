@@ -136,7 +136,7 @@ fn each_change_by_another_handle_is_reported_once(handles: Handles) {
     reported_once(&mut watcher, now(), "a place taken");
 
     let next = Holder::run("r2", "step");
-    assert!(store.join(&agent(), &next, 0, now()).expect("join"));
+    assert!(store.join(&agent(), &next, 0, None, now()).expect("join"));
     reported_once(&mut watcher, now(), "a new waiter");
 
     assert!(store.cancel_wait(&agent(), &next).expect("cancel_wait"));

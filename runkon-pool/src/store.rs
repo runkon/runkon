@@ -62,8 +62,10 @@
 //! - **Idempotency.** `acquire` by a holder that holds a place returns that place
 //!   unchanged; a repeated `reacquire` with the same arguments returns the same, whether the
 //!   holder kept its place or waits, while nothing else changes; `reinstate` by a holder with
-//!   a place only extends its lease; `acquire`, `reacquire` or `join` by a holder already waiting keeps its original waiter row; a second `release` or `transfer` of the same place is `Stale`; a second
-//!   `cancel_wait` returns `false`.
+//!   a place only extends its lease; `acquire`, `reacquire` or `join` by a holder already
+//!   waiting keeps its original waiter row (only a process's waiter lease moves on); a
+//!   second `release` or `transfer` of the same place is `Stale`; a second `cancel_wait`
+//!   returns `false`.
 //! - **Caller time.** Every time comes from the caller's `now`, truncated to whole
 //!   microseconds; an `until` is truncated the same way. A backend never reads its own clock
 //!   (no database time functions).
@@ -76,6 +78,14 @@
 //! - **Expiry.** A place whose lease ran out still counts against capacity, and can still
 //!   be renewed or reinstated, until [`reap_expired`](PoolStore::reap_expired) removes it.
 //!   A lease still holds at exactly `lease_until`, unlike an override's `until`.
+//! - **Waiter leases.** A [`Holder::Process`] waiter has a lease on its waiter row
+//!   ([`Waiter::lease_until`](crate::Waiter::lease_until)): `join` sets it from its `lease`,
+//!   `acquire` and `reacquire` set it from theirs when they put a process in line and
+//!   refresh it when the process is already waiting (keeping its `priority` and
+//!   `waiting_since`), and [`renew_wait`](PoolStore::renew_wait) extends it. Run and
+//!   queue-item waiters have none. [`reap_expired`](PoolStore::reap_expired) removes a
+//!   waiter whose `lease_until` is before `now`, in the same step as the expired places,
+//!   and never one with no lease.
 //! - **No transactions across stores.** A pool store's methods never join a transaction of
 //!   another store (a workflow store, a queue store); a host orders the calls itself.
 
@@ -102,6 +112,12 @@ pub trait PoolStore: Send + Sync {
     ///   next generation, `lease_until = now + lease` and `granted_at = now`.
     /// - Otherwise it joins the waiters with `priority` and `waiting_since = now`, unless it
     ///   is already waiting, in which case its row is kept as it is, and returns `None`.
+    ///   A [`Holder::Process`] waiter's row gets `lease_until = now + lease` either way, so
+    ///   a process that polls `acquire` keeps its place in line alive; its `priority` and
+    ///   `waiting_since` stay. Run and queue-item waiter rows have no lease.
+    ///
+    /// A process is granted only when fewer waiters than the free places rank ahead of it,
+    /// like any holder: the queue runner never grants it, so it calls `acquire` itself.
     ///
     /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`, and
     /// [`PoolError::InvalidLease`] when `lease` is not positive or `now + lease` runs
@@ -125,8 +141,8 @@ pub trait PoolStore: Send + Sync {
     ///   whoever waits. `holder`'s step or phase is stored with it; token, generation,
     ///   `lease_until` and `granted_at` stay. `priority` and `lease` are not applied.
     /// - If it has a place and the pool has more than its capacity, the place is removed, the
-    ///   holder joins the waiters with `priority` and `waiting_since = now`, and the call
-    ///   returns `None`. Its old copy of the place is then stale. The next holder that asks
+    ///   holder joins the waiters with `priority` and `waiting_since = now` (a process with
+    ///   `lease_until = now + lease`), and the call returns `None`. Its old copy of the place is then stale. The next holder that asks
     ///   counts one place fewer, so only as many give way as are over the capacity.
     /// - If it has no place, also because it was reaped, it does exactly what
     ///   [`acquire`](Self::acquire) does.
@@ -148,7 +164,9 @@ pub trait PoolStore: Send + Sync {
     /// `now + lease`: renew the one it has, or take one again.
     ///
     /// This is not a way to start work: it passes the line and the capacity by. Use
-    /// [`acquire`](Self::acquire) for that.
+    /// [`acquire`](Self::acquire) for that. It is for work already going inside a run or a
+    /// queue item; a [`Holder::Process`] whose place was reaped waits in line again with
+    /// `acquire` (or stops) instead.
     ///
     /// Atomic:
     ///
@@ -180,6 +198,11 @@ pub trait PoolStore: Send + Sync {
     /// returns [`Fenced::Stale`] and changes nothing. A place whose lease ran out but that
     /// hasn't been reaped can still be renewed.
     ///
+    /// `renew` never takes a place: a holder whose place was reaped (a process that slept
+    /// past its lease, say) gets `Stale`, and the pool never holds more places than its
+    /// capacity because of it. A [`Holder::Process`] that gets `Stale` waits in line again
+    /// with [`acquire`](Self::acquire) or stops; the host decides.
+    ///
     /// Errors: [`PoolError::InvalidLease`], changing nothing.
     fn renew(
         &self,
@@ -205,13 +228,41 @@ pub trait PoolStore: Send + Sync {
     /// is left as it is. Otherwise it joins with `priority` and `waiting_since = now`.
     /// Returns whether a waiter row was added.
     ///
-    /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`, changing
-    /// nothing.
+    /// `lease` is the waiter lease: a [`Holder::Process`] must give `Some(lease)`, which
+    /// sets its row's `lease_until = now + lease` (also when it is already waiting), and a
+    /// run or queue item must give `None`. A process that doesn't renew it with
+    /// [`renew_wait`](Self::renew_wait) or `acquire` leaves the line at the next
+    /// [`reap_expired`](Self::reap_expired) once it runs out.
+    ///
+    /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`, and
+    /// [`PoolError::InvalidLease`] when `lease` doesn't fit the holder's kind, is not
+    /// positive or runs past the year 9999. Neither changes anything.
     fn join(
         &self,
         pool: &PoolKey,
         holder: &Holder,
         priority: i64,
+        lease: Option<Duration>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError>;
+
+    /// Extend a waiting [`Holder::Process`]'s waiter lease in `pool` to `now + lease`, as
+    /// its wrapper does every few seconds while it waits.
+    ///
+    /// Atomic. Returns `true` when the holder (same kind and id) has a waiter row in `pool`;
+    /// only its `lease_until` changes. Returns `false`, changing nothing, when it isn't
+    /// waiting there: its row was reaped, it was granted a place, or it never joined. The
+    /// host then calls [`acquire`](Self::acquire) again or stops.
+    ///
+    /// Errors: [`PoolError::UnknownPool`] when no stored capacity matches `pool`, and
+    /// [`PoolError::InvalidLease`] for a run or queue-item holder (they have no waiter
+    /// lease), a lease that is not positive or one past the year 9999. None changes
+    /// anything.
+    fn renew_wait(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease: Duration,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError>;
 
@@ -272,6 +323,11 @@ pub trait PoolStore: Send + Sync {
     /// (`lease_until < now`), ordered by pool and then token. Atomic; a second call at the
     /// same `now` returns nothing. The reaped holders' `renew` and `release` are then
     /// [`Fenced::Stale`].
+    ///
+    /// In the same atomic step it removes every waiter row whose lease ran out before `now`:
+    /// a [`Holder::Process`] that stopped renewing it leaves the line. Waiters with no lease
+    /// (runs and queue items) are never removed this way. The removed waiters aren't
+    /// returned.
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError>;
 
     /// Every pool with places or waiters, and every exact key with a stored default or an

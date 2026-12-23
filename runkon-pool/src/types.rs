@@ -159,9 +159,16 @@ impl PoolSpec {
 
 /// Who holds or waits for a place.
 ///
-/// A holder's identity is its kind and id (`run` and `run_id`, or `queue_item` and
-/// `item_id`). The step or phase is carried with it but is not part of the identity, so a
-/// run holds at most one place in a pool whichever step asks.
+/// A holder's identity is its kind and id (`run` and `run_id`, `queue_item` and `item_id`,
+/// or `process` and its `id`). The step, phase or label is carried with it but is not part
+/// of the identity, so a run holds at most one place in a pool whichever step asks.
+///
+/// A [`Process`](Self::Process) is a process outside any run or queue item, such as a
+/// script that wraps one command. It waits in line with the others, takes its place itself
+/// with [`acquire`](crate::PoolStore::acquire), and lives by its leases: the lease on its
+/// place, and while it waits the lease on its waiter row (see
+/// [`renew_wait`](crate::PoolStore::renew_wait)). The queue runner never grants, drops or
+/// ends it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -179,6 +186,13 @@ pub enum Holder {
         item_id: String,
         /// The phase that asked for the place, or that uses it now.
         phase: String,
+    },
+    /// A process outside any run or queue item.
+    Process {
+        /// The process's id, chosen by the host (unique among live processes).
+        id: String,
+        /// A label to show for it, such as the command it runs. Not part of its identity.
+        label: String,
     },
 }
 
@@ -199,31 +213,48 @@ impl Holder {
         }
     }
 
-    /// `"run"` or `"queue_item"`, as stored in `holder_kind`.
+    /// A process holder, for a process outside any run or queue item.
+    pub fn process(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self::Process {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+
+    /// `"run"`, `"queue_item"` or `"process"`, as stored in `holder_kind`.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Run { .. } => "run",
             Self::QueueItem { .. } => "queue_item",
+            Self::Process { .. } => "process",
         }
     }
 
-    /// The run id or item id, as stored in `holder_id`.
+    /// The run id, item id or process id, as stored in `holder_id`.
     pub fn id(&self) -> &str {
         match self {
             Self::Run { run_id, .. } => run_id,
             Self::QueueItem { item_id, .. } => item_id,
+            Self::Process { id, .. } => id,
         }
     }
 
-    /// The step or phase, as stored in `holder_part`.
+    /// The step, phase or label, as stored in `holder_part`.
     pub fn part(&self) -> &str {
         match self {
             Self::Run { step, .. } => step,
             Self::QueueItem { phase, .. } => phase,
+            Self::Process { label, .. } => label,
         }
     }
 
-    /// Whether `other` is the same holder (same kind and id), whatever its step or phase.
+    /// Whether the holder is a process outside any run.
+    pub fn is_process(&self) -> bool {
+        matches!(self, Self::Process { .. })
+    }
+
+    /// Whether `other` is the same holder (same kind and id), whatever its step, phase or
+    /// label.
     pub fn same_as(&self, other: &Holder) -> bool {
         self.kind() == other.kind() && self.id() == other.id()
     }
@@ -240,6 +271,7 @@ impl Holder {
                 item_id: id,
                 phase: part,
             }),
+            "process" => Some(Self::Process { id, label: part }),
             _ => None,
         }
     }
@@ -294,6 +326,13 @@ pub struct Waiter {
     pub priority: i64,
     /// The caller's `now` when the holder first joined the waiters.
     pub waiting_since: DateTime<Utc>,
+    /// When a process waiter's lease runs out: [`reap_expired`](crate::PoolStore::reap_expired)
+    /// removes the waiter once `now` is past it, and
+    /// [`renew_wait`](crate::PoolStore::renew_wait) extends it. Always set for a
+    /// [`Holder::Process`], and `None` for runs and queue items, which wait until granted
+    /// or cancelled.
+    #[serde(default)]
+    pub lease_until: Option<DateTime<Utc>>,
 }
 
 /// One pool's capacity, places and waiters.
@@ -483,6 +522,9 @@ mod tests {
         assert_eq!((h.kind(), h.id(), h.part()), ("run", "r1", "build"));
         let h = Holder::queue_item("i1", "merge");
         assert_eq!((h.kind(), h.id(), h.part()), ("queue_item", "i1", "merge"));
+        let h = Holder::process("p1", "ui tests");
+        assert_eq!((h.kind(), h.id(), h.part()), ("process", "p1", "ui tests"));
+        assert!(h.is_process() && !Holder::run("r1", "build").is_process());
     }
 
     #[test]
@@ -490,15 +532,41 @@ mod tests {
         assert!(Holder::run("r1", "a").same_as(&Holder::run("r1", "b")));
         assert!(!Holder::run("r1", "a").same_as(&Holder::queue_item("r1", "a")));
         assert!(!Holder::run("r1", "a").same_as(&Holder::run("r2", "a")));
+        assert!(Holder::process("p1", "a").same_as(&Holder::process("p1", "b")));
+        assert!(!Holder::process("r1", "a").same_as(&Holder::run("r1", "a")));
     }
 
     #[test]
     fn holder_from_parts_round_trips() {
-        for h in [Holder::run("r", "s"), Holder::queue_item("i", "p")] {
+        for h in [
+            Holder::run("r", "s"),
+            Holder::queue_item("i", "p"),
+            Holder::process("x", "label"),
+        ] {
             let back = Holder::from_parts(h.kind(), h.id().into(), h.part().into());
             assert_eq!(back, Some(h));
         }
         assert_eq!(Holder::from_parts("other", "x".into(), "y".into()), None);
+    }
+
+    #[test]
+    fn process_holder_json() {
+        let h = Holder::process("p1", "ui tests");
+        let json = serde_json::to_value(&h).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"kind": "process", "id": "p1", "label": "ui tests"})
+        );
+        assert_eq!(serde_json::from_value::<Holder>(json).unwrap(), h);
+    }
+
+    #[test]
+    fn older_waiter_json_has_no_lease() {
+        let w: Waiter = serde_json::from_str(
+            r#"{"holder":{"kind":"run","run_id":"r","step":"s"},"priority":0,"waiting_since":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(w.lease_until, None);
     }
 
     #[test]

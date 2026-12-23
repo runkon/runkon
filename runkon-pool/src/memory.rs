@@ -76,7 +76,8 @@ impl PoolState {
     }
 
     /// Grant `holder`, which has no place here, one if there is room and its turn has come,
-    /// and otherwise put it in line, keeping a waiter row it has. `now` is truncated.
+    /// and otherwise put it in line, keeping a waiter row it has. A process's waiter row
+    /// gets `lease_until` as its lease. `now` is truncated.
     fn grant_or_join(
         &mut self,
         pool: &PoolKey,
@@ -88,9 +89,11 @@ impl PoolState {
     ) -> Option<Place> {
         let waiters: Vec<Waiter> = self.waiters.values().cloned().collect();
         let free = self.free(capacity);
-        match spec::must_wait(holder, priority, now, &waiters, free) {
+        let waiter_lease = spec::waiter_lease(holder, lease_until);
+        match spec::must_wait(holder, priority, now, waiter_lease, &waiters, free) {
             Some(waiter) => {
-                self.waiters.entry(holder_key(holder)).or_insert(waiter);
+                // A row it has comes back with only its lease moved on (a process's).
+                self.waiters.insert(holder_key(holder), waiter);
                 None
             }
             None => Some(self.grant(pool, holder, lease_until, now)),
@@ -112,8 +115,8 @@ struct State {
 /// nothing.
 ///
 /// With [`with_wake`](Self::with_wake) it raises a [`WakeCounter`] when a place is released
-/// or reaped and when a pool's size is set or reset, as the SQLite store raises
-/// `runkon_wake`.
+/// or reaped, when an expired process waiter is reaped and when a pool's size is set or
+/// reset, as the SQLite store raises `runkon_wake`.
 #[derive(Debug)]
 pub struct InMemoryPoolStore {
     state: Arc<Mutex<State>>,
@@ -293,18 +296,21 @@ impl PoolStore for InMemoryPoolStore {
         pool: &PoolKey,
         holder: &Holder,
         priority: i64,
+        lease: Option<Duration>,
         now: DateTime<Utc>,
     ) -> Result<bool, PoolError> {
+        let waiter_lease = spec::join_lease(holder, lease, now)?;
         let now = spec::truncate(now);
         let mut guard = self.lock()?;
         let State { capacities, pools } = &mut *guard;
         capacities.capacity_for(pool, now)?;
         let state = pools.entry(pool.clone()).or_default();
         let key = holder_key(holder);
-        if state.places.contains_key(&key) || state.waiters.contains_key(&key) {
-            if state.is_empty() {
-                pools.remove(pool);
-            }
+        if let Some(waiter) = state.waiters.get_mut(&key) {
+            waiter.lease_until = waiter_lease;
+            return Ok(false);
+        }
+        if state.places.contains_key(&key) {
             return Ok(false);
         }
         state.waiters.insert(
@@ -313,8 +319,30 @@ impl PoolStore for InMemoryPoolStore {
                 holder: holder.clone(),
                 priority,
                 waiting_since: now,
+                lease_until: waiter_lease,
             },
         );
+        Ok(true)
+    }
+
+    fn renew_wait(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease: Duration,
+        now: DateTime<Utc>,
+    ) -> Result<bool, PoolError> {
+        let until = spec::renew_wait_lease(holder, lease, now)?;
+        let mut guard = self.lock()?;
+        let State { capacities, pools } = &mut *guard;
+        capacities.capacity_for(pool, now)?;
+        let Some(waiter) = pools
+            .get_mut(pool)
+            .and_then(|state| state.waiters.get_mut(&holder_key(holder)))
+        else {
+            return Ok(false);
+        };
+        waiter.lease_until = Some(until);
         Ok(true)
     }
 
@@ -411,7 +439,11 @@ impl PoolStore for InMemoryPoolStore {
         let mut guard = self.lock()?;
         let State { capacities, pools } = &mut *guard;
         let mut reaped = Vec::new();
+        let mut waiters_reaped = false;
         for state in pools.values_mut() {
+            let before = state.waiters.len();
+            state.waiters.retain(|_, w| !spec::waiter_expired(w, now));
+            waiters_reaped |= state.waiters.len() != before;
             let expired: Vec<HolderKey> = state
                 .places
                 .iter()
@@ -426,7 +458,7 @@ impl PoolStore for InMemoryPoolStore {
             reaped.extend(in_pool.into_iter().map(|p| capacities.mark(p, now)));
         }
         pools.retain(|_, state| !state.is_empty());
-        if !reaped.is_empty() {
+        if !reaped.is_empty() || waiters_reaped {
             wake::raise(self.wake.as_ref());
         }
         Ok(reaped)
@@ -560,6 +592,24 @@ mod tests {
         assert_eq!(count(&counter), 4);
         assert!(!store.reset_capacity(&a, now).unwrap());
         assert_eq!(count(&counter), 4, "a reset with no override doesn't raise");
+    }
+
+    #[test]
+    fn reaping_an_expired_process_waiter_raises_the_wake_counter() {
+        let (store, counter) = waking();
+        let a = PoolKey::new("a");
+        let now = Utc::now();
+        let lease = Duration::minutes(1);
+        let process = Holder::process("p", "ui tests");
+        assert!(store.join(&a, &process, 0, Some(lease), now).unwrap());
+        assert!(store.reap_expired(now).unwrap().is_empty());
+        assert_eq!(count(&counter), 0, "a live waiter isn't reaped");
+        assert!(store
+            .reap_expired(now + Duration::hours(1))
+            .unwrap()
+            .is_empty());
+        assert_eq!(count(&counter), 1);
+        assert!(store.status(now).unwrap().iter().all(|s| s.waiters.is_empty()));
     }
 
     #[test]

@@ -1605,6 +1605,129 @@ fn a_place_whose_lease_ran_out_is_reaped_and_granted_to_the_next_waiter() {
 }
 
 // ---------------------------------------------------------------------------
+// A process outside any run
+// ---------------------------------------------------------------------------
+
+/// A process outside any run, as a script that wraps one command.
+fn script() -> Holder {
+    Holder::process("p1", "ui tests")
+}
+
+impl World {
+    /// The process joins `pool`'s line ahead of every item, with a waiter lease of `secs`.
+    fn process_waits(&self, pool: &str, secs: i64) {
+        assert!(self
+            .pools
+            .join(
+                &PoolKey::new(pool),
+                &script(),
+                -1000,
+                Some(Duration::seconds(secs)),
+                self.clock.now(),
+            )
+            .expect("join"));
+    }
+
+    /// The process takes its place in `pool` itself, as its wrapper's poll does.
+    fn process_acquires(&self, pool: &str) -> Option<Place> {
+        self.pools
+            .acquire(
+                &PoolKey::new(pool),
+                &script(),
+                -1000,
+                Duration::seconds(RUN_TTL),
+                self.clock.now(),
+            )
+            .expect("acquire")
+    }
+}
+
+#[test]
+fn a_process_first_in_line_is_left_alone_and_nobody_behind_it_is_granted() {
+    // Two free places: the item behind the process still isn't granted.
+    let w = world(2);
+    w.process_waits("agent", 1000);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    for _ in 0..2 {
+        assert!(w.poll(&runner).started.is_empty());
+        let waiters = w.waiters("agent");
+        assert_eq!(waiters[0], script(), "the process is neither granted nor dropped");
+        assert!(is_item(&waiters[1], a), "{waiters:?}");
+        assert!(w.holders("agent").is_empty(), "the free places are left");
+    }
+    assert_eq!(waiter_priority(&w, "agent", Holder::is_process), -1000);
+
+    let place = w.process_acquires("agent").expect("its turn has come");
+    assert_eq!(place.holder, script());
+    let report = w.poll(&runner);
+    assert_eq!(report.started, vec![w.run_of(a)]);
+    assert!(
+        w.holders("agent").contains(&script()),
+        "the runner doesn't end the process's place"
+    );
+}
+
+#[test]
+fn a_suspended_run_behind_a_process_is_resumed_once_the_process_is_done() {
+    let w = world(1);
+    let other = w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run_a = w.run_of(a);
+    let engine = w.engine_takes(&run_a);
+    w.suspend(&run_a, &engine, "agent", "review");
+    w.process_waits("agent", 1000);
+
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    w.poll(&runner);
+    assert!(w.resumes().is_empty(), "the place is left for the process");
+    let waiters = w.waiters("agent");
+    assert_eq!(waiters[0], script());
+    assert!(is_run(&waiters[1], &run_a), "{waiters:?}");
+
+    let place = w.process_acquires("agent").expect("its turn has come");
+    w.poll(&runner);
+    assert!(w.resumes().is_empty(), "the process holds the place");
+    assert!(w.pools.release(&place).expect("release").is_applied());
+    let report = w.poll(&runner);
+    assert_eq!(report.resumed, vec![run_a.clone()]);
+    assert!(is_run(&w.holders("agent")[0], &run_a));
+}
+
+#[test]
+fn a_process_waiter_whose_lease_ran_out_is_reaped_and_the_item_behind_it_granted() {
+    let w = world(1);
+    w.process_waits("agent", 5);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    assert!(w.poll(&runner).started.is_empty());
+
+    w.clock.advance(6);
+    let report = w.poll(&runner);
+    assert_eq!(report.started, vec![w.run_of(a)]);
+    assert!(!w.waiters("agent").contains(&script()), "its waiter row is gone");
+}
+
+#[test]
+fn a_process_place_whose_lease_ran_out_is_reaped_like_any_other() {
+    let w = world(1);
+    let place = w.process_acquires("agent").expect("the pool is empty");
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    assert!(w.poll(&runner).started.is_empty());
+
+    w.clock.advance(RUN_TTL + 1);
+    let report = w.poll(&runner);
+    assert_eq!(report.reaped_places, 1);
+    assert_eq!(report.started, vec![w.run_of(a)]);
+    let renewed = w.pools.renew(&place, Duration::seconds(RUN_TTL), w.clock.now());
+    assert!(renewed.expect("renew").is_stale(), "a reaped place renews as stale");
+    assert_eq!(w.holders("agent").len(), 1, "within capacity");
+}
+
+// ---------------------------------------------------------------------------
 // Admission
 // ---------------------------------------------------------------------------
 
@@ -2694,10 +2817,21 @@ impl<H: PoolHook> PoolStore for HookedPools<H> {
         pool: &PoolKey,
         holder: &Holder,
         priority: i64,
+        lease: Option<Duration>,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<bool, PoolError> {
         self.hook.before("join")?;
-        self.inner.join(pool, holder, priority, now)
+        self.inner.join(pool, holder, priority, lease, now)
+    }
+    fn renew_wait(
+        &self,
+        pool: &PoolKey,
+        holder: &Holder,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, PoolError> {
+        self.hook.before("renew_wait")?;
+        self.inner.renew_wait(pool, holder, lease, now)
     }
     fn transfer(
         &self,
