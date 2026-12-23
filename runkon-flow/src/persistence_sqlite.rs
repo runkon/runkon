@@ -2144,14 +2144,13 @@ impl RunStore for SqliteWorkflowPersistence {
         if !has_waits_table(&conn)? {
             return Ok(Vec::new());
         }
-        let mut rows = query_in_chunks(
-            &conn,
-            &run_waits_sql(),
-            run_ids,
-            row_to_run_wait,
-        )?;
+        let mut rows = query_in_chunks(&conn, &run_waits_sql(), run_ids, row_to_run_wait)?;
         // Each chunk is read apart, so order the whole.
-        rows.sort_by(|a, b| a.started_at.cmp(&b.started_at).then_with(|| a.id.cmp(&b.id)));
+        rows.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         Ok(rows)
     }
 
@@ -6056,7 +6055,10 @@ mod tests {
         p.set_run_inputs(&c, &inputs("x"));
         p.lock()
             .unwrap()
-            .execute("UPDATE workflow_runs SET inputs = '{oops' WHERE id = ?1", [&d])
+            .execute(
+                "UPDATE workflow_runs SET inputs = '{oops' WHERE id = ?1",
+                [&d],
+            )
             .unwrap();
         let ids = |filter: &RunFilter| -> Vec<String> {
             p.list_runs(filter, None, 10)
@@ -6065,7 +6067,10 @@ mod tests {
                 .map(|r| r.id)
                 .collect()
         };
-        assert_eq!(ids(&RunFilter::new().input_equals("repo", "x")), vec![c.clone(), a.clone()]);
+        assert_eq!(
+            ids(&RunFilter::new().input_equals("repo", "x")),
+            vec![c.clone(), a.clone()]
+        );
         assert!(ids(&RunFilter::new().input_equals("repo", "z")).is_empty());
         assert!(ids(&RunFilter::new().input_equals("other", "x")).is_empty());
         let both = RunFilter::new()
