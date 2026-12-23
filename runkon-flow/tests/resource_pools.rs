@@ -3649,30 +3649,8 @@ impl runkon_flow::traits::script_env_provider::ScriptEnvProvider for LogsIn {
     }
 }
 
-/// The pid a script wrote to `file`, once it is there in full.
 #[cfg(unix)]
-fn pid_in(file: &Path) -> Option<i32> {
-    std::fs::read_to_string(file).ok()?.trim().parse().ok()
-}
-
-/// Whether `pid` (a negative one: a process group) is gone. A killed orphan stays a zombie
-/// until init reaps it, so this waits a little.
-#[cfg(unix)]
-fn gone_soon(pid: i32) -> bool {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        // SAFETY: signal 0 only checks that the process or group exists.
-        let gone = unsafe { libc::kill(pid, 0) } != 0
-            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        if gone {
-            return true;
-        }
-        if std::time::Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
+use runkon_test_support::process::{gone_soon, read_pid as pid_in};
 
 /// A run whose script step holds the only place in `x` is cancelled in the store, as a host
 /// does, while the script and a process it started sleep. Both are killed with the script's

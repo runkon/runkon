@@ -917,9 +917,7 @@ fn run_script_once(
         if let Some((timeout_secs, deadline)) = deadline {
             if now >= deadline {
                 tracing::info!("script '{}': timed out, stopping it", node.name);
-                stop_script(&mut child, KILL_GRACE);
-                let (_, output) =
-                    join_output(stdout_handle, stderr_handle, live, Some(drain_deadline()));
+                let output = stop_and_drain(&mut child, stdout_handle, stderr_handle, live);
                 return ScriptAttempt::Failed {
                     error: format!("Script '{}' timed out after {}s", node.name, timeout_secs),
                     output: Some(output),
@@ -1054,6 +1052,19 @@ fn drain_deadline() -> Instant {
     Instant::now() + KILL_DRAIN
 }
 
+/// Stop a script with the usual grace and collect what it printed. A timeout and a run
+/// cancel both end a script this way, so they keep one kill and drain policy.
+fn stop_and_drain(
+    child: &mut Child,
+    stdout_handle: PipeReader,
+    stderr_handle: PipeReader,
+    live: &LiveOutput,
+) -> CapturedOutput {
+    stop_script(child, KILL_GRACE);
+    let (_, output) = join_output(stdout_handle, stderr_handle, live, Some(drain_deadline()));
+    output
+}
+
 /// Stop a script the run cancel ended, keeping what it printed.
 fn stop_for_cancel(
     node: &ScriptNode,
@@ -1067,8 +1078,7 @@ fn stop_for_cancel(
         "script '{}': run cancelled ({reason:?}), stopping the script",
         node.name
     );
-    stop_script(child, KILL_GRACE);
-    let (_, output) = join_output(stdout_handle, stderr_handle, live, Some(drain_deadline()));
+    let output = stop_and_drain(child, stdout_handle, stderr_handle, live);
     ScriptAttempt::Cancelled {
         reason,
         result_text: format!("Script '{}' was stopped by the run cancel", node.name),
@@ -2632,43 +2642,8 @@ mod tests {
         assert!(log.contains("before"), "{log}");
     }
 
-    /// The pid a script wrote to `file`, once it is there in full.
     #[cfg(unix)]
-    fn read_pid(file: &Path) -> Option<i32> {
-        std::fs::read_to_string(file).ok()?.trim().parse().ok()
-    }
-
-    /// Wait up to 10 s for a script to write its pid to `file`.
-    #[cfg(unix)]
-    fn wait_for_pid(file: &Path) -> i32 {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(pid) = read_pid(file) {
-                return pid;
-            }
-            assert!(Instant::now() < deadline, "the script never wrote its pid");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// Whether `pid` (a negative one: a process group) is gone. A killed orphan stays a
-    /// zombie until init reaps it, so this waits a little.
-    #[cfg(unix)]
-    fn gone_soon(pid: i32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            // SAFETY: signal 0 only checks that the process or group exists.
-            let gone = unsafe { libc::kill(pid, 0) } != 0
-                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-            if gone {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
+    use runkon_test_support::process::{gone_soon, read_pid, wait_for_pid};
 
     #[cfg(unix)]
     #[test]

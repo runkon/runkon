@@ -10,6 +10,9 @@ publish = false
 [dependencies]
 chrono = "0.4"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # For tests/store_conformance.rs, which builds the conformance suite in this crate.
 runkon-flow = { path = "../runkon-flow", features = ["test-utils"] }
