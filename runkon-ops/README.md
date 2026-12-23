@@ -72,7 +72,7 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 
 ### Runs
 
-`RunOps::new(runs, pools)` works on the workflow store and the pool store the engines use, from any process. `with_queue(queue_ops)` adds the queue, for `resume`, for whether a runner is live, and for parked items in `needs_person`.
+`RunOps::new(runs, pools)` works on the workflow store and the pool store the engines use, from any process. `with_queue(queue_ops)` adds the queue, for `resume` of queued runs, for whether a runner is live, and for parked items in `needs_person`. `with_resume(hook)` adds the host's resume of any other run: `RunOps` checks the run, and the hook starts its engine.
 
 | Operation | What it returns | Refusals |
 |---|---|---|
@@ -80,7 +80,7 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 | `get(run, now)` | a `RunDetail`: the `RunView`, its `StepView`s and its child runs | `run_not_found` |
 | `inputs(run)`, `definition(run)` | the run's inputs, its definition snapshot | `run_not_found` |
 | `cancel(run, reason, now)` | `Cancelled`: the run as it is now, and `runner_live` | `run_not_found`, `run_ended` |
-| `resume(run, step, now)` | the queue item that will resume it, as `retry` returns it | `run_not_queued`, `run_not_found`, `run_not_resumable`, the retry's |
+| `resume(run, request, now)` | `RunResumed`: `Runner { changed }`, the queue item that will resume it as `retry` returns it, or `Host { run }`, the root run after the host's hook started it | `run_not_found`; queued: `invalid_request` for a `host` value, `run_not_resumable`, the retry's; any other: `run_not_queued` without a hook, `run_ended`, `run_not_resumable` while cancelling, `run_held`, `step_not_found`, the hook's |
 | `gate(run, step)` | a `GateView` of a waiting gate: prompt, options, earlier answers | `step_id_missing`, `run_not_found`, `gate_not_found`, `gate_not_waiting` |
 | `answer_gate(run, step, answer, by, now)` | `GateAnswered`: the gate with its answer, the run, and what it waits for next (`NextWait`) | `step_id_missing`, `run_not_found`, `gate_not_for_person`, `unknown_selection`, `gate_of_other_run`, `gate_not_found`, `gate_not_waiting` |
 | `needs_person(now)` | each gate waiting for a person and each parked item nobody is fixing, oldest first | none |
@@ -90,7 +90,17 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 - **Only a person's gate is answered.** A `pr_approval`, `pr_checks` or `quality` gate is decided by its resolver, so an answer to it is refused as `gate_not_for_person`.
 - **Who answers** is the caller's `by`, recorded as the gate's `approved_by`, never part of the request.
 - **`cancel`** writes `cancelling` with the reason. An engine holding the run, in any process, ends it at its next step boundary or gate poll, and a live runner ends one that no engine holds. With neither, the operation ends the run and the runs under it itself, and frees their pool places, through `runkon_queue::cancel::RunEnder`.
-- **`resume`** is for runs of the queue: a retry of the parked item with `ResumeFrom`. A run outside the queue is refused as `run_not_queued`; resuming it means starting a process, which is the host's.
+- **`resume`: runkon owns the rules, the host owns the process.** A run resumes through the root of its tree. When the root is an open queue item's current run, the resume is a retry of the parked item with `ResumeFrom`, and the runner resumes it; a `host` value is refused as `invalid_request`. Any other run goes to the hook given with `with_resume`, with the stored root run and the `ResumeRun` as it came, `host` included, once `RunOps` has checked it:
+
+  | The root run | Answer |
+  |---|---|
+  | `failed` or `stopped` | the hook |
+  | not ended, held by no engine (no owner, or its lease ran out) | the hook: its engine is gone |
+  | the same, held by an engine | `run_held` (409) |
+  | `cancelling` | `run_not_resumable` |
+  | `completed` or `cancelled` | `run_ended`, with the status |
+
+  A `step` the root run doesn't have is refused as `step_not_found` (422). The hook starts the engine (a process, a thread, a job) and returns without waiting; the engine takes the lease through its own `resume`, so of two resumes one starts. Its error reaches the caller as it is. Without a hook such a run is refused as `run_not_queued`. There is no `force`: a host with a check of its own to skip passes that in `host`.
 - **`needs_person`** lists a gate once, under its own run and step, also when a parent run shows its wait.
 
 ### Live updates

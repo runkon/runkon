@@ -12,6 +12,7 @@ use axum::http::header::WWW_AUTHENTICATE;
 use axum::http::StatusCode;
 use runkon_ops::{
     Added, BeingFixedCleared, ItemChanged, ItemView, NeedsPerson, QueueView, RefusalCode, Removed,
+    RunResumed,
 };
 use runkon_queue::Placement;
 use serde_json::json;
@@ -99,12 +100,15 @@ pub(crate) enum Success {
     BeingFixedCleared,
     /// What needs a person, whose parked items have the host's detail.
     NeedsPerson,
+    /// What a resume did: a queue item changed, with the host's detail, or the run.
+    RunResumed,
 }
 
 /// Results with an item, for operations mounted without a queue: the run routes'. Their
 /// items have no detail of a host's then, as there are none.
 static ITEM_CHANGED_WITHOUT_QUEUE: SchemaOf = SchemaOf::of::<ItemChanged<serde_json::Value>>();
 static NEEDS_PERSON_WITHOUT_QUEUE: SchemaOf = SchemaOf::of::<NeedsPerson<serde_json::Value>>();
+static RUN_RESUMED_WITHOUT_QUEUE: SchemaOf = SchemaOf::of::<RunResumed<serde_json::Value>>();
 
 impl Success {
     /// The schema, which for the queue's views comes from `ops`.
@@ -123,6 +127,9 @@ impl Success {
             Self::NeedsPerson => {
                 Some(queue.map_or(&NEEDS_PERSON_WITHOUT_QUEUE, |schemas| &schemas.needs_person))
             }
+            Self::RunResumed => {
+                Some(queue.map_or(&RUN_RESUMED_WITHOUT_QUEUE, |schemas| &schemas.run_resumed))
+            }
         }
     }
 
@@ -136,7 +143,8 @@ impl Success {
             | Self::Removed
             | Self::ItemChanged
             | Self::BeingFixedCleared
-            | Self::NeedsPerson => ("Done", "application/json"),
+            | Self::NeedsPerson
+            | Self::RunResumed => ("Done", "application/json"),
         };
         let content = ContentBuilder::new()
             .schema(Some(schema.reference()))
@@ -194,6 +202,7 @@ pub(crate) struct QueueSchemas {
     item_changed: SchemaOf,
     being_fixed_cleared: SchemaOf,
     needs_person: SchemaOf,
+    run_resumed: SchemaOf,
     add_items: SchemaOf,
 }
 
@@ -208,6 +217,7 @@ impl QueueSchemas {
             item_changed: SchemaOf::of::<ItemChanged<D>>(),
             being_fixed_cleared: SchemaOf::of::<BeingFixedCleared<D>>(),
             needs_person: SchemaOf::of::<NeedsPerson<D>>(),
+            run_resumed: SchemaOf::of::<RunResumed<D>>(),
             add_items: SchemaOf::of::<AddItemsOf<R>>(),
         }
     }

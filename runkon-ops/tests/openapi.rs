@@ -5,8 +5,8 @@ use runkon_ops::{
     CapacitySet, Changes, ClaimView, GateAnswered, GateView, HolderView, HoldsDropped, IdKind,
     ItemChanged, ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved, NeedsPerson, NoAdd,
     PauseRequest, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId,
-    RemoveItems, Removed, ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunnerView, SetAfter,
-    SetCapacity, StopAsked, StopCancelled, Topic,
+    RemoveItems, Removed, ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunResumed,
+    RunnerView, SetAfter, SetCapacity, StopAsked, StopCancelled, Topic,
 };
 use utoipa::openapi::schema::Schema;
 use utoipa::openapi::RefOr;
@@ -163,6 +163,8 @@ fn the_schemas_match_the_json() {
             "run_ended",
             "run_not_resumable",
             "run_not_queued",
+            "run_held",
+            "step_not_found",
             "invalid_cursor",
             "invalid_limit",
             "gate_not_found",
@@ -253,6 +255,49 @@ fn the_change_results_have_schemas_with_the_hosts_detail() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn a_resume_result_is_the_runners_or_the_hosts() {
+    let schemas = schemas_of::<RunResumed<TicketDetail>>();
+    for name in [
+        "RunResumed",
+        "ItemChanged",
+        "ItemView",
+        "RunView",
+        "TicketDetail",
+    ] {
+        assert!(schemas[name].is_object(), "{name} has no schema");
+    }
+    let mut found = Vec::new();
+    refs(&schemas, &mut found);
+    for target in found {
+        let name = target.trim_start_matches("#/components/schemas/");
+        assert!(schemas[name].is_object(), "{target} leads nowhere");
+    }
+    let variants = schemas["RunResumed"]["oneOf"].as_array().unwrap();
+    let tags: Vec<Option<&str>> = variants
+        .iter()
+        .map(|variant| variant["properties"]["by"]["enum"][0].as_str())
+        .collect();
+    assert_eq!(tags, [Some("runner"), Some("host")]);
+    assert_eq!(
+        variants[0]["properties"]["changed"]["$ref"],
+        "#/components/schemas/ItemChanged"
+    );
+    assert_eq!(
+        variants[1]["properties"]["run"]["$ref"],
+        "#/components/schemas/RunView"
+    );
+    for variant in variants {
+        let required = variant["required"].as_array().unwrap();
+        assert!(required.contains(&serde_json::json!("by")), "{variant}");
+    }
+    // The body's host value is optional.
+    let api = serde_json::to_value(Api::openapi()).unwrap();
+    let resume = &api["components"]["schemas"]["ResumeRun"];
+    assert!(resume["properties"]["host"].is_object(), "{resume}");
+    assert!(resume["required"].is_null(), "{resume}");
 }
 
 /// A host's detail.

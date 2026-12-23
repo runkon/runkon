@@ -1,19 +1,19 @@
 //! The runs' routes, end to end: listing and reading runs, cancelling, a resume without a
-//! queue, reading and answering a gate as the caller, what needs a person, and no lease
+//! queue through the host's hook, reading and answering a gate as the caller, what needs a person, and no lease
 //! token in any body.
 
 mod common;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use chrono::Utc;
+use chrono::{Duration, Utc};
 use common::{empty, json_request, request, send, Events, Fixed, Reply};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::WorkflowPersistence;
 use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation, Ops};
-use runkon_ops::{PoolOps, RunOps};
+use runkon_ops::{PoolOps, Refusal, RefusalCode, ResumeRun, RunOps};
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
 use serde_json::{json, Value};
 
@@ -39,8 +39,35 @@ impl Runs {
     }
 
     fn ops(&self) -> Ops {
-        Ops::from(PoolOps::new(Arc::clone(&self.pools)))
-            .with_runs(RunOps::new(Arc::clone(&self.runs), Arc::clone(&self.pools)))
+        self.ops_with(|runs| runs)
+    }
+
+    /// The operations, with the runs' as `runs` makes them.
+    fn ops_with(&self, runs: impl FnOnce(RunOps) -> RunOps) -> Ops {
+        let ops = RunOps::new(Arc::clone(&self.runs), Arc::clone(&self.pools));
+        Ops::from(PoolOps::new(Arc::clone(&self.pools))).with_runs(runs(ops))
+    }
+
+    /// The changes' routes, with a resume hook that records what it is called with.
+    fn resuming(&self) -> (Router, Resumes) {
+        let resumes: Resumes = Arc::default();
+        let record = Arc::clone(&resumes);
+        let ops = self.ops_with(|runs| {
+            runs.with_resume(move |run, request| {
+                record
+                    .lock()
+                    .expect("the record")
+                    .push((run.id.clone(), request.clone()));
+                Ok(())
+            })
+        });
+        let router = with_changes(ops, HttpConfig::default(), Fixed::yes());
+        (router, resumes)
+    }
+
+    /// A pending step of `run` named `name`.
+    fn step(&self, run: &str, name: &str) {
+        run_fixtures::insert_step(self.runs.as_ref(), run, name, None, Utc::now());
     }
 
     fn reads(&self) -> Router {
@@ -85,6 +112,13 @@ impl Runs {
             .expect("leased");
         (run, gate)
     }
+}
+
+/// What a resume hook was called with: the run's id and the request, call by call.
+type Resumes = Arc<Mutex<Vec<(String, ResumeRun)>>>;
+
+fn calls(resumes: &Resumes) -> Vec<(String, ResumeRun)> {
+    resumes.lock().expect("the record").clone()
 }
 
 fn get(path: &str) -> axum::http::Request<axum::body::Body> {
@@ -331,6 +365,142 @@ async fn without_a_queue_a_run_is_not_resumed() {
     let path = format!("/runs/{run}/resume");
     let reply = send(&router, json_request("POST", &path, &json!({}))).await;
     assert_eq!((reply.status, reply.code()), (409, "run_not_queued"));
+}
+
+#[tokio::test]
+async fn a_run_outside_the_queue_reaches_the_hook() {
+    let runs = Runs::new();
+    let [failed, stopped, lapsed] = [(); 3].map(|()| {
+        let run = runs.run("ticket-to-pr", None);
+        runs.step(&run, "build");
+        run
+    });
+    runs.set_status(&failed, WorkflowRunStatus::Failed);
+    runs.set_status(&stopped, WorkflowRunStatus::Stopped);
+    // Running, under a lease that ran out: its engine is gone.
+    runs.set_status(&lapsed, WorkflowRunStatus::Running);
+    runs.runs
+        .acquire_lease(&lapsed, TOKEN, 60, Utc::now() - Duration::hours(1))
+        .expect("acquire_lease")
+        .expect("leased");
+    let (router, resumes) = runs.resuming();
+    let body = json!({ "step": "build", "host": { "skip_checks": true } });
+    let request = ResumeRun {
+        step: Some("build".into()),
+        host: Some(json!({ "skip_checks": true })),
+    };
+
+    for (run, status) in [
+        (&failed, "failed"),
+        (&stopped, "stopped"),
+        (&lapsed, "running"),
+    ] {
+        let path = format!("/runs/{run}/resume");
+        let reply = send(&router, json_request("POST", &path, &body)).await;
+        assert_eq!(reply.status, 200, "{}", reply.body);
+        assert_eq!(reply.body["by"], "host");
+        assert_eq!(reply.body["run"]["id"], run.as_str());
+        assert_eq!(reply.body["run"]["status"], status);
+        assert_eq!(reply.body["run"]["held"], false);
+        no_lease(&reply);
+    }
+    let expected: Vec<(String, ResumeRun)> = [failed, stopped, lapsed]
+        .into_iter()
+        .map(|run| (run, request.clone()))
+        .collect();
+    assert_eq!(calls(&resumes), expected);
+}
+
+#[tokio::test]
+async fn a_resume_the_rules_refuse_never_reaches_the_hook() {
+    let runs = Runs::new();
+    let (held, _) = runs.held_gate();
+    let cancelling = runs.run("ticket-to-pr", None);
+    runs.set_status(&cancelling, WorkflowRunStatus::Running);
+    runs.set_status(&cancelling, WorkflowRunStatus::Cancelling);
+    let completed = runs.run("ticket-to-pr", None);
+    runs.set_status(&completed, WorkflowRunStatus::Completed);
+    let cancelled = runs.run("ticket-to-pr", None);
+    runs.set_status(&cancelled, WorkflowRunStatus::Cancelled);
+    let failed = runs.run("ticket-to-pr", None);
+    runs.step(&failed, "build");
+    runs.set_status(&failed, WorkflowRunStatus::Failed);
+    let (router, resumes) = runs.resuming();
+
+    for (run, body, status, code, run_status) in [
+        (&held, json!({}), 409, "run_held", Some("waiting")),
+        (&cancelling, json!({}), 409, "run_not_resumable", None),
+        (&completed, json!({}), 409, "run_ended", Some("completed")),
+        (&cancelled, json!({}), 409, "run_ended", Some("cancelled")),
+        (
+            &failed,
+            json!({ "step": "deploy" }),
+            422,
+            "step_not_found",
+            None,
+        ),
+        (
+            &failed,
+            json!({ "from": "build" }),
+            422,
+            "invalid_body",
+            None,
+        ),
+    ] {
+        let path = format!("/runs/{run}/resume");
+        let reply = send(&router, json_request("POST", &path, &body)).await;
+        assert_eq!(
+            (reply.status, reply.code()),
+            (status, code),
+            "{}",
+            reply.body
+        );
+        assert_eq!(reply.body["status"].as_str(), run_status, "{}", reply.body);
+    }
+    assert!(calls(&resumes).is_empty());
+}
+
+#[tokio::test]
+async fn an_error_from_the_hook_is_the_reply() {
+    let runs = Runs::new();
+    let run = runs.run("ticket-to-pr", None);
+    runs.set_status(&run, WorkflowRunStatus::Failed);
+    let ops = runs.ops_with(|ops| {
+        ops.with_resume(|_, _| {
+            Err(Refusal::new(RefusalCode::NotAllowed, "the host is shutting down").into())
+        })
+    });
+    let router = with_changes(ops, HttpConfig::default(), Fixed::yes());
+    let path = format!("/runs/{run}/resume");
+    let reply = send(&router, json_request("POST", &path, &json!({}))).await;
+    assert_eq!((reply.status, reply.code()), (409, "not_allowed"));
+    assert_eq!(reply.body["message"], "the host is shutting down");
+    assert_eq!(runs.status(&run), WorkflowRunStatus::Failed);
+}
+
+#[tokio::test]
+async fn a_child_run_resumes_through_its_root_by_the_hook() {
+    let runs = Runs::new();
+    let root = runs.run("ticket-to-pr", None);
+    runs.step(&root, "build");
+    runs.set_status(&root, WorkflowRunStatus::Failed);
+    let child = runs.run("review", Some(&root));
+    runs.set_status(&child, WorkflowRunStatus::Failed);
+    let (router, resumes) = runs.resuming();
+
+    let path = format!("/runs/{child}/resume");
+    let reply = send(
+        &router,
+        json_request("POST", &path, &json!({ "step": "build" })),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["by"], "host");
+    assert_eq!(reply.body["run"]["id"], root.as_str());
+    let calls = calls(&resumes);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, root);
+    assert_eq!(calls[0].1.step.as_deref(), Some("build"));
 }
 
 #[tokio::test]

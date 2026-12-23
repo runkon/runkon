@@ -525,13 +525,18 @@ static ROUTES: &[Route] = &[
         requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
-            summary: "Resume a queued run, through a retry of its parked item",
+            summary: "Resume a run: a queued one through a retry of its parked item, any other \
+                through the host",
             request: Some(Body::Json(SchemaOf::of::<ResumeRun>())),
-            success: Success::ItemChanged,
+            success: Success::RunResumed,
             refusals: &[
                 RefusalCode::RunNotQueued,
                 RefusalCode::RunNotFound,
+                RefusalCode::InvalidRequest,
                 RefusalCode::RunNotResumable,
+                RefusalCode::RunEnded,
+                RefusalCode::RunHeld,
+                RefusalCode::StepNotFound,
                 RefusalCode::ChangedMeanwhile,
                 RefusalCode::NotAllowed,
             ],
@@ -844,9 +849,9 @@ fn cancel_run(mut call: Call) -> Handling {
 
 fn resume_run(mut call: Call) -> Handling {
     Box::pin(async move {
-        let ResumeRun { step } = call.json().await?;
+        let request: ResumeRun = call.json().await?;
         let run = call.run_id();
-        call.run(move |ops, now| ops.runs()?.resume(&run, step, now))
+        call.run(move |ops, now| ops.runs()?.resume(&run, &request, now))
             .await
     })
 }

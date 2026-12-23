@@ -259,8 +259,14 @@
 //! - **`cancel` writes `cancelling`,** which an engine in any process and the queue runner act
 //!   on. With no runner live and no engine holding the run, it ends the run and the runs
 //!   under it itself.
-//! - **`resume` is for queued runs,** given with [`with_queue`](RunOps::with_queue): a retry
-//!   with `ResumeFrom`. Other runs are refused as `run_not_queued`.
+//! - **`resume`: runkon owns the rules, the host owns the process.** A run whose tree's root
+//!   is a queue item's current run, given [`with_queue`](RunOps::with_queue), is resumed by a
+//!   retry with `ResumeFrom`, and the runner resumes it ([`RunResumed::Runner`]). Any other
+//!   run goes to the host's hook, given with [`with_resume`](RunOps::with_resume), once
+//!   `RunOps` has checked it: `failed`, `stopped`, or not ended and held by no engine. The
+//!   hook starts the engine and returns ([`RunResumed::Host`]). Without a hook such a run is
+//!   refused as `run_not_queued`; a held one as `run_held`, an ended one as `run_ended`, a
+//!   step it doesn't have as `step_not_found`.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -328,7 +334,8 @@
 //! let answer = AnswerGate::approve().with_feedback("looks good");
 //! let answered = runs.answer_gate(&run.id, &step, &answer, "ann", now)?;
 //! assert_eq!(answered.gate.answer.unwrap().by.as_deref(), Some("ann"));
-//! // No engine holds the run and it isn't queued: its host resumes it.
+//! // No engine holds the run and it isn't queued: its host resumes it, through the hook
+//! // given with `RunOps::with_resume`.
 //! assert_eq!(answered.next, NextWait::Host);
 //!
 //! // A second answer is refused, with the gate's status.
@@ -392,5 +399,5 @@ pub use queue_changes::{
 pub use runs::{
     AnswerGate, CancelRun, Cancelled, FanOutView, GateAnswerView, GateAnswered, GateChoice,
     GateDecision, GateView, NeedsPerson, NextWait, PersonTask, ResumeRun, RunDetail, RunOps,
-    RunPage, RunQuery, RunView, StepGate, StepView, DEFAULT_RUN_PAGE,
+    RunPage, RunQuery, RunResumed, RunView, StepGate, StepView, DEFAULT_RUN_PAGE,
 };
