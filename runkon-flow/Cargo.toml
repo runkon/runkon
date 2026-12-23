@@ -34,6 +34,10 @@ utoipa = { version = "5", optional = true }
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 runkon-pool = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Signals a script step's process group on a cancel or a timeout.
+libc = "0.2"
+
 [dev-dependencies]
 runkon-test-support = { path = "../runkon-test-support" }
 # The SQLite pool store, for the step boundary tests. Path only, so `cargo publish` strips it.
