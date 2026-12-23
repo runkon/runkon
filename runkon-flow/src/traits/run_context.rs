@@ -1,3 +1,4 @@
+use crate::dsl::ScriptExtensions;
 use crate::lookup::FallbackRoots;
 use std::collections::HashMap;
 use std::path::Path;
@@ -71,6 +72,18 @@ pub trait RunContext: Send + Sync {
     fn fallback_roots(&self) -> &FallbackRoots {
         FallbackRoots::empty()
     }
+
+    /// The endings a script step's `run` without one (`scripts/verify`) may have: the
+    /// defaults in [`SCRIPT_ENDINGS`](crate::dsl::SCRIPT_ENDINGS) unless the host adds
+    /// extras ([`ScriptExtensions::with_extras`]). Every script step also sees the list in
+    /// `RUNKON_SCRIPT_EXTENSIONS`.
+    ///
+    /// A host that overrides this should pass the same value to
+    /// [`make_layered_script_lookup`](crate::dsl::make_layered_script_lookup), so its
+    /// check agrees with the run.
+    fn script_extensions(&self) -> &ScriptExtensions {
+        &crate::dsl::DEFAULT_SCRIPT_EXTENSIONS
+    }
 }
 
 /// No-op `RunContext` implementation for tests.
@@ -89,6 +102,7 @@ pub struct NoopRunContext {
     fallback_roots: FallbackRoots,
     repo_path: Option<PathBuf>,
     config_dir: Option<PathBuf>,
+    script_extensions: ScriptExtensions,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -102,6 +116,7 @@ impl Default for NoopRunContext {
             fallback_roots: FallbackRoots::default(),
             repo_path: None,
             config_dir: None,
+            script_extensions: ScriptExtensions::default(),
         }
     }
 }
@@ -137,6 +152,13 @@ impl NoopRunContext {
     /// Set the config dir returned by `config_dir()` (defaults to `.conductor`).
     pub fn with_config_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.config_dir = Some(dir.into());
+        self
+    }
+
+    /// Set the endings returned by `script_extensions()` (defaults to
+    /// [`SCRIPT_ENDINGS`](crate::dsl::SCRIPT_ENDINGS)).
+    pub fn with_script_extensions(mut self, exts: ScriptExtensions) -> Self {
+        self.script_extensions = exts;
         self
     }
 
@@ -201,5 +223,9 @@ impl RunContext for NoopRunContext {
 
     fn fallback_roots(&self) -> &FallbackRoots {
         &self.fallback_roots
+    }
+
+    fn script_extensions(&self) -> &ScriptExtensions {
+        &self.script_extensions
     }
 }
