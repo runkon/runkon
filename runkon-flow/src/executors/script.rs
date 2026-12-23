@@ -9,7 +9,9 @@ use crate::prompt_builder::build_variable_map;
 use crate::traits::persistence::{ScriptSource, StepProgressUpdate, StepUpdate};
 
 use super::script_live::{LiveOutput, LiveSnapshot, StreamFilter, StreamKind};
-use std::sync::Arc;
+use crate::cancellation_reason::CancellationReason;
+use std::process::{Child, ExitStatus};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Variables that neither workflow inputs nor the `env = { ... }` block may
@@ -113,6 +115,17 @@ const STEP_ERROR_STDERR_CHARS: usize = 2000;
 /// The longest the monitor waits before it checks the script again when no output wakes
 /// it, and so the most a script's exit is noticed late.
 const MONITOR_POLL: Duration = Duration::from_millis(100);
+/// How long a script's process group has to exit after SIGTERM, on a run cancel, a lost
+/// lease or a timeout, before it gets SIGKILL.
+const KILL_GRACE: Duration = Duration::from_secs(10);
+/// How long the output of a stopped script is waited for after the kill. A process that
+/// left the script's process group can hold the pipes open; past this the output read so
+/// far is kept and the step ends anyway.
+const KILL_DRAIN: Duration = Duration::from_secs(2);
+/// How often a running script checks the store for a run cancel (the run or an ancestor
+/// marked cancelling by a host or another process). The run's cancel token is checked on
+/// every [`MONITOR_POLL`].
+const CANCEL_STORE_POLL: Duration = Duration::from_secs(1);
 
 /// What a script printed, as kept for its log.
 struct CapturedOutput {
@@ -146,6 +159,13 @@ enum ScriptAttempt {
         reason: String,
         output: CapturedOutput,
     },
+    /// The run was cancelled (or its lease lost): either the monitor stopped the script,
+    /// or the attempt ended on its own around the cancel. `result_text` goes on the row.
+    Cancelled {
+        reason: CancellationReason,
+        result_text: String,
+        output: Option<CapturedOutput>,
+    },
 }
 
 /// The stop reason a script gave, if the last non-empty line of its stderr starts
@@ -162,6 +182,24 @@ impl ScriptAttempt {
         Self::Failed {
             error,
             output: None,
+        }
+    }
+
+    /// The attempt as one a run cancel ended: a success or failure keeps its output, and a
+    /// failure its error as the result text. A stop is final and is returned unchanged.
+    fn into_cancelled(self, reason: CancellationReason) -> Self {
+        match self {
+            Self::Succeeded { output, .. } => Self::Cancelled {
+                reason,
+                result_text: crate::constants::RESULT_CANCELLED_AFTER_ATTEMPT.to_string(),
+                output: Some(output),
+            },
+            Self::Failed { error, output } => Self::Cancelled {
+                reason,
+                result_text: error,
+                output,
+            },
+            other => other,
         }
     }
 }
@@ -217,32 +255,53 @@ fn skip_partial_char(bytes: &[u8], dropped: u64) -> &[u8] {
     &bytes[skip..]
 }
 
-/// Join a pipe reader thread and decode its bytes. A panicked reader yields an
-/// empty string. Invalid UTF-8 is replaced when `lossy`, otherwise logged and
-/// yields an empty string.
-fn join_pipe(
-    handle: std::thread::JoinHandle<Captured>,
-    stream_name: &str,
-    lossy: bool,
-) -> (String, u64) {
-    match handle.join() {
-        Ok(captured) => {
-            let bytes = skip_partial_char(&captured.bytes, captured.dropped);
-            let text = if lossy {
-                String::from_utf8_lossy(bytes).into_owned()
-            } else {
-                String::from_utf8(bytes.to_vec()).unwrap_or_else(|e| {
-                    tracing::warn!("script: {stream_name} is not valid UTF-8: {e}");
-                    String::new()
-                })
-            };
-            (text, captured.dropped)
-        }
-        Err(_) => {
-            tracing::warn!("script: {stream_name} reader thread panicked");
-            (String::new(), 0)
-        }
+/// A pipe reader thread and the tail it keeps. The tail is shared so the monitor can
+/// copy it when it stops waiting for a reader a left-behind process keeps open.
+struct PipeReader {
+    handle: std::thread::JoinHandle<()>,
+    tail: Arc<Mutex<TailBuffer>>,
+    stream_name: &'static str,
+}
+
+/// A copy of the tail a reader has read so far.
+fn copy_tail(tail: &Mutex<TailBuffer>) -> Captured {
+    let tail = tail.lock().unwrap_or_else(PoisonError::into_inner);
+    Captured {
+        bytes: tail.buf.iter().copied().collect(),
+        dropped: tail.dropped,
     }
+}
+
+/// Join a pipe reader thread and decode its bytes. With `detach`, a reader still running
+/// is left behind and the tail it has read so far is used. A panicked reader yields an
+/// empty string. Invalid UTF-8 is replaced when `lossy`, otherwise logged and yields an
+/// empty string.
+fn join_pipe(reader: PipeReader, lossy: bool, detach: bool) -> (String, u64) {
+    let PipeReader {
+        handle,
+        tail,
+        stream_name,
+    } = reader;
+    if detach && !handle.is_finished() {
+        tracing::warn!(
+            "script: {stream_name} is still held open by a process that left the script's \
+             process group; keeping the output read so far"
+        );
+    } else if handle.join().is_err() {
+        tracing::warn!("script: {stream_name} reader thread panicked");
+        return (String::new(), 0);
+    }
+    let captured = copy_tail(&tail);
+    let bytes = skip_partial_char(&captured.bytes, captured.dropped);
+    let text = if lossy {
+        String::from_utf8_lossy(bytes).into_owned()
+    } else {
+        String::from_utf8(bytes.to_vec()).unwrap_or_else(|e| {
+            tracing::warn!("script: {stream_name} is not valid UTF-8: {e}");
+            String::new()
+        })
+    };
+    (text, captured.dropped)
 }
 
 /// Spawn a reader thread BEFORE waiting for the child to avoid pipe deadlock.
@@ -256,13 +315,20 @@ fn spawn_reader_thread<R: Read + Send + 'static>(
     stream: StreamKind,
     cap: usize,
     live: Arc<LiveOutput>,
-) -> std::thread::JoinHandle<Captured> {
+) -> PipeReader {
     let stream_name = match stream {
         StreamKind::Stdout => "stdout",
         StreamKind::Stderr => "stderr",
     };
-    std::thread::spawn(move || {
-        let mut tail = TailBuffer::new(cap);
+    let tail = Arc::new(Mutex::new(TailBuffer::new(cap)));
+    let shared = Arc::clone(&tail);
+    let handle = std::thread::spawn(move || {
+        let push = |bytes: &[u8]| {
+            shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(bytes)
+        };
         let mut filter = StreamFilter::new(stream, STDOUT_CAPTURE_CAP);
         let mut chunk = [0u8; 8192];
         loop {
@@ -270,7 +336,7 @@ fn spawn_reader_thread<R: Read + Send + 'static>(
                 Ok(0) => break,
                 Ok(n) => {
                     let filtered = filter.feed(&chunk[..n]);
-                    tail.push(&filtered.tail);
+                    push(&filtered.tail);
                     live.record(stream, true, filtered);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
@@ -281,32 +347,53 @@ fn spawn_reader_thread<R: Read + Send + 'static>(
             }
         }
         let filtered = filter.finish();
-        tail.push(&filtered.tail);
+        push(&filtered.tail);
         live.record(stream, false, filtered);
         live.stream_closed();
-        let dropped = tail.dropped;
-        Captured {
-            bytes: Vec::from(tail.buf),
-            dropped,
-        }
-    })
+    });
+    PipeReader {
+        handle,
+        tail,
+        stream_name,
+    }
+}
+
+/// Whether both readers are done with their streams.
+fn readers_done(stdout: &PipeReader, stderr: &PipeReader, live: &LiveOutput) -> bool {
+    live.streams_closed() || (stdout.handle.is_finished() && stderr.handle.is_finished())
 }
 
 /// Join both readers into a [`CapturedOutput`], returning the full decoded
 /// stdout alongside it for FLOW_OUTPUT parsing.
+///
+/// A process the script left behind can hold a pipe open after the script is gone. With
+/// no `deadline` the readers are waited for however long that takes, as for a script that
+/// ended on its own. After a kill, `deadline` bounds the wait: a reader still open then is
+/// left behind, and the output it read so far is kept.
 fn join_output(
-    stdout_handle: std::thread::JoinHandle<Captured>,
-    stderr_handle: std::thread::JoinHandle<Captured>,
+    stdout_handle: PipeReader,
+    stderr_handle: PipeReader,
     live: &LiveOutput,
+    deadline: Option<Instant>,
 ) -> (String, CapturedOutput) {
-    // A process the script left behind can hold a pipe open after the script is gone:
-    // keep its output reaching the live log until the readers are done.
-    while !live.streams_closed() && !(stdout_handle.is_finished() && stderr_handle.is_finished()) {
-        live.wait(MONITOR_POLL);
+    // Keep the left-behind process's output reaching the live log until the readers are
+    // done.
+    let mut expired = false;
+    while !readers_done(&stdout_handle, &stderr_handle, live) {
+        let mut wait = MONITOR_POLL;
+        if let Some(deadline) = deadline {
+            let now = Instant::now();
+            if now >= deadline {
+                expired = true;
+                break;
+            }
+            wait = wait.min(deadline - now);
+        }
+        live.wait(wait);
         live.flush_log();
     }
-    let (stdout, stdout_dropped) = join_pipe(stdout_handle, "stdout", false);
-    let (stderr, stderr_dropped) = join_pipe(stderr_handle, "stderr", true);
+    let (stdout, stdout_dropped) = join_pipe(stdout_handle, false, expired);
+    let (stderr, stderr_dropped) = join_pipe(stderr_handle, true, expired);
     let output = CapturedOutput {
         stderr,
         stderr_dropped,
@@ -621,8 +708,120 @@ impl<'a> LiveReporter<'a> {
     }
 }
 
+/// Watches a running attempt for a run cancel: the run's cancel token on every check, and
+/// the store (the run and its ancestors) at most once per [`CANCEL_STORE_POLL`].
+struct CancelWatch<'a> {
+    state: &'a ExecutionState,
+    last_store_check: Instant,
+}
+
+impl<'a> CancelWatch<'a> {
+    fn new(state: &'a ExecutionState) -> Self {
+        Self {
+            state,
+            last_store_check: Instant::now(),
+        }
+    }
+
+    /// Why the run was cancelled, once it is. `lease_lost` is set when a progress write
+    /// found the lease lost; the token is then cancelled with that reason.
+    fn check(&mut self, lease_lost: bool) -> Option<CancellationReason> {
+        let token = &self.state.cancellation;
+        if lease_lost && !token.is_cancelled() {
+            token.cancel(CancellationReason::LeaseLost);
+        }
+        if token.is_cancelled() {
+            return Some(token.reason().unwrap_or(CancellationReason::ParentCancelled));
+        }
+        if self.last_store_check.elapsed() < CANCEL_STORE_POLL {
+            return None;
+        }
+        self.last_store_check = Instant::now();
+        super::run_cancel_reason(self.state)
+    }
+}
+
+/// Signal the script's process group. A group already gone is not an error.
+#[cfg(unix)]
+fn signal_group(pgid: libc::pid_t, signal: libc::c_int) {
+    // SAFETY: `kill` takes plain integers and has no memory effects; a negative pid
+    // addresses the process group, and `stop_script` never passes 0 or -1.
+    let ret = unsafe { libc::kill(-pgid, signal) };
+    if ret != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ESRCH) {
+            tracing::warn!("script: signal {signal} to process group {pgid} failed: {err}");
+        }
+    }
+}
+
+/// Whether the script's process group has no process left.
+#[cfg(unix)]
+fn group_gone(pgid: libc::pid_t) -> bool {
+    // SAFETY: as in `signal_group`; signal 0 only checks that the group exists.
+    let ret = unsafe { libc::kill(-pgid, 0) };
+    ret != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Stop a script and every process in its process group: SIGTERM, up to `grace` for the
+/// group to exit, then SIGKILL. A zero `grace` sends SIGKILL at once. The direct child is
+/// reaped while waiting, since its zombie would keep the group alive. Also works on a child
+/// already reaped, for the processes it left behind. Returns the child's exit status, or
+/// `None` when it can't be read. Never panics; signal errors are logged.
+///
+/// Callers pass [`KILL_GRACE`]; tests may pass a shorter grace.
+#[cfg(unix)]
+fn stop_script(child: &mut Child, grace: Duration) -> Option<ExitStatus> {
+    let pid = child.id();
+    let Some(pgid) = libc::pid_t::try_from(pid).ok().filter(|&p| p > 1) else {
+        tracing::warn!("script: pid {pid} is invalid, refusing to signal its process group");
+        let _ = child.kill();
+        return child.wait().ok();
+    };
+    if !grace.is_zero() {
+        signal_group(pgid, libc::SIGTERM);
+        let deadline = Instant::now() + grace;
+        loop {
+            // Reap the leader once it exits; an error here is caught by the `wait` below.
+            let _ = child.try_wait();
+            if group_gone(pgid) {
+                return wait_logged(child);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        tracing::warn!(
+            "script: process group {pgid} still running {}ms after SIGTERM, sending SIGKILL",
+            grace.as_millis()
+        );
+    }
+    signal_group(pgid, libc::SIGKILL);
+    // The leader is in the group, so this is only a fallback should it have left it.
+    let _ = child.kill();
+    wait_logged(child)
+}
+
+/// Stop a script where there are no process groups: kill the child at once. Processes it
+/// started are not reached.
+#[cfg(not(unix))]
+fn stop_script(child: &mut Child, _grace: Duration) -> Option<ExitStatus> {
+    let _ = child.kill();
+    wait_logged(child)
+}
+
+/// Wait for the stopped child, logging a failure.
+fn wait_logged(child: &mut Child) -> Option<ExitStatus> {
+    child
+        .wait()
+        .map_err(|e| tracing::warn!("script: failed to wait for the stopped script: {e}"))
+        .ok()
+}
+
 /// Run the script once. Its output goes to `live` as it is read; `reporter` writes the
-/// live state to the step row while the script runs. Leaves `step_results` alone.
+/// live state to the step row while the script runs, and `watch` stops it on a run cancel.
+/// Leaves `step_results` alone.
 fn run_script_once(
     node: &ScriptNode,
     script_cmd: &str,
@@ -630,6 +829,7 @@ fn run_script_once(
     working_dir: &str,
     live: &Arc<LiveOutput>,
     reporter: &mut LiveReporter<'_>,
+    watch: &mut CancelWatch<'_>,
 ) -> ScriptAttempt {
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c").arg(script_cmd);
@@ -641,6 +841,12 @@ fn run_script_once(
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
+    // Its own process group, so a cancel or a timeout can stop everything it started.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -652,8 +858,7 @@ fn run_script_once(
     let stdout_handle = match child.stdout.take() {
         Some(p) => spawn_reader_thread(p, StreamKind::Stdout, STDOUT_CAPTURE_CAP, Arc::clone(live)),
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_script(&mut child, Duration::ZERO);
             return ScriptAttempt::failed(format!(
                 "script '{}': stdout pipe unavailable after spawn",
                 node.name
@@ -663,9 +868,8 @@ fn run_script_once(
     let stderr_handle = match child.stderr.take() {
         Some(p) => spawn_reader_thread(p, StreamKind::Stderr, STDERR_CAPTURE_CAP, Arc::clone(live)),
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_handle.join();
+            stop_script(&mut child, Duration::ZERO);
+            let _ = join_pipe(stdout_handle, false, false);
             return ScriptAttempt::failed(format!(
                 "script '{}': stderr pipe unavailable after spawn",
                 node.name
@@ -692,22 +896,26 @@ fn run_script_once(
             Ok(Some(s)) => break s,
             Ok(None) => {}
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let (_, output) = join_output(stdout_handle, stderr_handle, live);
+                stop_script(&mut child, Duration::ZERO);
+                let (_, output) =
+                    join_output(stdout_handle, stderr_handle, live, Some(drain_deadline()));
                 return ScriptAttempt::Failed {
                     error: format!("Script '{}' wait failed: {e}", node.name),
                     output: Some(output),
                 };
             }
         }
+        if let Some(reason) = watch.check(reporter.lease_lost) {
+            return stop_for_cancel(node, &mut child, stdout_handle, stderr_handle, live, reason);
+        }
         let now = Instant::now();
         let mut wait = MONITOR_POLL;
         if let Some((timeout_secs, deadline)) = deadline {
             if now >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                let (_, output) = join_output(stdout_handle, stderr_handle, live);
+                tracing::info!("script '{}': timed out, stopping it", node.name);
+                stop_script(&mut child, KILL_GRACE);
+                let (_, output) =
+                    join_output(stdout_handle, stderr_handle, live, Some(drain_deadline()));
                 return ScriptAttempt::Failed {
                     error: format!("Script '{}' timed out after {}s", node.name, timeout_secs),
                     output: Some(output),
@@ -728,7 +936,16 @@ fn run_script_once(
     };
     let duration_ms = start.elapsed().as_millis() as i64;
 
-    let (stdout, output) = join_output(stdout_handle, stderr_handle, live);
+    // A process the script left behind may still hold its output: a cancel while waiting
+    // for it stops what is left of the group.
+    while !readers_done(&stdout_handle, &stderr_handle, live) {
+        if let Some(reason) = watch.check(reporter.lease_lost) {
+            return stop_for_cancel(node, &mut child, stdout_handle, stderr_handle, live, reason);
+        }
+        live.wait(MONITOR_POLL);
+        live.flush_log();
+    }
+    let (stdout, output) = join_output(stdout_handle, stderr_handle, live, None);
 
     if !status.success() {
         let exit_code = status.code().unwrap_or(-1);
@@ -825,6 +1042,33 @@ fn run_script_once(
         structured_output,
         duration_ms,
         output,
+    }
+}
+
+/// When the output of a script just stopped is no longer waited for.
+fn drain_deadline() -> Instant {
+    Instant::now() + KILL_DRAIN
+}
+
+/// Stop a script the run cancel ended, keeping what it printed.
+fn stop_for_cancel(
+    node: &ScriptNode,
+    child: &mut Child,
+    stdout_handle: PipeReader,
+    stderr_handle: PipeReader,
+    live: &LiveOutput,
+    reason: CancellationReason,
+) -> ScriptAttempt {
+    tracing::info!(
+        "script '{}': run cancelled ({reason:?}), stopping the script",
+        node.name
+    );
+    stop_script(child, KILL_GRACE);
+    let (_, output) = join_output(stdout_handle, stderr_handle, live, Some(drain_deadline()));
+    ScriptAttempt::Cancelled {
+        reason,
+        result_text: format!("Script '{}' was stopped by the run cancel", node.name),
+        output: Some(output),
     }
 }
 
@@ -1095,6 +1339,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         );
         reporter.record_start();
         let live = Arc::new(LiveOutput::new(log_path.clone(), 2));
+        let mut watch = CancelWatch::new(state);
         let attempt_result = run_script_once(
             node,
             &script_cmd,
@@ -1102,41 +1347,23 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             &working_dir,
             &live,
             &mut reporter,
+            &mut watch,
         );
 
-        // A cancelled run starts no retry and no `on_fail`, and an attempt that finished
-        // after the cancel isn't recorded `completed`. A run cancel doesn't kill a running
-        // script, so this check is made once the attempt has ended. A deliberate stop is
-        // already final and is recorded as one.
-        let cancel_view = match &attempt_result {
-            ScriptAttempt::Succeeded { output, .. } => Some((
-                crate::constants::RESULT_CANCELLED_AFTER_ATTEMPT.to_string(),
-                Some(output),
-            )),
-            ScriptAttempt::Failed { error, output } => Some((error.clone(), output.as_ref())),
-            ScriptAttempt::Stopped { .. } => None,
-        };
-        if let Some((result_text, output)) = cancel_view {
-            if let Some(reason) = super::run_cancel_reason(state) {
-                let log_file = finish_attempt_output(log_path.as_deref(), output, &live, reporter);
-                return super::stop_attempt_for_cancel(
-                    state,
-                    super::StepRef {
-                        id: &step_id,
-                        name: &node.name,
-                    },
-                    &format!("script '{}'", node.name),
-                    super::CancelledAttempt {
-                        result_text,
-                        attempt,
-                        max_attempts,
-                        child_run_id: None,
-                        output_file: log_file,
-                    },
-                    reason,
-                );
+        // A run cancel stops a running script: the monitor kills its process group and
+        // the attempt ends `Cancelled`. An attempt that ended on its own just before or
+        // after the cancel is checked here. A cancelled run starts no retry and no
+        // `on_fail`, and an attempt that finished after the cancel isn't recorded
+        // `completed`. A deliberate stop is already final and is recorded as one.
+        let attempt_result = match attempt_result {
+            ScriptAttempt::Succeeded { .. } | ScriptAttempt::Failed { .. } => {
+                match super::run_cancel_reason(state) {
+                    Some(reason) => attempt_result.into_cancelled(reason),
+                    None => attempt_result,
+                }
             }
-        }
+            other => other,
+        };
 
         match attempt_result {
             ScriptAttempt::Succeeded {
@@ -1221,6 +1448,30 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                         .with_output_file(log_file),
                 )?;
                 return record_step_stopped(state, node.name.clone(), &node.name, reason);
+            }
+            ScriptAttempt::Cancelled {
+                reason,
+                result_text,
+                output,
+            } => {
+                let log_file =
+                    finish_attempt_output(log_path.as_deref(), output.as_ref(), &live, reporter);
+                return super::stop_attempt_for_cancel(
+                    state,
+                    super::StepRef {
+                        id: &step_id,
+                        name: &node.name,
+                    },
+                    &format!("script '{}'", node.name),
+                    super::CancelledAttempt {
+                        result_text,
+                        attempt,
+                        max_attempts,
+                        child_run_id: None,
+                        output_file: log_file,
+                    },
+                    reason,
+                );
             }
         }
     }
@@ -2375,6 +2626,196 @@ mod tests {
         assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
         let log = std::fs::read_to_string(steps[0].output_file.as_ref().unwrap()).unwrap();
         assert!(log.contains("before"), "{log}");
+    }
+
+    /// The pid a script wrote to `file`, once it is there in full.
+    #[cfg(unix)]
+    fn read_pid(file: &Path) -> Option<i32> {
+        std::fs::read_to_string(file).ok()?.trim().parse().ok()
+    }
+
+    /// Wait up to 10 s for a script to write its pid to `file`.
+    #[cfg(unix)]
+    fn wait_for_pid(file: &Path) -> i32 {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(pid) = read_pid(file) {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "the script never wrote its pid");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Whether `pid` (a negative one: a process group) is gone. A killed orphan stays a
+    /// zombie until init reaps it, so this waits a little.
+    #[cfg(unix)]
+    fn gone_soon(pid: i32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            // SAFETY: signal 0 only checks that the process or group exists.
+            let gone = unsafe { libc::kill(pid, 0) } != 0
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+            if gone {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_timeout_stops_the_scripts_whole_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let bg = dir.path().join("bg.pid");
+        let mut node = make_node(
+            "grandchild",
+            &format!("sleep 600 & echo $! > '{}'; sleep 600", bg.display()),
+        );
+        node.timeout = Some(1);
+        let started = Instant::now();
+        assert!(execute_script(&mut state, &node, 0).is_err());
+        // Were only the shell killed, the background `sleep` would hold the output open.
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+
+        let steps = persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+        assert!(steps[0]
+            .result_text
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"));
+        let pid = read_pid(&bg).expect("the script wrote the background pid");
+        assert!(gone_soon(pid), "the background sleep is gone");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_script_that_ignores_sigterm_is_killed_after_the_grace() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready.pid");
+        let mut child = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "trap '' TERM; echo $$ > '{}'; sleep 600",
+                ready.display()
+            ))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pgid = wait_for_pid(&ready);
+
+        let grace = Duration::from_millis(300);
+        let started = Instant::now();
+        let status = stop_script(&mut child, grace).expect("the exit status");
+        assert!(
+            started.elapsed() >= grace,
+            "the SIGTERM must not have ended it"
+        );
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
+        assert!(gone_soon(-pgid), "the process group is gone");
+    }
+
+    /// Run a script that prints a line, writes its pid and sleeps, with retries, and call
+    /// `cancel` once the pid is there. The step must end soon as cancelled, with no retry
+    /// and the line in its log, and the script must be gone. Returns the cancel's reason.
+    #[cfg(unix)]
+    fn cancel_mid_script(
+        cancel: impl FnOnce(&InMemoryWorkflowPersistence, &str, &crate::cancellation::CancellationToken)
+            + Send
+            + 'static,
+    ) -> crate::cancellation_reason::CancellationReason {
+        let logs = tempfile::tempdir().unwrap();
+        let pids = tempfile::tempdir().unwrap();
+        let (persistence, run_id, mut state) = state_with_log_dir(&logs);
+        let pid_file = pids.path().join("sh.pid");
+        let mut node = make_node(
+            "long",
+            &format!(
+                "echo before-cancel; echo $$ > '{}'; sleep 600",
+                pid_file.display()
+            ),
+        );
+        node.retries = 2;
+        // Only a net should the cancel never be seen; it fails the checks below.
+        node.timeout = Some(60);
+        let canceller = {
+            let (p, id) = (Arc::clone(&persistence), run_id.clone());
+            let (token, file) = (state.cancellation.clone(), pid_file.clone());
+            std::thread::spawn(move || {
+                let pid = wait_for_pid(&file);
+                cancel(p.as_ref(), id.as_str(), &token);
+                pid
+            })
+        };
+        let started = Instant::now();
+        let result = execute_script(&mut state, &node, 0);
+        let pid = canceller.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        let reason = match result {
+            Err(EngineError::Cancelled(reason)) => reason,
+            other => panic!("expected a cancel, got {other:?}"),
+        };
+
+        let steps = attempts(&persistence, &run_id);
+        assert_eq!(steps.len(), 1, "no retry after a cancel");
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+        assert_eq!(
+            steps[0].step_error.as_deref(),
+            Some(crate::constants::STEP_ERROR_CANCELLED)
+        );
+        assert_eq!(
+            steps[0].result_text.as_deref(),
+            Some("Script 'long' was stopped by the run cancel")
+        );
+        let log = std::fs::read_to_string(steps[0].output_file.as_ref().unwrap()).unwrap();
+        assert!(log.contains("before-cancel"), "{log}");
+        assert!(gone_soon(pid), "the script is gone");
+        assert!(gone_soon(-pid), "its process group is gone");
+        reason
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_through_the_token_stops_a_running_script() {
+        use crate::cancellation_reason::CancellationReason as R;
+        let reason = cancel_mid_script(|_, _, token| token.cancel(R::Timeout));
+        assert_eq!(reason, R::Timeout);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cancel_written_to_the_store_stops_a_running_script() {
+        use crate::cancellation_reason::CancellationReason as R;
+        use crate::status::WorkflowRunStatus;
+        let reason = cancel_mid_script(|p, run_id, _| {
+            p.update_run_status(
+                run_id,
+                WorkflowRunStatus::Cancelling,
+                None,
+                None,
+                chrono::Utc::now(),
+            )
+            .expect("mark cancelling");
+        });
+        assert_eq!(reason, R::UserRequested(None));
     }
 
     #[test]

@@ -265,6 +265,10 @@ that dies holding a place leaves it to expire with its lease; call `reap_expired
 it. A place reaped while its run is still alive is logged, and the next step that needs
 the pool takes a place again.
 
+A run cancelled while a script step runs stops the script (see
+[script steps](script-steps.md#cancel-and-timeout)), so it frees the step's place within the
+10 s grace period, not when the script would have ended.
+
 ## Giving the place back during long tool calls
 
 An agent step holds its place for the whole step, also while its agent only waits for a

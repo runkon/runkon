@@ -104,8 +104,8 @@ is rewritten in its final form: a `--- stderr ---` section, then a
   pass the cap is rewritten from its newest half, after a `… [truncated N bytes]` line, so
   a script that prints without end keeps a small file. The final log keeps the newest
   bytes of each section, with the same note when bytes were dropped.
-- **Killed scripts.** A script killed by its `timeout`, or whose engine stops, leaves what
-  it printed until then.
+- **Killed scripts.** A script stopped by its `timeout` or by a run cancel, or whose engine
+  stops, leaves what it printed until then.
 - **Kept out of the log:** the `<<<FLOW_OUTPUT>>>` … `<<<END_FLOW_OUTPUT>>>` block, and
   valid progress lines. A block that never closes is logged after all.
 - A script that prints nothing, or only blank lines, leaves no log.
@@ -162,6 +162,31 @@ Nothing else changes. A script still passes markers and context to later steps w
 with `FLOW_STOP: <reason>` as the last non-empty line of its stderr
 (`runkon_flow::constants::STOP_MARKER`). Progress lines on either stream don't change
 which line is last.
+
+### Cancel and timeout
+
+On Unix each script runs in its own process group, so everything it starts can be stopped
+with it. A run cancel, a lost lease or the step's `timeout` stops the whole group: SIGTERM,
+then up to 10 s for it to exit, then SIGKILL. A script can trap SIGTERM to clean up, within
+those 10 s.
+
+- **A cancel** is seen while the script runs: a cancel through the engine or the run's
+  cancel token at once, and a run (or an ancestor) marked cancelling in the store within
+  about a second. The attempt is recorded `failed` with `step_error = "cancelled"` and
+  what the script printed so far, it isn't retried and `on_fail` doesn't run. The step's
+  pool place is freed when the run ends, so within the grace period, not when the script
+  would have ended.
+- **A cancel after the script exited**, while a process it left in the background still
+  holds its output, stops that process the same way.
+- **A timeout** fails the attempt as before (and is retried), after stopping the group.
+- **Processes that leave the group** (`setsid`, daemons, processes started through
+  `launchd` or another service) aren't stopped. Once the group is stopped, the step waits at
+  most 2 s for its output, so such a process can't hold the step or its place.
+- **Ctrl-C.** Because a script isn't in the host's foreground process group, a Ctrl-C in
+  the host's terminal no longer reaches it directly. The host's own cancel or shutdown
+  stops it.
+- **Windows** has no process groups: on a cancel or a timeout the script's process is
+  killed at once, and processes it started are not.
 
 ## For hosts
 

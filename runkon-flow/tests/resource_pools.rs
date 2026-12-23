@@ -3623,3 +3623,141 @@ fn no_reporter_for_a_parallel_block_a_parents_place_or_the_gate_place() {
     assert!(h.probe.reporter("own").is_some());
     assert!(holding(&store, "agent").is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// A cancel stops a running script step and frees its place (#429)
+// ---------------------------------------------------------------------------
+
+/// Writes each script attempt's log to `<dir>/<step id>.log`.
+#[cfg(unix)]
+struct LogsIn(std::path::PathBuf);
+
+#[cfg(unix)]
+impl runkon_flow::traits::script_env_provider::ScriptEnvProvider for LogsIn {
+    fn env(&self, _ctx: &dyn RunContext, _as_identity: Option<&str>) -> HashMap<String, String> {
+        HashMap::new()
+    }
+
+    fn script_log_path(
+        &self,
+        _ctx: &dyn RunContext,
+        step_id: &str,
+        _step_name: &str,
+        _iteration: u32,
+    ) -> Option<std::path::PathBuf> {
+        Some(self.0.join(format!("{step_id}.log")))
+    }
+}
+
+/// The pid a script wrote to `file`, once it is there in full.
+#[cfg(unix)]
+fn pid_in(file: &Path) -> Option<i32> {
+    std::fs::read_to_string(file).ok()?.trim().parse().ok()
+}
+
+/// Whether `pid` (a negative one: a process group) is gone. A killed orphan stays a zombie
+/// until init reaps it, so this waits a little.
+#[cfg(unix)]
+fn gone_soon(pid: i32) -> bool {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: signal 0 only checks that the process or group exists.
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A run whose script step holds the only place in `x` is cancelled in the store, as a host
+/// does, while the script and a process it started sleep. Both are killed with the script's
+/// process group, the step is recorded cancelled with what it printed, and the place is free.
+#[cfg(unix)]
+fn a_cancelled_script_step_is_killed_and_frees_its_place_on(
+    persistence: Arc<dyn WorkflowPersistence>,
+    make_pools: MakePools,
+) {
+    let store = make_pools(&[("agent", 1), ("x", 1)]);
+    let dir = tempfile::tempdir().unwrap();
+    let (sh_pid, bg_pid) = (dir.path().join("sh.pid"), dir.path().join("bg.pid"));
+    let run = format!(
+        "echo started; echo $$ > '{}'; sleep 600 & echo $! > '{}'; sleep 600",
+        sh_pid.display(),
+        bg_pid.display()
+    );
+    let def = make_def("wf", vec![script("ui", &run, Some("x"))]);
+    let h = Harness::new(persistence, &store, &[]);
+    let run_id = h.new_run("wf", None).id;
+    let engine = {
+        let (h, id, def) = (h.clone(), run_id.clone(), def.clone());
+        let logs = dir.path().join("logs");
+        std::thread::spawn(move || {
+            let mut state = h.state(&id, "wf");
+            state.script_env_provider = Arc::new(LogsIn(logs));
+            h.engine.run(&def, &mut state).expect("run")
+        })
+    };
+    let (sh, bg) = eventually("the script wrote both pids", || {
+        Some((pid_in(&sh_pid)?, pid_in(&bg_pid)?))
+    });
+    assert_eq!(holding(&store, "x").len(), 1, "the script holds the place");
+
+    let write = h
+        .persistence
+        .update_run_status(
+            &run_id,
+            WorkflowRunStatus::Cancelling,
+            None,
+            None,
+            chrono::Utc::now(),
+        )
+        .expect("mark cancelling");
+    assert_eq!(
+        write,
+        runkon_flow::traits::persistence::RunStatusWrite::Applied
+    );
+    // The store is read about once a second, and `sleep` ends on the SIGTERM, well inside
+    // the 10 s grace period.
+    let result = ends_within(Duration::from_secs(5), engine);
+
+    assert_eq!(
+        cancel_reason(&result),
+        Some(CancellationReason::UserRequested(None))
+    );
+    assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Cancelled);
+    let steps = h.steps(&run_id);
+    let ui: Vec<_> = steps.iter().filter(|s| s.step_name == "ui").collect();
+    assert_eq!(ui.len(), 1, "no retry: {steps:?}");
+    assert_eq!(ui[0].status, WorkflowStepStatus::Failed);
+    assert_eq!(ui[0].step_error.as_deref(), Some("cancelled"));
+    assert_eq!(
+        ui[0].result_text.as_deref(),
+        Some("Script 'ui' was stopped by the run cancel")
+    );
+    let log = std::fs::read_to_string(ui[0].output_file.as_deref().expect("a log"))
+        .expect("read the log");
+    assert!(log.contains("started"), "{log}");
+    assert!(gone_soon(sh), "the script's shell is gone");
+    assert!(gone_soon(bg), "the background sleep is gone");
+    assert!(gone_soon(-sh), "the script's process group is gone");
+    assert!(places(&store).is_empty(), "{:?}", places(&store));
+}
+
+#[cfg(unix)]
+fn a_cancelled_script_step_is_killed_and_frees_its_place(make_pools: MakePools) {
+    a_cancelled_script_step_is_killed_and_frees_its_place_on(memory(), make_pools);
+}
+
+#[cfg(unix)]
+against_both_pool_stores!(a_cancelled_script_step_is_killed_and_frees_its_place);
+
+#[cfg(all(unix, feature = "sqlite"))]
+#[test]
+fn a_cancelled_script_step_is_killed_and_frees_its_place_in_sqlite() {
+    a_cancelled_script_step_is_killed_and_frees_its_place_on(sqlite(), pool_store);
+}
