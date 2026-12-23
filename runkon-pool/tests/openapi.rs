@@ -53,7 +53,9 @@ fn capacity_is_nullable_and_the_kinds_are_booleans() {
 fn a_holder_may_be_a_process_and_a_waiter_has_an_optional_lease() {
     let api = serde_json::to_value(Api::openapi()).unwrap();
     let schemas = &api["components"]["schemas"];
-    let variants = schemas["Holder"]["oneOf"].as_array().expect("one schema per kind");
+    let variants = schemas["Holder"]["oneOf"]
+        .as_array()
+        .expect("one schema per kind");
     let process = variants
         .iter()
         .find(|v| v.to_string().contains("\"process\""))

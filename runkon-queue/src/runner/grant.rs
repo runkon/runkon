@@ -787,7 +787,9 @@ where
             // Back in line. Should the join fail, `rejoin_orphans` (for a run's place) or
             // `line_up_answered` (for an item's) does it next poll.
             self.release_place(Some(&place))?;
-            pools.join(pool, holder, priority, None, now).map_err(pool_err)?;
+            pools
+                .join(pool, holder, priority, None, now)
+                .map_err(pool_err)?;
             return Ok(Next::Continue);
         }
         report.resumed.push(root.to_string());

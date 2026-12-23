@@ -677,7 +677,10 @@ fn a_process_is_shown_with_its_kind_and_label(open: Open) {
     assert_eq!(view.holders[0].holder, tests);
     assert_eq!(view.holders[0].label, "ui tests");
     assert_eq!(view.waiters[0].holder, unlabelled);
-    assert_eq!(view.waiters[0].label, "process p2", "an empty label falls back");
+    assert_eq!(
+        view.waiters[0].label, "process p2",
+        "an empty label falls back"
+    );
 
     let json = serde_json::to_value(&view.holders[0]).unwrap();
     assert_eq!(

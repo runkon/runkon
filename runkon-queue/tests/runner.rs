@@ -1652,7 +1652,11 @@ fn a_process_first_in_line_is_left_alone_and_nobody_behind_it_is_granted() {
     for _ in 0..2 {
         assert!(w.poll(&runner).started.is_empty());
         let waiters = w.waiters("agent");
-        assert_eq!(waiters[0], script(), "the process is neither granted nor dropped");
+        assert_eq!(
+            waiters[0],
+            script(),
+            "the process is neither granted nor dropped"
+        );
         assert!(is_item(&waiters[1], a), "{waiters:?}");
         assert!(w.holders("agent").is_empty(), "the free places are left");
     }
@@ -1707,7 +1711,10 @@ fn a_process_waiter_whose_lease_ran_out_is_reaped_and_the_item_behind_it_granted
     w.clock.advance(6);
     let report = w.poll(&runner);
     assert_eq!(report.started, vec![w.run_of(a)]);
-    assert!(!w.waiters("agent").contains(&script()), "its waiter row is gone");
+    assert!(
+        !w.waiters("agent").contains(&script()),
+        "its waiter row is gone"
+    );
 }
 
 #[test]
@@ -1722,8 +1729,13 @@ fn a_process_place_whose_lease_ran_out_is_reaped_like_any_other() {
     let report = w.poll(&runner);
     assert_eq!(report.reaped_places, 1);
     assert_eq!(report.started, vec![w.run_of(a)]);
-    let renewed = w.pools.renew(&place, Duration::seconds(RUN_TTL), w.clock.now());
-    assert!(renewed.expect("renew").is_stale(), "a reaped place renews as stale");
+    let renewed = w
+        .pools
+        .renew(&place, Duration::seconds(RUN_TTL), w.clock.now());
+    assert!(
+        renewed.expect("renew").is_stale(),
+        "a reaped place renews as stale"
+    );
     assert_eq!(w.holders("agent").len(), 1, "within capacity");
 }
 

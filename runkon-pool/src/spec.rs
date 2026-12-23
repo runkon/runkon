@@ -1051,7 +1051,10 @@ mod tests {
         assert_eq!(waiter_lease(&run, t0() + lease), None);
         assert_eq!(waiter_lease(&process, t0() + lease), Some(t0() + lease));
         assert!(renew_wait_lease(&run, lease, t0()).is_err());
-        assert_eq!(renew_wait_lease(&process, lease, t0()).unwrap(), t0() + lease);
+        assert_eq!(
+            renew_wait_lease(&process, lease, t0()).unwrap(),
+            t0() + lease
+        );
     }
 
     #[test]
@@ -1064,7 +1067,10 @@ mod tests {
         };
         assert!(!waiter_expired(&w, t0()));
         w.lease_until = Some(t0());
-        assert!(!waiter_expired(&w, t0()), "a lease holds at exactly its end");
+        assert!(
+            !waiter_expired(&w, t0()),
+            "a lease holds at exactly its end"
+        );
         assert!(waiter_expired(&w, t0() + Duration::microseconds(1)));
     }
 

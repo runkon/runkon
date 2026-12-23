@@ -609,7 +609,11 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(count(&counter), 1);
-        assert!(store.status(now).unwrap().iter().all(|s| s.waiters.is_empty()));
+        assert!(store
+            .status(now)
+            .unwrap()
+            .iter()
+            .all(|s| s.waiters.is_empty()));
     }
 
     #[test]

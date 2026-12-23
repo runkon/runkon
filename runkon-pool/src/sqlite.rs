@@ -2106,7 +2106,10 @@ mod tests {
 
         let status = store.status(t0()).unwrap();
         assert_eq!(status[0].waiters[0].holder, Holder::run("b", "step"));
-        assert!(status.iter().flat_map(|s| &s.waiters).all(|w| w.lease_until.is_none()));
+        assert!(status
+            .iter()
+            .flat_map(|s| &s.waiters)
+            .all(|w| w.lease_until.is_none()));
         let before = status;
 
         for msg in [
@@ -2155,7 +2158,11 @@ mod tests {
 
         let fresh = shared();
         held_and_waited(&fresh);
-        for table in ["runkon_pool_places", "runkon_pool_waiters", "runkon_pool_specs"] {
+        for table in [
+            "runkon_pool_places",
+            "runkon_pool_waiters",
+            "runkon_pool_specs",
+        ] {
             assert_eq!(
                 table_columns(&conn, table),
                 table_columns(&fresh, table),
@@ -2175,7 +2182,9 @@ mod tests {
         // A process now takes a place and waits.
         let check = PoolKey::new("check");
         let lease = Duration::seconds(30);
-        assert!(store.join(&check, &process(), 9, Some(lease), t0()).unwrap());
+        assert!(store
+            .join(&check, &process(), 9, Some(lease), t0())
+            .unwrap());
         let waiters = &store.status(t0()).unwrap()[1].waiters;
         assert_eq!(waiters[1].holder, process());
         assert_eq!(waiters[1].lease_until, Some(t0() + lease));
@@ -2194,7 +2203,9 @@ mod tests {
         let store = held_and_waited(&conn);
         let agent = PoolKey::new("agent");
         let lease = Duration::seconds(30);
-        assert!(store.join(&agent, &process(), 0, Some(lease), t0()).unwrap());
+        assert!(store
+            .join(&agent, &process(), 0, Some(lease), t0())
+            .unwrap());
         let at = t0() + Duration::seconds(31);
         // `a`'s place, with a 60-second lease, outlives the process's waiter lease.
         assert!(store.reap_expired(at).unwrap().is_empty());
