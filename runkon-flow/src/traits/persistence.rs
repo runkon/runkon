@@ -60,8 +60,8 @@ use crate::dsl::GateKind;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::types::{
-    RunSummary, StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun,
-    WorkflowRunStep,
+    NewRunWait, RunSummary, RunWaitRow, StepProgress, StepUsage, StepUsageRow, UsageTotals,
+    WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 
 pub use crate::traits::gate_approval_store::{
@@ -752,6 +752,38 @@ pub trait RunStore: Send + Sync {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunSummary>, EngineError>;
+
+    /// The direct children of every run in `parent_ids`, dismissed ones included, in one
+    /// read where the backend can: a reader that walks a run tree level by level asks for
+    /// a whole level at once. Each child appears once, ordered by id, newest first. The
+    /// summaries need not carry usage totals (their `cost_usd` and token fields may be
+    /// `None`).
+    ///
+    /// The default pages [`list_runs`](Self::list_runs) with
+    /// [`RunFilter::children_of`] once per parent. The built-in stores read all the
+    /// parents together.
+    fn child_runs(&self, parent_ids: &[String]) -> Result<Vec<RunSummary>, EngineError> {
+        let mut out = Vec::new();
+        for parent in parent_ids {
+            let filter = RunFilter::new()
+                .children_of(parent.clone())
+                .include_dismissed(true);
+            let mut after: Option<String> = None;
+            loop {
+                let page = self.list_runs(&filter, after.as_deref(), LIST_RUNS_LIMIT)?;
+                let last_page = page.len() < LIST_RUNS_LIMIT;
+                after = page.last().map(|run| run.id.clone());
+                out.extend(page);
+                if last_page {
+                    break;
+                }
+            }
+        }
+        out.sort_by(|a, b| b.id.cmp(&a.id));
+        out.dedup_by(|a, b| a.id == b.id);
+        Ok(out)
+    }
+
     /// Update a run's status without a lease fence, for hosts and
     /// `FlowEngine::cancel_run`. The engine itself uses
     /// [`update_run_status_fenced`](Self::update_run_status_fenced).
@@ -864,6 +896,71 @@ pub trait RunStore: Send + Sync {
         token: &str,
         generation: i64,
     ) -> Result<bool, EngineError>;
+
+    /// Whether this store records waits in `workflow_run_waits`: pool waits, external
+    /// waits and the gap before a resume. A reader of run history treats those waits as
+    /// unrecorded when this is `false`. The default is `false`; both built-in stores
+    /// return `true` (the SQLite store once its database has the table, schema v9).
+    ///
+    /// A store that records waits adds these writes to the existing ones, each in the
+    /// same lock or transaction as the write it belongs to:
+    ///
+    /// - [`set_run_waiting`](Self::set_run_waiting) with
+    ///   [`WaitingOn::Resource`] whose `run_id` is the run itself opens a `pool` row from
+    ///   the wait's `since`, with the pool key as `detail` and no `step_id`, unless the run
+    ///   has an open `pool` row already (setting the same wait again opens no second one).
+    ///   An ancestor that shows the wait of a descendant gets no row.
+    /// - An applied [`update_run_status`](Self::update_run_status) or
+    ///   [`update_run_status_fenced`](Self::update_run_status_fenced) closes every open
+    ///   `pool` row of the run at its `now`: a resume (`running`), a cancel and an end all
+    ///   end the wait. So does [`reopen_ended_run_at`](Self::reopen_ended_run_at).
+    /// - [`clear_run_waiting`](Self::clear_run_waiting) takes no `now` and touches no wait
+    ///   row.
+    fn records_waits(&self) -> bool {
+        false
+    }
+
+    /// Open a wait: a `workflow_run_waits` row with a new ULID id, `started_at` from the
+    /// caller and no `ended_at`. Returns the row's id, or `None` from a store that records
+    /// no waits (the default). Not fenced: waits are reporting data. A missing run is an
+    /// `EngineError::Persistence`.
+    fn open_run_wait(&self, wait: NewRunWait) -> Result<Option<String>, EngineError> {
+        let _ = wait;
+        Ok(None)
+    }
+
+    /// Close the open wait `wait_id` at `now`. Returns whether a row changed: `false` for
+    /// a row closed already or an unknown id, so closing twice is harmless. The default
+    /// returns `false`.
+    fn close_run_wait(&self, wait_id: &str, now: DateTime<Utc>) -> Result<bool, EngineError> {
+        let _ = (wait_id, now);
+        Ok(false)
+    }
+
+    /// The wait rows of the runs `run_ids` (not their children), open and closed, in
+    /// order of `started_at`, then `id`. Empty for no ids or unknown runs; the default
+    /// returns none.
+    fn run_waits(&self, run_ids: &[String]) -> Result<Vec<RunWaitRow>, EngineError> {
+        let _ = run_ids;
+        Ok(Vec::new())
+    }
+
+    /// [`reopen_ended_run`](Self::reopen_ended_run) at `now`, for `FlowEngine::resume`.
+    /// A store that [records waits](Self::records_waits) writes, in the same write as the
+    /// reopen, a closed `stopped` row from the run's old `ended_at` to `now`, with the
+    /// status it had ended with (`failed` or `stopped`) as `detail`, and closes the run's
+    /// open `pool` rows at `now`. Nothing is written when the run isn't reopened. The
+    /// default calls `reopen_ended_run` and writes no row.
+    fn reopen_ended_run_at(
+        &self,
+        run_id: &str,
+        token: &str,
+        generation: i64,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EngineError> {
+        let _ = now;
+        self.reopen_ended_run(run_id, token, generation)
+    }
 }
 
 /// Step rows: one per step attempt of a run.
@@ -895,6 +992,19 @@ pub trait StepStore: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<(), EngineError>;
     fn get_steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, EngineError>;
+    /// The step rows of every run in `run_ids`, each run's in order of `position`, in one
+    /// read where the backend can. Every id has an entry, empty for a run with no rows or
+    /// an unknown run. The default calls [`get_steps`](Self::get_steps) for each id.
+    fn get_steps_many(
+        &self,
+        run_ids: &[String],
+    ) -> Result<std::collections::HashMap<String, Vec<WorkflowRunStep>>, EngineError> {
+        let mut out = std::collections::HashMap::with_capacity(run_ids.len());
+        for id in run_ids {
+            out.insert(id.clone(), self.get_steps(id)?);
+        }
+        Ok(out)
+    }
     /// Write a running step's live state: its log path, its newest progress and the time
     /// of its last output. The script executor calls it when an attempt starts, then at
     /// most once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the
@@ -956,6 +1066,23 @@ pub trait StepStore: Send + Sync {
     ) -> Result<Option<UsageTotals>, EngineError> {
         let _ = (run_id, include_children);
         Ok(None)
+    }
+
+    /// [`run_usage`](Self::run_usage) for each run in `run_ids`, in one pass where the
+    /// backend can. A run with no total (`None` from `run_usage`) has no entry. The
+    /// default calls `run_usage` for each id.
+    fn run_usage_many(
+        &self,
+        run_ids: &[String],
+        include_children: bool,
+    ) -> Result<std::collections::HashMap<String, UsageTotals>, EngineError> {
+        let mut out = std::collections::HashMap::new();
+        for id in run_ids {
+            if let Some(totals) = self.run_usage(id, include_children)? {
+                out.insert(id.clone(), totals);
+            }
+        }
+        Ok(out)
     }
 }
 

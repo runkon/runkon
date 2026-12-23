@@ -1077,6 +1077,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "runkon-stats"
+version = "0.23.0-alpha"
+dependencies = [
+ "chrono",
+ "runkon-flow",
+ "runkon-pool",
+ "rusqlite",
+ "serde",
+ "tempfile",
+ "thiserror",
+ "tracing",
+ "ulid",
+]
+
+[[package]]
 name = "runkon-test-support"
 version = "0.23.0-alpha"
 dependencies = [

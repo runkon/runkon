@@ -29,7 +29,10 @@
 /// stale; resume counts kept per run until cleared; gate deaths kept per run across a runner restart, cleared by `record_resume`
 /// and `clear_resumes`, and apart from the count otherwise; and the pause: set and cleared with no runner, kept across acquire, release,
 /// takeover and `request_stop`, carried by the record and (while active) the heartbeat,
-/// checked, truncated to whole microseconds, and kept with each `PauseAllow` value.
+/// checked, truncated to whole microseconds, and kept with each `PauseAllow` value; and the
+/// hold log: an entry opened when a pool enters the holds and closed when it leaves, nothing
+/// written for unchanged holds or a changed reason, every entry closed by `drop_holds`'
+/// heartbeat, a release and a takeover, and `hold_log` filtered by pool and window.
 #[macro_export]
 macro_rules! runner_store_conformance {
     ($make_store:expr $(,)?) => {
@@ -38,8 +41,8 @@ macro_rules! runner_store_conformance {
             use super::*;
 
             use ::runkon_queue::{
-                Fenced, GateDeath, Pause, PauseAllow, PoolHold, RunnerBeat, RunnerClaim,
-                RunnerInfo, RunnerLease, RunnerStore, StartHold,
+                Fenced, GateDeath, HoldLogEntry, Pause, PauseAllow, PoolHold, RunnerBeat,
+                RunnerClaim, RunnerInfo, RunnerLease, RunnerStore, StartHold,
             };
             use $crate::FakeClock;
 
@@ -852,6 +855,172 @@ macro_rules! runner_store_conformance {
                     Some(clock.now() + ::chrono::Duration::microseconds(3_600_000_000))
                 );
                 assert_eq!(stored.allow, PauseAllow::Nothing);
+            }
+
+            fn pool_hold(pool: &str, reason: &str) -> PoolHold {
+                PoolHold {
+                    pool: ::runkon_pool::PoolKey::new(pool),
+                    until: None,
+                    reason: reason.to_string(),
+                }
+            }
+
+            /// The whole hold log of `pool`.
+            fn hold_log_of(s: &dyn RunnerStore, pool: &str) -> Vec<HoldLogEntry> {
+                let far = ::chrono::Duration::days(3650);
+                let now = FakeClock::new().now();
+                s.hold_log(&::runkon_pool::PoolKey::new(pool), now - far, now + far)
+                    .expect("hold_log")
+            }
+
+            /// A pool that enters the holds opens an entry at the heartbeat's `now`; one
+            /// still held keeps it, whatever the reason; one that leaves closes it.
+            #[test]
+            fn the_hold_log_follows_the_heartbeats() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                assert!(s.records_hold_log());
+                let clock = FakeClock::new();
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
+                beat(s, &first, &[], clock.now());
+                assert!(hold_log_of(s, "agents").is_empty());
+
+                let entered = clock.advance(10);
+                beat(s, &first, &[pool_hold("agents", "usage limit")], entered);
+                beat(
+                    s,
+                    &first,
+                    &[pool_hold("agents", "still the limit")],
+                    clock.advance(10),
+                );
+                let log = hold_log_of(s, "agents");
+                assert_eq!(log.len(), 1, "unchanged holds write nothing: {log:?}");
+                assert_eq!(log[0].reason, "usage limit");
+                assert_eq!(log[0].since, entered);
+                assert!(log[0].ended_at.is_none());
+                ::ulid::Ulid::from_string(&log[0].id).expect("the id is a ULID");
+
+                let left = clock.advance(10);
+                beat(s, &first, &[pool_hold("other", "usage limit")], left);
+                let log = hold_log_of(s, "agents");
+                assert_eq!(log.len(), 1);
+                assert_eq!(log[0].ended_at, Some(left));
+                assert_eq!(
+                    hold_log_of(s, "other").len(),
+                    1,
+                    "each pool has its own entry"
+                );
+
+                let again = clock.advance(10);
+                beat(s, &first, &[pool_hold("agents", "usage limit")], again);
+                let log = hold_log_of(s, "agents");
+                assert_eq!(log.len(), 2, "a pool held again opens a new entry");
+                assert_eq!(log[1].since, again);
+                assert!(log[1].ended_at.is_none());
+            }
+
+            /// `drop_holds` closes every entry at the next heartbeat, which stores no holds.
+            #[test]
+            fn dropped_holds_close_the_hold_log() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
+                let holds = [pool_hold("agents", "limit"), pool_hold("other", "limit")];
+                beat(s, &first, &holds, clock.now());
+                assert!(s.drop_holds(clock.now()).expect("drop_holds"));
+                let dropped = clock.advance(5);
+                assert!(beat(s, &first, &holds, dropped).drop_holds);
+                for pool in ["agents", "other"] {
+                    let log = hold_log_of(s, pool);
+                    assert_eq!(log.len(), 1, "{pool}");
+                    assert_eq!(log[0].ended_at, Some(dropped), "{pool}");
+                }
+            }
+
+            /// A release and a takeover close every open entry at their `now`.
+            #[test]
+            fn release_and_takeover_close_the_hold_log() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), clock.now())
+                        .expect("acquire"),
+                );
+                beat(s, &first, &[pool_hold("agents", "limit")], clock.now());
+                let released = clock.advance(5);
+                assert!(s
+                    .release_runner(&first, released)
+                    .expect("release")
+                    .is_applied());
+                assert_eq!(hold_log_of(s, "agents")[0].ended_at, Some(released));
+
+                let second = granted(
+                    s.acquire_runner(&info("b"), lease(), clock.now())
+                        .expect("acquire"),
+                );
+                beat(
+                    s,
+                    &second,
+                    &[pool_hold("agents", "limit")],
+                    clock.advance(5),
+                );
+                // The second runner dies; a third takes over once its lease ran out.
+                let later = clock.advance(3600);
+                granted(
+                    s.acquire_runner(&info("c"), lease(), later)
+                        .expect("acquire"),
+                );
+                let log = hold_log_of(s, "agents");
+                assert_eq!(log.len(), 2);
+                assert_eq!(
+                    log[1].ended_at,
+                    Some(later),
+                    "a takeover closes the dead runner's entry"
+                );
+            }
+
+            /// `hold_log` gives the entries of one pool that overlap `[since, until)`, by
+            /// `since`.
+            #[test]
+            fn hold_log_is_filtered_by_pool_and_window() {
+                let store = ($make_store)();
+                let s: &dyn RunnerStore = &store;
+                let clock = FakeClock::new();
+                let start = clock.now();
+                let first = granted(
+                    s.acquire_runner(&info("a"), lease(), start)
+                        .expect("acquire"),
+                );
+                let held = |pools: &[&str], at| {
+                    let holds: Vec<PoolHold> =
+                        pools.iter().map(|p| pool_hold(p, "limit")).collect();
+                    beat(s, &first, &holds, at);
+                };
+                held(&["agents"], clock.advance(10)); // agents: [10, 20)
+                held(&["other"], clock.advance(10)); // other: [20, open)
+                held(&["agents", "other"], clock.advance(10)); // agents: [30, open)
+                let secs = |n: i64| start + ::chrono::Duration::seconds(n);
+                let pool = ::runkon_pool::PoolKey::new("agents");
+                let sinces = |from: i64, to: i64| -> Vec<i64> {
+                    s.hold_log(&pool, secs(from), secs(to))
+                        .expect("hold_log")
+                        .iter()
+                        .map(|e| (e.since - start).num_seconds())
+                        .collect()
+                };
+                assert_eq!(sinces(0, 100), vec![10, 30]);
+                assert_eq!(sinces(0, 10), Vec::<i64>::new(), "until is exclusive");
+                assert_eq!(sinces(20, 30), Vec::<i64>::new(), "ended at 20, not after");
+                assert_eq!(sinces(19, 21), vec![10]);
+                assert_eq!(sinces(1000, 2000), vec![30], "an open entry lasts");
             }
 
             /// An invalid lease is refused and changes nothing.
