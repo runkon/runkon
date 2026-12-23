@@ -3039,6 +3039,7 @@ fn validate_gate_selections(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
     use super::{
@@ -3047,8 +3048,9 @@ mod tests {
         ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
     };
     use crate::engine_error::EngineError;
+    use crate::status::WorkflowRunStatus;
     use crate::traits::persistence::prelude::*;
-    use crate::traits::persistence::{GateAnswer, RunStatusWrite};
+    use crate::traits::persistence::{GateAnswer, NewRun, RunStatusWrite};
 
     fn steps_sql(conn: &rusqlite::Connection) -> String {
         conn.query_row(
