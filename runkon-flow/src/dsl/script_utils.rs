@@ -36,9 +36,8 @@ pub struct ScriptExtensions {
 
 /// The default list, for the run context's default and the functions that keep using
 /// [`SCRIPT_ENDINGS`].
-pub(crate) static DEFAULT_SCRIPT_EXTENSIONS: ScriptExtensions = ScriptExtensions {
-    extras: Vec::new(),
-};
+pub(crate) static DEFAULT_SCRIPT_EXTENSIONS: ScriptExtensions =
+    ScriptExtensions { extras: Vec::new() };
 
 impl ScriptExtensions {
     /// The default endings plus `extras`.
@@ -473,15 +472,17 @@ pub(crate) fn find_script_opt(
     exts: &ScriptExtensions,
 ) -> Result<Option<ResolvedScript>, ScriptLookupError> {
     let roots: Vec<&Path> = layers.iter().map(|(p, _)| p.as_path()).collect();
-    Ok(find_in_roots(run, &roots, exts)?.map(|(i, candidate, path)| {
-        let (root, layer) = &layers[i];
-        ResolvedScript {
-            candidate,
-            path,
-            root: root.clone(),
-            layer: *layer,
-        }
-    }))
+    Ok(
+        find_in_roots(run, &roots, exts)?.map(|(i, candidate, path)| {
+            let (root, layer) = &layers[i];
+            ResolvedScript {
+                candidate,
+                path,
+                root: root.clone(),
+                layer: *layer,
+            }
+        }),
+    )
 }
 
 /// Find the file a script step's `run` names, searching `layers` in order (as built by
