@@ -41,7 +41,7 @@ One row per workflow run, child runs included.
 | `dry_run` | boolean | no | false | |
 | `trigger` | text | no | empty | What started the run. |
 | `started_at` | timestamp | no | | Set by `create_run` from its `now`. |
-| `ended_at` | timestamp | yes | | Set from `now` by a status write that applies a terminal status; cleared by `reopen_ended_run`. |
+| `ended_at` | timestamp | yes | | Set from `now` by a status write that applies a terminal status, and by `cancel_ended_run`, which turns a `failed` or `stopped` run no engine holds `cancelled` with its `error`; cleared by `reopen_ended_run`. |
 | `result_summary` | text | yes | | |
 | `definition_snapshot` | text | yes | | The workflow definition the run was started from. |
 | `inputs` | json | yes | | An object of string inputs. Written by hosts. |
@@ -195,7 +195,7 @@ Index: `run_id`, for the rows of a set of runs (`RunStore::run_waits`).
 
 When rows are written, each in the same transaction as the write it belongs to:
 
-- **Pool waits.** `set_run_waiting` with a `WaitingOn::Resource` wait of the run itself opens a `pool` row from the wait's `since`, unless the run has an open one already. An ancestor that shows the wait of a descendant gets no row. An applied `update_run_status` or `update_run_status_fenced` closes the run's open `pool` rows at its `now`: the resume's `running` write, a cancel, an end. The engine also records the wait of a step in an `always` block, which waits in-process for its place instead of suspending (`open_run_wait`, then `close_run_wait` however the wait ends), and closes any `pool` row still open when it resumes the run.
+- **Pool waits.** `set_run_waiting` with a `WaitingOn::Resource` wait of the run itself opens a `pool` row from the wait's `since`, unless the run has an open one already. An ancestor that shows the wait of a descendant gets no row. An applied `update_run_status` or `update_run_status_fenced` closes the run's open `pool` rows at its `now`: the resume's `running` write, a cancel, an end. So does an applied `cancel_ended_run`. The engine also records the wait of a step in an `always` block, which waits in-process for its place instead of suspending (`open_run_wait`, then `close_run_wait` however the wait ends), and closes any `pool` row still open when it resumes the run.
 - **Resume gaps.** `reopen_ended_run_at`, which `FlowEngine::resume` calls, writes a closed `stopped` row from the run's old `ended_at` to its `now` when it reopens a `failed` or `stopped` run. A completed or cancelled run isn't reopened and gets none. The older `reopen_ended_run` writes no row.
 - **External waits.** Written through `open_run_wait` and `close_run_wait`. Nothing in runkon writes them yet; the kind is there for steps that hold an external source.
 

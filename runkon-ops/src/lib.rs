@@ -370,7 +370,10 @@
 //!   can't name it.
 //! - **`cancel` writes `cancelling`,** which an engine in any process and the queue runner act
 //!   on. With no runner live and no engine holding the run, it ends the run and the runs
-//!   under it itself.
+//!   under it itself. An ended run is refused as `run_ended`, but for a `failed` or
+//!   `stopped` root that the host plans to resume, given with
+//!   [`with_planned_resume`](RunOps::with_planned_resume): that one is cancelled, and the
+//!   host drops its plan.
 //! - **`resume`: runkon owns the rules, the host owns the process.** A run whose tree's root
 //!   is a queue item's current run, given [`with_queue`](RunOps::with_queue), is resumed by a
 //!   retry with `ResumeFrom`, and the runner resumes it ([`RunResumed::Runner`]). Any other
@@ -510,7 +513,7 @@ pub use queue_changes::{
 };
 pub use runs::{
     AnswerGate, CancelRun, Cancelled, FanOutView, GateAnswerView, GateAnswered, GateChoice,
-    GateDecision, GateView, NeedsPerson, NextWait, PersonTask, ResolverGateAnswers, ResumeRun,
-    RunDetail, RunOps, RunPage, RunQuery, RunResumed, RunView, StepGate, StepView,
+    GateDecision, GateView, NeedsPerson, NextWait, PersonTask, PlannedResume, ResolverGateAnswers,
+    ResumeRun, RunDetail, RunOps, RunPage, RunQuery, RunResumed, RunView, StepGate, StepView,
     DEFAULT_RUN_PAGE,
 };

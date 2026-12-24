@@ -1,5 +1,6 @@
 //! The runs' operations, on every store: gate answers that name their run and step, a
-//! cancel in each state a run can be in, a resume through the queue or the host's hook, what
+//! cancel in each state a run can be in (a failed run the host plans to resume, and the
+//! races with that resume, included), a resume through the queue or the host's hook, what
 //! needs a person,
 //! paging, and no lease token in any result.
 
@@ -15,13 +16,14 @@ use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
 use runkon_flow::traits::{GateAnswer, GateApprovalState};
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 use runkon_ops::{
-    AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, QueueOps, Refusal,
-    RefusalCode, ResolverGateAnswers, ResumeRun, RunOps, RunQuery, RunResumed,
+    AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, PlannedResume, QueueOps,
+    Refusal, RefusalCode, ResolverGateAnswers, ResumeRun, RunOps, RunQuery, RunResumed,
 };
 use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
-    Fenced, InMemoryQueueStore, NewItem, ParkReason, PhaseDef, PhaseName, PhaseState, PhaseStep,
-    Phases, QueueItem, QueueStore, RetryOption, RunnerClaim, RunnerInfo, RunnerStore, RunnerStores,
+    Fenced, InMemoryQueueStore, ItemLabel, NewItem, ParkReason, PhaseDef, PhaseLaunch, PhaseName,
+    PhaseState, PhaseStep, Phases, QueueError, QueueHost, QueueItem, QueueStore, RetryOption,
+    RunResume, RunStart, Runner, RunnerClaim, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores,
     SqliteQueueStore, StoredItem,
 };
 use runkon_test_support::FakeClock;
@@ -331,6 +333,17 @@ on_every_store!(
     a_cancel_ends_a_suspended_run_and_frees_its_places,
     a_live_runner_is_left_to_finish_a_cancel,
     a_cancel_of_an_ended_run_is_refused,
+    a_cancel_ends_a_failed_run_with_a_planned_resume,
+    an_empty_reason_cancels_a_planned_resume_as_a_person,
+    an_error_dropping_the_plan_leaves_the_cancel,
+    a_cancel_stored_first_refuses_the_resume,
+    a_resume_that_takes_the_lease_first_is_cancelled_under_way,
+    a_resume_between_its_lease_and_its_reopen_is_waited_for,
+    a_failed_run_an_engine_holds_without_reopening_is_refused_meanwhile,
+    a_failed_run_with_no_planned_resume_is_refused,
+    a_completed_run_is_refused_without_asking,
+    a_failed_child_keeps_todays_answer,
+    a_queued_run_cancelled_with_a_planned_resume_ends_as_one_under_way,
     resume_outside_the_queue_is_refused,
     resume_of_a_parked_item_retries_it_from_the_run,
     resume_of_an_item_that_is_not_parked_is_refused,
@@ -932,6 +945,479 @@ fn a_cancel_of_an_ended_run_is_refused(open: Open) {
     assert_eq!(s.status(&run), WorkflowRunStatus::Completed);
     let refused = refusal(ops.cancel("01ARZ3NDEKTSV4RRFFQ69G5FAV", "x", now()));
     assert_eq!(refused.code, RefusalCode::RunNotFound);
+}
+
+// ---------------------------------------------------------------------------------------
+// Cancel of a run the host plans to resume
+
+/// Something a fake does inside one of its calls, to play what happens meanwhile.
+type Meanwhile = Box<dyn FnOnce() + Send>;
+
+/// A host's planned resume: it answers `is_planned` with `planned`, records each call with
+/// the run's status in the store at that moment, and plays `on_ask` or `on_drop` inside a
+/// call.
+#[derive(Clone)]
+struct Plans(Arc<PlansState>);
+
+struct PlansState {
+    runs: Arc<dyn WorkflowPersistence>,
+    planned: bool,
+    drop_fails: bool,
+    /// The runs `is_planned` was asked about.
+    asked: Mutex<Vec<String>>,
+    /// The runs `drop_plan` was called with: the id, the status it was given and the
+    /// status in the store during the call.
+    dropped: Mutex<Vec<(String, WorkflowRunStatus, WorkflowRunStatus)>>,
+    on_ask: Mutex<Option<Meanwhile>>,
+    on_drop: Mutex<Option<Meanwhile>>,
+}
+
+impl Plans {
+    fn new(s: &Setup, planned: bool) -> Self {
+        Self(Arc::new(PlansState {
+            runs: Arc::clone(&s.runs),
+            planned,
+            drop_fails: false,
+            asked: Mutex::default(),
+            dropped: Mutex::default(),
+            on_ask: Mutex::default(),
+            on_drop: Mutex::default(),
+        }))
+    }
+
+    /// Plans whose `drop_plan` fails.
+    fn failing_to_drop(s: &Setup) -> Self {
+        let plans = Self::new(s, true);
+        let Ok(mut state) = Arc::try_unwrap(plans.0) else {
+            unreachable!("a new fake has one owner");
+        };
+        state.drop_fails = true;
+        Self(Arc::new(state))
+    }
+
+    fn on_ask(&self, meanwhile: impl FnOnce() + Send + 'static) {
+        *self.0.on_ask.lock().expect("the hook") = Some(Box::new(meanwhile));
+    }
+
+    fn on_drop(&self, meanwhile: impl FnOnce() + Send + 'static) {
+        *self.0.on_drop.lock().expect("the hook") = Some(Box::new(meanwhile));
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.0.asked.lock().expect("the record").clone()
+    }
+
+    fn dropped(&self) -> Vec<(String, WorkflowRunStatus, WorkflowRunStatus)> {
+        self.0.dropped.lock().expect("the record").clone()
+    }
+
+    fn play(hook: &Mutex<Option<Meanwhile>>) {
+        let meanwhile = hook.lock().expect("the hook").take();
+        if let Some(meanwhile) = meanwhile {
+            meanwhile();
+        }
+    }
+}
+
+impl PlannedResume for Plans {
+    fn is_planned(&self, run: &WorkflowRun, _now: DateTime<Utc>) -> Result<bool, OpError> {
+        self.0
+            .asked
+            .lock()
+            .expect("the record")
+            .push(run.id.clone());
+        Self::play(&self.0.on_ask);
+        Ok(self.0.planned)
+    }
+
+    fn drop_plan(&self, run: &WorkflowRun, _now: DateTime<Utc>) -> Result<(), OpError> {
+        let stored = self
+            .0
+            .runs
+            .get_run(&run.id)
+            .expect("get_run")
+            .expect("the run")
+            .status;
+        self.0.dropped.lock().expect("the record").push((
+            run.id.clone(),
+            run.status.clone(),
+            stored,
+        ));
+        Self::play(&self.0.on_drop);
+        if self.0.drop_fails {
+            return Err(OpError::failed("the waiting process is gone"));
+        }
+        Ok(())
+    }
+}
+
+impl Setup {
+    /// A root run that ended with `status` and that no engine holds.
+    fn ended_run(&self, status: WorkflowRunStatus) -> String {
+        let run = self.run();
+        self.set_status(&run, status);
+        run
+    }
+
+    /// The operations with `plans` as the host's planned resume.
+    fn ops_planning(&self, plans: &Plans) -> RunOps {
+        self.ops().with_planned_resume(plans.clone())
+    }
+}
+
+/// Play `FlowEngine::resume` of `run` as far as the store goes: read it, take its lease and
+/// reopen it. Returns whether it would run.
+fn play_resume(runs: &dyn WorkflowPersistence, run: &str, at: DateTime<Utc>) -> bool {
+    let stored = runs.get_run(run).expect("get_run").expect("the run");
+    if !stored.status.is_resumable() {
+        return false;
+    }
+    let Some(generation) = runs
+        .acquire_lease(run, "resume-engine", 3600, at)
+        .expect("acquire_lease")
+    else {
+        return false;
+    };
+    runs.reopen_ended_run_at(run, "resume-engine", generation, at)
+        .expect("reopen_ended_run_at")
+}
+
+fn a_cancel_ends_a_failed_run_with_a_planned_resume(open: Open) {
+    for ended in [WorkflowRunStatus::Failed, WorkflowRunStatus::Stopped] {
+        let s = open();
+        let plans = Plans::new(&s, true);
+        let (ops, resumes) = resuming(s.ops_planning(&plans));
+        let run = s.ended_run(ended.clone());
+        let gate = s.gate(&run);
+
+        let cancelled = ops.cancel(&run, "the limit won't reset in time", now());
+        let cancelled = cancelled.expect("cancel");
+        assert_eq!(
+            cancelled.run.status,
+            WorkflowRunStatus::Cancelled,
+            "{ended}"
+        );
+        assert_eq!(
+            cancelled.run.error.as_deref(),
+            Some("the limit won't reset in time")
+        );
+        assert!(!cancelled.run.held);
+        assert_eq!(s.status(&run), WorkflowRunStatus::Cancelled);
+        assert!(s.runs.is_run_cancelled(&run).expect("is_run_cancelled"));
+        assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Failed);
+
+        assert_eq!(
+            plans.asked(),
+            vec![run.clone()],
+            "asked once, about the run"
+        );
+        // The host's second call came after the write: the store had the run cancelled.
+        assert_eq!(
+            plans.dropped(),
+            vec![(
+                run.clone(),
+                WorkflowRunStatus::Cancelled,
+                WorkflowRunStatus::Cancelled
+            )],
+            "{ended}"
+        );
+
+        // The run doesn't come back.
+        let refused = refusal(ops.resume(&run, &ResumeRun::default(), now()));
+        assert_eq!(refused.code, RefusalCode::RunEnded);
+        assert!(calls(&resumes).is_empty());
+    }
+}
+
+fn an_empty_reason_cancels_a_planned_resume_as_a_person(open: Open) {
+    let s = open();
+    let plans = Plans::new(&s, true);
+    let run = s.ended_run(WorkflowRunStatus::Failed);
+    let cancelled = s
+        .ops_planning(&plans)
+        .cancel(&run, "  ", now())
+        .expect("cancel");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(
+        cancelled.run.error.as_deref(),
+        Some("cancelled by a person")
+    );
+}
+
+fn an_error_dropping_the_plan_leaves_the_cancel(open: Open) {
+    let s = open();
+    let plans = Plans::failing_to_drop(&s);
+    let run = s.ended_run(WorkflowRunStatus::Failed);
+
+    let cancelled = s.ops_planning(&plans).cancel(&run, "dropped", now());
+    let cancelled = cancelled.expect("the cancel stands");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(plans.dropped().len(), 1);
+    assert_eq!(s.status(&run), WorkflowRunStatus::Cancelled);
+}
+
+fn a_cancel_stored_first_refuses_the_resume(open: Open) {
+    let s = open();
+    let plans = Plans::new(&s, true);
+    let run = s.ended_run(WorkflowRunStatus::Failed);
+    // The host's plan fires after the cancel is stored and before the plan is dropped.
+    let runs = Arc::clone(&s.runs);
+    let id = run.clone();
+    let resumed = Arc::new(Mutex::new(None));
+    let record = Arc::clone(&resumed);
+    plans.on_drop(move || {
+        let stored = runs.get_run(&id).expect("get_run").expect("the run");
+        assert!(
+            !stored.status.is_resumable(),
+            "the engine refuses a cancelled run"
+        );
+        // A resume that read the run before the cancel, and takes the lease after it.
+        let generation = runs
+            .acquire_lease(&id, "resume-engine", 3600, now())
+            .expect("acquire_lease")
+            .expect("the lease is free");
+        let reopened = runs
+            .reopen_ended_run_at(&id, "resume-engine", generation, now())
+            .expect("reopen_ended_run_at");
+        *record.lock().expect("the record") = Some(reopened);
+    });
+
+    let cancelled = s.ops_planning(&plans).cancel(&run, "dropped", now());
+    let cancelled = cancelled.expect("cancel");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
+    assert_eq!(
+        *resumed.lock().expect("the record"),
+        Some(false),
+        "the resume doesn't reopen a cancelled run"
+    );
+    assert_eq!(s.status(&run), WorkflowRunStatus::Cancelled);
+    assert!(
+        !play_resume(s.runs.as_ref(), &run, now()),
+        "nor does a later one"
+    );
+    assert_eq!(s.status(&run), WorkflowRunStatus::Cancelled);
+}
+
+fn a_resume_that_takes_the_lease_first_is_cancelled_under_way(open: Open) {
+    let s = open();
+    let plans = Plans::new(&s, true);
+    let run = s.ended_run(WorkflowRunStatus::Failed);
+    // The host's plan fires while the cancel asks about it.
+    let runs = Arc::clone(&s.runs);
+    let id = run.clone();
+    plans.on_ask(move || assert!(play_resume(runs.as_ref(), &id, now()), "the resume runs"));
+
+    let cancelled = s.ops_planning(&plans).cancel(&run, "dropped", now());
+    let cancelled = cancelled.expect("a cancel, not a refusal");
+    // The resumed run's engine ends it at its next step boundary or gate poll.
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelling);
+    assert!(cancelled.run.held);
+    assert_eq!(cancelled.run.error.as_deref(), Some("dropped"));
+    assert!(s.runs.is_run_cancelled(&run).expect("is_run_cancelled"));
+    assert!(plans.dropped().is_empty(), "the plan already fired");
+}
+
+fn a_resume_between_its_lease_and_its_reopen_is_waited_for(open: Open) {
+    let s = open();
+    let plans = Plans::new(&s, true);
+    let run = s.ended_run(WorkflowRunStatus::Failed);
+    // The resume has taken the lease while the cancel asks, and reopens the run a moment
+    // later.
+    let runs = Arc::clone(&s.runs);
+    let id = run.clone();
+    let reopen = Arc::new(Mutex::new(None));
+    let handle = Arc::clone(&reopen);
+    plans.on_ask(move || {
+        let generation = runs
+            .acquire_lease(&id, "resume-engine", 3600, now())
+            .expect("acquire_lease")
+            .expect("the lease is free");
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert!(runs
+                .reopen_ended_run_at(&id, "resume-engine", generation, now())
+                .expect("reopen_ended_run_at"));
+        });
+        *handle.lock().expect("the handle") = Some(thread);
+    });
+
+    let cancelled = s.ops_planning(&plans).cancel(&run, "dropped", now());
+    let cancelled = cancelled.expect("a cancel, not a refusal");
+    reopen
+        .lock()
+        .expect("the handle")
+        .take()
+        .expect("the resume started")
+        .join()
+        .expect("the resume reopened the run");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelling);
+    assert!(cancelled.run.held);
+    assert!(plans.dropped().is_empty());
+}
+
+fn a_failed_run_an_engine_holds_without_reopening_is_refused_meanwhile(open: Open) {
+    let s = open();
+    let plans = Plans::new(&s, true);
+    let run = s.ended_run(WorkflowRunStatus::Failed);
+    s.lease(&run, now(), 3600);
+
+    let refused = refusal(s.ops_planning(&plans).cancel(&run, "dropped", now()));
+    assert_eq!(refused.code, RefusalCode::ChangedMeanwhile);
+    assert_eq!(s.status(&run), WorkflowRunStatus::Failed);
+    assert!(plans.dropped().is_empty());
+}
+
+fn a_failed_run_with_no_planned_resume_is_refused(open: Open) {
+    let s = open();
+    let plans = Plans::new(&s, false);
+    let run = s.ended_run(WorkflowRunStatus::Failed);
+
+    let refused = refusal(s.ops_planning(&plans).cancel(&run, "late", now()));
+    assert_eq!(refused.code, RefusalCode::RunEnded);
+    assert_eq!(refused.status.as_deref(), Some("failed"));
+    assert_eq!(plans.asked(), vec![run.clone()]);
+    assert!(plans.dropped().is_empty());
+    assert_eq!(s.status(&run), WorkflowRunStatus::Failed);
+
+    // Without the hook, as before.
+    let refused = refusal(s.ops().cancel(&run, "late", now()));
+    assert_eq!(refused.code, RefusalCode::RunEnded);
+    assert_eq!(refused.status.as_deref(), Some("failed"));
+    assert_eq!(s.status(&run), WorkflowRunStatus::Failed);
+}
+
+fn a_completed_run_is_refused_without_asking(open: Open) {
+    let s = open();
+    let plans = Plans::new(&s, true);
+    let ops = s.ops_planning(&plans);
+    for ended in [WorkflowRunStatus::Completed, WorkflowRunStatus::Cancelled] {
+        let run = s.ended_run(ended.clone());
+        let refused = refusal(ops.cancel(&run, "late", now()));
+        assert_eq!(refused.code, RefusalCode::RunEnded);
+        assert_eq!(refused.status.as_deref(), Some(ended.to_string().as_str()));
+        assert_eq!(s.status(&run), ended);
+    }
+    assert!(plans.asked().is_empty(), "no ended run is asked about");
+    assert!(plans.dropped().is_empty());
+}
+
+fn a_failed_child_keeps_todays_answer(open: Open) {
+    let s = open();
+    let plans = Plans::new(&s, true);
+    let root = s.ended_run(WorkflowRunStatus::Failed);
+    let child = s.run_under(Some(&root));
+    s.set_status(&child, WorkflowRunStatus::Failed);
+
+    let refused = refusal(s.ops_planning(&plans).cancel(&child, "late", now()));
+    assert_eq!(refused.code, RefusalCode::RunEnded);
+    assert_eq!(refused.status.as_deref(), Some("failed"));
+    assert!(plans.asked().is_empty(), "the plan is the root's");
+    assert_eq!(s.status(&child), WorkflowRunStatus::Failed);
+    assert_eq!(s.status(&root), WorkflowRunStatus::Failed);
+}
+
+/// The queue host of [`a_queued_run_cancelled_with_a_planned_resume_ends_as_one_under_way`]:
+/// it starts and resumes nothing.
+struct Engines(Phases);
+
+impl QueueHost<Ticket> for Engines {
+    fn describe(&self, item: &QueueItem<Ticket>) -> ItemLabel {
+        ItemLabel {
+            title: format!("#{}", item.payload.number),
+            reference: None,
+        }
+    }
+
+    fn phases(&self) -> &Phases {
+        &self.0
+    }
+
+    fn create_run(
+        &self,
+        _item: &QueueItem<Ticket>,
+        _phase: &PhaseDef,
+        _launch: &PhaseLaunch,
+    ) -> Result<String, QueueError> {
+        Err(QueueError::host("this test starts no run"))
+    }
+
+    fn start_run(
+        &self,
+        _item: &QueueItem<Ticket>,
+        _phase: &PhaseDef,
+        _run_id: &str,
+        _start: &RunStart,
+    ) -> Result<(), QueueError> {
+        Ok(())
+    }
+
+    fn resume_run(&self, _run_id: &str, _resume: &RunResume) -> Result<(), QueueError> {
+        Ok(())
+    }
+}
+
+/// What a poll left of `item`, with its run's id taken out.
+fn outcome(s: &Setup, item: &StoredItem, run: &str) -> String {
+    let item = s.queue.get(&item.id).expect("get").expect("the item");
+    serde_json::to_string(&(
+        &item.phase,
+        &item.park,
+        &item.attempts,
+        item.claim.is_some(),
+    ))
+    .expect("the outcome as JSON")
+    .replace(run, "RUN")
+}
+
+fn a_queued_run_cancelled_with_a_planned_resume_ends_as_one_under_way(open: Open) {
+    let s = open();
+    let stores = RunnerStores {
+        queue: Arc::clone(&s.queue),
+        runner: Arc::clone(&s.runner),
+        pools: Arc::clone(&s.pools),
+        runs: Arc::clone(&s.runs),
+    };
+    let config = RunnerConfig {
+        max_rounds: 1,
+        ..RunnerConfig::default()
+    };
+    let runner: Runner<Ticket, Engines> = Runner::start(
+        stores,
+        Arc::new(Engines(phases())),
+        RunnerInfo::new("test host"),
+        config,
+        now(),
+    )
+    .expect("the runner starts");
+    let plans = Plans::new(&s, true);
+    let ops = s.ops_with_queue().with_planned_resume(plans.clone());
+
+    // Item 1's run is under way, its engine gone.
+    let under_way = s.run();
+    s.set_status(&under_way, WorkflowRunStatus::Running);
+    s.lease(&under_way, now() - Duration::hours(2), 60);
+    let first = s.item_running(1, &under_way);
+    // Item 2's run failed on a usage limit since the runner's last poll, and its host
+    // plans to resume it.
+    let failed = s.ended_run(WorkflowRunStatus::Failed);
+    let second = s.item_running(2, &failed);
+
+    let cancelled = ops.cancel(&under_way, "dropped", now()).expect("cancel");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelling);
+    assert!(cancelled.runner_live);
+    let cancelled = ops.cancel(&failed, "dropped", now()).expect("cancel");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
+    assert!(cancelled.runner_live);
+
+    runner.poll_once(now()).expect("poll");
+
+    assert_eq!(s.status(&under_way), WorkflowRunStatus::Cancelled);
+    let first_outcome = outcome(&s, &first, &under_way);
+    let second_outcome = outcome(&s, &second, &failed);
+    assert_eq!(
+        second_outcome, first_outcome,
+        "the same outcome at the next poll"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
