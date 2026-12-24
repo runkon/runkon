@@ -14,8 +14,8 @@ use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 use runkon_ops::{
-    AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, PlannedResume,
-    QueueOps, Refusal, RefusalCode, ResumeRun, RunOps, RunQuery, RunResumed,
+    AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, PlannedResume, QueueOps,
+    Refusal, RefusalCode, ResumeRun, RunOps, RunQuery, RunResumed,
 };
 use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
@@ -828,7 +828,11 @@ impl Plans {
 
 impl PlannedResume for Plans {
     fn is_planned(&self, run: &WorkflowRun, _now: DateTime<Utc>) -> Result<bool, OpError> {
-        self.0.asked.lock().expect("the record").push(run.id.clone());
+        self.0
+            .asked
+            .lock()
+            .expect("the record")
+            .push(run.id.clone());
         Self::play(&self.0.on_ask);
         Ok(self.0.planned)
     }
@@ -895,7 +899,11 @@ fn a_cancel_ends_a_failed_run_with_a_planned_resume(open: Open) {
 
         let cancelled = ops.cancel(&run, "the limit won't reset in time", now());
         let cancelled = cancelled.expect("cancel");
-        assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled, "{ended}");
+        assert_eq!(
+            cancelled.run.status,
+            WorkflowRunStatus::Cancelled,
+            "{ended}"
+        );
         assert_eq!(
             cancelled.run.error.as_deref(),
             Some("the limit won't reset in time")
@@ -905,7 +913,11 @@ fn a_cancel_ends_a_failed_run_with_a_planned_resume(open: Open) {
         assert!(s.runs.is_run_cancelled(&run).expect("is_run_cancelled"));
         assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Failed);
 
-        assert_eq!(plans.asked(), vec![run.clone()], "asked once, about the run");
+        assert_eq!(
+            plans.asked(),
+            vec![run.clone()],
+            "asked once, about the run"
+        );
         // The host's second call came after the write: the store had the run cancelled.
         assert_eq!(
             plans.dropped(),
@@ -928,7 +940,10 @@ fn an_empty_reason_cancels_a_planned_resume_as_a_person(open: Open) {
     let s = open();
     let plans = Plans::new(&s, true);
     let run = s.ended_run(WorkflowRunStatus::Failed);
-    let cancelled = s.ops_planning(&plans).cancel(&run, "  ", now()).expect("cancel");
+    let cancelled = s
+        .ops_planning(&plans)
+        .cancel(&run, "  ", now())
+        .expect("cancel");
     assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
     assert_eq!(
         cancelled.run.error.as_deref(),
@@ -959,7 +974,10 @@ fn a_cancel_stored_first_refuses_the_resume(open: Open) {
     let record = Arc::clone(&resumed);
     plans.on_drop(move || {
         let stored = runs.get_run(&id).expect("get_run").expect("the run");
-        assert!(!stored.status.is_resumable(), "the engine refuses a cancelled run");
+        assert!(
+            !stored.status.is_resumable(),
+            "the engine refuses a cancelled run"
+        );
         // A resume that read the run before the cancel, and takes the lease after it.
         let generation = runs
             .acquire_lease(&id, "resume-engine", 3600, now())
@@ -980,7 +998,10 @@ fn a_cancel_stored_first_refuses_the_resume(open: Open) {
         "the resume doesn't reopen a cancelled run"
     );
     assert_eq!(s.status(&run), WorkflowRunStatus::Cancelled);
-    assert!(!play_resume(s.runs.as_ref(), &run, now()), "nor does a later one");
+    assert!(
+        !play_resume(s.runs.as_ref(), &run, now()),
+        "nor does a later one"
+    );
     assert_eq!(s.status(&run), WorkflowRunStatus::Cancelled);
 }
 
@@ -1145,9 +1166,14 @@ impl QueueHost<Ticket> for Engines {
 /// What a poll left of `item`, with its run's id taken out.
 fn outcome(s: &Setup, item: &StoredItem, run: &str) -> String {
     let item = s.queue.get(&item.id).expect("get").expect("the item");
-    serde_json::to_string(&(&item.phase, &item.park, &item.attempts, item.claim.is_some()))
-        .expect("the outcome as JSON")
-        .replace(run, "RUN")
+    serde_json::to_string(&(
+        &item.phase,
+        &item.park,
+        &item.attempts,
+        item.claim.is_some(),
+    ))
+    .expect("the outcome as JSON")
+    .replace(run, "RUN")
 }
 
 fn a_queued_run_cancelled_with_a_planned_resume_ends_as_one_under_way(open: Open) {
@@ -1195,9 +1221,16 @@ fn a_queued_run_cancelled_with_a_planned_resume_ends_as_one_under_way(open: Open
     assert_eq!(s.status(&under_way), WorkflowRunStatus::Cancelled);
     let first_outcome = outcome(&s, &first, &under_way);
     let second_outcome = outcome(&s, &second, &failed);
-    assert_eq!(second_outcome, first_outcome, "the same outcome at the next poll");
+    assert_eq!(
+        second_outcome, first_outcome,
+        "the same outcome at the next poll"
+    );
     let second = s.queue.get(&second.id).expect("get").expect("the item");
-    assert_ne!(second.phase_run(), Some(failed.as_str()), "the item left its run");
+    assert_ne!(
+        second.phase_run(),
+        Some(failed.as_str()),
+        "the item left its run"
+    );
 }
 
 // ---------------------------------------------------------------------------------------
