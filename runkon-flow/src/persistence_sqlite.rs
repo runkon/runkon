@@ -90,17 +90,24 @@ fn list_runs_query(
     let limit = Value::Integer(limit as i64);
     let created_floor = filter.created_since_floor();
     let mut params: Vec<Value> = Vec::new();
+    // With a parent given, its index finds the few children; a `+` keeps SQLite off the
+    // status and name indexes, which would read most of the runs.
+    let by_parent = matches!(filter.parent, RunParent::ChildrenOf(_));
     let mut select = |status: Option<&str>| {
         let mut conditions: Vec<&str> = Vec::new();
         if !filter.include_dismissed {
             conditions.push("dismissed = 0");
         }
         if let Some(status) = status {
-            conditions.push("status = ?");
+            conditions.push(if by_parent { "+status = ?" } else { "status = ?" });
             params.push(Value::Text(status.to_string()));
         }
         if let Some(name) = &filter.workflow_name {
-            conditions.push("workflow_name = ?");
+            conditions.push(if by_parent {
+                "+workflow_name = ?"
+            } else {
+                "workflow_name = ?"
+            });
             params.push(Value::Text(name.clone()));
         }
         match &filter.parent {
@@ -1740,7 +1747,7 @@ impl AncestorWaitStore for SqliteAncestors<'_> {
             .0
             .prepare(
                 "SELECT id, started_at, blocked_on FROM workflow_runs \
-                 WHERE parent_workflow_run_id = ?1 AND status = 'waiting'",
+                 WHERE parent_workflow_run_id = ?1 AND +status = 'waiting'",
             )
             .map_err(db_err)?;
         let rows = stmt
