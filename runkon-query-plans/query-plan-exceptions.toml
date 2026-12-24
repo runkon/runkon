@@ -78,6 +78,16 @@ statement = """
 SELECT item_id, ordinal, claimant_kind, claimant_id, run_id, started, ended, end_kind, why FROM runkon_queue_attempts WHERE item_id IN (SELECT id FROM runkon_queue_items WHERE phase_state <> ?)"""
 
 [[exception]]
+reason = """runkon-queue: the send-backs of every item are read at once, by design (a full queue load, like the attempts)."""
+statement = """
+SELECT item_id, ordinal, from_phase, to_phase, run_id, at, kind, text, details, start, counted FROM runkon_queue_send_backs"""
+
+[[exception]]
+reason = """runkon-queue: the open items (phase_state <> done) are read to load their rows; the queue loads every open item each time, by design."""
+statement = """
+SELECT item_id, ordinal, from_phase, to_phase, run_id, at, kind, text, details, start, counted FROM runkon_queue_send_backs WHERE item_id IN (SELECT id FROM runkon_queue_items WHERE phase_state <> ?)"""
+
+[[exception]]
 reason = """runkon-queue: the open items (phase_state <> done) are read to load their rows; the queue loads every open item each time, by design."""
 statement = """
 SELECT item_id, reason, options, since, being_fixed FROM runkon_queue_parks WHERE item_id IN (SELECT id FROM runkon_queue_items WHERE phase_state <> ?)"""
