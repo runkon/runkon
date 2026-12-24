@@ -510,10 +510,15 @@ static ROUTES: &[Route] = &[
         requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
-            summary: "Cancel a run, and the runs under it",
+            summary: "Cancel a run and the runs under it, or a failed or stopped run the host \
+                      plans to resume",
             request: Some(Body::Json(SchemaOf::of::<CancelRun>())),
             success: Success::Json(SchemaOf::of::<Cancelled>()),
-            refusals: &[RefusalCode::RunNotFound, RefusalCode::RunEnded],
+            refusals: &[
+                RefusalCode::RunNotFound,
+                RefusalCode::RunEnded,
+                RefusalCode::ChangedMeanwhile,
+            ],
             query: &[],
         },
     },
