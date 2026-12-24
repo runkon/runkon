@@ -2044,7 +2044,13 @@ fn a_pause_of_an_ended_or_cancelling_run_is_refused(open: Open) {
     s.set_status(&cancelling, WorkflowRunStatus::Cancelling);
     let refused = refusal(ops.pause(&cancelling, "ann", None, now()));
     assert_eq!(refused.code, RefusalCode::RunCancelling);
-    assert!(s.runs.get_run(&cancelling).unwrap().unwrap().pause.is_none());
+    assert!(s
+        .runs
+        .get_run(&cancelling)
+        .unwrap()
+        .unwrap()
+        .pause
+        .is_none());
 }
 
 fn a_paused_run_outside_the_queue_resumes_through_the_hook(open: Open) {
@@ -2052,7 +2058,11 @@ fn a_paused_run_outside_the_queue_resumes_through_the_hook(open: Open) {
     let (ops, resumes) = s.ops_resuming();
     let run = s.run();
     s.set_status(&run, WorkflowRunStatus::Waiting);
-    assert!(ops.pause(&run, "ann", None, now()).expect("pause").in_effect);
+    assert!(
+        ops.pause(&run, "ann", None, now())
+            .expect("pause")
+            .in_effect
+    );
 
     let view = by_host(
         ops.resume(&run, &ResumeRun::default(), now())
@@ -2072,11 +2082,18 @@ fn a_cancel_ends_a_paused_run(open: Open) {
     let run = s.run();
     s.set_status(&run, WorkflowRunStatus::Waiting);
     let gate = s.gate(&run);
-    assert!(ops.pause(&run, "ann", None, now()).expect("pause").in_effect);
+    assert!(
+        ops.pause(&run, "ann", None, now())
+            .expect("pause")
+            .in_effect
+    );
 
     let cancelled = ops.cancel(&run, "dropped", now()).expect("cancel");
     assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
-    assert!(cancelled.run.pause.is_none(), "an ending clears the request");
+    assert!(
+        cancelled.run.pause.is_none(),
+        "an ending clears the request"
+    );
     assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Failed);
     let refused = refusal(ops.pause(&run, "ann", None, now()));
     assert_eq!(refused.code, RefusalCode::RunEnded);
@@ -2088,13 +2105,20 @@ fn a_paused_queued_run_is_left_to_the_runner(open: Open) {
     let run = s.run();
     s.set_status(&run, WorkflowRunStatus::Waiting);
     let item = s.item_running(1, &run);
-    assert!(ops.pause(&run, "ann", None, now()).expect("pause").in_effect);
+    assert!(
+        ops.pause(&run, "ann", None, now())
+            .expect("pause")
+            .in_effect
+    );
 
     match ops
         .resume(&run, &ResumeRun::default(), now())
         .expect("resume")
     {
-        RunResumed::Unpaused { run: view, item: id } => {
+        RunResumed::Unpaused {
+            run: view,
+            item: id,
+        } => {
             assert_eq!(id, item.id.to_string());
             assert!(view.pause.is_none(), "the request is cleared");
         }

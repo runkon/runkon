@@ -986,7 +986,10 @@ impl RunOps {
                 step_id: gate.step_id,
             });
         }
-        if tree.iter().any(|member| member.id == root && is_paused(member)) {
+        if tree
+            .iter()
+            .any(|member| member.id == root && is_paused(member))
+        {
             return Ok(NextWait::Paused);
         }
         if tree.iter().any(|member| is_held(member, now)) {
@@ -1070,7 +1073,9 @@ impl RunOps {
         self.runs
             .clear_pause_request(root)
             .map(|_| ())
-            .map_err(OpError::during(format!("taking back the pause of run {root}")))
+            .map_err(OpError::during(format!(
+                "taking back the pause of run {root}"
+            )))
     }
 
     /// The run `run`, or `run_not_found`.

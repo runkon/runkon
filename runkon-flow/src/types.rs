@@ -247,9 +247,9 @@ impl WaitingOn {
                 _ => 2,
             }
         }
-        waits.into_iter().min_by(|a, b| {
-            (rank(a), a.since(), a.run_id()).cmp(&(rank(b), b.since(), b.run_id()))
-        })
+        waits
+            .into_iter()
+            .min_by(|a, b| (rank(a), a.since(), a.run_id()).cmp(&(rank(b), b.since(), b.run_id())))
     }
 
     /// Fill an empty `run_id` and `since`, as a value stored before they existed reads.

@@ -28,13 +28,13 @@ use crate::traits::persistence::{
     refuse_waiting_status, run_not_found, waiting_on_json, walk_descendants, AncestorState,
     AncestorWait, AncestorWaitStore, FanOutItemRow, FanOutItemStatus, FanOutItemUpdate,
     FanOutStore, LeaseStore, NewRun, NewStep, PauseWrite, RunFilter, RunParent, RunStatusWrite,
-    RunStore,
-    StepProgressUpdate, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT, MAX_ANCESTOR_DEPTH,
+    RunStore, StepProgressUpdate, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT, MAX_ANCESTOR_DEPTH,
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
-    extract_workflow_title, GateWait, NewRunWait, PauseRequest, RunSummary, RunWaitKind, RunWaitRow,
-    StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
+    extract_workflow_title, GateWait, NewRunWait, PauseRequest, RunSummary, RunWaitKind,
+    RunWaitRow, StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun,
+    WorkflowRunStep,
 };
 
 /// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
@@ -6226,7 +6226,10 @@ mod tests {
                    pause_reason                      TEXT,\n    \
                    pause_requested_at                TEXT\n);";
         let v9 = "    generation                        INTEGER NOT NULL DEFAULT 0\n);";
-        assert!(CANONICAL_SCHEMA_DDL.contains(v10), "the DDL has the v10 columns");
+        assert!(
+            CANONICAL_SCHEMA_DDL.contains(v10),
+            "the DDL has the v10 columns"
+        );
         CANONICAL_SCHEMA_DDL.replacen(v10, v9, 1)
     }
 
@@ -6275,7 +6278,10 @@ mod tests {
             let c = conn.lock().unwrap();
             let columns = run_columns(&c);
             for column in ["pause_requested_by", "pause_reason", "pause_requested_at"] {
-                assert!(columns.contains(&column.to_string()), "{column}: {columns:?}");
+                assert!(
+                    columns.contains(&column.to_string()),
+                    "{column}: {columns:?}"
+                );
             }
             assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
             columns

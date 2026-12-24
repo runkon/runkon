@@ -4,9 +4,8 @@ use runkon_ops::{
     Added, AnswerGate, BaseConflictCleared, BeingFixedCleared, CancelRun, Cancelled, CapacityReset,
     CapacitySet, Changes, ClaimView, GateAnswered, GateView, HolderView, HoldsDropped, IdKind,
     ItemChanged, ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved, NeedsPerson, NoAdd,
-    PauseRequest, PauseRun, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode,
-    RefusedId, RemoveItems, Removed, ResumeRun, Resumed, RetryItem, RunDetail, RunPage,
-    RunPaused, RunResumed,
+    PauseRequest, PauseRun, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId,
+    RemoveItems, Removed, ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunPaused, RunResumed,
     RunnerView, SetAfter, SetCapacity, StopAsked, StopCancelled, Topic,
 };
 use utoipa::openapi::schema::Schema;

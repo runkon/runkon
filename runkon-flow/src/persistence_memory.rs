@@ -17,14 +17,14 @@ use crate::traits::gate_approval_store::{
 use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
     refuse_waiting_status, run_not_found, walk_ancestors, walk_descendants, AncestorState,
-    AncestorWait, AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate, FanOutStore,
-    LeaseStore, NewRun, NewStep, PauseWrite, RunFilter, RunParent, RunStatusWrite, RunStore,
+    AncestorWait, AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore,
+    NewRun, NewStep, PauseWrite, RunFilter, RunParent, RunStatusWrite, RunStore,
     StepProgressUpdate, StepStore, StepUpdate,
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
-    FanOutItemRow, GateWait, NewRunWait, PauseRequest, RunSummary, RunWaitKind, RunWaitRow, StepUsage,
-    StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
+    FanOutItemRow, GateWait, NewRunWait, PauseRequest, RunSummary, RunWaitKind, RunWaitRow,
+    StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 use runkon_pool::{wake, WakeCounter};
 
@@ -919,7 +919,9 @@ impl RunStore for InMemoryWorkflowPersistence {
                 return Ok::<_, EngineError>(ControlFlow::Break(()));
             };
             pause = ancestor.pause.clone();
-            Ok(ControlFlow::Continue(ancestor.parent_workflow_run_id.clone()))
+            Ok(ControlFlow::Continue(
+                ancestor.parent_workflow_run_id.clone(),
+            ))
         })?;
         Ok(pause)
     }
