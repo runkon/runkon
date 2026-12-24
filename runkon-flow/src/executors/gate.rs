@@ -170,6 +170,12 @@ fn resolve_gate_options(state: &ExecutionState, node: &GateNode) -> Result<Vec<G
 /// `gate_resolver:<gate_type>`.
 pub const GATE_RESOLVER_ACTOR_PREFIX: &str = "gate_resolver";
 
+/// The actor recorded when a `GateResolver` decides a gate of `kind`:
+/// `gate_resolver:<gate_type>`.
+pub fn gate_resolver_actor(kind: &crate::dsl::GateKind) -> String {
+    format!("{GATE_RESOLVER_ACTOR_PREFIX}:{kind}")
+}
+
 /// A gate's value for `{{gate_feedback}}`: non-empty selections joined with ", ", else its
 /// feedback.
 pub(crate) fn gate_feedback_value(
@@ -401,7 +407,7 @@ fn poll_resolver(
             return None;
         }
     }
-    let actor = format!("{GATE_RESOLVER_ACTOR_PREFIX}:{}", node.gate_type);
+    let actor = gate_resolver_actor(&node.gate_type);
     match poll {
         GatePoll::Approved(feedback) => {
             let recorded = state.persistence.approve_gate(

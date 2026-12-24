@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_flow::dsl::GateKind;
-use runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX;
+use runkon_flow::executors::gate::gate_resolver_actor;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
@@ -513,11 +513,6 @@ fn a_gate_a_resolver_decides_is_not_answered(open: Open) {
     }
 }
 
-/// The resolver's own actor, as the engine records it for a gate of `kind`.
-fn resolver_actor(kind: &GateKind) -> String {
-    format!("{GATE_RESOLVER_ACTOR_PREFIX}:{kind}")
-}
-
 /// Whether the engine reads `state` as the decision `decision`.
 fn is_decision(state: &GateApprovalState, decision: GateDecision) -> bool {
     match decision {
@@ -599,7 +594,7 @@ fn a_second_answer_to_an_allowed_resolver_gate_changes_nothing(open: Open) {
     let s = open();
     let ops = s.ops().with_person_answers(ResolverGateAnswers::All);
     let kind = GateKind::PrChecks;
-    let resolver = resolver_actor(&kind);
+    let resolver = gate_resolver_actor(&kind);
     let run = s.run();
     let gate = s.resolver_gate(&run, kind);
     let first = ops
@@ -654,7 +649,7 @@ fn a_person_answer_after_the_resolvers_changes_nothing(open: Open) {
     let s = open();
     let ops = s.ops().with_person_answers(ResolverGateAnswers::All);
     let kind = GateKind::PrChecks;
-    let resolver = resolver_actor(&kind);
+    let resolver = gate_resolver_actor(&kind);
     let run = s.run();
     let gate = s.resolver_gate(&run, kind);
     let written = s
