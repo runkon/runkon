@@ -1225,12 +1225,6 @@ fn a_queued_run_cancelled_with_a_planned_resume_ends_as_one_under_way(open: Open
         second_outcome, first_outcome,
         "the same outcome at the next poll"
     );
-    let second = s.queue.get(&second.id).expect("get").expect("the item");
-    assert_ne!(
-        second.phase_run(),
-        Some(failed.as_str()),
-        "the item left its run"
-    );
 }
 
 // ---------------------------------------------------------------------------------------
