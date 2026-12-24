@@ -42,6 +42,9 @@ struct Occurrence {
     /// `foreach`, reuses it. It is also the `failed` row of a gate whose rejection no
     /// engine has acted on yet (see [`is_unhandled_rejection`]).
     waiting: Option<WorkflowRunStep>,
+    /// How many attempts of the occurrence failed (its failed rows), kept only when it
+    /// did not complete. A run resumed from a pause continues the retries from it.
+    failed_attempts: u32,
 }
 
 impl Occurrence {
@@ -115,6 +118,10 @@ impl ResumeContext {
                             .into_values()
                             .map(|rows| {
                                 let last_failed = latest_failed_attempt(&rows);
+                                let failed_rows =
+                                    rows.iter()
+                                        .filter(|r| r.status == WorkflowStepStatus::Failed)
+                                        .count() as u32;
                                 let waiting = rows
                                     .iter()
                                     .filter(|r| {
@@ -140,6 +147,7 @@ impl ResumeContext {
                                     (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id))
                                 });
                                 let completed = done.pop();
+                                let completed_some = completed.is_some();
                                 let (last_failed, waiting) = if completed.is_some() {
                                     (None, None)
                                 } else {
@@ -149,6 +157,7 @@ impl ResumeContext {
                                     completed,
                                     last_failed,
                                     waiting,
+                                    failed_attempts: if completed_some { 0 } else { failed_rows },
                                 }
                             })
                             .collect();
@@ -234,6 +243,16 @@ impl ResumeContext {
         self.next_slot(name, iteration)?.last_failed.as_ref()
     }
 
+    /// How many attempts of the next unclaimed occurrence failed before a pause, when this
+    /// resume ends one: its retries go on from there. `0` otherwise. Doesn't claim.
+    pub(crate) fn paused_failed_attempts(&self, name: &str, iteration: u32) -> u32 {
+        if self.unpaused_by.is_none() {
+            return 0;
+        }
+        self.next_slot(name, iteration)
+            .map_or(0, |o| o.failed_attempts)
+    }
+
     /// The waiting row of the next unclaimed occurrence (one that did not complete), without
     /// claiming it. A resumed gate, `call workflow` or `foreach` reuses this row instead of
     /// inserting another. For a gate rejected while no engine ran, it is the rejected row.
@@ -303,6 +322,19 @@ fn latest_failed_attempt(rows: &[WorkflowRunStep]) -> Option<PriorStepAttempt> {
                 step_error: r.result_text.clone(),
             })
         })
+}
+
+/// Peek the failed earlier attempt of the next unclaimed occurrence of `step_key`.
+/// Call before the skip check, because claiming advances the cursor.
+pub(crate) fn peek_paused_failed_attempts(
+    state: &ExecutionState,
+    step_key: &str,
+    iteration: u32,
+) -> u32 {
+    state
+        .resume_ctx
+        .as_ref()
+        .map_or(0, |c| c.paused_failed_attempts(step_key, iteration))
 }
 
 /// Peek the failed earlier attempt of the next unclaimed occurrence of `step_key`.

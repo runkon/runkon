@@ -63,6 +63,8 @@ fn execute_call_inner(
     let step_key_check = node.agent.step_key();
     // Peek before the skip check: claiming advances the resume cursor.
     let prior_attempt = crate::engine::peek_prior_failed_attempt(state, &step_key_check, iteration);
+    let failed_before_pause =
+        crate::engine::peek_paused_failed_attempts(state, &step_key_check, iteration);
     if super::skip_if_already_completed(state, &step_key_check, iteration, &step_key_check) {
         return Ok(());
     }
@@ -120,10 +122,13 @@ fn execute_call_inner(
     // The previous attempt ended while its place was given back during a long tool call.
     let mut place_given_back = false;
 
-    for attempt in 0..max_attempts {
+    // A run resumed from a pause that came when a retry was due goes on with the retries
+    // it had left, with the attempts that failed counted.
+    let first_attempt = failed_before_pause.min(max_attempts - 1);
+    for attempt in first_attempt..max_attempts {
         // A retry that is due is a step boundary for a pause: the failed attempt's row is
         // kept, and the resumed run runs the step again.
-        if attempt > 0 {
+        if attempt > first_attempt {
             crate::pause::check_pause(state, agent_label)?;
         }
         // A retry starts new work: it asks for the place again, as at a step boundary.
@@ -158,7 +163,7 @@ fn execute_call_inner(
             state.last_gate_feedback.clone(),
             schema.clone(),
             max_attempts - attempt - 1,
-            if attempt == 0 {
+            if attempt == first_attempt {
                 None
             } else {
                 Some(last_error.clone())
@@ -167,7 +172,7 @@ fn execute_call_inner(
             effective_bot_name,
             merged_plugin_dirs,
             node.max_turns,
-            if attempt == 0 {
+            if attempt == first_attempt {
                 prior_attempt.clone()
             } else {
                 None

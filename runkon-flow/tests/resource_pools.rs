@@ -1926,7 +1926,7 @@ fn a_failed_wait_write_is_an_error_not_a_suspension() {
     let (_, _, result) = run_with_wait_write_fault(WaitWriteFault::Error);
     let message = result.expect_err("the write failed").to_string();
     assert!(
-        message.contains("waiting on pool x at step 'a'")
+        message.contains("waiting for pool x) at step 'a'")
             && message.contains("injected wait write failure"),
         "{message}"
     );
@@ -4105,13 +4105,25 @@ fn a_pause_during_a_step_lets_it_finish_and_a_resume_goes_on_from_the_next(
     assert!(places(&store).is_empty());
 }
 
+/// A `human_review` gate, the kind the harness registers a resolver for.
+fn review_gate(name: &str) -> WorkflowNode {
+    let WorkflowNode::Gate(gate) = gate_node(name) else {
+        unreachable!("gate_node() builds a gate node")
+    };
+    WorkflowNode::Gate(GateNode {
+        gate_type: GateKind::HumanReview,
+        timeout_secs: Some(60),
+        ..gate
+    })
+}
+
 fn a_pause_at_a_gate_takes_effect_at_once_and_an_answer_given_while_paused_is_honoured(
     p: Arc<dyn WorkflowPersistence>,
 ) {
     let store = pool_store(&[("agent", 1)]);
     let def = make_def(
         "wf",
-        vec![call("a", None), gate_node("review"), call("after", None)],
+        vec![call("a", None), review_gate("review"), call("after", None)],
     );
     let h = Harness::new(p, &store, &[]);
     let run = h.new_run("wf", None);

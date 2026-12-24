@@ -169,6 +169,7 @@ fn the_schemas_match_the_json() {
             "run_not_resumable",
             "run_not_queued",
             "run_held",
+            "run_cancelling",
             "step_not_found",
             "invalid_cursor",
             "invalid_limit",
