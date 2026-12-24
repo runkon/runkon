@@ -2534,7 +2534,7 @@ mod tests {
     }
 
     /// The tables each migration after the first added.
-    const ADDED_TABLES: [(i64, &[&str]); 6] = [
+    const ADDED_TABLES: [(i64, &[&str]); 7] = [
         (2, &["runkon_queue_runner", "runkon_queue_run_resumes"]),
         (3, &["runkon_queue_runner_pause"]),
         (4, &["runkon_queue_results"]),
