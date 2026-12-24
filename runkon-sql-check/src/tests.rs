@@ -492,11 +492,11 @@ fn the_scan_finds_test_files() {
     write(root_path, "krate/tests/api.rs", "run(\"SELECT d FROM t\");");
     write(root_path, "support/Cargo.toml", "");
     write(root_path, "support/src/lib.rs", "run(\"SELECT e FROM t\");");
-    let config = config()
+    let hosted = config()
         .sources(root_path)
         .test_attribute("#[cfg(any(test, feature = \"test-helpers\"))]")
         .test_crate("support");
-    let origins = Origins::scan(&config).unwrap();
+    let origins = Origins::scan(&hosted).unwrap();
     assert!(!origins.is_test_only("SELECT a FROM t"));
     assert_eq!(origins.crate_of("SELECT a FROM t"), "krate");
     for column in ["b", "c", "d", "e"] {
