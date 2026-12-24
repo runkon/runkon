@@ -5326,7 +5326,10 @@ mod tests {
 
         let reopened = reopen(&p, &run, generation);
 
-        assert!(matches!(reopened, Ok(true)), "the reopen succeeds: {reopened:?}");
+        assert!(
+            matches!(reopened, Ok(true)),
+            "the reopen succeeds: {reopened:?}"
+        );
         let refused = in_between.borrow_mut().take().expect("the hook ran");
         match refused {
             Err(rusqlite::Error::SqliteFailure(e, _)) => {
@@ -5389,7 +5392,10 @@ mod tests {
         let reopened = p.reopen_ended_run(&run, "tok", generation);
         holder.join().unwrap();
 
-        assert!(matches!(reopened, Ok(true)), "the reopen waits and succeeds: {reopened:?}");
+        assert!(
+            matches!(reopened, Ok(true)),
+            "the reopen waits and succeeds: {reopened:?}"
+        );
         assert_eq!(
             p.get_run(&run).unwrap().unwrap().status,
             WorkflowRunStatus::Running
@@ -5435,10 +5441,18 @@ mod tests {
         let now = chrono::Utc::now();
         let run = p.create_run(new_run(), now).unwrap().id;
         let ended = p.create_run(new_run(), now).unwrap().id;
-        let step = p.insert_step(new_step_with_generation(&run, 0), now).unwrap();
-        let stuck = p.insert_step(new_step_with_generation(&run, 0), now).unwrap();
-        let approved = p.insert_step(new_step_with_generation(&run, 0), now).unwrap();
-        let rejected = p.insert_step(new_step_with_generation(&run, 0), now).unwrap();
+        let step = p
+            .insert_step(new_step_with_generation(&run, 0), now)
+            .unwrap();
+        let stuck = p
+            .insert_step(new_step_with_generation(&run, 0), now)
+            .unwrap();
+        let approved = p
+            .insert_step(new_step_with_generation(&run, 0), now)
+            .unwrap();
+        let rejected = p
+            .insert_step(new_step_with_generation(&run, 0), now)
+            .unwrap();
         for gate in [&approved, &rejected] {
             p.lock()
                 .unwrap()
@@ -5481,7 +5495,8 @@ mod tests {
             GateAnswer::Recorded
         );
         assert_eq!(
-            p.reject_gate(&run, &rejected, "me", Some("no"), now).unwrap(),
+            p.reject_gate(&run, &rejected, "me", Some("no"), now)
+                .unwrap(),
             GateAnswer::Recorded
         );
         p.batch_update_fan_out_items(
@@ -5495,7 +5510,11 @@ mod tests {
         )
         .unwrap();
         p.bulk_recover_steps(
-            &[(stuck.clone(), WorkflowStepStatus::Failed, Some("recovered".into()))],
+            &[(
+                stuck.clone(),
+                WorkflowStepStatus::Failed,
+                Some("recovered".into()),
+            )],
             &now.to_rfc3339(),
         )
         .unwrap();
@@ -5505,7 +5524,9 @@ mod tests {
             step: "s".to_string(),
             since: now.to_rfc3339(),
         };
-        assert!(p.set_run_waiting(&run, "tok", generation, &waiting_on).unwrap());
+        assert!(p
+            .set_run_waiting(&run, "tok", generation, &waiting_on)
+            .unwrap());
         assert!(p.clear_run_waiting(&run, "tok", generation).unwrap());
         assert_eq!(
             p.update_run_status_fenced(
@@ -5565,8 +5586,14 @@ mod tests {
         assert_eq!(statuses[&stuck], WorkflowStepStatus::Failed);
         assert_eq!(statuses[&approved], WorkflowStepStatus::Completed);
         assert_eq!(statuses[&rejected], WorkflowStepStatus::Failed);
-        assert_eq!(p.get_fan_out_items(&step, None).unwrap()[0].status, "completed");
-        assert!(!p.lock().unwrap().is_autocommit(), "the host's transaction is open");
+        assert_eq!(
+            p.get_fan_out_items(&step, None).unwrap()[0].status,
+            "completed"
+        );
+        assert!(
+            !p.lock().unwrap().is_autocommit(),
+            "the host's transaction is open"
+        );
 
         p.lock().unwrap().execute_batch("ROLLBACK").unwrap();
 
