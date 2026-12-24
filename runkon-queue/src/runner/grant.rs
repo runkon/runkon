@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 
 use super::start::{AfterFailure, FailedStart};
 use super::{item_of_root, live_phase, pool_err, with_causes, Next, PollReport, Runner, StartHold};
-use crate::after::{after_status, AfterStatus};
+use crate::after::{after_status, find_after_target, AfterStatus};
 use crate::claim::{check_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
@@ -604,11 +604,10 @@ where
             return Ok(true);
         };
         // Not among the open items: done, which releases the hold, or gone, which ends it.
-        let finished = match by_id.contains_key(&after.item) {
-            true => None,
-            false => self.stores.queue.get(&after.item)?,
-        };
-        let other = by_id.get(&after.item).copied().or(finished.as_ref());
+        let other = find_after_target(by_id.get(&after.item).copied(), || {
+            self.stores.queue.get(&after.item)
+        })?;
+        let other = other.as_deref();
         let applies = item.after_applies();
         match after_status(after, other, now) {
             AfterStatus::Holding | AfterStatus::Ended(_) if !applies => return Ok(true),

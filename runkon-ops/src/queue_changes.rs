@@ -258,11 +258,7 @@ where
         } = request;
         let other = other.as_str();
         let other_id = parse_item_id(other)?;
-        let hold = AfterHold {
-            item: other_id,
-            phase: phase.clone(),
-            accept_done: *accept_done,
-        };
+        let hold = request.hold(other_id);
         let queue = &self.stores.queue;
         let lookup = |id: &ItemId| -> Result<Option<AfterTarget>, QueueError> {
             Ok(queue.get(id)?.map(|stored| AfterTarget::of(&stored)))
@@ -1003,6 +999,15 @@ impl SetAfter {
     pub fn accepting_done(mut self) -> Self {
         self.accept_done = true;
         self
+    }
+
+    /// The hold this asks for, on the item `other` as the caller parsed its id.
+    pub fn hold(&self, other: ItemId) -> AfterHold {
+        AfterHold {
+            item: other,
+            phase: self.phase.clone(),
+            accept_done: self.accept_done,
+        }
     }
 }
 

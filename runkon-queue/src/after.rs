@@ -131,6 +131,23 @@ impl AfterTarget {
     }
 }
 
+/// The item an `after` hold waits for, as the runner and the wait read it: the open item
+/// `open`, if the caller has it among its open items, else what `read` finds in the store.
+/// An item that is done isn't among the open items, so the store read is what tells it from
+/// one that left the queue (`None`). The caller decides what a failed read means.
+pub fn find_after_target<'a, Q>(
+    open: Option<&'a QueueItem<Q>>,
+    read: impl FnOnce() -> Result<Option<QueueItem<Q>>, QueueError>,
+) -> Result<Option<std::borrow::Cow<'a, QueueItem<Q>>>, QueueError>
+where
+    QueueItem<Q>: Clone,
+{
+    match open {
+        Some(item) => Ok(Some(std::borrow::Cow::Borrowed(item))),
+        None => Ok(read()?.map(std::borrow::Cow::Owned)),
+    }
+}
+
 /// Where `after` stands, given the other item as a store reads it now (`None` when it is
 /// no longer in the store). An item whose id isn't `after.item` counts as absent.
 pub fn after_status<Q>(
@@ -586,6 +603,23 @@ mod tests {
             after_status(&hold_on(&b), Some(&b), t0()),
             AfterStatus::Released
         );
+    }
+
+    #[test]
+    fn find_target_prefers_the_open_item_and_reads_the_store_otherwise() {
+        let (_, b, _) = two();
+        let found = find_after_target(Some(&b), || panic!("an open item isn't read")).unwrap();
+        assert_eq!(found.map(|t| t.id), Some(b.id));
+        let found = find_after_target::<()>(None, || Ok(Some(b.clone()))).unwrap();
+        assert_eq!(found.map(|t| t.id), Some(b.id));
+        let found = find_after_target::<()>(None, || Ok(None)).unwrap();
+        assert!(found.is_none());
+    }
+
+    #[test]
+    fn find_target_passes_a_failed_read_on() {
+        let result = find_after_target::<()>(None, || Err(QueueError::backend("down")));
+        assert!(result.is_err());
     }
 
     #[test]
