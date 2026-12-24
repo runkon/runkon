@@ -6,10 +6,10 @@ use runkon_queue::{
     Claimed, GateDeath, ItemId, ItemLabel, ItemRef, ItemRevision, NewItem, Park, ParkReason, Pause,
     PauseAllow, PersonRequest, PhaseDef, PhaseLaunch, PhaseMemo, PhaseName, PhaseState, PhaseStep,
     Placement, PoolHold, PoolLine, QueueEvent, QueueItem, RememberedOutcome, RememberedResult,
-    RemoveBlock, RemoveBlocked, RemoveOutcome, ResumeFrom, ResumeReason, RetryOption, RunResume,
-    RunStart, RunVerdict, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
-    RunnerState, SendBack, SendBackReason, SendBackStart, StartGate, StartHold, StartTries,
-    StartVerdict, StoredItem, UsageHold, Wait, WaitFacts,
+    RemoveBlock, RemoveBlocked, RemoveOutcome, ResumeFrom, ResumeReason, RetryOption, RunPause,
+    RunResume, RunStart, RunVerdict, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease,
+    RunnerRecord, RunnerState, SendBack, SendBackReason, SendBackStart, StartGate, StartHold,
+    StartTries, StartVerdict, StoredItem, UsageHold, Wait, WaitFacts,
 };
 use serde_json::{json, Value};
 use utoipa::{OpenApi, ToSchema};
@@ -78,6 +78,7 @@ api!(
     ResumeFrom,
     ResumeReason,
     RetryOption,
+    RunPause,
     RunResume,
     RunStart,
     RunVerdict,

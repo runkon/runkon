@@ -63,6 +63,22 @@ pub enum EngineEvent {
         pool: crate::types::PoolKey,
         step: String,
     },
+    /// The run paused: a person asked for a pause of its tree
+    /// ([`PauseRequest`](crate::types::PauseRequest)), so it started nothing more, went
+    /// `waiting` with `WaitingOn::Paused` and released its lease and places. Not an ending;
+    /// `FlowEngine::resume` continues it from `step`. `run_id` is the run where the pause
+    /// took effect (a descendant when it came up from a child run).
+    RunPaused {
+        run_id: String,
+        by: String,
+        reason: Option<String>,
+        step: String,
+    },
+    /// A paused run was resumed: emitted after `RunResumed`. `by` is who had asked for the
+    /// pause that ended.
+    RunUnpaused {
+        by: String,
+    },
     // Step lifecycle
     /// A step attempt started: emitted once per attempt by every step kind (`call`,
     /// `script`, gates, `call workflow`, `parallel`, `foreach`), after its step row is

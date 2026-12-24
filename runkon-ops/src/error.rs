@@ -207,6 +207,8 @@ pub enum RefusalCode {
     /// An engine holds the run: it has an owner whose lease hasn't run out, so it can't be
     /// resumed now. The refusal's `status` is the run's.
     RunHeld,
+    /// The run is being cancelled, so it can't be paused.
+    RunCancelling,
     /// The run has no step with the name.
     StepNotFound,
     /// The cursor isn't a run id.
@@ -265,6 +267,7 @@ impl RefusalCode {
             Self::RunNotResumable => "run_not_resumable",
             Self::RunNotQueued => "run_not_queued",
             Self::RunHeld => "run_held",
+            Self::RunCancelling => "run_cancelling",
             Self::StepNotFound => "step_not_found",
             Self::InvalidCursor => "invalid_cursor",
             Self::InvalidLimit => "invalid_limit",
@@ -300,6 +303,7 @@ impl RefusalCode {
             | Self::RunNotResumable
             | Self::RunNotQueued
             | Self::RunHeld
+            | Self::RunCancelling
             | Self::GateNotWaiting => RefusalKind::Conflict,
             Self::InvalidPoolId
             | Self::InvalidUntil
@@ -401,6 +405,7 @@ mod tests {
             RefusalCode::RunNotResumable,
             RefusalCode::RunNotQueued,
             RefusalCode::RunHeld,
+            RefusalCode::RunCancelling,
             RefusalCode::StepNotFound,
             RefusalCode::InvalidCursor,
             RefusalCode::InvalidLimit,
@@ -446,6 +451,7 @@ mod tests {
             (RefusalCode::RunNotResumable, RefusalKind::Conflict),
             (RefusalCode::RunNotQueued, RefusalKind::Conflict),
             (RefusalCode::RunHeld, RefusalKind::Conflict),
+            (RefusalCode::RunCancelling, RefusalKind::Conflict),
             (RefusalCode::StepNotFound, RefusalKind::Invalid),
             (RefusalCode::InvalidCursor, RefusalKind::Invalid),
             (RefusalCode::InvalidLimit, RefusalKind::Invalid),

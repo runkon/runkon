@@ -560,6 +560,14 @@ where
     ) -> Result<(), QueueError> {
         let dead = &tree.dead;
         let runner = &self.stores.runner;
+        // A tree a person asked to pause isn't resumed, and no resume is counted: it is
+        // paused now, in place of its dead engine, and goes on when a person resumes it.
+        if self.pause_tree_asked(root, now)? {
+            tracing::info!(
+                "runner: run {root}'s engine died with a pause asked for its tree; not resuming it"
+            );
+            return Ok(());
+        }
         // Stored before any run is marked: marking a run clears its wait and its ancestors'.
         // A stored `Waiting` is kept whatever the runs show now: this death was judged
         // already, by a poll that stopped part way or whose resume wasn't admitted.

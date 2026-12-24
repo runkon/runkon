@@ -213,12 +213,7 @@ where
         now: DateTime<Utc>,
     ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
         let (stored, ()) = self.change_item(item, now, |stored| {
-            let offered = self.offered_now(stored, item)?;
-            let chosen = chosen_option(&offered, option.as_ref(), item)?;
-            // The host's options in the copy the retry checks them in, and clears.
-            if let Some(park) = stored.park.as_mut() {
-                park.options = offered.clone();
-            }
+            let (offered, chosen) = self.prepare_retry(stored, item, option.as_ref())?;
             stored
                 .retry(chosen.clone(), now)
                 .map_err(|error| retry_refusal(error, &offered, &chosen, item))?;
@@ -289,12 +284,7 @@ where
                     None
                 }
                 Some(_) => {
-                    let offered = self.offered_now(stored, item)?;
-                    let chosen = chosen_option(&offered, option.as_ref(), item)?;
-                    // The host's options in the copy the retry checks them in, and clears.
-                    if let Some(park) = stored.park.as_mut() {
-                        park.options = offered.clone();
-                    }
+                    let (offered, chosen) = self.prepare_retry(stored, item, option.as_ref())?;
                     stored
                         .retry_after_hold(chosen.clone(), hold.clone(), lookup, now)
                         .map_err(|error| match error {
@@ -661,12 +651,25 @@ where
         Ok(record.is_some_and(|record| record.is_live(now)))
     }
 
-    /// The options the parked `stored` offers now ([`offered`](QueueOps::offered)), or
-    /// `item_not_parked`.
-    fn offered_now(&self, stored: &StoredItem, item: &str) -> Result<Vec<RetryOption>, OpError> {
-        let park = parked(stored, item)?;
+    /// For a retry of the parked `stored` with `option` (or the recommended one): the
+    /// options it offers now ([`offered`](QueueOps::offered)) and the one chosen from them,
+    /// or `item_not_parked` / `option_not_offered`.
+    ///
+    /// The host's options are put in `stored`'s park, the copy the retry checks the choice
+    /// against and clears, so the store's transition check doesn't use the stored ones.
+    fn prepare_retry(
+        &self,
+        stored: &mut StoredItem,
+        item: &str,
+        option: Option<&RetryOption>,
+    ) -> Result<(Vec<RetryOption>, RetryOption), OpError> {
         let decoded: QueueItem<P> = decode(stored)?;
-        Ok(self.offered(&decoded, park))
+        let offered = self.offered(&decoded, parked(stored, item)?);
+        let chosen = chosen_option(&offered, option, item)?;
+        if let Some(park) = stored.park.as_mut() {
+            park.options = offered.clone();
+        }
+        Ok((offered, chosen))
     }
 
     /// The host's answer about the queue-wide `action`.

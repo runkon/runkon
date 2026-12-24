@@ -202,6 +202,8 @@ pub enum Operation {
     CancelRun,
     /// `POST /runs/{run}/resume`.
     ResumeRun,
+    /// `POST /runs/{run}/pause`.
+    PauseRun,
     /// `GET /runs/{run}/gates/{step}`.
     GetGate,
     /// `POST /runs/{run}/gates/{step}`.
@@ -239,6 +241,7 @@ impl Operation {
             Self::GetRun => "runs.get",
             Self::CancelRun => "runs.cancel",
             Self::ResumeRun => "runs.resume",
+            Self::PauseRun => "runs.pause",
             Self::GetGate => "runs.gate",
             Self::AnswerGate => "runs.answer_gate",
             Self::NeedsPerson => "runs.needs_person",
@@ -274,6 +277,7 @@ impl Operation {
             | Self::DropHolds
             | Self::CancelRun
             | Self::ResumeRun
+            | Self::PauseRun
             | Self::AnswerGate => false,
         }
     }

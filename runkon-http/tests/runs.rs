@@ -449,6 +449,44 @@ async fn a_cancel_leaves_a_held_run_to_its_engine() {
 }
 
 #[tokio::test]
+async fn a_run_is_paused_as_the_caller_and_an_ended_one_is_refused() {
+    let runs = Runs::new();
+    let (run, _) = runs.held_gate();
+    let authorizer = Fixed::yes();
+    let router = runs.changes(Arc::clone(&authorizer));
+    let path = format!("/runs/{run}/pause");
+
+    // The body can't name who pauses.
+    let named = json!({ "reason": "upgrade", "by": "mallory" });
+    let reply = send(&router, json_request("POST", &path, &named)).await;
+    assert_eq!((reply.status, reply.code()), (422, "invalid_body"));
+    authorizer.take_asked();
+
+    let reply = send(
+        &router,
+        json_request("POST", &path, &json!({ "reason": "upgrade" })),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    // An engine holds the run: it pauses at its next step.
+    assert_eq!(reply.body["in_effect"], false);
+    assert_eq!(reply.body["already_requested"], false);
+    assert_eq!(reply.body["run"]["pause"]["by"], "ann");
+    assert_eq!(reply.body["run"]["pause"]["reason"], "upgrade");
+    no_lease(&reply);
+    assert_eq!(
+        authorizer.take_asked(),
+        [Action::new(Operation::PauseRun).with_run(run.clone())]
+    );
+
+    let ended = runs.run("ticket-to-pr", None);
+    runs.set_status(&ended, WorkflowRunStatus::Failed);
+    let path = format!("/runs/{ended}/pause");
+    let reply = send(&router, json_request("POST", &path, &json!({}))).await;
+    assert_eq!((reply.status, reply.code()), (409, "run_ended"));
+}
+
+#[tokio::test]
 async fn without_a_queue_a_run_is_not_resumed() {
     let runs = Runs::new();
     let run = runs.run("ticket-to-pr", None);

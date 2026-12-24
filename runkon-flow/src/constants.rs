@@ -15,7 +15,8 @@ pub const RUN_COLUMNS: &str = "id, workflow_name, parent_run_id, status, dry_run
      started_at, ended_at, result_summary, definition_snapshot, inputs, \
      parent_workflow_run_id, iteration, blocked_on, \
      total_duration_ms, \
-     error, dismissed, workflow_title, owner_token, lease_until, generation";
+     error, dismissed, workflow_title, owner_token, lease_until, generation, \
+     pause_requested_by, pause_reason, pause_requested_at";
 
 /// SQL fragment listing every terminal step status, for use in `IN`/`NOT IN` clauses.
 pub const TERMINAL_STATUSES_SQL: &str = "'completed','failed','skipped','timed_out','stopped'";

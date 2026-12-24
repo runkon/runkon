@@ -14,7 +14,7 @@ use super::{flow_err, item_of_root, live_phase, pool_err, with_causes, PollRepor
 use crate::claim::{Claim, ClaimEnd};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
-use crate::host::{QueueHost, RunStart, RunVerdict};
+use crate::host::{QueueHost, ResumeReason, RunResume, RunStart, RunVerdict};
 use crate::item::{ItemId, StoredItem};
 use crate::park::{options_without_resume, recommended_options, ParkReason};
 use crate::phase::{PhaseDef, PhaseName};
@@ -126,6 +126,8 @@ where
             item
         };
 
+        // Set when the item gave its place back because its run is paused.
+        let mut gave_back = false;
         match run.as_ref().map(|run| (run, &run.status)) {
             // A run a person's retry resumes is failed or stopped until its new engine
             // reopens it.
@@ -165,6 +167,11 @@ where
                     self.update_item(&item, now, |it| it.phase_resumed(now))?;
                 }
                 Some(WaitingOn::Resource { .. }) | None => {}
+                // A person paused the run: the item keeps its phase and its run uses no place.
+                // Once the pause request is cleared, the runner resumes the run.
+                Some(WaitingOn::Paused { .. }) => {
+                    gave_back = self.on_paused(&item, &def, run, place.as_ref(), now)?;
+                }
             },
             Some((_, status @ (WorkflowRunStatus::Running | WorkflowRunStatus::NeedsResume))) => {
                 // A run whose engine died at its gate comes back to the same gate.
@@ -209,6 +216,7 @@ where
 
         // The phase goes on. `renew_live` kept what the runner holds for it alive at this
         // poll; another claimant's claim and place are renewed here.
+        let place = if gave_back { None } else { place };
         let claimant = self.claimant();
         if let Some(claim) = item.claim.as_ref().filter(|c| c.claimant != claimant) {
             self.renew_item_claim(claim, now)?;
@@ -216,6 +224,64 @@ where
                 self.renew_item_place(&item.id, place, now)?;
             }
         }
+        Ok(false)
+    }
+
+    /// The item's run `run` is paused (`waiting` on `WaitingOn::Paused`). While its root has
+    /// a pause request, the item stays in its phase, gives back the place it holds and leaves
+    /// the line it waited in: `true`, so the place isn't renewed. Once a person cleared the
+    /// request (`RunOps::resume`), the runner resumes the run from where it paused, with
+    /// [`ResumeReason::Unpaused`], when its agent pool admits it: it then asks the pools for
+    /// its places again. The runner never resumes a run that still has a pause request.
+    fn on_paused(
+        &self,
+        item: &StoredItem,
+        def: &PhaseDef,
+        run: &WorkflowRun,
+        place: Option<&Place>,
+        now: DateTime<Utc>,
+    ) -> Result<bool, QueueError> {
+        if run.pause.is_some() {
+            self.release_place(place)?;
+            self.leave_gate_line(item)?;
+            return Ok(true);
+        }
+        if crate::cancel::is_held(run, now) || self.recently_started(&run.id, now) {
+            return Ok(false);
+        }
+        let agent_pool = self.item_agent_pool(item, def)?;
+        if let Some(pool) = &agent_pool {
+            if !self.admit_resume(Some(item), &run.id, pool, now)? {
+                return Ok(false);
+            }
+        }
+        let resume = RunResume::new(
+            ResumeReason::Unpaused,
+            self.run_priority(Some(item), Some(def), now),
+            Self::passed_agent_pool(Some(def), agent_pool),
+            item.gate_place(),
+        );
+        tracing::info!(
+            "runner: resuming item {}'s run {}, whose pause a person ended",
+            item.id,
+            run.id
+        );
+        self.mark_started(&run.id, now);
+        if let Err(e) = self.host.resume_run(&run.id, &resume) {
+            tracing::warn!(
+                "runner: resuming item {}'s paused run {} failed; trying again next poll: {}",
+                item.id,
+                run.id,
+                with_causes(&e)
+            );
+            self.memory().started_at.remove(&run.id);
+            return Ok(false);
+        }
+        self.notify(vec![QueueEvent::RunResumed {
+            run_id: run.id.clone(),
+            reason: ResumeReason::Unpaused,
+            item: Some(item.id),
+        }]);
         Ok(false)
     }
 
