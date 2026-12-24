@@ -105,11 +105,16 @@ fn record_foreach_step_success(
 
 /// Build the aggregate JSON for the parent foreach step's `structured_output`.
 ///
-/// Queries all terminal fan-out items for `step_id`, looks up each child run's
-/// last completed step's `structured_output`, and serializes the result as
+/// Queries all terminal fan-out items for `step_id`, reads the steps of every
+/// item's child run with one [`StepStore::get_steps_many`] call (which the
+/// SQLite store splits into chunks of run ids), takes each child run's last
+/// step with a `structured_output`, and serializes the result as
 /// `{"items": [{item_id, status, output}]}`. Items left as pending/running
 /// (e.g. after cancellation) are excluded. Items without a recorded
-/// child_run_id (e.g. skipped dependents) emit `output: null`.
+/// child_run_id (e.g. skipped dependents) emit `output: null`, as do child
+/// runs with no output, invalid JSON, or no entry in the store's answer.
+///
+/// [`StepStore::get_steps_many`]: crate::traits::persistence::StepStore::get_steps_many
 fn build_foreach_structured_output(
     persistence: &Arc<dyn crate::traits::persistence::WorkflowPersistence>,
     step_id: &str,
@@ -124,20 +129,28 @@ fn build_foreach_structured_output(
         .collect();
     terminal_items.sort_by(|a, b| a.item_id.cmp(&b.item_id));
 
+    // Two items may share a child run id (e.g. after a resume), so ask for each run once.
+    let mut seen: HashSet<&str> = HashSet::new();
+    let run_ids: Vec<String> = terminal_items
+        .iter()
+        .filter_map(|item| child_run_id_by_item.get(&item.item_id))
+        .filter(|id| seen.insert(id.as_str()))
+        .cloned()
+        .collect();
+    let steps_by_run = if run_ids.is_empty() {
+        HashMap::new()
+    } else {
+        persistence.get_steps_many(&run_ids).map_err(p_err)?
+    };
+
     let mut entries: Vec<serde_json::Value> = Vec::with_capacity(terminal_items.len());
     for item in &terminal_items {
         let output = if let Some(run_id) = child_run_id_by_item.get(&item.item_id) {
-            // TODO(perf): N+1 — batch via WorkflowPersistence::get_steps_for_run_ids when trait surface can change.
-            let steps = persistence.get_steps(run_id).map_err(p_err)?;
-            let last_output = steps
-                .iter()
-                .rev()
-                .find_map(|s| s.structured_output.as_deref());
-            match last_output {
-                Some(json_str) => serde_json::from_str::<serde_json::Value>(json_str)
-                    .unwrap_or(serde_json::Value::Null),
-                None => serde_json::Value::Null,
-            }
+            steps_by_run
+                .get(run_id)
+                .map_or(serde_json::Value::Null, |steps| {
+                    last_structured_output(steps)
+                })
         } else {
             tracing::debug!(
                 item_id = %item.item_id,
@@ -157,6 +170,21 @@ fn build_foreach_structured_output(
             "foreach: failed to serialize structured_output: {e}"
         ))
     })
+}
+
+/// The last step (by position) of a child run that has a `structured_output`, parsed as
+/// JSON; null when no step has one or its text isn't valid JSON.
+fn last_structured_output(steps: &[crate::types::WorkflowRunStep]) -> serde_json::Value {
+    match steps
+        .iter()
+        .rev()
+        .find_map(|s| s.structured_output.as_deref())
+    {
+        Some(json_str) => {
+            serde_json::from_str::<serde_json::Value>(json_str).unwrap_or(serde_json::Value::Null)
+        }
+        None => serde_json::Value::Null,
+    }
 }
 
 /// How one foreach child run ended, as reported by a worker thread.
@@ -2062,5 +2090,469 @@ mod tests {
             items[0]["output"].is_null(),
             "child without structured_output must yield null"
         );
+    }
+
+    /// Seeding for the tests of `build_foreach_structured_output` that write the store
+    /// directly instead of driving the engine.
+    mod aggregate_seed {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use crate::status::WorkflowStepStatus;
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::{
+            FanOutItemStatus, FanOutItemUpdate, NewRun, NewStep, StepUpdate,
+        };
+
+        pub fn new_run(p: &Arc<dyn WorkflowPersistence>, name: &str) -> String {
+            p.create_run(
+                NewRun {
+                    workflow_name: name.into(),
+                    parent_run_id: String::new(),
+                    dry_run: false,
+                    trigger: "manual".into(),
+                    definition_snapshot: None,
+                    parent_workflow_run_id: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap()
+            .id
+        }
+
+        fn add_step(
+            p: &Arc<dyn WorkflowPersistence>,
+            run_id: &str,
+            position: i64,
+            structured_output: Option<&str>,
+        ) -> String {
+            let step_id = p
+                .insert_step(
+                    NewStep {
+                        generation: 0,
+                        workflow_run_id: run_id.into(),
+                        step_name: format!("step-{position}"),
+                        role: "actor".into(),
+                        can_commit: false,
+                        position,
+                        iteration: 0,
+                        retry_count: Some(0),
+                        gate: None,
+                        script: None,
+                    },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            p.update_step(
+                &step_id,
+                StepUpdate {
+                    generation: 0,
+                    status: WorkflowStepStatus::Completed,
+                    child_run_id: None,
+                    result_text: None,
+                    context_out: None,
+                    markers_out: None,
+                    retry_count: Some(0),
+                    structured_output: structured_output.map(str::to_string),
+                    step_error: None,
+                    output_file: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap();
+            step_id
+        }
+
+        /// A parent run with a foreach step; returns the step's id.
+        pub fn foreach_step(p: &Arc<dyn WorkflowPersistence>) -> String {
+            let parent = new_run(p, "wf");
+            add_step(p, &parent, 0, None)
+        }
+
+        /// A child run whose steps, in position order, have these structured outputs.
+        pub fn child_run(p: &Arc<dyn WorkflowPersistence>, outputs: &[Option<&str>]) -> String {
+            let run_id = new_run(p, "child-wf");
+            for (pos, out) in outputs.iter().enumerate() {
+                add_step(p, &run_id, pos as i64, *out);
+            }
+            run_id
+        }
+
+        /// A fan-out item of `step_id`, left in `status` (`None` leaves it pending).
+        pub fn item(
+            p: &Arc<dyn WorkflowPersistence>,
+            step_id: &str,
+            item_id: &str,
+            status: Option<FanOutItemStatus>,
+        ) {
+            let row_id = p
+                .insert_fan_out_item(step_id, "t", item_id, item_id, &HashMap::new())
+                .unwrap();
+            if let Some(status) = status {
+                p.update_fan_out_item(
+                    &row_id,
+                    FanOutItemUpdate::Terminal { status },
+                    chrono::Utc::now(),
+                )
+                .unwrap();
+            }
+        }
+
+        /// The aggregate as it was built before the batched read: one `get_steps` per item.
+        pub fn per_item_reference(
+            p: &Arc<dyn WorkflowPersistence>,
+            step_id: &str,
+            child_run_id_by_item: &HashMap<String, String>,
+        ) -> String {
+            let mut items: Vec<_> = p
+                .get_fan_out_items(step_id, None)
+                .unwrap()
+                .into_iter()
+                .filter(|i| i.status != "pending" && i.status != "running")
+                .collect();
+            items.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+            let entries: Vec<serde_json::Value> = items
+                .iter()
+                .map(|item| {
+                    let output = match child_run_id_by_item.get(&item.item_id) {
+                        Some(run_id) => {
+                            let steps = p.get_steps(run_id).unwrap();
+                            match steps
+                                .iter()
+                                .rev()
+                                .find_map(|s| s.structured_output.as_deref())
+                            {
+                                Some(json) => {
+                                    serde_json::from_str(json).unwrap_or(serde_json::Value::Null)
+                                }
+                                None => serde_json::Value::Null,
+                            }
+                        }
+                        None => serde_json::Value::Null,
+                    };
+                    serde_json::json!({
+                        "item_id": item.item_id,
+                        "status": item.status,
+                        "output": output,
+                    })
+                })
+                .collect();
+            serde_json::to_string(&serde_json::json!({ "items": entries })).unwrap()
+        }
+
+        /// `count` completed items `item-0000`.., each with a child run whose one step
+        /// outputs `{"i": <n>}`.
+        #[cfg(feature = "sqlite")]
+        pub fn many_items(
+            p: &Arc<dyn WorkflowPersistence>,
+            step_id: &str,
+            count: usize,
+        ) -> HashMap<String, String> {
+            let mut map = HashMap::new();
+            for i in 0..count {
+                let item_id = format!("item-{i:04}");
+                let out = format!(r#"{{"i":{i}}}"#);
+                let run_id = child_run(p, &[Some(out.as_str())]);
+                item(p, step_id, &item_id, Some(FanOutItemStatus::Completed));
+                map.insert(item_id, run_id);
+            }
+            map
+        }
+    }
+
+    /// The batched aggregate gives the same entries as one `get_steps` per item: an item
+    /// with an output, a child without one, an item with no child run, invalid JSON, and
+    /// several steps where the last one with an output counts. Pending and running items
+    /// stay out.
+    #[test]
+    fn foreach_aggregate_matches_the_per_item_read() {
+        use std::sync::Arc;
+
+        use self::aggregate_seed::*;
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::FanOutItemStatus;
+
+        let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
+        let p: Arc<dyn WorkflowPersistence> = cp.clone();
+        let step_id = foreach_step(&p);
+        let mut map = HashMap::new();
+
+        type Case<'a> = (
+            &'a str,
+            Option<FanOutItemStatus>,
+            Option<Vec<Option<&'a str>>>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "a-output",
+                Some(FanOutItemStatus::Completed),
+                Some(vec![Some(r#"{"v":"a"}"#)]),
+            ),
+            (
+                "b-no-output",
+                Some(FanOutItemStatus::Completed),
+                Some(vec![None, None]),
+            ),
+            ("c-no-child", Some(FanOutItemStatus::Skipped), None),
+            (
+                "d-invalid-json",
+                Some(FanOutItemStatus::Completed),
+                Some(vec![Some("not json {")]),
+            ),
+            (
+                "e-several-steps",
+                Some(FanOutItemStatus::Completed),
+                Some(vec![
+                    Some(r#"{"v":"first"}"#),
+                    Some(r#"{"v":"second"}"#),
+                    None,
+                ]),
+            ),
+            (
+                "f-failed-with-output",
+                Some(FanOutItemStatus::Failed),
+                Some(vec![Some(r#"{"v":"f"}"#)]),
+            ),
+            (
+                "g-no-steps",
+                Some(FanOutItemStatus::Completed),
+                Some(vec![]),
+            ),
+            ("h-pending", None, Some(vec![Some(r#"{"v":"h"}"#)])),
+        ];
+        for (item_id, status, outputs) in cases {
+            item(&p, &step_id, item_id, status);
+            if let Some(outputs) = outputs {
+                map.insert(item_id.to_string(), child_run(&p, &outputs));
+            }
+        }
+
+        let reads_before = (cp.get_steps_calls(), cp.get_steps_many_calls());
+        let got = super::build_foreach_structured_output(&p, &step_id, &map).unwrap();
+        assert_eq!(
+            (cp.get_steps_calls(), cp.get_steps_many_calls()),
+            (reads_before.0, reads_before.1 + 1),
+            "the aggregate reads every child run's steps with one get_steps_many call"
+        );
+        assert_eq!(got, per_item_reference(&p, &step_id, &map));
+
+        let val: serde_json::Value = serde_json::from_str(&got).unwrap();
+        let items = val["items"].as_array().unwrap();
+        let ids: Vec<&str> = items
+            .iter()
+            .map(|i| i["item_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "a-output",
+                "b-no-output",
+                "c-no-child",
+                "d-invalid-json",
+                "e-several-steps",
+                "f-failed-with-output",
+                "g-no-steps",
+            ]
+        );
+        assert_eq!(items[0]["output"]["v"], "a");
+        assert!(items[1]["output"].is_null());
+        assert!(items[2]["output"].is_null());
+        assert_eq!(items[2]["status"], "skipped");
+        assert!(items[3]["output"].is_null());
+        assert_eq!(items[4]["output"]["v"], "second");
+        assert_eq!(items[5]["output"]["v"], "f");
+        assert_eq!(items[5]["status"], "failed");
+        assert!(items[6]["output"].is_null());
+    }
+
+    /// With no child run recorded for any item, the aggregate makes no step read.
+    #[test]
+    fn foreach_aggregate_without_child_runs_reads_no_steps() {
+        use std::sync::Arc;
+
+        use self::aggregate_seed::*;
+        use crate::traits::persistence::prelude::*;
+        use crate::traits::persistence::FanOutItemStatus;
+
+        let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
+        let p: Arc<dyn WorkflowPersistence> = cp.clone();
+        let step_id = foreach_step(&p);
+        item(&p, &step_id, "a", Some(FanOutItemStatus::Skipped));
+        let got = super::build_foreach_structured_output(&p, &step_id, &HashMap::new()).unwrap();
+        assert_eq!(cp.get_steps_calls() + cp.get_steps_many_calls(), 0);
+        let val: serde_json::Value = serde_json::from_str(&got).unwrap();
+        assert!(val["items"][0]["output"].is_null());
+    }
+
+    /// A foreach driven through the engine reads its items' outputs with the same number
+    /// of step reads for 3 items as for 60: the reads don't grow with the item count.
+    #[test]
+    fn foreach_step_reads_dont_grow_with_the_item_count() {
+        use std::sync::Arc;
+
+        use crate::dsl::{ForEachNode, OnChildFail, OnCycle};
+        use crate::engine::{ChildWorkflowContext, ChildWorkflowInput, ChildWorkflowRunner};
+        use crate::engine_error::Result;
+        use crate::traits::item_provider::{
+            FanOutItem, ItemProvider, ItemProviderRegistry, ProviderInfo,
+        };
+        use crate::traits::persistence::prelude::*;
+        use crate::types::WorkflowResult;
+
+        struct ManyItems(usize);
+        impl ItemProvider for ManyItems {
+            fn name(&self) -> &str {
+                "many_items"
+            }
+            fn items(
+                &self,
+                _: &dyn crate::traits::run_context::RunContext,
+                _: &ProviderInfo,
+                _: Option<&dyn std::any::Any>,
+                _: &HashMap<String, String>,
+            ) -> Result<Vec<FanOutItem>> {
+                Ok((0..self.0)
+                    .map(|i| FanOutItem {
+                        item_type: "t".into(),
+                        item_id: format!("item-{i:04}"),
+                        item_ref: format!("ref-{i}"),
+                        context: HashMap::new(),
+                    })
+                    .collect())
+            }
+        }
+
+        struct OutputRunner {
+            persistence: Arc<dyn WorkflowPersistence>,
+        }
+        impl ChildWorkflowRunner for OutputRunner {
+            fn execute_child(
+                &self,
+                _: &str,
+                _: &ChildWorkflowContext,
+                input: ChildWorkflowInput,
+            ) -> Result<WorkflowResult> {
+                let item_id = input.inputs.get("item.id").cloned().unwrap_or_default();
+                let out = format!(r#"{{"value":"output-for-{item_id}"}}"#);
+                let run_id =
+                    self::aggregate_seed::child_run(&self.persistence, &[Some(out.as_str())]);
+                Ok(WorkflowResult {
+                    workflow_run_id: run_id,
+                    workflow_name: "child-wf".into(),
+                    all_succeeded: true,
+                    total_duration_ms: 0,
+                    extensions: Default::default(),
+                    suspended: None,
+                })
+            }
+            fn resume_child(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: &ChildWorkflowContext,
+            ) -> Result<WorkflowResult> {
+                unimplemented!()
+            }
+            fn find_resumable_child(
+                &self,
+                _: &str,
+                _: &str,
+            ) -> Result<Option<crate::types::WorkflowRun>> {
+                Ok(None)
+            }
+        }
+
+        /// Runs a foreach over `n` items; returns (get_steps, get_steps_many) calls made
+        /// during the step and the step's aggregate.
+        fn run(n: usize) -> ((usize, usize), serde_json::Value) {
+            let cp = Arc::new(crate::test_helpers::CountingPersistence::new());
+            let p: Arc<dyn WorkflowPersistence> = cp.clone();
+            let run_id = self::aggregate_seed::new_run(&p, "wf");
+            let mut registry = ItemProviderRegistry::new();
+            registry.register(ManyItems(n));
+            let mut state =
+                crate::test_helpers::make_test_execution_state(Arc::clone(&p), run_id.clone());
+            state.child_runner = Some(Arc::new(OutputRunner {
+                persistence: Arc::clone(&p),
+            }));
+            state.registry = Arc::new(registry);
+            let node = ForEachNode {
+                name: "many".into(),
+                over: "many_items".into(),
+                scope: None,
+                filter: HashMap::new(),
+                ordered: false,
+                on_cycle: OnCycle::Fail,
+                max_parallel: 4,
+                workflow: "child-wf".into(),
+                inputs: HashMap::new(),
+                on_child_fail: OnChildFail::Continue,
+                resource: None,
+            };
+            let before = (cp.get_steps_calls(), cp.get_steps_many_calls());
+            super::execute_foreach(&mut state, &node, 0).unwrap();
+            let reads = (
+                cp.get_steps_calls() - before.0,
+                cp.get_steps_many_calls() - before.1,
+            );
+            let steps = p.get_steps(&run_id).unwrap();
+            let so = steps
+                .iter()
+                .find(|s| s.step_name == "foreach:many")
+                .and_then(|s| s.structured_output.clone())
+                .expect("the foreach step has an aggregate");
+            (reads, serde_json::from_str(&so).unwrap())
+        }
+
+        let (few_reads, few) = run(3);
+        let (many_reads, many) = run(60);
+        assert_eq!(few["items"].as_array().unwrap().len(), 3);
+        let items = many["items"].as_array().unwrap();
+        assert_eq!(items.len(), 60);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(item["item_id"], format!("item-{i:04}"));
+            assert_eq!(
+                item["output"]["value"],
+                format!("output-for-item-{i:04}"),
+                "{item}"
+            );
+        }
+        assert_eq!(
+            many_reads, few_reads,
+            "step reads must not grow with the number of items"
+        );
+        assert_eq!(few_reads.1, 1, "one get_steps_many call for the aggregate");
+    }
+
+    /// On the SQLite store, which reads run ids 500 at a time, an aggregate over more items
+    /// than two chunks hold gives every item its own output.
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn foreach_aggregate_reads_more_items_than_one_sqlite_chunk() {
+        use std::sync::{Arc, Mutex};
+
+        use self::aggregate_seed::*;
+        use crate::persistence_sqlite::{create_canonical_schema, SqliteWorkflowPersistence};
+        use crate::traits::persistence::prelude::*;
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_canonical_schema(&conn).unwrap();
+        let p: Arc<dyn WorkflowPersistence> = Arc::new(
+            SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn))),
+        );
+        let step_id = foreach_step(&p);
+        const COUNT: usize = 1_050;
+        let map = many_items(&p, &step_id, COUNT);
+
+        let got = super::build_foreach_structured_output(&p, &step_id, &map).unwrap();
+        let val: serde_json::Value = serde_json::from_str(&got).unwrap();
+        let items = val["items"].as_array().unwrap();
+        assert_eq!(items.len(), COUNT);
+        for (i, item) in items.iter().enumerate() {
+            assert_eq!(item["item_id"], format!("item-{i:04}"));
+            assert_eq!(item["status"], "completed");
+            assert_eq!(item["output"]["i"], i, "{item}");
+        }
+        assert_eq!(got, per_item_reference(&p, &step_id, &map));
     }
 }
