@@ -11,13 +11,13 @@ use runkon_flow::types::WorkflowRun;
 use runkon_queue::{
     AfterHold, AfterTarget, Claim, ClaimEnd, Fenced, ItemId, ItemRevision, Park, Pause, PauseAllow,
     PhaseName, PhaseState, Placement, QueueError, QueueEvent, QueueItem, RemoveOutcome,
-    RetryOption, SendBackReason, StoredItem,
+    RetryOption, RunnerRecord, SendBackReason, StoredItem,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{IdKind, OpError, Refusal, RefusalCode};
-use crate::host::{ItemAction, OpsHost};
+use crate::host::{ItemAction, OpsHost, QueueAction};
 use crate::queue::{
     as_json, decode, item_refusal, not_found, parse_item_id, ItemView, QueueOps, QueueReads,
 };
@@ -201,6 +201,8 @@ where
     /// Retry the parked `item` with `option`, or with the park's recommended option when
     /// `None`. The retry clears the park, the item's `after` hold and its attempts.
     ///
+    /// The park offers the options [`OpsHost::retry_options`] answers, or the stored ones.
+    ///
     /// Refusals: `invalid_item_id`; `item_not_found`; `item_not_parked`;
     /// `option_not_offered`, whose message lists the options the park offers; the host's;
     /// `changed_meanwhile`.
@@ -211,11 +213,15 @@ where
         now: DateTime<Utc>,
     ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
         let (stored, ()) = self.change_item(item, now, |stored| {
-            let park = parked(stored, item)?.clone();
-            let chosen = chosen_option(&park, option.as_ref(), item)?;
+            let offered = self.offered_now(stored, item)?;
+            let chosen = chosen_option(&offered, option.as_ref(), item)?;
+            // The host's options in the copy the retry checks them in, and clears.
+            if let Some(park) = stored.park.as_mut() {
+                park.options = offered.clone();
+            }
             stored
                 .retry(chosen.clone(), now)
-                .map_err(|error| retry_refusal(error, &park, &chosen, item))?;
+                .map_err(|error| retry_refusal(error, &offered, &chosen, item))?;
             Ok((ItemAction::Retry { option: chosen }, ()))
         })?;
         self.changed(&stored, now)
@@ -282,13 +288,18 @@ where
                         .map_err(|error| after_refusal(error, item, other))?;
                     None
                 }
-                Some(park) => {
-                    let chosen = chosen_option(&park, option.as_ref(), item)?;
+                Some(_) => {
+                    let offered = self.offered_now(stored, item)?;
+                    let chosen = chosen_option(&offered, option.as_ref(), item)?;
+                    // The host's options in the copy the retry checks them in, and clears.
+                    if let Some(park) = stored.park.as_mut() {
+                        park.options = offered.clone();
+                    }
                     stored
                         .retry_after_hold(chosen.clone(), hold.clone(), lookup, now)
                         .map_err(|error| match error {
                             QueueError::InvalidTransition { .. } => {
-                                retry_refusal(error, &park, &chosen, item)
+                                retry_refusal(error, &offered, &chosen, item)
                             }
                             other_error => after_refusal(other_error, item, other),
                         })?;
@@ -513,37 +524,50 @@ where
     /// an earlier pause. It is stored apart from the runner, so it holds also for a runner
     /// that starts later.
     ///
-    /// Refusals: `invalid_pause`, for an empty reason or an `until` not after now.
+    /// runkon checks the pause first, then [`OpsHost::may_change_queue`] is asked, and
+    /// [`OpsHost::queue_changed`] is told once the pause is stored.
+    ///
+    /// Refusals: `invalid_pause`, for an empty reason or an `until` not after now; the
+    /// host's.
     pub fn pause(&self, request: &PauseRequest, now: DateTime<Utc>) -> Result<Paused, OpError> {
         let mut pause = Pause::new(request.reason.clone(), now).allowing(request.allow);
         if let Some(until) = request.until {
             pause = pause.until(until);
         }
+        // As the store keeps it, and checks it.
+        pause.since = truncate(pause.since);
+        pause.until = pause.until.map(truncate);
+        pause.check(truncate(now)).map_err(pause_refusal)?;
+        let action = QueueAction::Pause {
+            request: request.clone(),
+        };
+        self.may_change(&action)?;
         self.stores
             .runner
             .set_paused(Some(pause.clone()), now)
-            .map_err(|error| match error {
-                QueueError::InvalidPause(why) => {
-                    Refusal::new(RefusalCode::InvalidPause, format!("invalid pause: {why}")).into()
-                }
-                other => OpError::during("pause: storing the pause")(other),
-            })?;
-        // As the store keeps it.
-        pause.since = truncate(pause.since);
-        pause.until = pause.until.map(truncate);
+            .map_err(pause_refusal)?;
+        self.host.queue_changed(&action);
         Ok(Paused {
             pause,
             runner_live: self.runner_live(now)?,
         })
     }
 
-    /// Clear the pause. Never refused.
+    /// Clear the pause. With no pause stored, nothing is written.
+    ///
+    /// Refusals: only the host's ([`OpsHost::may_change_queue`]). [`OpsHost::queue_changed`]
+    /// is told when a pause was cleared.
     pub fn resume(&self, now: DateTime<Utc>) -> Result<Resumed, OpError> {
+        let action = QueueAction::Resume;
+        self.may_change(&action)?;
         let before = self
             .stores
             .runner
             .set_paused(None, now)
             .map_err(OpError::during("resume: clearing the pause"))?;
+        if before.is_some() {
+            self.host.queue_changed(&action);
+        }
         Ok(Resumed {
             cleared: before.filter(|pause| pause.is_active(now)),
             runner_live: self.runner_live(now)?,
@@ -551,25 +575,43 @@ where
     }
 
     /// Ask the live runner to stop at its next poll. Runs go on. With no runner live,
-    /// nothing changes. Never refused.
+    /// nothing changes.
+    ///
+    /// Refusals: only the host's ([`OpsHost::may_change_queue`]). [`OpsHost::queue_changed`]
+    /// is told when the stop was stored for a live runner.
     pub fn stop_runner(&self, now: DateTime<Utc>) -> Result<StopAsked, OpError> {
+        let action = QueueAction::StopRunner;
+        self.may_change(&action)?;
         let runner_live = self
             .stores
             .runner
             .request_stop(now)
             .map_err(OpError::during("stop_runner: asking the runner to stop"))?;
+        if runner_live {
+            self.host.queue_changed(&action);
+        }
         Ok(StopAsked { runner_live })
     }
 
     /// Withdraw a stop asked for, before the runner was told of it.
     ///
     /// [`withdrawn`](StopCancelled::withdrawn) is `false`, and nothing changes, when no
-    /// runner is live or no stop was asked for.
+    /// runner is live or no stop was asked for. [`OpsHost::queue_changed`] is told when the
+    /// stop was withdrawn.
     ///
     /// Refusals: `stop_already_delivered`, when the live runner was told already and is
-    /// stopping. Start another once it has.
+    /// stopping (start another once it has); the host's ([`OpsHost::may_change_queue`]),
+    /// asked after runkon's check.
     pub fn cancel_stop(&self, now: DateTime<Utc>) -> Result<StopCancelled, OpError> {
         let runner = &self.stores.runner;
+        let record = runner
+            .runner()
+            .map_err(OpError::during("cancel_stop: reading the runner record"))?;
+        if delivered(record.as_ref(), now) {
+            return Err(stop_delivered());
+        }
+        let action = QueueAction::CancelStop;
+        self.may_change(&action)?;
         let withdrawn = runner
             .cancel_stop(now)
             .map_err(OpError::during("cancel_stop: withdrawing the stop"))?;
@@ -577,12 +619,12 @@ where
             .runner()
             .map_err(OpError::during("cancel_stop: reading the runner record"))?;
         let live = record.as_ref().filter(|record| record.is_live(now));
-        if !withdrawn && live.is_some_and(|record| record.stop_requested && record.stop_delivered) {
-            return Err(Refusal::new(
-                RefusalCode::StopAlreadyDelivered,
-                "the runner was already told to stop, and is stopping",
-            )
-            .into());
+        // The runner was told in between.
+        if !withdrawn && delivered(record.as_ref(), now) {
+            return Err(stop_delivered());
+        }
+        if withdrawn {
+            self.host.queue_changed(&action);
         }
         Ok(StopCancelled {
             withdrawn,
@@ -591,14 +633,21 @@ where
     }
 
     /// Ask the live runner to drop the holds it keeps on pools for its admission check, and
-    /// ask the host again at its next poll. With no runner live, nothing changes. Never
-    /// refused.
+    /// ask the host again at its next poll. With no runner live, nothing changes.
+    ///
+    /// Refusals: only the host's ([`OpsHost::may_change_queue`]). [`OpsHost::queue_changed`]
+    /// is told when the request was stored for a live runner.
     pub fn drop_holds(&self, now: DateTime<Utc>) -> Result<HoldsDropped, OpError> {
+        let action = QueueAction::DropHolds;
+        self.may_change(&action)?;
         let runner_live = self
             .stores
             .runner
             .drop_holds(now)
             .map_err(OpError::during("drop_holds: asking the runner"))?;
+        if runner_live {
+            self.host.queue_changed(&action);
+        }
         Ok(HoldsDropped { runner_live })
     }
 
@@ -610,6 +659,19 @@ where
             .runner()
             .map_err(OpError::during("reading the runner record"))?;
         Ok(record.is_some_and(|record| record.is_live(now)))
+    }
+
+    /// The options the parked `stored` offers now ([`offered`](QueueOps::offered)), or
+    /// `item_not_parked`.
+    fn offered_now(&self, stored: &StoredItem, item: &str) -> Result<Vec<RetryOption>, OpError> {
+        let park = parked(stored, item)?;
+        let decoded: QueueItem<P> = decode(stored)?;
+        Ok(self.offered(&decoded, park))
+    }
+
+    /// The host's answer about the queue-wide `action`.
+    fn may_change(&self, action: &QueueAction) -> Result<(), OpError> {
+        self.host.may_change_queue(action).map_err(OpError::Refused)
     }
 
     /// The host's answer about `action` on `stored`.
@@ -890,13 +952,44 @@ fn in_flight_refusal(items: &[(&str, Option<String>)]) -> Refusal {
     refusal.about_all(IdKind::Run, items.iter().filter_map(|(_, run)| run.clone()))
 }
 
-/// What a store's error from retrying `park` with `chosen` is to the caller:
-/// `option_not_offered` for a transition the store refuses.
-fn retry_refusal(error: QueueError, park: &Park, chosen: &RetryOption, item: &str) -> OpError {
+/// What a store's error from retrying with `chosen`, of the `offered` options, is to the
+/// caller: `option_not_offered` for a transition the store refuses.
+fn retry_refusal(
+    error: QueueError,
+    offered: &[RetryOption],
+    chosen: &RetryOption,
+    item: &str,
+) -> OpError {
     match error {
-        QueueError::InvalidTransition { .. } => not_offered(Some(park), chosen, item),
+        QueueError::InvalidTransition { .. } => not_offered(offered, chosen, item),
         other => OpError::during(format!("retry: item {item}"))(other),
     }
+}
+
+/// What an error from checking or storing a pause is to the caller: `invalid_pause` for a
+/// pause runkon refuses.
+fn pause_refusal(error: QueueError) -> OpError {
+    match error {
+        QueueError::InvalidPause(why) => {
+            Refusal::new(RefusalCode::InvalidPause, format!("invalid pause: {why}")).into()
+        }
+        other => OpError::during("pause: storing the pause")(other),
+    }
+}
+
+/// Whether `record` is a live runner that was told to stop already.
+fn delivered(record: Option<&RunnerRecord>, now: DateTime<Utc>) -> bool {
+    record
+        .is_some_and(|record| record.is_live(now) && record.stop_requested && record.stop_delivered)
+}
+
+/// `stop_already_delivered`.
+fn stop_delivered() -> OpError {
+    Refusal::new(
+        RefusalCode::StopAlreadyDelivered,
+        "the runner was already told to stop, and is stopping",
+    )
+    .into()
 }
 
 /// What a store's error from a placement is to the caller.
@@ -966,24 +1059,24 @@ fn done(item: &str) -> OpError {
     item_refusal(RefusalCode::ItemDone, format!("item {item} is done"), item)
 }
 
-/// The option to retry with: `option`, or the park's recommended one, which must be one it
-/// offers.
+/// The option to retry with: `option`, or the recommended one, the first of `offered`, which
+/// must be one of `offered`.
 fn chosen_option(
-    park: &Park,
+    offered: &[RetryOption],
     option: Option<&RetryOption>,
     item: &str,
 ) -> Result<RetryOption, OpError> {
     let chosen = match option {
         Some(option) => option.clone(),
-        None => match park.options.first() {
+        None => match offered.first() {
             Some(recommended) => recommended.clone(),
-            None => return Err(not_offered(Some(park), &RetryOption::StartOver, item)),
+            None => return Err(not_offered(offered, &RetryOption::StartOver, item)),
         },
     };
-    if park.options.iter().any(|offered| admits(offered, &chosen)) {
+    if offered.iter().any(|one| admits(one, &chosen)) {
         Ok(chosen)
     } else {
-        Err(not_offered(Some(park), &chosen, item))
+        Err(not_offered(offered, &chosen, item))
     }
 }
 
@@ -998,11 +1091,9 @@ fn admits(offered: &RetryOption, chosen: &RetryOption) -> bool {
     }
 }
 
-/// `option_not_offered`, listing the options `park` offers.
-fn not_offered(park: Option<&Park>, chosen: &RetryOption, item: &str) -> OpError {
-    let offered: Vec<String> = park
-        .map(|park| park.options.iter().map(option_text).collect())
-        .unwrap_or_default();
+/// `option_not_offered`, listing the `offered` options.
+fn not_offered(offered: &[RetryOption], chosen: &RetryOption, item: &str) -> OpError {
+    let offered: Vec<String> = offered.iter().map(option_text).collect();
     let offered = if offered.is_empty() {
         "none".to_string()
     } else {

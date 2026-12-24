@@ -98,9 +98,10 @@ fn bodies() -> Vec<Value> {
         // Marking as being fixed.
         json!({ "note": "on it", "until": until }),
         json!({ "note": "on it", "until": "2020-01-01T00:00:00Z" }),
-        // Pausing.
+        // Pausing, and a pause longer than the test host allows.
         json!({ "reason": "release" }),
         json!({ "reason": "" }),
+        json!({ "reason": "release", "until": "2999-01-01T00:00:00Z" }),
     ]
 }
 
@@ -400,6 +401,11 @@ const UNSEEN: &[(&str, u16, &str)] = &[
     ("queue.release_after", 409, "not_allowed"),
     ("queue.mark_being_fixed", 409, "not_allowed"),
     ("queue.clear_being_fixed", 409, "not_allowed"),
+    // The test host refuses only a pause of the queue-wide changes.
+    ("queue.resume", 409, "not_allowed"),
+    ("queue.stop_runner", 409, "not_allowed"),
+    ("queue.cancel_stop", 409, "not_allowed"),
+    ("queue.drop_holds", 409, "not_allowed"),
 ];
 
 /// Every answer `seen` is described, and every answer described is seen, but those in

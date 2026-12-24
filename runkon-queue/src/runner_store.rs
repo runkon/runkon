@@ -322,11 +322,13 @@ impl Pause {
         self
     }
 
-    /// Check a pause [`set_paused`](RunnerStore::set_paused) is asked to store at `now`.
+    /// Check a pause [`set_paused`](RunnerStore::set_paused) is asked to store at `now`: the
+    /// check `set_paused` runs, for a caller that checks before it writes. A store checks the
+    /// pause with its times, and `now`, in whole microseconds.
     ///
     /// Errors: [`QueueError::InvalidPause`] for an empty reason or an `until` not after
     /// `now`.
-    pub(crate) fn check(&self, now: DateTime<Utc>) -> Result<(), QueueError> {
+    pub fn check(&self, now: DateTime<Utc>) -> Result<(), QueueError> {
         if self.reason.trim().is_empty() {
             return Err(QueueError::InvalidPause("the reason is empty".into()));
         }
