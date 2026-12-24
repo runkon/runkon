@@ -756,6 +756,9 @@ pub fn execute_gate(state: &mut ExecutionState, node: &GateNode, iteration: u32)
                 if waits_on_person {
                     crate::pools::release_idle_gate_place(state)?;
                 }
+                // A pause takes effect at once at a waiting gate. Its row stays `waiting`, so
+                // the gate can still be answered, and the resumed gate reuses it.
+                crate::pause::check_pause(state, &node.name)?;
                 state.sleep_unless_cancelled(state.exec_config.poll_interval)?;
             }
         }

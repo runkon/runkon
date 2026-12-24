@@ -133,11 +133,18 @@ fn wait_for_waiting_gate(p: &InMemoryWorkflowPersistence, run_id: &str) -> Strin
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline {
         let steps = p.get_steps(run_id).unwrap_or_default();
+        // The gate row turns waiting before the run does, so wait for both.
+        let run_waiting = matches!(
+            p.get_run(run_id),
+            Ok(Some(r)) if r.status == WorkflowRunStatus::Waiting
+        );
         if let Some(g) = steps
             .iter()
             .find(|s| s.step_name == GATE && s.status == WorkflowStepStatus::Waiting)
         {
-            return g.id.clone();
+            if run_waiting {
+                return g.id.clone();
+            }
         }
         std::thread::sleep(Duration::from_millis(2));
     }

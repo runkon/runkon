@@ -377,6 +377,9 @@ pub fn execute_parallel(
         .map(|d| (d.step_id.clone(), d.agent_name.clone()))
         .collect();
 
+    // A pause asked for the run's tree lets running branches finish and starts no retry;
+    // the `always` block is never paused.
+    let pausable = !state.pools.never_suspend();
     for dispatch_input in dispatch_queue {
         let tx = completion_tx.clone();
         let registry = Arc::clone(&state.action_registry);
@@ -398,6 +401,14 @@ pub fn execute_parallel(
                     result = Err(EngineError::Cancelled(
                         scope.reason().unwrap_or(CancellationReason::FailFast),
                     ));
+                    break;
+                }
+                // A retry that is due waits while the run's tree is paused: the branch ends
+                // with its failed attempt, and the resumed run runs it again.
+                if attempt > 0
+                    && pausable
+                    && crate::pause::read_pause(persistence.as_ref(), &run_id, "a retry").is_some()
+                {
                     break;
                 }
                 params.retries_remaining = max_attempts - attempt - 1;
@@ -513,7 +524,18 @@ pub fn execute_parallel(
     let mut results_count = 0u32;
     let mut cancelled_branches = 0u32;
     let mut cancel_sent = false;
+    // The pause seen while branches ran: no branch starts after it, the running ones
+    // finish, and the block then returns it.
+    let mut paused: Option<crate::types::RunSuspension> = None;
     loop {
+        if paused.is_none() && pausable {
+            if let Some(suspension) = crate::pause::pause_seen(state, &block_name) {
+                tracing::info!("parallel: paused; letting the running branches finish");
+                // The scope is not cancelled: every branch was spawned together, so one
+                // that has not begun yet still runs, and a due retry reads the pause itself.
+                paused = Some(suspension);
+            }
+        }
         if !cancel_sent && state.cancellation.is_cancelled() {
             cancel_branches(&state.action_registry, &in_flight);
             cancel_sent = true;
@@ -606,6 +628,12 @@ pub fn execute_parallel(
         );
         super::emit_step_lifecycle(state, &block_name, WorkflowStepStatus::Failed, false);
         return state.cancellation.error_if_cancelled();
+    }
+    // A paused block is not a failed one: the resumed run skips the branches that
+    // completed and runs the others again.
+    if let Some(suspension) = paused {
+        tracing::info!("parallel: paused with {successes} of its branches completed");
+        return Err(EngineError::Suspended(suspension));
     }
 
     // Apply min_success policy (skipped-on-resume agents count as successes)

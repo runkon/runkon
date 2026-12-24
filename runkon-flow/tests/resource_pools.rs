@@ -3,7 +3,8 @@
 //! Every check runs with runkon-pool's `InMemoryPoolStore`, and those of a pool's size at the
 //! step boundary (#386) with its `SqlitePoolStore` too. The checks that suspend and resume a
 //! run also run against both workflow backends (in-memory and SQLite), and so do those of the
-//! `external` wait a step on an external pool records (#416).
+//! `external` wait a step on an external pool records (#416). Pausing a run tree at its
+//! next step (#447) runs against both workflow backends too.
 
 mod common;
 
@@ -105,6 +106,15 @@ against_both_backends!(
     a_step_on_an_external_pool_records_an_external_wait_of_its_own,
     cancelling_a_run_on_an_external_pool_closes_its_wait,
     a_run_start_closes_an_external_wait_a_dead_engine_left_open,
+    a_pause_during_a_step_lets_it_finish_and_a_resume_goes_on_from_the_next,
+    a_pause_at_a_gate_takes_effect_at_once_and_an_answer_given_while_paused_is_honoured,
+    a_pause_while_waiting_for_a_pool_place_takes_effect_at_once,
+    a_pause_during_parallel_lets_the_running_branches_finish,
+    a_pause_during_foreach_starts_no_further_item,
+    a_pause_during_a_call_workflow_pauses_the_child_and_its_parent,
+    a_pause_when_a_retry_is_due_keeps_the_attempt_count,
+    a_pause_taken_back_before_it_took_effect_lets_the_run_go_on,
+    the_always_block_is_not_paused,
 );
 
 // ---------------------------------------------------------------------------
@@ -872,7 +882,7 @@ fn a_suspended_run_resumes_from_its_waiting_step(p: Arc<dyn WorkflowPersistence>
     let suspension = result.suspended.clone().expect("the run suspended");
     assert!(!result.all_succeeded);
     assert_eq!(suspension.run_id, run_id);
-    assert_eq!(suspension.pool.as_str(), "x");
+    assert_eq!(suspension.pool().expect("a pool suspension").as_str(), "x");
     assert_eq!(suspension.step, "a");
     let run = h.run(&run_id);
     assert_eq!(run.status, WorkflowRunStatus::Waiting);
@@ -1224,7 +1234,7 @@ fn a_child_that_suspends_suspends_its_parent_and_resumes_with_it(p: Arc<dyn Work
     let suspension = result.suspended.clone().expect("the parent suspended");
     let child_id = suspension.run_id.clone();
     assert_ne!(child_id, run_id, "the child is the run that waits");
-    assert_eq!(suspension.pool.as_str(), "y");
+    assert_eq!(suspension.pool().expect("a pool suspension").as_str(), "y");
     for id in [&run_id, &child_id] {
         let run = h.run(id);
         assert_eq!(run.status, WorkflowRunStatus::Waiting, "{id}");
@@ -1297,7 +1307,7 @@ fn a_foreach_lets_running_children_finish_then_suspends(p: Arc<dyn WorkflowPersi
     let (run_id, result) = h.start(&def);
 
     let suspension = result.suspended.clone().expect("the foreach suspended");
-    assert_eq!(suspension.pool.as_str(), "y");
+    assert_eq!(suspension.pool().expect("a pool suspension").as_str(), "y");
     let row = h
         .steps(&run_id)
         .into_iter()
@@ -1395,7 +1405,7 @@ fn a_foreach_whose_children_suspend_on_different_pools_reports_the_first() {
     let (_, result) = h.start(&make_def("wf", vec![foreach("child", 2, None)]));
     let suspension = result.suspended.expect("suspended");
     assert_eq!(
-        suspension.pool.as_str(),
+        suspension.pool().expect("a pool suspension").as_str(),
         "y",
         "the first child that suspended"
     );
@@ -1428,7 +1438,7 @@ fn a_resuming_root_gives_back_its_childs_place_when_its_own_pool_is_full(
     let resumed = h.resume(&parent, &run_id);
     let suspension = resumed.suspended.expect("the root suspends again");
     assert_eq!(suspension.run_id, run_id);
-    assert_eq!(suspension.pool.as_str(), "x");
+    assert_eq!(suspension.pool().expect("a pool suspension").as_str(), "x");
     assert_eq!(
         places(&store),
         vec![("x".to_string(), "other-x".to_string())],
@@ -1491,7 +1501,7 @@ impl GrantedChild {
         let resumed = self.h.resume(&self.parent, &self.run_id);
         let suspension = resumed.suspended.expect("the root suspends again");
         assert_eq!(suspension.run_id, self.run_id);
-        assert_eq!(suspension.pool.as_str(), "x");
+        assert_eq!(suspension.pool().expect("a pool suspension").as_str(), "x");
         assert_eq!(
             places(&self.store),
             vec![("x".to_string(), "other-x".to_string())],
@@ -1595,7 +1605,15 @@ fn a_suspending_run_leaves_the_place_of_an_unrelated_waiting_run(p: Arc<dyn Work
     );
 
     let (_, result) = h.start(&make_def("wf", vec![call("a", Some("x"))]));
-    assert_eq!(result.suspended.expect("x is full").pool.as_str(), "x");
+    assert_eq!(
+        result
+            .suspended
+            .expect("x is full")
+            .pool()
+            .expect("a pool suspension")
+            .as_str(),
+        "x"
+    );
     assert!(
         places(&store).contains(&("y".to_string(), unrelated)),
         "a place granted to a run outside the tree stays"
@@ -1711,7 +1729,10 @@ fn an_on_fail_agent_that_needs_a_full_pool_suspends_the_run() {
     let suspension = result
         .suspended
         .expect("the on_fail agent suspended the run");
-    assert_eq!(suspension.pool.as_str(), "agent");
+    assert_eq!(
+        suspension.pool().expect("a pool suspension").as_str(),
+        "agent"
+    );
     assert_eq!(h.run(&run_id).status, WorkflowRunStatus::Waiting);
     assert!(h.probe.seen("rescue").is_empty());
 
@@ -1906,7 +1927,7 @@ fn a_failed_wait_write_is_an_error_not_a_suspension() {
     let (_, _, result) = run_with_wait_write_fault(WaitWriteFault::Error);
     let message = result.expect_err("the write failed").to_string();
     assert!(
-        message.contains("waiting on pool x at step 'a'")
+        message.contains("waiting for pool x) at step 'a'")
             && message.contains("injected wait write failure"),
         "{message}"
     );
@@ -2167,7 +2188,15 @@ fn a_run_without_an_agent_pool_resumed_for_a_resource_goes_on_past_the_full_agen
     let other = occupy(&store, "x", "another-run");
     let def = make_def("wf", vec![call("a", Some("x")), call("b", None)]);
     let (run_id, result) = h.start(&def);
-    assert_eq!(result.suspended.expect("suspended").pool.as_str(), "x");
+    assert_eq!(
+        result
+            .suspended
+            .expect("suspended")
+            .pool()
+            .expect("a pool suspension")
+            .as_str(),
+        "x"
+    );
 
     assert!(store.release(&other).unwrap().is_applied());
     assert_eq!(grant(&store, "x").len(), 1);
@@ -2421,7 +2450,10 @@ fn a_run_whose_gate_place_is_gone_suspends_at_the_step_after_the_gate(
         .expect("the engine's thread")
         .suspended
         .expect("the run suspended");
-    assert_eq!(suspension.pool.as_str(), "merge");
+    assert_eq!(
+        suspension.pool().expect("a pool suspension").as_str(),
+        "merge"
+    );
     assert_eq!(suspension.step, "b");
     assert!(h.probe.seen("b").is_empty(), "nothing ran after the gate");
     let run = h.run(&run_id);
@@ -2540,7 +2572,10 @@ fn a_tree_resumed_at_an_open_gate_waits_there_and_not_for_the_gate_place(
     h.approve_review(&child);
     let result = engine.join().expect("the engine's thread");
     let suspension = result.suspended.expect("the pool is full");
-    assert_eq!(suspension.pool.as_str(), "merge");
+    assert_eq!(
+        suspension.pool().expect("a pool suspension").as_str(),
+        "merge"
+    );
     assert!(h.probe.seen("b").is_empty());
 
     assert!(store.release(&other).unwrap().is_applied());
@@ -2596,7 +2631,7 @@ fn a_pool_set_to_0_during_a_step_holds_the_runs_next_step(make_pools: MakePools)
     let (run_id, result) = h.start(&def);
 
     let suspension = result.suspended.expect("the pool holds nobody new");
-    assert_eq!(suspension.pool.as_str(), "x");
+    assert_eq!(suspension.pool().expect("a pool suspension").as_str(), "x");
     assert_eq!(suspension.step, "b");
     assert!(h.probe.seen("b").is_empty());
     assert!(places(&store).is_empty());
@@ -2786,7 +2821,10 @@ fn a_gate_place_in_a_pool_set_to_0_goes_back_at_the_next_step(make_pools: MakePo
     let (run_id, result) = h.start(&def);
 
     let suspension = result.suspended.expect("the run suspends");
-    assert_eq!(suspension.pool.as_str(), "merge");
+    assert_eq!(
+        suspension.pool().expect("a pool suspension").as_str(),
+        "merge"
+    );
     assert_eq!(suspension.step, "b");
     assert!(h.probe.seen("b").is_empty());
     assert!(
@@ -3378,7 +3416,10 @@ fn a_long_tool_call_lends_the_place_to_another_run(make_pools: MakePools) {
     // While the pool is over its size, nobody new is granted.
     let (c, result) = h.start(&make_def("wc", vec![call("c", None)]));
     let suspension = result.suspended.expect("the pool is over its size");
-    assert_eq!(suspension.pool.as_str(), "agent");
+    assert_eq!(
+        suspension.pool().expect("a pool suspension").as_str(),
+        "agent"
+    );
     assert!(h.probe.seen("c").is_empty());
     assert!(grant(&store, "agent").is_empty());
 
@@ -3908,4 +3949,444 @@ fn an_external_pool_on_the_sqlite_pool_store_records_its_waits() {
             Some(step_id(&h, &run_id, "b"))
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Pausing a run tree at its next step (#447)
+// ---------------------------------------------------------------------------
+
+fn pause_request(by: &str) -> runkon_flow::types::PauseRequest {
+    runkon_flow::types::PauseRequest {
+        by: by.to_string(),
+        reason: Some("upgrade the host".to_string()),
+        requested_at: chrono::Utc::now().to_rfc3339(),
+    }
+}
+
+/// Ask, as a person does, for a pause of the tree `root` is the root of.
+fn ask_pause(p: &Arc<dyn WorkflowPersistence>, root: &str) {
+    let write = p
+        .request_pause(root, &pause_request("ann"))
+        .expect("request_pause");
+    assert_eq!(
+        write,
+        runkon_flow::traits::persistence::PauseWrite::Requested
+    );
+}
+
+/// Ask for a pause of `root`'s tree while the step `step` runs, the first time it runs.
+fn pause_during(h: &Harness, step: &str, root: &str) {
+    let p = Arc::clone(&h.persistence);
+    let root = root.to_string();
+    let once = AtomicBool::new(false);
+    h.probe.during(step, move |_| {
+        if !once.swap(true, Ordering::SeqCst) {
+            ask_pause(&p, &root);
+        }
+    });
+}
+
+/// Run `def` as the new top-level run `run_id`.
+fn run_new(h: &Harness, def: &WorkflowDef, run_id: &str) -> WorkflowResult {
+    let mut state = h.state(run_id, &def.name);
+    h.engine.run(def, &mut state).expect("run returns a result")
+}
+
+/// `result` and the stored run `run_id` say the run paused, before `step` when given: it is
+/// `waiting` on `Paused`, by ann, holds no lease, and no place is held or waited for.
+fn assert_paused(
+    h: &Harness,
+    store: &Pools,
+    run_id: &str,
+    result: &WorkflowResult,
+    step: Option<&str>,
+) {
+    let suspension = result.suspended.as_ref().expect("the run paused");
+    assert!(suspension.is_paused(), "{suspension:?}");
+    assert!(suspension.pool().is_none());
+    assert!(!result.all_succeeded);
+    let run = h.run(run_id);
+    assert_eq!(run.status, WorkflowRunStatus::Waiting);
+    match run.waiting_on.as_ref().expect("waiting") {
+        WaitingOn::Paused { by, step: at, .. } => {
+            assert_eq!(by, "ann");
+            if let Some(step) = step {
+                assert_eq!(at, step);
+                assert_eq!(suspension.step, step);
+            }
+        }
+        other => panic!("expected a Paused wait, got {other:?}"),
+    }
+    assert!(run.owner_token.is_none(), "the lease is released");
+    assert!(
+        places(store).is_empty(),
+        "a paused run holds no place: {:?}",
+        places(store)
+    );
+    for pool in ["agent", "x"] {
+        assert!(waiters(store, pool).is_empty(), "no line in {pool}");
+    }
+}
+
+impl Harness {
+    /// Every `RunPaused` event, as `(run id, by, step)`.
+    fn paused_events(&self) -> Vec<(String, String, String)> {
+        self.events
+            .collected()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                EngineEvent::RunPaused {
+                    run_id, by, step, ..
+                } => Some((run_id, by, step)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every `RunUnpaused` event's `by`.
+    fn unpaused_events(&self) -> Vec<String> {
+        self.events
+            .collected()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                EngineEvent::RunUnpaused { by } => Some(by),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn a_pause_during_a_step_lets_it_finish_and_a_resume_goes_on_from_the_next(
+    p: Arc<dyn WorkflowPersistence>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let b = dir.path().join("b");
+    let store = pool_store(&[("agent", 1)]);
+    let def = make_def(
+        "wf",
+        vec![call("a", None), count_into("b", &b), call("c", None)],
+    );
+    let h = Harness::new(p, &store, &[]);
+    let run = h.new_run("wf", None);
+    pause_during(&h, "a", &run.id);
+
+    let result = run_new(&h, &def, &run.id);
+    // `a` finished; nothing after it started.
+    assert_eq!(h.probe.seen("a").len(), 1);
+    assert_paused(&h, &store, &run.id, &result, Some("b"));
+    assert_eq!(line_count(&b), 0);
+    assert!(h.probe.seen("c").is_empty());
+    let steps = h.steps(&run.id);
+    assert!(steps
+        .iter()
+        .any(|s| s.step_name == "a" && s.status == WorkflowStepStatus::Completed));
+    assert!(
+        h.run(&run.id).pause.is_some(),
+        "the request stays until the resume"
+    );
+    assert_eq!(
+        h.paused_events(),
+        [(run.id.clone(), "ann".to_string(), "b".to_string())]
+    );
+    assert!(h.unpaused_events().is_empty());
+
+    let resumed = h.resume(&def, &run.id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    let after = h.run(&run.id);
+    assert_eq!(after.status, WorkflowRunStatus::Completed);
+    assert!(after.pause.is_none(), "the resume ends the pause");
+    assert_eq!(
+        h.probe.seen("a").len(),
+        1,
+        "a finished step is not run again"
+    );
+    assert_eq!(line_count(&b), 1);
+    assert_eq!(h.probe.seen("c").len(), 1);
+    assert_eq!(h.unpaused_events(), ["ann"]);
+    assert!(places(&store).is_empty());
+}
+
+/// A `human_review` gate, the kind the harness registers a resolver for.
+fn review_gate(name: &str) -> WorkflowNode {
+    let WorkflowNode::Gate(gate) = gate_node(name) else {
+        unreachable!("gate_node() builds a gate node")
+    };
+    WorkflowNode::Gate(GateNode {
+        gate_type: GateKind::HumanReview,
+        timeout_secs: Some(60),
+        ..gate
+    })
+}
+
+fn a_pause_at_a_gate_takes_effect_at_once_and_an_answer_given_while_paused_is_honoured(
+    p: Arc<dyn WorkflowPersistence>,
+) {
+    let store = pool_store(&[("agent", 1)]);
+    let def = make_def(
+        "wf",
+        vec![call("a", None), review_gate("review"), call("after", None)],
+    );
+    let h = Harness::new(p, &store, &[]);
+    let run = h.new_run("wf", None);
+    let pauser = {
+        let (h, id) = (h.clone(), run.id.clone());
+        std::thread::spawn(move || {
+            let row = eventually("the run waits at its gate", || {
+                h.steps(&id)
+                    .into_iter()
+                    .find(|s| s.step_name == "review" && s.status == WorkflowStepStatus::Waiting)
+                    .map(|s| s.id)
+            });
+            ask_pause(&h.persistence, &id);
+            row
+        })
+    };
+    let result = run_new(&h, &def, &run.id);
+    let row = pauser.join().unwrap();
+    assert_paused(&h, &store, &run.id, &result, Some("review"));
+    // The gate is still open, and can be answered while the run is paused.
+    let gate = h
+        .steps(&run.id)
+        .into_iter()
+        .find(|s| s.id == row)
+        .expect("the gate row");
+    assert_eq!(gate.status, WorkflowStepStatus::Waiting);
+    let answer = h
+        .persistence
+        .approve_gate(&run.id, &row, "tester", None, None, chrono::Utc::now())
+        .expect("approve");
+    assert_eq!(answer, GateAnswer::Recorded);
+    assert!(h.probe.seen("after").is_empty());
+
+    let resumed = h.resume(&def, &run.id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(h.run(&run.id).status, WorkflowRunStatus::Completed);
+    assert_eq!(h.probe.seen("a").len(), 1);
+    assert_eq!(h.probe.seen("after").len(), 1, "the answer was honoured");
+    let reviews: Vec<_> = h
+        .steps(&run.id)
+        .into_iter()
+        .filter(|s| s.step_name == "review")
+        .collect();
+    assert_eq!(reviews.len(), 1, "the gate reused its row: {reviews:?}");
+    assert_eq!(reviews[0].gate_approved_by.as_deref(), Some("tester"));
+}
+
+fn a_pause_while_waiting_for_a_pool_place_takes_effect_at_once(p: Arc<dyn WorkflowPersistence>) {
+    let store = pool_store(&[("agent", 1), ("x", 1)]);
+    let blocker = occupy(&store, "x", "other-run");
+    let def = make_def("wf", vec![call("a", Some("x")), call("b", None)]);
+    let h = Harness::new(Arc::clone(&p), &store, &[]);
+    let (run_id, result) = h.start(&def);
+    assert!(result
+        .suspended
+        .as_ref()
+        .is_some_and(|s| s.pool().is_some()));
+    assert_eq!(waiters(&store, "x").len(), 1);
+
+    // No engine holds the run: the pause takes effect at once, and it leaves the line.
+    ask_pause(&p, &run_id);
+    let now = chrono::Utc::now();
+    assert!(
+        runkon_flow::pause::pause_now(p.as_ref(), Some(store.as_ref()), &run_id, now)
+            .expect("pause_now")
+    );
+    let run = h.run(&run_id);
+    assert_eq!(run.status, WorkflowRunStatus::Waiting);
+    assert!(
+        matches!(&run.waiting_on, Some(WaitingOn::Paused { step, by, .. }) if step == "a" && by == "ann"),
+        "{:?}",
+        run.waiting_on
+    );
+    assert!(run.owner_token.is_none());
+    assert!(
+        waiters(&store, "x").is_empty(),
+        "a paused run waits in no line"
+    );
+    assert_eq!(places(&store), [("x".to_string(), "other-run".to_string())]);
+
+    // Resumed, it asks the pool again.
+    assert!(store.release(&blocker).unwrap().is_applied());
+    let resumed = h.resume(&def, &run_id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(holders_of(&h.probe.seen("a")[0], "x"), vec![run_id.clone()]);
+    assert_eq!(h.probe.seen("b").len(), 1);
+    assert!(h.run(&run_id).pause.is_none());
+    assert_eq!(h.unpaused_events(), ["ann"]);
+}
+
+fn a_pause_during_parallel_lets_the_running_branches_finish(p: Arc<dyn WorkflowPersistence>) {
+    let store = pool_store(&[("agent", 1)]);
+    let WorkflowNode::Parallel(mut block) = parallel(&["p1", "p2"], None) else {
+        unreachable!("parallel() builds a parallel node")
+    };
+    block.fail_fast = false;
+    let def = make_def(
+        "wf",
+        vec![WorkflowNode::Parallel(block), call("after", None)],
+    );
+    let h = Harness::new(p, &store, &[]);
+    let run = h.new_run("wf", None);
+    pause_during(&h, "p1", &run.id);
+
+    let result = run_new(&h, &def, &run.id);
+    assert_paused(&h, &store, &run.id, &result, None);
+    // Both branches finished; nothing after the block started.
+    assert_eq!(h.probe.seen("p1").len(), 1);
+    assert_eq!(h.probe.seen("p2").len(), 1);
+    assert!(h.probe.seen("after").is_empty());
+    assert!(!h
+        .steps(&run.id)
+        .iter()
+        .any(|s| s.status == WorkflowStepStatus::Failed));
+
+    let resumed = h.resume(&def, &run.id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(
+        h.probe.seen("p1").len(),
+        1,
+        "a finished branch is not run again"
+    );
+    assert_eq!(
+        h.probe.seen("p2").len(),
+        1,
+        "a finished branch is not run again"
+    );
+    assert_eq!(h.probe.seen("after").len(), 1);
+}
+
+fn a_pause_during_foreach_starts_no_further_item(p: Arc<dyn WorkflowPersistence>) {
+    let store = pool_store(&[("agent", 1)]);
+    let child = make_def("child", vec![call("work", None)]);
+    let def = make_def("wf", vec![foreach("child", 1, None), call("after", None)]);
+    let h = Harness::new(p, &store, &[child]).with_items(vec![
+        ("i1", "r1"),
+        ("i2", "r2"),
+        ("i3", "r3"),
+    ]);
+    let run = h.new_run("wf", None);
+    pause_during(&h, "work", &run.id);
+
+    let result = run_new(&h, &def, &run.id);
+    assert_paused(&h, &store, &run.id, &result, Some("items"));
+    assert_eq!(h.probe.seen("work").len(), 1, "no further item started");
+    assert_eq!(h.child_starts.load(Ordering::SeqCst), 1);
+    assert!(h.probe.seen("after").is_empty());
+
+    let resumed = h.resume(&def, &run.id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(h.probe.seen("work").len(), 3, "each item ran once");
+    assert_eq!(h.probe.seen("after").len(), 1);
+}
+
+fn a_pause_during_a_call_workflow_pauses_the_child_and_its_parent(p: Arc<dyn WorkflowPersistence>) {
+    let store = pool_store(&[("agent", 1)]);
+    let child = make_def("child", vec![call("c1", None), call("c2", None)]);
+    let def = make_def("wf", vec![call_wf("child", None), call("after", None)]);
+    let h = Harness::new(Arc::clone(&p), &store, &[child]);
+    let run = h.new_run("wf", None);
+    pause_during(&h, "c1", &run.id);
+
+    let result = run_new(&h, &def, &run.id);
+    assert_paused(&h, &store, &run.id, &result, Some("c2"));
+    let children = p
+        .child_runs(std::slice::from_ref(&run.id))
+        .expect("child_runs");
+    assert_eq!(children.len(), 1);
+    let child_id = children[0].id.clone();
+    // The child paused before its next step, and the root shows the child's pause.
+    let child_run = h.run(&child_id);
+    assert_eq!(child_run.status, WorkflowRunStatus::Waiting);
+    assert!(
+        matches!(&child_run.waiting_on, Some(WaitingOn::Paused { run_id, step, .. }) if *run_id == child_id && step == "c2"),
+        "{:?}",
+        child_run.waiting_on
+    );
+    assert!(child_run.owner_token.is_none());
+    assert!(matches!(
+        &h.run(&run.id).waiting_on,
+        Some(WaitingOn::Paused { run_id, .. }) if *run_id == child_id
+    ));
+    assert!(h.probe.seen("c2").is_empty());
+    assert!(h.probe.seen("after").is_empty());
+
+    let resumed = h.resume(&def, &run.id);
+    assert!(resumed.all_succeeded && resumed.suspended.is_none());
+    assert_eq!(
+        h.probe.seen("c1").len(),
+        1,
+        "a finished step is not run again"
+    );
+    assert_eq!(h.probe.seen("c2").len(), 1);
+    assert_eq!(h.probe.seen("after").len(), 1);
+    assert_eq!(h.run(&child_id).status, WorkflowRunStatus::Completed);
+}
+
+fn a_pause_when_a_retry_is_due_keeps_the_attempt_count(p: Arc<dyn WorkflowPersistence>) {
+    let store = pool_store(&[("agent", 1)]);
+    // `fail` always fails, and may be tried twice.
+    let WorkflowNode::Call(mut flaky) = call("fail", None) else {
+        unreachable!("call() builds a call node")
+    };
+    flaky.retries = 1;
+    let def = make_def("wf", vec![WorkflowNode::Call(flaky), call("after", None)]);
+    let h = Harness::new(p, &store, &[]);
+    let run = h.new_run("wf", None);
+    pause_during(&h, "fail", &run.id);
+
+    let result = run_new(&h, &def, &run.id);
+    // The first attempt failed; the retry that was due didn't start.
+    assert_paused(&h, &store, &run.id, &result, Some("fail"));
+    assert_eq!(h.probe.seen("fail").len(), 1);
+    assert_eq!(h.run(&run.id).status, WorkflowRunStatus::Waiting);
+
+    // Resumed, the retry runs: it is the last attempt, so the run then fails.
+    let mut state = h.state(&run.id, "wf");
+    let _ = h.engine.resume(&def, &mut state);
+    assert_eq!(h.probe.seen("fail").len(), 2, "the attempt count was kept");
+    assert_eq!(h.run(&run.id).status, WorkflowRunStatus::Failed);
+    assert!(h.probe.seen("after").is_empty());
+}
+
+fn a_pause_taken_back_before_it_took_effect_lets_the_run_go_on(p: Arc<dyn WorkflowPersistence>) {
+    let store = pool_store(&[("agent", 1)]);
+    let def = make_def("wf", vec![call("a", None), call("b", None)]);
+    let h = Harness::new(p, &store, &[]);
+    let run = h.new_run("wf", None);
+    let (persistence, root) = (Arc::clone(&h.persistence), run.id.clone());
+    h.probe.during("a", move |_| {
+        ask_pause(&persistence, &root);
+        let taken = persistence
+            .clear_pause_request(&root)
+            .expect("clear_pause_request");
+        assert_eq!(taken.map(|t| t.by).as_deref(), Some("ann"));
+    });
+
+    let result = run_new(&h, &def, &run.id);
+    assert!(result.all_succeeded && result.suspended.is_none());
+    assert_eq!(h.run(&run.id).status, WorkflowRunStatus::Completed);
+    assert_eq!(h.probe.seen("b").len(), 1);
+    assert!(h.paused_events().is_empty());
+}
+
+fn the_always_block_is_not_paused(p: Arc<dyn WorkflowPersistence>) {
+    let dir = tempfile::tempdir().unwrap();
+    let always = dir.path().join("always");
+    let store = pool_store(&[("agent", 1)]);
+    let def = make_def_with_always(
+        "wf",
+        vec![call("a", None)],
+        vec![count_into("always", &always)],
+    );
+    let h = Harness::new(p, &store, &[]);
+    let run = h.new_run("wf", None);
+    pause_during(&h, "a", &run.id);
+
+    let result = run_new(&h, &def, &run.id);
+    assert!(result.all_succeeded && result.suspended.is_none());
+    assert_eq!(line_count(&always), 1, "the always block ran");
+    let after = h.run(&run.id);
+    assert_eq!(after.status, WorkflowRunStatus::Completed);
+    assert!(after.pause.is_none(), "an ending clears the request");
+    assert!(h.paused_events().is_empty());
 }

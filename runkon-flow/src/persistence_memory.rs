@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -15,15 +16,15 @@ use crate::traits::gate_approval_store::{
 };
 use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
-    refuse_waiting_status, run_not_found, walk_descendants, AncestorState, AncestorWait,
-    AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore, NewRun,
-    NewStep, RunFilter, RunParent, RunStatusWrite, RunStore, StepProgressUpdate, StepStore,
-    StepUpdate,
+    refuse_waiting_status, run_not_found, walk_ancestors, walk_descendants, AncestorState,
+    AncestorWait, AncestorWaitStore, FanOutItemStatus, FanOutItemUpdate, FanOutStore, LeaseStore,
+    NewRun, NewStep, PauseWrite, RunFilter, RunParent, RunStatusWrite, RunStore,
+    StepProgressUpdate, StepStore, StepUpdate,
 };
 use crate::traits::schema::{SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
-    FanOutItemRow, GateWait, NewRunWait, RunSummary, RunWaitKind, RunWaitRow, StepUsage,
-    StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
+    FanOutItemRow, GateWait, NewRunWait, PauseRequest, RunSummary, RunWaitKind, RunWaitRow,
+    StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 use runkon_pool::{wake, WakeCounter};
 
@@ -163,6 +164,7 @@ impl InMemoryWorkflowPersistence {
             workflow_title: None,
             total_duration_ms: None,
             dismissed: false,
+            pause: None,
             extensions: Extensions::default(),
             owner_token: None,
             lease_until: None,
@@ -347,6 +349,8 @@ impl InMemoryStore {
         run.waiting_on = None;
         if is_terminal {
             run.ended_at = Some(now.clone());
+            // An ended run has nothing left to pause.
+            run.pause = None;
         }
         self.after_status_write(run_id, &now, settle)?;
         Ok(RunStatusWrite::Applied)
@@ -624,6 +628,7 @@ impl RunStore for InMemoryWorkflowPersistence {
             workflow_title: None,
             total_duration_ms: None,
             dismissed: false,
+            pause: None,
             extensions: Extensions::default(),
             owner_token: None,
             lease_until: None,
@@ -862,6 +867,60 @@ impl RunStore for InMemoryWorkflowPersistence {
             }
             _ => Ok(false),
         }
+    }
+
+    fn request_pause(
+        &self,
+        run_id: &str,
+        request: &PauseRequest,
+    ) -> Result<PauseWrite, EngineError> {
+        let mut store = self.lock()?;
+        let run = store
+            .runs
+            .get_mut(run_id)
+            .ok_or_else(|| run_not_found(run_id))?;
+        if !run.status.accepts_pause_request() {
+            return Ok(PauseWrite::Kept {
+                status: run.status.clone(),
+            });
+        }
+        if let Some(pause) = &run.pause {
+            return Ok(PauseWrite::AlreadyRequested(pause.clone()));
+        }
+        run.pause = Some(request.clone());
+        wake::raise(self.wake.as_ref());
+        Ok(PauseWrite::Requested)
+    }
+
+    fn clear_pause_request(&self, run_id: &str) -> Result<Option<PauseRequest>, EngineError> {
+        let mut store = self.lock()?;
+        let run = store
+            .runs
+            .get_mut(run_id)
+            .ok_or_else(|| run_not_found(run_id))?;
+        let pause = run.pause.take();
+        if pause.is_some() {
+            wake::raise(self.wake.as_ref());
+        }
+        Ok(pause)
+    }
+
+    fn pause_request(&self, run_id: &str) -> Result<Option<PauseRequest>, EngineError> {
+        let store = self.lock()?;
+        let Some(run) = store.runs.get(run_id) else {
+            return Ok(None);
+        };
+        let mut pause = run.pause.clone();
+        walk_ancestors(run_id, run.parent_workflow_run_id.clone(), |id| {
+            let Some(ancestor) = store.runs.get(id) else {
+                return Ok::<_, EngineError>(ControlFlow::Break(()));
+            };
+            pause = ancestor.pause.clone();
+            Ok(ControlFlow::Continue(
+                ancestor.parent_workflow_run_id.clone(),
+            ))
+        })?;
+        Ok(pause)
     }
 
     fn records_waits(&self) -> bool {

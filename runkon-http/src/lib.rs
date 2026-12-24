@@ -84,6 +84,7 @@
 //! | `GET /runs/{run}` | [`RunOps::get`] | [`RunDetail`] |
 //! | `POST /runs/{run}/cancel` | [`RunOps::cancel`] with a [`CancelRun`] | [`Cancelled`] |
 //! | `POST /runs/{run}/resume` | [`RunOps::resume`] with a [`ResumeRun`] | [`RunResumed`] |
+//! | `POST /runs/{run}/pause` | [`RunOps::pause`] with a [`PauseRun`], by the [`Actor`] | [`RunPaused`] |
 //! | `GET /runs/{run}/gates/{step}` | [`RunOps::gate`] | [`GateView`] |
 //! | `POST /runs/{run}/gates/{step}` | [`RunOps::answer_gate`] with an [`AnswerGate`], by the [`Actor`] | [`GateAnswered`] |
 //! | `GET /needs-person` | [`RunOps::needs_person`] | [`NeedsPerson`] |
@@ -316,6 +317,7 @@
 //! [`RunOps::get`]: runkon_ops::RunOps::get
 //! [`RunOps::cancel`]: runkon_ops::RunOps::cancel
 //! [`RunOps::resume`]: runkon_ops::RunOps::resume
+//! [`RunOps::pause`]: runkon_ops::RunOps::pause
 //! [`RunOps::gate`]: runkon_ops::RunOps::gate
 //! [`RunOps::answer_gate`]: runkon_ops::RunOps::answer_gate
 //! [`RunOps::needs_person`]: runkon_ops::RunOps::needs_person
@@ -326,6 +328,8 @@
 //! [`Cancelled`]: runkon_ops::Cancelled
 //! [`ResumeRun`]: runkon_ops::ResumeRun
 //! [`RunResumed`]: runkon_ops::RunResumed
+//! [`PauseRun`]: runkon_ops::PauseRun
+//! [`RunPaused`]: runkon_ops::RunPaused
 //! [`GateView`]: runkon_ops::GateView
 //! [`AnswerGate`]: runkon_ops::AnswerGate
 //! [`GateAnswered`]: runkon_ops::GateAnswered

@@ -84,6 +84,13 @@ impl WorkflowRunStatus {
         )
     }
 
+    /// Whether a run with this status takes a pause request: one that is pending, running
+    /// or waiting. Both stores decide with this, and the SQL of the SQLite store lists the
+    /// same statuses.
+    pub fn accepts_pause_request(&self) -> bool {
+        matches!(self, Self::Pending | Self::Running | Self::Waiting)
+    }
+
     /// Whether a run with this status can be resumed. A `Failed` or `Stopped` run can be
     /// resumed and re-runs the step that ended it, as can an unfinished run. `Completed`
     /// and `Cancelled` runs are final.

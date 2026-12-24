@@ -5,18 +5,20 @@
 //! the runner, a usage hold), so it needs no host or store, and returns the first wait in
 //! this order:
 //!
-//! 1. a person: the item is parked (or, while a being-fixed mark counts, being fixed), or
-//!    its run waits at a gate;
-//! 2. a blocker among its `depends_on`;
-//! 3. its `after` hold, once it applies to the phase the item starts next
+//! 1. a person: the item is parked (or, while a being-fixed mark counts, being fixed);
+//! 2. its run is paused ([`Wait::RunPaused`]): it keeps its phase and uses no place until a
+//!    person resumes it;
+//! 3. a person: its run waits at a gate;
+//! 4. a blocker among its `depends_on`;
+//! 5. its `after` hold, once it applies to the phase the item starts next
 //!    ([`QueueItem::after_applies`]);
-//! 4. a base conflict the host's merge resolves at the item's turn
+//! 6. a base conflict the host's merge resolves at the item's turn
 //!    ([`QueueItem::base_conflict`]), for an item about to start a phase;
-//! 5. the runner's pause, for an item about to start a phase the pause holds;
-//! 6. the host's hold on the item's start ([`QueueHost::may_start`](crate::QueueHost::may_start));
-//! 7. a pool place, with its place in line;
-//! 8. a stopped runner;
-//! 9. the usage hold.
+//! 7. the runner's pause, for an item about to start a phase the pause holds;
+//! 8. the host's hold on the item's start ([`QueueHost::may_start`](crate::QueueHost::may_start));
+//! 9. a pool place, with its place in line;
+//! 10. a stopped runner;
+//! 11. the usage hold.
 //!
 //! These are for showing an item; the runner doesn't read them to choose what to start, so
 //! a base conflict keeps the item's place and turn.
@@ -25,7 +27,7 @@
 //! wait comes from runkon-flow's `WaitingOn`.
 
 use chrono::{DateTime, Utc};
-use runkon_flow::types::GateWait;
+use runkon_flow::types::{GateWait, WaitingOn};
 use runkon_pool::{Holder, PoolKey, PoolStatus};
 use serde::{Deserialize, Serialize};
 
@@ -71,6 +73,9 @@ pub enum Wait {
         /// When the pause was set.
         since: DateTime<Utc>,
     },
+    /// A person paused the run of the item's phase: the item keeps its phase, gives back
+    /// its place, and waits until the run is resumed. Not a park.
+    RunPaused(RunPause),
     /// The host doesn't let the item start its next phase yet
     /// ([`QueueHost::may_start`](crate::QueueHost::may_start)).
     Host {
@@ -89,6 +94,42 @@ pub enum Wait {
     RunnerStopped,
     /// Agent work is held (a usage limit).
     UsageHold(UsageHold),
+}
+
+/// The pause of an item's run, from its `WaitingOn::Paused`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct RunPause {
+    /// The run where the pause took effect: the phase's run or a run under it.
+    pub run_id: String,
+    /// Who paused it.
+    pub by: String,
+    /// Why, when they said.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// When the pause took effect, as an RFC 3339 UTC timestamp.
+    pub since: String,
+}
+
+impl RunPause {
+    /// The pause `waiting_on` shows, when it is a `Paused` wait.
+    pub fn of(waiting_on: &WaitingOn) -> Option<Self> {
+        match waiting_on {
+            WaitingOn::Paused {
+                run_id,
+                by,
+                reason,
+                since,
+                ..
+            } => Some(Self {
+                run_id: run_id.clone(),
+                by: by.clone(),
+                reason: reason.clone(),
+                since: since.clone(),
+            }),
+            _ => None,
+        }
+    }
 }
 
 /// What a person is asked to do.
@@ -201,6 +242,10 @@ pub struct WaitFacts {
     /// [`RunnerRecord::start_holds_at`](crate::RunnerRecord::start_holds_at).
     #[serde(default)]
     pub host_hold: Option<String>,
+    /// The pause of the run of the item's current phase, when that run is paused (`waiting`
+    /// on `WaitingOn::Paused`, from [`RunPause::of`]).
+    #[serde(default)]
+    pub run_paused: Option<RunPause>,
 }
 
 /// What `item` waits for at `now`, the first in the module's order, or `None`.
@@ -216,6 +261,9 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
             reason: park.reason.clone(),
             options: park.options.clone(),
         }));
+    }
+    if let (PhaseState::InPhase { .. }, Some(pause)) = (&item.phase, &facts.run_paused) {
+        return Some(Wait::RunPaused(pause.clone()));
     }
     let starting = match &item.phase {
         PhaseState::InPhase {
@@ -388,6 +436,7 @@ mod tests {
             usage_hold: Some(hold()),
             pause: Some(pause()),
             host_hold: Some("PR #7 is merging".into()),
+            run_paused: None,
         }
     }
 
@@ -451,6 +500,26 @@ mod tests {
                 gate: Some(gate("r"))
             }))
         );
+    }
+
+    #[test]
+    fn a_paused_run_comes_before_its_gate_and_any_place() {
+        let mut it = waiting();
+        it.phase_started("r", t0()).unwrap();
+        it.phase_gated(Some(gate("r")), t0()).unwrap();
+        let pause = RunPause::of(&WaitingOn::Paused {
+            run_id: "r".into(),
+            by: "ann".into(),
+            reason: Some("upgrade".into()),
+            step: "review".into(),
+            since: t0().to_rfc3339(),
+        })
+        .expect("a pause");
+        let facts = WaitFacts {
+            run_paused: Some(pause.clone()),
+            ..all_facts()
+        };
+        assert_eq!(wait_for(&it, &facts, t0()), Some(Wait::RunPaused(pause)));
     }
 
     #[test]

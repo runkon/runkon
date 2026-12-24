@@ -11374,3 +11374,162 @@ fn a_runner_that_stops_right_after_the_send_back_is_stored_goes_on_after_a_resta
     assert_eq!(item.send_backs.len(), 1);
     assert!(watched.parks.lock().unwrap().is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// A paused run (#447)
+// ---------------------------------------------------------------------------
+
+/// A person asks for a pause of `run_id`'s tree.
+fn ask_pause(w: &World, run_id: &str) {
+    let request = runkon_flow::types::PauseRequest {
+        by: "ann".into(),
+        reason: Some("upgrade the host".into()),
+        requested_at: w.clock.now().to_rfc3339(),
+    };
+    let write = w
+        .runs
+        .request_pause(run_id, &request)
+        .expect("request_pause");
+    assert_eq!(
+        write,
+        runkon_flow::traits::persistence::PauseWrite::Requested
+    );
+}
+
+/// Whether `run_id` is `waiting` on `WaitingOn::Paused`.
+fn is_paused(w: &World, run_id: &str) -> bool {
+    let run = w.runs.get_run(run_id).expect("get_run").expect("the run");
+    run.status == WorkflowRunStatus::Waiting
+        && matches!(run.waiting_on, Some(WaitingOn::Paused { .. }))
+}
+
+#[test]
+fn a_paused_runs_item_keeps_its_phase_and_another_item_takes_its_place() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let b = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run_a = w.run_of(a);
+    let engine = w.engine_takes(&run_a);
+    assert!(is_item(&w.waiters("agent")[0], b), "b waits in line");
+
+    // A person pauses a's run, and its engine pauses at its next step: `waiting` on the
+    // pause, with its places and lease given back.
+    ask_pause(&w, &run_a);
+    let now = w.clock.now();
+    w.release_run_places(&run_a);
+    assert!(w
+        .runs
+        .set_run_waiting(
+            &run_a,
+            &engine.token,
+            engine.generation,
+            &WaitingOn::Paused {
+                run_id: run_a.clone(),
+                by: "ann".into(),
+                reason: None,
+                step: "review".into(),
+                since: now.to_rfc3339(),
+            },
+        )
+        .expect("set_run_waiting"));
+    assert!(w
+        .runs
+        .release_lease(&run_a, &engine.token, engine.generation)
+        .expect("release_lease"));
+
+    w.poll(&runner);
+    w.poll(&runner);
+    // a keeps its phase and isn't parked; b took the place a's run gave back.
+    assert_eq!(w.item(a).current_phase().map(|p| p.as_str()), Some("run"));
+    assert_eq!(w.step_of(a), Some(PhaseStep::Running));
+    assert!(w.item(a).park.is_none());
+    assert_eq!(w.run_of(a), run_a);
+    let run_b = w.run_of(b);
+    w.engine_takes(&run_b);
+    assert!(is_run(&w.holders("agent")[0], &run_b));
+    assert!(w.holders("agent").iter().all(|h| !is_run(h, &run_a)));
+    assert!(w.waiters("agent").iter().all(|h| !is_item(h, a)));
+
+    // The runner doesn't resume the paused run by itself.
+    for _ in 0..3 {
+        w.poll(&runner);
+    }
+    assert!(
+        w.resumes().iter().all(|(id, _)| *id != run_a),
+        "{:?}",
+        w.resumes()
+    );
+    assert!(is_paused(&w, &run_a));
+    assert!(w.item(a).park.is_none());
+
+    // A person resumes it (`RunOps::resume` clears the request): the runner resumes it,
+    // once its start is older than the start grace.
+    w.clock.advance(11);
+    let _ = w
+        .runs
+        .clear_pause_request(&run_a)
+        .expect("clear_pause_request");
+    w.poll(&runner);
+    let resumed: Vec<_> = w
+        .resumes()
+        .into_iter()
+        .filter(|(id, _)| *id == run_a)
+        .collect();
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    assert_eq!(resumed[0].1.reason, ResumeReason::Unpaused);
+    assert!(w.events().contains(&"run.resumed"));
+    w.poll(&runner);
+    assert_eq!(
+        w.resumes().iter().filter(|(id, _)| *id == run_a).count(),
+        1,
+        "resumed once"
+    );
+}
+
+#[test]
+fn a_run_whose_engine_died_with_a_pause_asked_is_paused_and_not_resumed() {
+    let w = world(1);
+    let a = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run_a = w.run_of(a);
+    w.engine_takes(&run_a);
+    ask_pause(&w, &run_a);
+
+    run_dies(&w);
+    let report = w.poll(&runner);
+    assert!(report.resumed_dead.is_empty());
+    assert!(w.resumes().is_empty());
+    assert!(is_paused(&w, &run_a));
+    assert_eq!(
+        w.queue.run_resumes(&run_a).unwrap(),
+        0,
+        "no resume is counted"
+    );
+    assert!(w.item(a).park.is_none());
+    w.poll(&runner);
+    assert!(w.resumes().is_empty());
+}
+
+#[test]
+fn a_suspended_run_with_a_pause_asked_is_paused_on_its_grant_and_not_resumed() {
+    let w = world(1);
+    let other = w.occupy("agent", "outside-run");
+    let a = w.enqueue(&["finish"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run_a = w.run_of(a);
+    let engine = w.engine_takes(&run_a);
+    w.suspend(&run_a, &engine, "agent", "review");
+    ask_pause(&w, &run_a);
+
+    assert!(w.pools.release(&other).expect("release").is_applied());
+    w.poll(&runner);
+    w.poll(&runner);
+    assert!(w.resumes().is_empty(), "{:?}", w.resumes());
+    assert!(is_paused(&w, &run_a));
+    assert!(w.waiters("agent").iter().all(|h| !is_run(h, &run_a)));
+    assert!(w.holders("agent").iter().all(|h| !is_run(h, &run_a)));
+}

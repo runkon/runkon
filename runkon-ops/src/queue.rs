@@ -249,7 +249,9 @@ where
             Some(record) => record.paused.clone(),
             None => self.stores.runner.pause().map_err(OpError::failed)?,
         };
+        let run_pauses = self.run_pauses(&items);
         Ok(Reading {
+            run_pauses,
             index: items
                 .iter()
                 .enumerate()
@@ -310,6 +312,13 @@ where
                 .as_ref()
                 .map_or(RunnerState::Stopped, |record| record.state_at(now)),
             pause: def.and_then(|def| reading.pause.clone().filter(|pause| pause.holds(def))),
+            run_paused: match &item.phase {
+                PhaseState::InPhase {
+                    run_id: Some(run_id),
+                    ..
+                } => reading.run_pauses.get(run_id).cloned(),
+                _ => None,
+            },
             ..WaitFacts::default()
         };
         if let (Some(record), Some(next)) = (live, next) {
@@ -330,6 +339,35 @@ where
             }
         }
         facts
+    }
+
+    /// The pause of each paused run among the phase runs of `items`, by run id: one read of
+    /// all the runs for a listing. A read that fails shows no pause.
+    fn run_pauses(&self, items: &[StoredItem]) -> HashMap<String, runkon_queue::RunPause> {
+        let run_ids: Vec<String> = items
+            .iter()
+            .filter_map(|item| item.phase_run().map(str::to_string))
+            .collect();
+        if run_ids.is_empty() {
+            return HashMap::new();
+        }
+        let runs = match self.stores.runs.get_runs(&run_ids) {
+            Ok(runs) => runs,
+            Err(e) => {
+                tracing::warn!("could not read the runs to see whether any is paused: {e}");
+                return HashMap::new();
+            }
+        };
+        runs.into_iter()
+            .filter(|run| run.status == runkon_flow::status::WorkflowRunStatus::Waiting)
+            .filter_map(|run| {
+                let pause = run
+                    .waiting_on
+                    .as_ref()
+                    .and_then(runkon_queue::RunPause::of)?;
+                Some((run.id, pause))
+            })
+            .collect()
     }
 
     /// `item`'s open blockers: other items in `reading` that aren't done, and what the host
@@ -375,6 +413,8 @@ struct Reading {
     record: Option<RunnerRecord>,
     /// The pause, while it holds.
     pause: Option<Pause>,
+    /// The pause of each paused phase run of `items`, by run id.
+    run_pauses: HashMap<String, runkon_queue::RunPause>,
 }
 
 impl Reading {

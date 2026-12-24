@@ -14,6 +14,7 @@ pub mod graph;
 pub mod helpers;
 pub mod lookup;
 pub mod output_schema;
+pub mod pause;
 pub mod persistence_memory;
 #[cfg(feature = "sqlite")]
 pub mod persistence_sqlite;

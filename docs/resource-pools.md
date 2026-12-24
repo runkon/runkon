@@ -513,6 +513,39 @@ place in the pool store and the run store, so it is given back also when the hos
 root to `running` before the resume, which clears its `waiting_on`. Fairness across such
 bounces is not handled yet.
 
+## Pausing
+
+A person can pause a run tree at its next step (`RunStore::request_pause` on the root, or
+`RunOps::pause` in runkon-ops). The engine reads the request at each step boundary, at each
+poll of a waiting gate, before a retry, and between the branches of `parallel` and the
+items of `foreach`; it never stops a step that is running. A pause is a suspension of its
+own kind:
+
+- the run goes `waiting` with `WaitingOn::Paused { run_id, by, reason, step, since }`,
+  where `step` is the step it paused before; the root of a paused tree shows `Paused`
+  (it ranks ahead of every other wait);
+- `RunSuspension::kind` is `SuspensionKind::Paused { by, reason }` (`RunSuspension::pool()`
+  is `None`), and `EngineEvent::RunPaused { run_id, by, reason, step }` is emitted;
+- as for a pool, its places and lease are released, and its `always` block, `on_fail` and
+  retries don't run because of it. A pool suspension seen while a request stands becomes a
+  pause at the same step, and the run leaves the pool's line: a paused run waits in no line.
+- a gate that waited keeps its waiting step row, so it can still be answered; the answer
+  is read when the run resumes.
+- `parallel` and `foreach` let the branches or items already running finish and start no
+  more. A `call workflow` child pauses at its own boundary, and its parents with it.
+- the `always` block is never paused: once the body has ended the run ends, and its
+  terminal write clears the request.
+
+A tree no engine holds (suspended on a pool, at a gate with no engine, or whose engine
+died) is paused at once by `runkon_flow::pause::pause_now`, which takes each run's lease
+in turn, takes it out of every pool's line, gives back its places and sets it `Paused`.
+
+Nothing resumes a run with a pause request by itself: a host's pool grant and a queue
+runner's dead-engine resume skip it. To continue it, resume the root with
+`FlowEngine::resume`: it clears the request, emits `RunUnpaused { by }` after
+`RunResumed`, and goes on from the step it paused before, asking its pools again. A request
+cleared before it took effect (`clear_pause_request`) is simply taken back.
+
 ## `always` never suspends
 
 A step in an `always` block (or a child run started from one) that needs a full pool

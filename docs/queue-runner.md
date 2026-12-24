@@ -1183,6 +1183,25 @@ never ends one an engine holds. This code is `runkon_queue::cancel::RunEnder`, w
 A host that ran its own watchdog for dead runs, or resumed `NeedsResume` runs itself at
 startup, drops that code: two of them would resume a run twice.
 
+## A paused run
+
+A person can pause the run of an item's phase (`RunOps::pause`, see runkon-flow's
+`docs/resource-pools.md`, *Pausing*). The item is not parked and keeps its phase. Its run
+is `waiting` on `WaitingOn::Paused` with its places given back, so while the pause request
+stands the item gives back any place it holds itself and leaves any line: another item
+takes the place. `wait_for` shows `Wait::RunPaused`, ahead of a gate and of any place.
+
+The runner never resumes a run whose root has a pause request:
+
+- a suspended run granted its place leaves the line instead, and is paused at once;
+- a tree whose engine died is paused at once (`runkon_flow::pause::pause_now`) instead of
+  being resumed, and no resume is counted.
+
+Once a person resumes it (`RunOps::resume`, which clears the request and answers
+`RunResumed::Unpaused`), the runner resumes the root at its next poll with
+`ResumeReason::Unpaused`, after the agent pool's admission, as for a dead run. The engine
+then asks its pools for places again, and suspends on a full one as at any step.
+
 ## Reaping
 
 Each poll first renews what the runner's live items hold: the claim of every item whose phase

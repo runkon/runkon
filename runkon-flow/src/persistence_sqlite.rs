@@ -40,13 +40,14 @@ use crate::traits::persistence::{
     check_list_args, fence_holds, lease_expiry, lease_lost, recompute_ancestor_waits,
     refuse_waiting_status, run_not_found, waiting_on_json, walk_descendants, AncestorState,
     AncestorWait, AncestorWaitStore, FanOutItemRow, FanOutItemStatus, FanOutItemUpdate,
-    FanOutStore, LeaseStore, NewRun, NewStep, RunFilter, RunParent, RunStatusWrite, RunStore,
-    StepProgressUpdate, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT, MAX_ANCESTOR_DEPTH,
+    FanOutStore, LeaseStore, NewRun, NewStep, PauseWrite, RunFilter, RunParent, RunStatusWrite,
+    RunStore, StepProgressUpdate, StepStore, StepUpdate, ACTIVE_RUNS_LIMIT, MAX_ANCESTOR_DEPTH,
 };
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
-    extract_workflow_title, GateWait, NewRunWait, RunSummary, RunWaitKind, RunWaitRow,
-    StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
+    extract_workflow_title, GateWait, NewRunWait, PauseRequest, RunSummary, RunWaitKind,
+    RunWaitRow, StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun,
+    WorkflowRunStep,
 };
 
 /// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
@@ -312,6 +313,21 @@ fn read_waiting_on(json: Option<&str>, run_id: &str, started_at: &str) -> Option
     }
 }
 
+/// The pause columns of a run row: a request when `pause_requested_by` is set.
+fn read_pause(row: &rusqlite::Row) -> rusqlite::Result<Option<PauseRequest>> {
+    let by: Option<String> = row.get("pause_requested_by")?;
+    let Some(by) = by else {
+        return Ok(None);
+    };
+    Ok(Some(PauseRequest {
+        by,
+        reason: row.get("pause_reason")?,
+        requested_at: row
+            .get::<_, Option<String>>("pause_requested_at")?
+            .unwrap_or_default(),
+    }))
+}
+
 /// A run row read with [`RUN_COLUMNS`].
 fn row_to_run(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRun> {
     let definition_snapshot: Option<String> = row.get("definition_snapshot")?;
@@ -376,6 +392,7 @@ fn row_to_summary(
     let waiting_on = read_waiting_on(blocked_on_json.as_deref(), &id, &started_at);
     let dismissed_int: i64 = row.get("dismissed")?;
     let workflow_title: Option<String> = row.get("workflow_title")?;
+    let pause = read_pause(row)?;
     Ok(RunSummary {
         id,
         workflow_name: row.get("workflow_name")?,
@@ -395,6 +412,7 @@ fn row_to_summary(
         workflow_title,
         total_duration_ms: row.get("total_duration_ms")?,
         dismissed: dismissed_int != 0,
+        pause,
         // Only `list_runs` reads usage, in `row_to_listed_run`.
         cost_usd: None,
         input_tokens: None,
@@ -582,7 +600,10 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
     workflow_title                    TEXT,
     owner_token                       TEXT,
     lease_until                       TEXT,
-    generation                        INTEGER NOT NULL DEFAULT 0
+    generation                        INTEGER NOT NULL DEFAULT 0,
+    pause_requested_by                TEXT,
+    pause_reason                      TEXT,
+    pause_requested_at                TEXT
 );
 
 CREATE TABLE IF NOT EXISTS workflow_run_steps (
@@ -786,7 +807,8 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
     migrate_v6_add_step_script_columns(conn)?;
     migrate_v7_add_wake_counter(conn)?;
     migrate_v8_add_step_usage_table(conn)?;
-    migrate_v9_add_run_waits_table(conn)
+    migrate_v9_add_run_waits_table(conn)?;
+    migrate_v10_add_run_pause_columns(conn)
 }
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
@@ -875,6 +897,24 @@ const V9_DESCRIPTION: &str =
 /// the version, as v8 does.
 fn migrate_v9_add_run_waits_table(conn: &Connection) -> Result<(), EngineError> {
     record_version(conn, 9, V9_DESCRIPTION)
+}
+
+const V10_DESCRIPTION: &str =
+    "add workflow_runs.pause_requested_by, pause_reason and pause_requested_at (#447)";
+
+/// The nullable columns v10 adds to `workflow_runs`, with their types: the pause asked for
+/// a run tree, on its root run.
+const V10_RUN_COLUMNS: [(&str, &str); 3] = [
+    ("pause_requested_by", "TEXT"),
+    ("pause_reason", "TEXT"),
+    ("pause_requested_at", "TEXT"),
+];
+
+/// v10: add the pause columns to `workflow_runs` (#447), each only when the table lacks
+/// it, as v4 does for steps. No table is rebuilt and no `CHECK` changes.
+fn migrate_v10_add_run_pause_columns(conn: &Connection) -> Result<(), EngineError> {
+    add_missing_columns(conn, "workflow_runs", &V10_RUN_COLUMNS)?;
+    record_version(conn, 10, V10_DESCRIPTION)
 }
 
 /// Whether `conn` has the table `name`.
@@ -1009,12 +1049,23 @@ fn add_missing_step_columns(
     conn: &Connection,
     columns: &[(&str, &str)],
 ) -> Result<(), EngineError> {
+    add_missing_columns(conn, "workflow_run_steps", columns)
+}
+
+/// Add each of `columns` to `table` that it lacks. A nullable column added this way changes
+/// no existing column or row. `table` and `columns` are fixed names from this file's
+/// consts, never user input.
+fn add_missing_columns(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<(), EngineError> {
     let existing: HashSet<String> = {
         let mut stmt = conn
-            .prepare("SELECT name FROM pragma_table_info('workflow_run_steps')")
+            .prepare("SELECT name FROM pragma_table_info(?1)")
             .map_err(db_err)?;
         let names = stmt
-            .query_map([], |r| r.get(0))
+            .query_map([table], |r| r.get(0))
             .map_err(db_err)?
             .collect::<rusqlite::Result<HashSet<String>>>()
             .map_err(db_err)?;
@@ -1023,10 +1074,8 @@ fn add_missing_step_columns(
     for (column, ty) in columns {
         if !existing.contains(*column) {
             // Fixed names and types from the consts above, never user input.
-            conn.execute_batch(&format!(
-                "ALTER TABLE workflow_run_steps ADD COLUMN {column} {ty}"
-            ))
-            .map_err(db_err)?;
+            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))
+                .map_err(db_err)?;
         }
     }
     Ok(())
@@ -1793,6 +1842,13 @@ fn after_status_write(
     close_pool_waits_on(conn, run_id, now)?;
     recompute_ancestor_waits_on(conn, run_id)?;
     if status.is_terminal() {
+        // An ended run has nothing left to pause.
+        conn.execute(
+            "UPDATE workflow_runs SET pause_requested_by = NULL, pause_reason = NULL, \
+             pause_requested_at = NULL WHERE id = ?1 AND pause_requested_by IS NOT NULL",
+            [run_id],
+        )
+        .map_err(db_err)?;
         // The run ended: its item can move on, and its places are free.
         raise_wake(conn)?;
     }
@@ -1991,6 +2047,7 @@ impl RunStore for SqliteWorkflowPersistence {
             workflow_title,
             total_duration_ms: None,
             dismissed: false,
+            pause: None,
             extensions: Extensions::default(),
             owner_token: None,
             lease_until: None,
@@ -2207,6 +2264,100 @@ impl RunStore for SqliteWorkflowPersistence {
             tx.commit()?;
         }
         Ok(changed > 0)
+    }
+
+    fn request_pause(
+        &self,
+        run_id: &str,
+        request: &PauseRequest,
+    ) -> Result<PauseWrite, EngineError> {
+        let mut conn = self.lock()?;
+        let tx = write_tx(&mut conn)?;
+        let changed = tx
+            .execute(
+                "UPDATE workflow_runs SET pause_requested_by = :by, pause_reason = :reason, \
+                 pause_requested_at = :at \
+                 WHERE id = :id AND pause_requested_by IS NULL \
+                 AND status IN ('pending', 'running', 'waiting')",
+                named_params![
+                    ":by": request.by,
+                    ":reason": request.reason,
+                    ":at": request.requested_at,
+                    ":id": run_id,
+                ],
+            )
+            .map_err(db_err)?;
+        if changed > 0 {
+            // The runner looks at the run: its item may give its place back.
+            raise_wake(&tx)?;
+            tx.commit()?;
+            return Ok(PauseWrite::Requested);
+        }
+        let (status, pause) = tx
+            .query_row(
+                "SELECT status, pause_requested_by, pause_reason, pause_requested_at \
+                 FROM workflow_runs WHERE id = ?1",
+                [run_id],
+                |r| Ok((r.get::<_, WorkflowRunStatus>(0)?, read_pause(r)?)),
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| run_not_found(run_id))?;
+        Ok(match pause {
+            Some(pause) if status.accepts_pause_request() => PauseWrite::AlreadyRequested(pause),
+            _ => PauseWrite::Kept { status },
+        })
+    }
+
+    fn clear_pause_request(&self, run_id: &str) -> Result<Option<PauseRequest>, EngineError> {
+        let mut conn = self.lock()?;
+        let tx = write_tx(&mut conn)?;
+        let pause = tx
+            .query_row(
+                "SELECT pause_requested_by, pause_reason, pause_requested_at \
+                 FROM workflow_runs WHERE id = ?1",
+                [run_id],
+                read_pause,
+            )
+            .optional()
+            .map_err(db_err)?
+            .ok_or_else(|| run_not_found(run_id))?;
+        if pause.is_some() {
+            tx.execute(
+                "UPDATE workflow_runs SET pause_requested_by = NULL, pause_reason = NULL, \
+                 pause_requested_at = NULL WHERE id = ?1",
+                [run_id],
+            )
+            .map_err(db_err)?;
+            // A queue runner resumes the item whose run was paused.
+            raise_wake(&tx)?;
+            tx.commit()?;
+        }
+        Ok(pause)
+    }
+
+    /// One read: a recursive walk up `parent_workflow_run_id`, at most
+    /// `MAX_ANCESTOR_DEPTH` levels, keeping the last run it reaches.
+    fn pause_request(&self, run_id: &str) -> Result<Option<PauseRequest>, EngineError> {
+        let conn = self.lock()?;
+        conn.query_row(
+            "WITH RECURSIVE up(id, parent, depth) AS ( \
+                 SELECT id, parent_workflow_run_id, 0 FROM workflow_runs WHERE id = ?1 \
+                 UNION ALL \
+                 SELECT r.id, r.parent_workflow_run_id, up.depth + 1 \
+                 FROM workflow_runs r JOIN up ON r.id = up.parent \
+                 WHERE up.depth < ?2 \
+             ) \
+             SELECT w.pause_requested_by AS pause_requested_by, \
+             w.pause_reason AS pause_reason, w.pause_requested_at AS pause_requested_at \
+             FROM up JOIN workflow_runs w ON w.id = up.id \
+             ORDER BY up.depth DESC LIMIT 1",
+            rusqlite::params![run_id, MAX_ANCESTOR_DEPTH as i64],
+            read_pause,
+        )
+        .optional()
+        .map(Option::flatten)
+        .map_err(db_err)
     }
 
     /// `true` when the database has `workflow_run_waits` (schema v9, or a host that added
@@ -3350,7 +3501,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(violations, 0);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     #[test]
@@ -3360,7 +3511,7 @@ mod tests {
         let sql = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
         assert_eq!(steps_sql(&conn), sql);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     /// `legacy_db()` plus a host-added column and a trigger. `ALTER TABLE ADD COLUMN`
@@ -3446,7 +3597,7 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1, "foreign_keys must be restored after the rebuild");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     #[test]
@@ -3530,7 +3681,7 @@ mod tests {
                  VALUES ('s', 'r', 'script', 'stopped');",
         )
         .unwrap();
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     #[test]
@@ -3594,7 +3745,7 @@ mod tests {
                 [],
             )
             .is_err());
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     /// A v2-era database (runkon's DDL before #256 and #257: no `'stopped'`, no
@@ -3630,7 +3781,7 @@ mod tests {
             [],
         )
         .expect("a migrated table must admit role 'loop'");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     /// A database already at the current v3 is not rebuilt again.
@@ -3663,7 +3814,7 @@ mod tests {
 
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         let applied_again: String = conn
             .query_row(
                 "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
@@ -3686,7 +3837,7 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     #[test]
@@ -5195,7 +5346,9 @@ mod tests {
             assert_eq!(wait.since(), started_at, "{json}");
             match &wait {
                 WaitingOn::Person(g) | WaitingOn::Automatic(g) => assert_eq!(g.gate_name, "g"),
-                WaitingOn::Resource { .. } => panic!("{json}: {wait:?}"),
+                WaitingOn::Resource { .. } | WaitingOn::Paused { .. } => {
+                    panic!("{json}: {wait:?}")
+                }
             }
         }
     }
@@ -5434,8 +5587,10 @@ mod tests {
     #[test]
     fn the_writers_work_inside_a_host_transaction_and_roll_back_with_it() {
         use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
-        use crate::traits::persistence::{FanOutItemStatus, FanOutItemUpdate, StepUpdate};
-        use crate::types::{PoolKey, WaitingOn};
+        use crate::traits::persistence::{
+            FanOutItemStatus, FanOutItemUpdate, PauseWrite, StepUpdate,
+        };
+        use crate::types::{PauseRequest, PoolKey, WaitingOn};
 
         let p = fresh_db();
         let now = chrono::Utc::now();
@@ -5528,6 +5683,22 @@ mod tests {
             .set_run_waiting(&run, "tok", generation, &waiting_on)
             .unwrap());
         assert!(p.clear_run_waiting(&run, "tok", generation).unwrap());
+        let pause = PauseRequest {
+            by: "me".into(),
+            reason: None,
+            requested_at: now.to_rfc3339(),
+        };
+        assert_eq!(
+            p.request_pause(&run, &pause).unwrap(),
+            PauseWrite::Requested
+        );
+        // A second request changes nothing and leaves the host's transaction open.
+        assert_eq!(
+            p.request_pause(&run, &pause).unwrap(),
+            PauseWrite::AlreadyRequested(pause.clone())
+        );
+        assert!(!p.lock().unwrap().is_autocommit());
+        assert_eq!(p.clear_pause_request(&run).unwrap(), Some(pause));
         assert_eq!(
             p.update_run_status_fenced(
                 &run,
@@ -5851,7 +6022,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"progress".to_string()));
             assert!(columns.contains(&"last_output_at".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -5863,7 +6034,7 @@ mod tests {
         let c = conn.lock().unwrap();
         assert_eq!(step_columns(&c), columns);
         assert_eq!(steps_sql(&c), sql);
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     /// A host table that already has the columns (its own migration added them) isn't
@@ -5881,7 +6052,7 @@ mod tests {
         let before = (steps_sql(&conn), step_columns(&conn));
         create_canonical_schema(&conn).unwrap();
         assert_eq!((steps_sql(&conn), step_columns(&conn)), before);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     /// A v4 database without the `list_runs` indexes: migrating creates them, keeps the
@@ -5936,7 +6107,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("r1".to_string(), "wt1".to_string()));
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
     /// The canonical DDL as v5 left it: without the columns v6 adds.
@@ -5974,7 +6145,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"script_file".to_string()));
             assert!(columns.contains(&"script_layer".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -5987,7 +6158,7 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(step_columns(&c), columns);
             assert_eq!(steps_sql(&c), sql);
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         }
 
         let id = p
@@ -6403,7 +6574,7 @@ mod tests {
             let tables = table_names(&c);
             assert!(tables.contains(&"workflow_step_usage".to_string()));
             assert!(has_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
             tables
         };
         assert!(p.get_run("r1").unwrap().is_some());
@@ -6414,7 +6585,7 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(table_names(&c), tables);
             assert!(has_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         }
 
         p.record_step_usage("r1", "s1", 0, &usage(5, Some(0.5)), chrono::Utc::now())
@@ -6566,7 +6737,7 @@ mod tests {
             let tables = table_names(&c);
             assert!(tables.contains(&"workflow_run_waits".to_string()));
             assert!(has_waits_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
             tables
         };
         assert!(p.get_run("r1").unwrap().is_some());
@@ -6578,8 +6749,117 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(table_names(&c), tables);
             assert!(has_waits_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
         }
+    }
+
+    // --- Pause columns (#447) ---
+
+    /// The canonical DDL as v9 left it, the schema of the last release (0.25.0-alpha):
+    /// `workflow_runs` without the pause columns.
+    fn v9_ddl() -> String {
+        let v10 = "    generation                        INTEGER NOT NULL DEFAULT 0,\n    \
+                   pause_requested_by                TEXT,\n    \
+                   pause_reason                      TEXT,\n    \
+                   pause_requested_at                TEXT\n);";
+        let v9 = "    generation                        INTEGER NOT NULL DEFAULT 0\n);";
+        assert!(
+            CANONICAL_SCHEMA_DDL.contains(v10),
+            "the DDL has the v10 columns"
+        );
+        CANONICAL_SCHEMA_DDL.replacen(v10, v9, 1)
+    }
+
+    fn run_columns(c: &rusqlite::Connection) -> Vec<String> {
+        let mut stmt = c
+            .prepare("SELECT name FROM pragma_table_info('workflow_runs') ORDER BY cid")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// A v9 database with a run (the last release's schema): migrating adds the three pause
+    /// columns without rebuilding the table, keeps the run with no pause, and records v10;
+    /// a second migrate changes nothing.
+    #[test]
+    fn migrate_from_v9_adds_the_pause_columns() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&v9_ddl()).unwrap();
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        runkon_pool::create_wake_table(&conn).unwrap();
+        for v in 1..=9 {
+            record_version(&conn, v, "earlier").unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status) \
+             VALUES ('r1', 'wf', '', 'running');",
+        )
+        .unwrap();
+        assert!(!run_columns(&conn).contains(&"pause_requested_by".to_string()));
+        let runs_sql_before: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'workflow_runs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(runs_sql_before.contains("CHECK"));
+
+        let conn = shared(conn);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        assert_eq!(p.schema_version().unwrap().stored, Some(9));
+        p.migrate().unwrap();
+        let columns = {
+            let c = conn.lock().unwrap();
+            let columns = run_columns(&c);
+            for column in ["pause_requested_by", "pause_reason", "pause_requested_at"] {
+                assert!(
+                    columns.contains(&column.to_string()),
+                    "{column}: {columns:?}"
+                );
+            }
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            columns
+        };
+        let run = p.get_run("r1").unwrap().expect("the run is kept");
+        assert_eq!(run.pause, None);
+        assert_eq!(run.status, crate::status::WorkflowRunStatus::Running);
+
+        // The migrated columns hold a request.
+        let request = crate::types::PauseRequest {
+            by: "ana".to_string(),
+            reason: Some("upgrade".to_string()),
+            requested_at: "2026-12-24T10:00:00+00:00".to_string(),
+        };
+        assert_eq!(
+            p.request_pause("r1", &request).unwrap(),
+            crate::traits::persistence::PauseWrite::Requested
+        );
+        assert_eq!(p.get_run("r1").unwrap().unwrap().pause, Some(request));
+
+        p.migrate().unwrap();
+        let c = conn.lock().unwrap();
+        assert_eq!(run_columns(&c), columns);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    /// A host-owned `workflow_runs` that already has the pause columns is left as it is.
+    #[test]
+    fn migrate_leaves_pause_columns_a_host_added() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&v9_ddl()).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE workflow_runs ADD COLUMN pause_requested_by TEXT; \
+             ALTER TABLE workflow_runs ADD COLUMN pause_reason TEXT; \
+             ALTER TABLE workflow_runs ADD COLUMN pause_requested_at TEXT;",
+        )
+        .unwrap();
+        let before = run_columns(&conn);
+        create_canonical_schema(&conn).unwrap();
+        assert_eq!(run_columns(&conn), before);
+        assert!(history_versions(&conn).contains(&10));
     }
 
     fn pool_wait(run_id: &str) -> crate::types::NewRunWait {

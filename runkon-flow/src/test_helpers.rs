@@ -507,6 +507,28 @@ impl RunStore for CountingPersistence {
         self.inner.set_run_waiting(id, token, generation, b)
     }
 
+    fn request_pause(
+        &self,
+        id: &str,
+        request: &crate::types::PauseRequest,
+    ) -> Result<crate::traits::persistence::PauseWrite, crate::engine_error::EngineError> {
+        self.inner.request_pause(id, request)
+    }
+
+    fn clear_pause_request(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::types::PauseRequest>, crate::engine_error::EngineError> {
+        self.inner.clear_pause_request(id)
+    }
+
+    fn pause_request(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::types::PauseRequest>, crate::engine_error::EngineError> {
+        self.inner.pause_request(id)
+    }
+
     fn clear_run_waiting(
         &self,
         id: &str,

@@ -833,22 +833,49 @@ impl FlowEngine {
                     state.workflow_run_id
                 ))
             })?;
+        // A paused run goes on: the root's pause request ends here (a person may have taken
+        // it back already). A child run resumed on its own leaves its root's request alone,
+        // and pauses again at its first boundary while the request stands.
+        let unpaused_by = match run.waiting_on.as_ref() {
+            Some(WaitingOn::Paused { by, .. }) => {
+                if run.parent_workflow_run_id.is_none() {
+                    state
+                        .persistence
+                        .clear_pause_request(&state.workflow_run_id)?;
+                }
+                Some(by.clone())
+            }
+            _ => None,
+        };
         // The gate this run waited at, read before the run is set to running again. A wait
-        // inherited from a child run, or for a pool, is not this run's gate.
+        // inherited from a child run, or for a pool, is not this run's gate. A run paused at
+        // one of its own gates waited at the gate's latest row.
+        let paused_gate = match run.waiting_on.as_ref() {
+            Some(WaitingOn::Paused { run_id, step, .. }) if *run_id == state.workflow_run_id => {
+                paused_gate_row(&steps, step)
+            }
+            _ => None,
+        };
         let waited_gate = match run.waiting_on.as_ref() {
             Some(WaitingOn::Person(w) | WaitingOn::Automatic(w))
                 if w.run_id == state.workflow_run_id =>
             {
                 w.step_id.as_deref()
             }
-            _ => None,
+            _ => paused_gate.as_deref(),
         };
-        let ctx = crate::engine::ResumeContext::from_steps_waiting_at(steps, waited_gate);
+        let mut ctx = crate::engine::ResumeContext::from_steps_waiting_at(steps, waited_gate);
+        ctx.unpaused_by = unpaused_by;
         // A run whose only recorded steps failed still resumes when one of them left an
         // agent run to recover output from (#143), and a run that stopped at a gate
         // resumes so the gate reuses its waiting row (or its rejected one, when it was
-        // rejected while no engine ran).
-        if !ctx.is_empty() || ctx.has_prior_failed() || ctx.has_waiting() {
+        // rejected while no engine ran). A paused run always resumes, so its resume is
+        // reported (`RunResumed`, `RunUnpaused`).
+        if !ctx.is_empty()
+            || ctx.has_prior_failed()
+            || ctx.has_waiting()
+            || ctx.unpaused_by.is_some()
+        {
             state.resume_ctx = Some(ctx);
         }
         state.event_sinks = self.build_event_sinks(&[]);
@@ -989,6 +1016,17 @@ impl FlowEngine {
         validate_workflow_sections(&ctx, &def.body, &def.always, &mut report, &mut visited);
         report
     }
+}
+
+/// The gate row a run paused at its own gate `step` waited on: the run's latest step row,
+/// when it is that gate's. A run paused at the boundary before the gate has a later row of
+/// another step, or none, and then the gate starts afresh.
+fn paused_gate_row(steps: &[crate::types::WorkflowRunStep], step: &str) -> Option<String> {
+    steps
+        .iter()
+        .max_by(|a, b| (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id)))
+        .filter(|row| row.step_name == step && row.gate_type.is_some())
+        .map(|row| row.id.clone())
 }
 
 struct ValidateCtx<'a> {
@@ -2486,6 +2524,8 @@ mod tests {
                 EngineEvent::RunCancelled { .. } => "RunCancelled",
                 EngineEvent::RunStopped { .. } => "RunStopped",
                 EngineEvent::RunSuspended { .. } => "RunSuspended",
+                EngineEvent::RunPaused { .. } => "RunPaused",
+                EngineEvent::RunUnpaused { .. } => "RunUnpaused",
                 EngineEvent::StepStarted { .. } => "StepStarted",
                 EngineEvent::StepCompleted { .. } => "StepCompleted",
                 EngineEvent::StepRetrying { .. } => "StepRetrying",
