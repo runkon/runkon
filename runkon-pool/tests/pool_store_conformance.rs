@@ -18,7 +18,7 @@ mod in_memory {
 
 #[cfg(feature = "sqlite")]
 mod sqlite {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use runkon_pool::{PoolError, PoolSpec, SchemaStore, SqlitePoolStore, POOL_SCHEMA_VERSION};
 
@@ -34,9 +34,7 @@ mod sqlite {
     /// in; and the result of opening that database again the checked way.
     fn sqlite_newer_schema() -> (Result<SqlitePoolStore, PoolError>, SqlitePoolStore) {
         let specs = || vec![PoolSpec::new("agent", 1)];
-        let conn = Arc::new(Mutex::new(
-            rusqlite::Connection::open_in_memory().expect("open in-memory database"),
-        ));
+        let conn = runkon_test_support::sql::memory_shared();
         let raw = SqlitePoolStore::open_checked(Arc::clone(&conn), specs()).expect("open_checked");
         raw.migrate().expect("migrate");
         conn.lock()

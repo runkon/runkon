@@ -20,12 +20,13 @@ mod sqlite {
 
     /// A migrated in-memory database with foreign keys on, opened as a host does.
     fn sqlite_store() -> SqliteWorkflowPersistence {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        let conn = Arc::new(Mutex::new(conn));
+        let conn = runkon_test_support::sql::memory_shared();
+        conn.lock()
+            .unwrap()
+            .execute_batch("PRAGMA foreign_keys = ON;")
+            .unwrap();
         let store = SqliteWorkflowPersistence::open_checked(Arc::clone(&conn)).unwrap();
         store.migrate().unwrap();
-        runkon_test_support::sql::record_shared(&conn);
         store
     }
 
@@ -35,7 +36,7 @@ mod sqlite {
         Result<SqliteWorkflowPersistence, EngineError>,
         SqliteWorkflowPersistence,
     ) {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let conn = runkon_test_support::sql::memory_conn();
         create_canonical_schema(&conn).unwrap();
         conn.execute(
             "INSERT INTO runkon_flow_schema_versions (version, description, applied_at) \

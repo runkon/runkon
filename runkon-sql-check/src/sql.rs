@@ -196,36 +196,26 @@ pub(crate) fn key_of(tokens: &[Token<'_>]) -> String {
     while parts.last().is_some_and(|p| p.text == ";") {
         parts.pop();
     }
-    let parts = collapse_values(collapse_in_lists(parts));
+    let parts = collapse_values(collapse_in_lists(parts, &in_lists(tokens)));
     render(&parts)
 }
 
-/// `IN (?, ?, ?)` and `IN ()` become `IN (?)`.
-fn collapse_in_lists(parts: Vec<KeyToken<'_>>) -> Vec<KeyToken<'_>> {
-    let mut out: Vec<KeyToken<'_>> = Vec::with_capacity(parts.len());
+/// `IN (?, ?, ?)` and `IN ()` become `IN (?)`; `lists` says where they are.
+fn collapse_in_lists<'a>(parts: Vec<KeyToken<'a>>, lists: &[InList]) -> Vec<KeyToken<'a>> {
+    let mut out: Vec<KeyToken<'a>> = Vec::with_capacity(parts.len());
+    let mut lists = lists.iter().peekable();
     let mut i = 0;
     while i < parts.len() {
-        out.push(parts[i].clone());
-        let opens = parts[i].text.eq_ignore_ascii_case("in")
-            && parts.get(i + 1).is_some_and(|p| p.text == "(");
-        i += 1;
-        if !opens {
-            continue;
-        }
-        let list = &parts[i + 1..];
-        let len = list
-            .iter()
-            .position(|p| p.text != "?" && p.text != ",")
-            .unwrap_or(list.len());
-        if list.get(len).is_some_and(|p| p.text == ")") {
-            out.push(parts[i].clone());
+        if let Some(list) = lists.next_if(|l| l.first == i) {
             out.push(KeyToken {
                 text: "?",
                 is_op: false,
             });
-            // Past the `(` and the list; the `)` is pushed next.
-            i += 1 + len;
+            i += list.len;
+            continue;
         }
+        out.push(parts[i].clone());
+        i += 1;
     }
     out
 }
@@ -435,7 +425,11 @@ fn read_table(tokens: &[Token<'_>], mut i: usize, names: &mut TableNames) -> usi
 /// `sql` itself, then `sql` with each `IN` list of placeholders at other lengths.
 pub(crate) fn variants(sql: &str, tokens: &[Token<'_>]) -> Vec<String> {
     let mut out = vec![sql.to_owned()];
-    for (start, end) in placeholder_lists(tokens) {
+    for (start, end) in in_lists(tokens)
+        .into_iter()
+        .filter(|l| l.placeholders)
+        .map(|l| entry_range(tokens, l))
+    {
         for len in LIST_LENGTHS {
             let list = vec!["?"; len].join(", ");
             let variant = format!("{}{list}{}", &sql[..start], &sql[end..]);
@@ -447,8 +441,19 @@ pub(crate) fn variants(sql: &str, tokens: &[Token<'_>]) -> Vec<String> {
     out
 }
 
-/// The byte ranges of the entries of every `IN (?, …)` list that holds only placeholders.
-fn placeholder_lists(tokens: &[Token<'_>]) -> Vec<(usize, usize)> {
+/// An `IN (…)` list that holds only placeholders or literals: the index of its first entry (the
+/// `)` for an empty list) and how many tokens its entries take.
+#[derive(Debug, Clone, Copy)]
+struct InList {
+    first: usize,
+    len: usize,
+    /// Whether every entry is a placeholder, so that a variant can write others in its place.
+    placeholders: bool,
+}
+
+/// Every `IN (…)` list of only placeholders and literals. An empty `IN ()` is one too. This is
+/// the one place that decides what counts as such a list, for the key and for the variants.
+fn in_lists(tokens: &[Token<'_>]) -> Vec<InList> {
     let mut lists = Vec::new();
     for (i, token) in tokens.iter().enumerate() {
         if !(token.is_word("in") && tokens.get(i + 1).is_some_and(|t| t.is_op("("))) {
@@ -457,12 +462,24 @@ fn placeholder_lists(tokens: &[Token<'_>]) -> Vec<(usize, usize)> {
         let list = &tokens[i + 2..];
         let len = list
             .iter()
-            .position(|t| t.kind != Kind::Param && !t.is_op(","))
+            .position(|t| !matches!(t.kind, Kind::Param | Kind::Literal) && !t.is_op(","))
             .unwrap_or(list.len());
-        if len == 0 || !list.get(len).is_some_and(|t| t.is_op(")")) {
-            continue;
+        if list.get(len).is_some_and(|t| t.is_op(")")) {
+            let placeholders = list[..len].iter().all(|t| t.kind != Kind::Literal);
+            lists.push(InList {
+                first: i + 2,
+                len,
+                placeholders,
+            });
         }
-        lists.push((list[0].start, list[len - 1].end()));
     }
     lists
+}
+
+/// The byte range of the entries of `list`; empty, just after the `(`, for an empty list.
+fn entry_range(tokens: &[Token<'_>], list: InList) -> (usize, usize) {
+    match list.len {
+        0 => (tokens[list.first - 1].end(), tokens[list.first - 1].end()),
+        n => (tokens[list.first].start, tokens[list.first + n - 1].end()),
+    }
 }

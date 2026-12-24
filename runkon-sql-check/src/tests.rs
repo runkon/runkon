@@ -156,6 +156,20 @@ fn a_list_is_also_explained_with_other_lengths() {
     assert_eq!(variants[2].matches('?').count(), 25);
 }
 
+/// An empty `IN ()` is a list for the key and for the variants alike.
+#[test]
+fn an_empty_list_is_one_list_for_the_key_and_the_variants() {
+    let empty = "DELETE FROM t WHERE a IN ()";
+    let one = "DELETE FROM t WHERE a IN (?)";
+    assert_eq!(
+        sql::key_of(&sql::tokenize(empty)),
+        sql::key_of(&sql::tokenize(one))
+    );
+    let variants = sql::variants(empty, &sql::tokenize(empty));
+    assert_eq!(variants.len(), 3);
+    assert_eq!(variants[1], "DELETE FROM t WHERE a IN (?)");
+}
+
 #[test]
 fn a_statement_that_cannot_be_explained_fails_only_for_a_big_table() {
     let found = problem("SELECT no_such_column FROM jobs").unwrap();

@@ -82,19 +82,22 @@ pub fn config(root: &Path) -> CheckConfig {
     config
 }
 
+/// An error as the text `BoxError` takes.
+fn text(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
 /// An in-memory database with the tables of runkon-flow, runkon-pool and runkon-queue, made by
 /// their own migrations on one connection, as a host that shares one database does.
 pub fn empty_database() -> Result<Connection, BoxError> {
     let conn = Arc::new(Mutex::new(Connection::open_in_memory()?));
     {
-        let flow = SqliteWorkflowPersistence::open_checked(Arc::clone(&conn))
-            .map_err(|e| e.to_string())?;
-        FlowSchemaStore::migrate(&flow).map_err(|e| e.to_string())?;
-        let pool =
-            SqlitePoolStore::open_checked(Arc::clone(&conn), vec![]).map_err(|e| e.to_string())?;
-        PoolSchemaStore::migrate(&pool).map_err(|e| e.to_string())?;
-        let queue = SqliteQueueStore::open_checked(Arc::clone(&conn)).map_err(|e| e.to_string())?;
-        QueueSchemaStore::migrate(&queue).map_err(|e| e.to_string())?;
+        let flow = SqliteWorkflowPersistence::open_checked(Arc::clone(&conn)).map_err(text)?;
+        FlowSchemaStore::migrate(&flow).map_err(text)?;
+        let pool = SqlitePoolStore::open_checked(Arc::clone(&conn), vec![]).map_err(text)?;
+        PoolSchemaStore::migrate(&pool).map_err(text)?;
+        let queue = SqliteQueueStore::open_checked(Arc::clone(&conn)).map_err(text)?;
+        QueueSchemaStore::migrate(&queue).map_err(text)?;
     }
     let conn = Arc::try_unwrap(conn)
         .map_err(|_| "a store kept the connection after its migration")?
