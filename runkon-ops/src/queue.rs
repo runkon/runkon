@@ -307,9 +307,11 @@ where
     /// The pause of `item`'s phase run, when that run is paused: one read of the run, only
     /// for an item in a phase. A read that fails shows no pause.
     fn run_paused(&self, item: &QueueItem<P>) -> Option<runkon_queue::RunPause> {
-        let run_id = item.phase_run()?;
+        let PhaseState::InPhase { run_id: Some(run_id), .. } = &item.phase else {
+            return None;
+        };
         let run = self.stores.runs.get_run(run_id).ok().flatten()?;
-        if run.status != runkon_flow::types::WorkflowRunStatus::Waiting {
+        if run.status != runkon_flow::status::WorkflowRunStatus::Waiting {
             return None;
         }
         run.waiting_on.as_ref().and_then(runkon_queue::RunPause::of)
