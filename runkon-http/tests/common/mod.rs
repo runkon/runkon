@@ -14,7 +14,9 @@ use chrono::{DateTime, Duration, Utc};
 use futures_util::StreamExt;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_http::{Action, Actor, Authorizer, Denied, Ops};
-use runkon_ops::{ItemAction, ItemText, OpsHost, PoolOps, QueueOps, Refusal, RefusalCode};
+use runkon_ops::{
+    ItemAction, ItemText, OpsHost, PoolOps, QueueAction, QueueOps, Refusal, RefusalCode,
+};
 use runkon_pool::{
     Fenced, Holder, InMemoryPoolStore, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus,
     PoolStore,
@@ -99,7 +101,8 @@ pub struct TicketDetail {
 }
 
 /// The test host: tickets of the repository `shop`. It adds a ticket once, by its number, but
-/// not ticket 0. It allows nothing on ticket 2, nor closing an item by hand.
+/// not ticket 0. It allows nothing on ticket 2, nor closing an item by hand, nor a pause
+/// longer than [`MAX_PAUSE_HOURS`] or with a reason longer than [`MAX_PAUSE_REASON`].
 pub struct Tickets;
 
 /// The test host's refusal.
@@ -108,6 +111,12 @@ pub const MAX_NOTE: usize = 200;
 
 /// How long a being-fixed mark of [`Tickets`] may last, in days.
 pub const MAX_MARK_DAYS: i64 = 7;
+
+/// How long a pause of [`Tickets`] may last, in hours.
+pub const MAX_PAUSE_HOURS: i64 = 24;
+
+/// The longest reason [`Tickets`] takes on a pause, in characters.
+pub const MAX_PAUSE_REASON: usize = 200;
 
 pub fn not_allowed(why: &str) -> Refusal {
     Refusal::new(RefusalCode::NotAllowed, why)
@@ -148,6 +157,26 @@ impl OpsHost<Ticket> for Tickets {
             }
             _ => Ok(()),
         }
+    }
+
+    fn may_change_queue(&self, action: &QueueAction) -> Result<(), Refusal> {
+        let QueueAction::Pause { request } = action else {
+            return Ok(());
+        };
+        if request
+            .until
+            .is_some_and(|until| until > Utc::now() + Duration::hours(MAX_PAUSE_HOURS))
+        {
+            return Err(not_allowed(&format!(
+                "a pause lasts at most {MAX_PAUSE_HOURS} hours"
+            )));
+        }
+        if request.reason.chars().count() > MAX_PAUSE_REASON {
+            return Err(not_allowed(&format!(
+                "a pause's reason is at most {MAX_PAUSE_REASON} characters"
+            )));
+        }
+        Ok(())
     }
 
     fn item(&self, item: &QueueItem<Ticket>) -> ItemText<TicketDetail> {

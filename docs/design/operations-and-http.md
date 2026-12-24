@@ -75,6 +75,9 @@ pub trait OpsHost<P>: Send + Sync {
     fn blocker(&self, item: &QueueItem<P>, blocker: &ItemRef) -> BlockerStatus;
     fn may(&self, item: &QueueItem<P>, action: ItemAction) -> Result<(), Refusal>;
     fn run_label(&self, run: &WorkflowRun) -> Option<String>;
+    fn retry_options(&self, item: &QueueItem<P>) -> Option<Vec<RetryOption>>;
+    fn may_change_queue(&self, action: &QueueAction) -> Result<(), Refusal>;
+    fn queue_changed(&self, action: &QueueAction);
 }
 ```
 
@@ -83,6 +86,10 @@ It is a trait of its own and not part of `QueueHost`, because the two are used i
 **Reads must be quick.** `item`, `blocker` and `run_label` are called for every row of a list, so they read the host's own database and never the network. A host whose blockers live in a remote tracker answers from what it last stored.
 
 `may` is where a host refuses an action on an item for its own reasons (don't remove an item while its PR is open, say). runkon's own checks run as well; a host can add a refusal but not lift one.
+
+`retry_options` says which retries a parked item offers now, when that depends on what happened since the park (a run that can no longer be resumed, a sign-off still missing). `None` keeps the stored options; a list replaces them, the recommended one first, wherever they are read: the views, `retry`, `set_after` of a parked item, `RunOps::resume` of a queued run and `needs_person`. It is never stored, and it is called for every parked row, so it reads local data only, as `item` does.
+
+`may_change_queue` is asked about a person's change of the whole queue, a `QueueAction` (`Pause { request }`, `Resume`, `StopRunner`, `CancelStop`, `DropHolds`), after runkon's own checks and before the write, and can only add a refusal: a pause too long, say. `queue_changed` is told once after the write was stored, for the host's own notes and wake-ups, and not after a refusal or when nothing was written.
 
 ## Operations
 
@@ -146,9 +153,9 @@ The proposal is a `PoolId` worked out from the key: letters, digits and `:`, `.`
 | `mark_being_fixed`, `clear_being_fixed` | item id, by whom, until | the item | `item_not_found`, `item_not_parked` |
 | `set_base_conflict`, `clear_base_conflict` (the host's own, no route) | item id, the conflicting files | the item; whether there was a mark | `item_not_found`, `item_done`, `item_parked` (set only) |
 | `send_back` (the host's own, no route) | item id, the earlier phase, the host's reason | the item; the `queue.item_sent_back` event (or the park's, past the phase's limit) for the host to deliver | `item_not_found`, `item_done`, `item_parked`, `invalid_send_back` |
-| `pause`, `resume` | reason, until, `PauseAllow` | the pause in force, or the one cleared | `invalid_pause` |
-| `stop_runner`, `cancel_stop` | none | whether a runner was live; whether a stop was withdrawn | `stop_already_delivered` |
-| `drop_holds` | none | whether a runner was live | none |
+| `pause`, `resume` | reason, until, `PauseAllow` | the pause in force, or the one cleared | `invalid_pause`, the host's |
+| `stop_runner`, `cancel_stop` | none | whether a runner was live; whether a stop was withdrawn | `stop_already_delivered`, the host's |
+| `drop_holds` | none | whether a runner was live | the host's |
 
 `ItemView` has the fields runkon knows (id, position, phase, step, run, attempts, park with its options, `base_conflict`, `wait`, claim times) and one `detail` field with the host's `ItemDetail`. `base_conflict` is the host's mark that merging the new base conflicts, for its merge to resolve at the item's turn: the files and when they were found. It shows as the `base_conflict` wait, needs no person, and changes neither the item's place nor its turn. Setting and clearing it are the host's calls, so they don't ask `OpsHost::may`. `send_backs` lists every time the item was sent back to an earlier phase, oldest first, with the phases, the run, the time and the host's reason; `send_back` sends a waiting item back, as the host's call too.
 
