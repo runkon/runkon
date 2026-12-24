@@ -21,7 +21,7 @@ The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/
 | `POST /queue/move` | move items as one block: `{"items": ["01J…"], "place": {"before": "01J…"}}` | `anchor_not_found`, `invalid_placement` |
 | `POST /queue/remove` | remove items, all or none: `{"items": ["01J…"]}` | `item_in_flight`, `changed_meanwhile` |
 | `POST /queue/{item}/retry` | retry a parked item: `{"option": {"option": "start_over"}}`, where `option` is optional | `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
-| `POST /queue/{item}/after` | hold an item until another is done: `{"other": "01J…"}`, and for a parked item an `option` to retry with then | `item_done`, `invalid_after`, `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
+| `POST /queue/{item}/after` | hold an item until another is done: `{"other": "01J…"}`, and for a parked item an `option` to retry with then; `"phase": "merge"` holds only that phase, and `"accept_done": true` accepts an item already done (released at the runner's next poll) | `item_done`, `invalid_after`, `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
 | `DELETE /queue/{item}/after` | end the hold | `item_parked`, `item_done`, `no_after_hold`, `changed_meanwhile` |
 | `POST /queue/{item}/fixing` | mark a parked item as being fixed by the caller: `{"note": "…", "until": "…"}` | `item_not_parked`, `invalid_until`, `changed_meanwhile` |
 | `DELETE /queue/{item}/fixing` | clear the mark | `item_not_parked`, `changed_meanwhile` |

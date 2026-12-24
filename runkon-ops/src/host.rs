@@ -2,7 +2,8 @@
 
 use runkon_flow::types::WorkflowRun;
 use runkon_queue::{
-    BlockerStatus, ItemId, ItemRef, NewItem, PhaseDef, PoolKey, QueueItem, RetryOption,
+    BlockerStatus, ItemId, ItemRef, NewItem, PhaseDef, PhaseName, PoolKey, QueueItem,
+    RetryOption,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -115,9 +116,14 @@ pub enum ItemAction {
     SetAfter {
         /// The item it waits for.
         other: ItemId,
-        /// For a parked item, the retry option applied once `other` is done; `None` for an
-        /// item that isn't parked, which carries on where it is.
+        /// For a parked item, the retry option: applied once `other` is done, or now when
+        /// the hold names a `phase`. `None` for an item that isn't parked, which carries on
+        /// where it is.
         then: Option<RetryOption>,
+        /// The phase the hold keeps back, or `None` for whichever phase it starts next.
+        phase: Option<PhaseName>,
+        /// Whether an `other` that is already done is accepted.
+        accept_done: bool,
     },
     /// Release it from its `after` hold now.
     ReleaseAfter,

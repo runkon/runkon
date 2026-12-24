@@ -5,6 +5,16 @@
 //! when the other item fails, leaves the queue or needs a person. An item whose run only
 //! waits at a gate keeps holding (the gate is part of a run that is still going), and so
 //! does a parked item with a being-fixed mark that still counts.
+//!
+//! A hold may name one of the item's phases ([`After::phase`]). The item then runs its
+//! earlier phases as usual and waits only before that phase
+//! ([`after_applies`](QueueItem::after_applies)). Before it, a hold whose other item is done
+//! is released at once, and one that ended doesn't park the item: it does so once the
+//! item reaches the held phase.
+//!
+//! A target that is already done is refused unless the hold accepts one
+//! ([`AfterHold::accepting_done`]); such a hold is released at the runner's next poll, as
+//! when the other item finishes after the hold is set.
 
 use std::collections::HashSet;
 
@@ -15,8 +25,9 @@ use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::item::{ItemId, QueueItem};
 use crate::park::{ParkReason, RetryOption};
+use crate::phase::PhaseName;
 use crate::remember::PhaseMemo;
-use crate::state::PhaseState;
+use crate::state::{PhaseState, PhaseStep};
 
 /// An item's hold on another item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,8 +38,50 @@ pub struct After {
     /// What to do when that item is done: the retry option a person chose with the hold,
     /// or `None` to carry on where the item is.
     pub then: Option<RetryOption>,
+    /// The phase the hold keeps back, or `None` for whichever phase the item starts next.
+    /// With a phase, the item runs its earlier phases as usual and waits before this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<PhaseName>,
     /// When the hold was set.
     pub since: DateTime<Utc>,
+}
+
+/// A hold to set with [`set_after_hold`](QueueItem::set_after_hold) or
+/// [`retry_after_hold`](QueueItem::retry_after_hold): the item to wait for, the phase to
+/// hold, if any, and whether a target that is already done is accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfterHold {
+    /// The item to wait for.
+    pub item: ItemId,
+    /// The phase to hold, or `None` for whichever phase the item starts next.
+    pub phase: Option<PhaseName>,
+    /// Accept a target that is already done: the hold is set, and the runner's next poll
+    /// releases it as when the target finishes meanwhile. Otherwise a done target is
+    /// refused.
+    pub accept_done: bool,
+}
+
+impl AfterHold {
+    /// A hold on `item`, on whichever phase the item starts next, refusing a done target.
+    pub fn on(item: ItemId) -> Self {
+        Self {
+            item,
+            phase: None,
+            accept_done: false,
+        }
+    }
+
+    /// Hold only the phase `phase`.
+    pub fn at_phase(mut self, phase: impl Into<PhaseName>) -> Self {
+        self.phase = Some(phase.into());
+        self
+    }
+
+    /// Accept a target that is already done.
+    pub fn accepting_done(mut self) -> Self {
+        self.accept_done = true;
+        self
+    }
 }
 
 /// How a hold ended without the other item finishing.
@@ -105,12 +158,13 @@ pub fn after_status<Q>(
     }
 }
 
-/// Check that `item` may wait for `other`: not itself, `other` in the queue and not done,
-/// and no cycle through the targets' own holds. `lookup` reads an item's target facts,
-/// `None` when it isn't in the queue.
+/// Check that `item` may wait for `other`: not itself, `other` in the queue and, unless
+/// `accept_done`, not done, and no cycle through the targets' own holds (with a phase or
+/// not). `lookup` reads an item's target facts, `None` when it isn't in the queue.
 fn check_after(
     item: ItemId,
     other: ItemId,
+    accept_done: bool,
     mut lookup: impl FnMut(&ItemId) -> Result<Option<AfterTarget>, QueueError>,
 ) -> Result<(), QueueError> {
     if other == item {
@@ -120,7 +174,7 @@ fn check_after(
     }
     let target = lookup(&other)?
         .ok_or_else(|| QueueError::InvalidAfter(format!("item {other} is not in the queue")))?;
-    if target.done {
+    if target.done && !accept_done {
         return Err(QueueError::InvalidAfter(format!(
             "item {other} is already done"
         )));
@@ -141,40 +195,97 @@ fn check_after(
     Ok(())
 }
 
+/// Check that an item with `phases`, standing at `state`, is still before `phase`: the
+/// phase is in its plan, and the item isn't done, past the phase, or running or gated in
+/// it. Waiting in the phase with no run counts as before it.
+fn check_after_phase(
+    item: ItemId,
+    phases: &[PhaseName],
+    state: &PhaseState,
+    phase: &PhaseName,
+) -> Result<(), QueueError> {
+    let Some(held) = phases.iter().position(|p| p == phase) else {
+        return Err(QueueError::InvalidAfter(format!(
+            "item {item} has no phase {phase}"
+        )));
+    };
+    let past = |state: &PhaseState| {
+        QueueError::InvalidAfter(format!(
+            "item {item} is {}, past phase {phase}, so it can't hold it",
+            state.describe()
+        ))
+    };
+    match state {
+        PhaseState::Pending => Ok(()),
+        PhaseState::Done { .. } => Err(past(state)),
+        PhaseState::InPhase { name, step, .. } => {
+            let Some(current) = phases.iter().position(|p| p == name) else {
+                return Err(QueueError::InvalidAfter(format!(
+                    "item {item} is {}, which isn't in its plan, so it can't hold phase {phase}",
+                    state.describe()
+                )));
+            };
+            match (current.cmp(&held), step) {
+                (std::cmp::Ordering::Less, _) => Ok(()),
+                (std::cmp::Ordering::Greater, _) | (_, PhaseStep::Done) => Err(past(state)),
+                (_, PhaseStep::Waiting) => Ok(()),
+                (_, PhaseStep::Running | PhaseStep::Gated { .. }) => {
+                    Err(QueueError::InvalidAfter(format!(
+                        "item {item} is already {}, so it can't hold that phase",
+                        state.describe()
+                    )))
+                }
+            }
+        }
+    }
+}
+
 impl<P> QueueItem<P> {
-    /// Hold the item until `other` is done, then carry on where it is.
-    ///
-    /// `lookup` reads another item's [`AfterTarget`] (from a store, or a list in a test),
-    /// `None` when it isn't in the queue. Replaces any earlier hold.
-    ///
-    /// Errors: [`QueueError::InvalidAfter`] for the item itself, a missing or done target,
-    /// or a cycle; [`QueueError::InvalidTransition`] when the item is parked (use
-    /// [`retry_after`](Self::retry_after)) or done; and `lookup`'s own errors.
+    /// Hold the item until `other` is done, then carry on where it is: as
+    /// [`set_after_hold`](Self::set_after_hold) with [`AfterHold::on`]`(other)`.
     pub fn set_after(
         &mut self,
         other: ItemId,
         lookup: impl FnMut(&ItemId) -> Result<Option<AfterTarget>, QueueError>,
         now: DateTime<Utc>,
     ) -> Result<(), QueueError> {
+        self.set_after_hold(AfterHold::on(other), lookup, now)
+    }
+
+    /// Hold the item until `hold.item` is done, then carry on where it is. With
+    /// `hold.phase`, the item runs its earlier phases as usual and waits before that phase.
+    ///
+    /// `lookup` reads another item's [`AfterTarget`] (from a store, or a list in a test),
+    /// `None` when it isn't in the queue. Replaces any earlier hold.
+    ///
+    /// Errors: [`QueueError::InvalidAfter`] for the item itself, a missing target, a done
+    /// target unless `hold.accept_done`, a cycle, a phase the item doesn't have, and a phase
+    /// the item is running or gated in, or is past; [`QueueError::InvalidTransition`] when
+    /// the item is parked (use [`retry_after_hold`](Self::retry_after_hold)) or done; and
+    /// `lookup`'s own errors. Nothing changes on error.
+    pub fn set_after_hold(
+        &mut self,
+        hold: AfterHold,
+        lookup: impl FnMut(&ItemId) -> Result<Option<AfterTarget>, QueueError>,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
         self.ensure_movable("wait for another item")?;
-        check_after(self.id, other, lookup)?;
+        check_after(self.id, hold.item, hold.accept_done, lookup)?;
+        if let Some(phase) = &hold.phase {
+            check_after_phase(self.id, &self.phases, &self.phase, phase)?;
+        }
         self.after = Some(After {
-            item: other,
+            item: hold.item,
             then: None,
+            phase: hold.phase,
             since: now,
         });
         Ok(())
     }
 
     /// A person retries the parked item with `option` once `other` is done (`retry
-    /// --after`). The option must be offered, as for [`retry`](Self::retry).
-    ///
-    /// Clears the park and the attempts, sets the current phase waiting with no run, and
-    /// holds the item on `other` with `then = option`, which
-    /// [`release_after`](Self::release_after) applies. No event: the retry's event comes
-    /// at release.
-    ///
-    /// Errors: those of [`retry`](Self::retry) and [`set_after`](Self::set_after).
+    /// --after`): as [`retry_after_hold`](Self::retry_after_hold) with
+    /// [`AfterHold::on`]`(other)`.
     pub fn retry_after(
         &mut self,
         option: RetryOption,
@@ -182,8 +293,45 @@ impl<P> QueueItem<P> {
         lookup: impl FnMut(&ItemId) -> Result<Option<AfterTarget>, QueueError>,
         now: DateTime<Utc>,
     ) -> Result<Vec<QueueEvent>, QueueError> {
+        self.retry_after_hold(option, AfterHold::on(other), lookup, now)
+    }
+
+    /// A person retries the parked item with `option` and holds it on `hold.item`. The
+    /// option must be offered, as for [`retry`](Self::retry).
+    ///
+    /// Without a phase, clears the park and the attempts, sets the current phase waiting
+    /// with no run, and holds the item with `then = option`, which
+    /// [`release_after`](Self::release_after) applies. No event: the retry's event comes
+    /// at release.
+    ///
+    /// With `hold.phase`, the retry is applied now, as [`retry`](Self::retry) does (with
+    /// its events), and the item keeps a plain hold on that phase (`then = None`). The phase
+    /// must be one the item is still before once the retry is applied.
+    ///
+    /// Errors: those of [`retry`](Self::retry) and [`set_after_hold`](Self::set_after_hold),
+    /// with a phase hold refused for [`RetryOption::CloseAsDone`]. Nothing changes on error.
+    pub fn retry_after_hold(
+        &mut self,
+        option: RetryOption,
+        hold: AfterHold,
+        lookup: impl FnMut(&ItemId) -> Result<Option<AfterTarget>, QueueError>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
         self.check_retry(&option)?;
-        check_after(self.id, other, lookup)?;
+        check_after(self.id, hold.item, hold.accept_done, lookup)?;
+        if let Some(phase) = hold.phase {
+            check_after_phase(self.id, &self.phases, &self.retried_state(&option), &phase)?;
+            self.park = None;
+            self.attempts.clear();
+            let events = self.apply_retry(option, now)?;
+            self.after = Some(After {
+                item: hold.item,
+                then: None,
+                phase: Some(phase),
+                since: now,
+            });
+            return Ok(events);
+        }
         self.park = None;
         self.attempts.clear();
         if let PhaseState::InPhase { name, .. } = &self.phase {
@@ -200,11 +348,53 @@ impl<P> QueueItem<P> {
             self.phase = PhaseState::waiting(name.clone(), None, memo);
         }
         self.after = Some(After {
-            item: other,
+            item: hold.item,
             then: Some(option),
+            phase: None,
             since: now,
         });
         Ok(Vec::new())
+    }
+
+    /// Where the item would stand once `option` is applied, for the phase check: its
+    /// name and step only.
+    fn retried_state(&self, option: &RetryOption) -> PhaseState {
+        match option {
+            RetryOption::CloseAsDone => PhaseState::Done {
+                closed_by_person: true,
+                at: self.updated_at,
+            },
+            RetryOption::StartOver => match self.phases.first() {
+                Some(first) => PhaseState::in_phase(first.clone(), PhaseStep::Waiting),
+                None => PhaseState::Pending,
+            },
+            RetryOption::ResumeFrom { .. } | RetryOption::RunPhaseAgain => match &self.phase {
+                PhaseState::InPhase { name, .. } => {
+                    PhaseState::in_phase(name.clone(), PhaseStep::Waiting)
+                }
+                other => other.clone(),
+            },
+        }
+    }
+
+    /// Whether the item's `after` hold keeps back the phase it works in next: a hold with
+    /// no phase always does; one with a phase does once the item's
+    /// [`next_phase`](Self::next_phase) is that phase or a later one in its plan (also when
+    /// the item has no next phase, or the held phase isn't in its plan). `false` with no
+    /// hold.
+    pub fn after_applies(&self) -> bool {
+        let Some(after) = &self.after else {
+            return false;
+        };
+        let Some(phase) = &after.phase else {
+            return true;
+        };
+        let Some(held) = self.phases.iter().position(|p| p == phase) else {
+            return true;
+        };
+        self.next_phase()
+            .and_then(|next| self.phases.iter().position(|p| p == next))
+            .is_none_or(|next| next >= held)
     }
 
     /// The other item is done: drop the hold and apply its `then` option, if any.
@@ -294,6 +484,7 @@ mod tests {
         After {
             item: other.id,
             then: None,
+            phase: None,
             since: t0(),
         }
     }
@@ -373,6 +564,7 @@ mod tests {
         let after = After {
             item: b.id,
             then: None,
+            phase: None,
             since: t0(),
         };
         assert_eq!(after_status(&after, Some(&b), t0()), AfterStatus::Holding);
@@ -560,5 +752,249 @@ mod tests {
             "{events:?}"
         );
         assert_eq!(a.park.unwrap().reason, expected);
+    }
+
+    fn invalid_after(result: Result<(), QueueError>) -> String {
+        match result {
+            Err(QueueError::InvalidAfter(message)) => message,
+            other => panic!("expected InvalidAfter, got {other:?}"),
+        }
+    }
+
+    /// `a` moved into phase `phase` at `step`.
+    fn at(a: &mut QueueItem<()>, phase: &str, step: PhaseStep) {
+        a.phase = PhaseState::in_phase(phase, step);
+    }
+
+    /// `a` parked in its first phase after a failed run.
+    fn parked(a: &mut QueueItem<()>) {
+        a.advance(t0()).unwrap();
+        a.phase_started("run-a", t0()).unwrap();
+        a.park(failed(), t0()).unwrap();
+    }
+
+    #[test]
+    fn a_hold_can_name_a_phase() {
+        let (mut a, b, items) = two();
+        a.set_after_hold(AfterHold::on(b.id).at_phase("finish"), lookup(&items), t0())
+            .unwrap();
+        let after = a.after.clone().unwrap();
+        assert_eq!(after.phase, Some(PhaseName::new("finish")));
+        assert_eq!(after.then, None);
+    }
+
+    #[test]
+    fn a_hold_on_a_phase_the_item_lacks_is_refused() {
+        let (mut a, b, items) = two();
+        let message = invalid_after(a.set_after_hold(
+            AfterHold::on(b.id).at_phase("merge"),
+            lookup(&items),
+            t0(),
+        ));
+        assert!(message.contains("has no phase merge"), "{message}");
+        assert_eq!(a.after, None);
+    }
+
+    #[test]
+    fn a_hold_on_a_phase_the_item_is_in_is_refused() {
+        for step in [PhaseStep::Running, PhaseStep::Gated { gate: None }] {
+            let (mut a, b, items) = two();
+            at(&mut a, "run", step);
+            let message = invalid_after(a.set_after_hold(
+                AfterHold::on(b.id).at_phase("run"),
+                lookup(&items),
+                t0(),
+            ));
+            assert!(message.contains("already"), "{message}");
+            assert!(message.contains("in phase run"), "{message}");
+            assert_eq!(a.after, None);
+        }
+    }
+
+    #[test]
+    fn a_hold_on_a_phase_the_item_is_past_is_refused() {
+        for (phase, step) in [
+            ("finish", PhaseStep::Waiting),
+            ("run", PhaseStep::Done),
+            ("finish", PhaseStep::Running),
+        ] {
+            let (mut a, b, items) = two();
+            at(&mut a, phase, step);
+            let message = invalid_after(a.set_after_hold(
+                AfterHold::on(b.id).at_phase("run"),
+                lookup(&items),
+                t0(),
+            ));
+            assert!(message.contains("past phase run"), "{message}");
+            assert_eq!(a.after, None);
+        }
+    }
+
+    #[test]
+    fn a_hold_on_the_phase_the_item_waits_in_or_a_later_one_is_allowed() {
+        for (phase, step, held) in [
+            ("run", PhaseStep::Waiting, "run"),
+            ("check", PhaseStep::Running, "run"),
+            ("check", PhaseStep::Done, "finish"),
+        ] {
+            let (mut a, b, items) = two();
+            at(&mut a, phase, step);
+            a.set_after_hold(AfterHold::on(b.id).at_phase(held), lookup(&items), t0())
+                .unwrap();
+            assert_eq!(a.after.unwrap().phase, Some(PhaseName::new(held)));
+        }
+    }
+
+    #[test]
+    fn a_done_target_is_accepted_only_when_asked() {
+        let (mut a, mut b, mut items) = two();
+        b.close_as_done(t0()).unwrap();
+        items.insert(b.id, b.clone());
+        let message = invalid_after(a.set_after_hold(AfterHold::on(b.id), lookup(&items), t0()));
+        assert!(message.contains("already done"), "{message}");
+        a.set_after_hold(AfterHold::on(b.id).accepting_done(), lookup(&items), t0())
+            .unwrap();
+        assert_eq!(a.after, Some(hold_on(&b)));
+        assert_eq!(
+            after_status(a.after.as_ref().unwrap(), Some(&b), t0()),
+            AfterStatus::Released
+        );
+    }
+
+    #[test]
+    fn a_missing_target_or_the_item_itself_is_refused_even_accepting_done() {
+        let (mut a, _, items) = two();
+        let hold = AfterHold::on(ItemId::new()).accepting_done();
+        invalid_after(a.set_after_hold(hold, lookup(&items), t0()));
+        let hold = AfterHold::on(a.id).accepting_done();
+        invalid_after(a.set_after_hold(hold, lookup(&items), t0()));
+        assert_eq!(a.after, None);
+    }
+
+    #[test]
+    fn a_parked_item_given_a_phase_is_retried_now_and_keeps_a_plain_hold() {
+        let (mut a, b, items) = two();
+        parked(&mut a);
+        let hold = AfterHold::on(b.id).at_phase("finish");
+        let events = a
+            .retry_after_hold(RetryOption::RunPhaseAgain, hold, lookup(&items), t0())
+            .unwrap();
+        assert_eq!(events[0].name(), "queue.item_retried");
+        assert!(!a.is_parked());
+        assert_eq!(a.current_phase(), Some(&PhaseName::new("check")));
+        let after = a.after.clone().unwrap();
+        assert_eq!(
+            (after.item, after.then, after.phase),
+            (b.id, None, Some(PhaseName::new("finish")))
+        );
+        assert!(!a.after_applies(), "the earlier phase runs");
+    }
+
+    #[test]
+    fn a_parked_item_given_an_unknown_phase_or_a_close_is_refused_unchanged() {
+        let (mut a, b, items) = two();
+        parked(&mut a);
+        let before = a.clone();
+        let hold = AfterHold::on(b.id).at_phase("merge");
+        let result = a
+            .retry_after_hold(RetryOption::RunPhaseAgain, hold, lookup(&items), t0())
+            .map(drop);
+        assert!(invalid_after(result).contains("has no phase merge"));
+        let hold = AfterHold::on(b.id).at_phase("finish");
+        let result = a
+            .retry_after_hold(RetryOption::CloseAsDone, hold, lookup(&items), t0())
+            .map(drop);
+        assert!(invalid_after(result).contains("past phase finish"));
+        assert_eq!(a, before);
+    }
+
+    #[test]
+    fn a_parked_item_accepting_a_done_target_is_released_with_its_retry() {
+        let (mut a, mut b, mut items) = two();
+        b.close_as_done(t0()).unwrap();
+        items.insert(b.id, b.clone());
+        parked(&mut a);
+        assert!(a
+            .retry_after(RetryOption::RunPhaseAgain, b.id, lookup(&items), t0())
+            .is_err());
+        assert!(a.is_parked());
+        let hold = AfterHold::on(b.id).accepting_done();
+        let events = a
+            .retry_after_hold(RetryOption::RunPhaseAgain, hold, lookup(&items), t0())
+            .unwrap();
+        assert!(events.is_empty(), "the retry's event comes at release");
+        let status = after_status(a.after.as_ref().unwrap(), Some(&b), t0());
+        assert_eq!(status, AfterStatus::Released);
+        let events = a.release_after(t0()).unwrap();
+        assert_eq!(events[0].name(), "queue.item_retried");
+    }
+
+    #[test]
+    fn a_cycle_through_a_hold_with_a_phase_is_refused() {
+        // b holds a's `finish`; a waiting for b closes the cycle.
+        let (mut a, mut b, mut items) = two();
+        b.set_after_hold(AfterHold::on(a.id).at_phase("finish"), lookup(&items), t0())
+            .unwrap();
+        items.insert(b.id, b.clone());
+        let message = invalid_after(a.set_after(b.id, lookup(&items), t0()));
+        assert!(message.contains("cycle"), "{message}");
+        let message = invalid_after(a.set_after_hold(
+            AfterHold::on(b.id).at_phase("run"),
+            lookup(&items),
+            t0(),
+        ));
+        assert!(message.contains("cycle"), "{message}");
+
+        // Through a chain: c holds b's `run`, b holds a's `finish`.
+        let mut c = item();
+        c.after = Some(After {
+            phase: Some("run".into()),
+            ..hold_on(&b)
+        });
+        items.insert(c.id, c.clone());
+        let message = invalid_after(a.set_after_hold(
+            AfterHold::on(c.id).at_phase("finish"),
+            lookup(&items),
+            t0(),
+        ));
+        assert!(message.contains("cycle"), "{message}");
+        assert_eq!(a.after, None);
+    }
+
+    #[test]
+    fn a_hold_with_a_phase_applies_from_that_phase_on() {
+        let (mut a, b, _) = two();
+        assert!(!a.after_applies(), "no hold");
+        a.after = Some(hold_on(&b));
+        assert!(a.after_applies(), "a plain hold always applies");
+        a.after = Some(After {
+            phase: Some("run".into()),
+            ..hold_on(&b)
+        });
+        assert!(!a.after_applies(), "pending: check comes first");
+        for (phase, step, applies) in [
+            ("check", PhaseStep::Waiting, false),
+            ("check", PhaseStep::Running, false),
+            ("check", PhaseStep::Done, true),
+            ("run", PhaseStep::Waiting, true),
+            ("finish", PhaseStep::Waiting, true),
+        ] {
+            at(&mut a, phase, step.clone());
+            assert_eq!(a.after_applies(), applies, "{phase} {step:?}");
+        }
+        a.after = Some(After {
+            phase: Some("unknown".into()),
+            ..hold_on(&b)
+        });
+        assert!(a.after_applies(), "a phase not in the plan applies at once");
+    }
+
+    #[test]
+    fn a_hold_without_a_phase_stores_as_before() {
+        let (_, b, _) = two();
+        let json = serde_json::to_value(hold_on(&b)).unwrap();
+        assert!(json.get("phase").is_none(), "{json}");
+        let back: After = serde_json::from_value(json).unwrap();
+        assert_eq!(back, hold_on(&b));
     }
 }

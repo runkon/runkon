@@ -574,11 +574,13 @@ where
         self.release_place(place)
     }
 
-    /// Whether nothing holds `item` back: every blocker done, and no `after` hold. `by_id`
-    /// has the open items, so a blocker missing from it is done or has left the queue. An
-    /// `after` hold whose other item is done is released (applying its retry option), and
-    /// one that ended parks the item, keeping a copy of the other item's park reason; either
-    /// way the item is looked at again next poll.
+    /// Whether nothing holds `item` back: every blocker done, and no `after` hold that
+    /// applies to the phase it starts ([`QueueItem::after_applies`]). `by_id` has the open
+    /// items, so a blocker missing from it is done or has left the queue. An `after` hold
+    /// whose other item is done is released (applying its retry option), whether it applies
+    /// yet or not, and one that ended parks the item, keeping a copy of the other item's
+    /// park reason, once it applies; either way the item is looked at again next poll. A
+    /// hold on a later phase that holds or ended doesn't keep the item from this one.
     fn ready(
         &self,
         item: &StoredItem,
@@ -607,7 +609,9 @@ where
             false => self.stores.queue.get(&after.item)?,
         };
         let other = by_id.get(&after.item).copied().or(finished.as_ref());
+        let applies = item.after_applies();
         match after_status(after, other, now) {
+            AfterStatus::Holding | AfterStatus::Ended(_) if !applies => return Ok(true),
             AfterStatus::Holding => {}
             AfterStatus::Released => {
                 self.update_item(item, now, |it| it.release_after(now))?;

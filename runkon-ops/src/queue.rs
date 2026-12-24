@@ -262,10 +262,17 @@ where
         });
         let mut facts = WaitFacts {
             blockers: self.blockers(item, reading, decoded),
-            after: item
-                .after
-                .as_ref()
-                .map(|after| after_status(after, reading.get(&after.item), now)),
+            after: item.after.as_ref().map(|after| {
+                // `reading` has the open items only: read a missing target directly, so a
+                // done one reads as released, as the runner reads it, and not as gone. A
+                // failed read counts as gone, as a missing target did before.
+                let finished = match reading.get(&after.item) {
+                    Some(_) => None,
+                    None => self.stores.queue.get(&after.item).ok().flatten(),
+                };
+                let other = reading.get(&after.item).or(finished.as_ref());
+                after_status(after, other, now)
+            }),
             runner: reading
                 .record
                 .as_ref()

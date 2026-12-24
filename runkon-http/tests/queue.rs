@@ -294,6 +294,33 @@ async fn an_item_is_held_on_another_and_released() {
 }
 
 #[tokio::test]
+async fn an_item_is_held_before_one_phase_and_after_an_item_already_done() {
+    let router = changing(full_queue_ops());
+    let path = format!("/queue/{OPEN_ITEM}/after");
+    let body = json!({ "other": PARKED_ITEM, "phase": "merge" });
+    let reply = post(&router, &path, body).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["item"]["after"]["item"], PARKED_ITEM);
+    assert_eq!(reply.body["item"]["after"]["phase"], "merge");
+
+    // A phase the item doesn't have.
+    let body = json!({ "other": PARKED_ITEM, "phase": "deploy" });
+    let reply = post(&router, &path, body).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.code(), "invalid_after");
+
+    // A done item, refused unless the body accepts one.
+    let reply = post(&router, &path, json!({ "other": DONE_ITEM })).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.code(), "invalid_after");
+    let body = json!({ "other": DONE_ITEM, "accept_done": true });
+    let reply = post(&router, &path, body).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["item"]["after"]["item"], DONE_ITEM);
+    assert_eq!(reply.body["item"]["after"]["phase"], json!(null));
+}
+
+#[tokio::test]
 async fn the_queue_is_paused_and_resumed() {
     let router = changing(working_queue_ops());
     let body = json!({ "reason": "release", "allow": "finish_phases" });

@@ -785,6 +785,7 @@ mod tests {
         let hold = After {
             item: ItemId::new(),
             then: None,
+            phase: None,
             since: t0(),
         };
 

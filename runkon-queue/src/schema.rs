@@ -21,7 +21,8 @@ use crate::error::QueueError;
 ///   pool and workflow migrations create the same table).
 /// - 10: the items' base conflicts, which the host sets for its merge to resolve.
 /// - 11: the hold log: when the runner held each pool, as its heartbeats stored the holds.
-pub const QUEUE_SCHEMA_VERSION: i64 = 11;
+/// - 12: a column for the phase an `after` hold keeps back.
+pub const QUEUE_SCHEMA_VERSION: i64 = 12;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
