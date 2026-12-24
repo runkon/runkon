@@ -2930,8 +2930,9 @@ mod tests {
     #[cfg(feature = "sqlite")]
     #[test]
     fn progress_is_readable_while_the_step_runs_in_sqlite() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         crate::persistence_sqlite::create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         let persistence = Arc::new(
             crate::persistence_sqlite::SqliteWorkflowPersistence::from_shared_connection(Arc::new(
                 std::sync::Mutex::new(conn),

@@ -4,7 +4,7 @@
 mod common;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use runkon_flow::dsl::{
     AgentRef, ApprovalMode, GateNode, OnTimeout, ParallelNode, ScriptNode, WorkflowNode,
@@ -87,13 +87,14 @@ fn parallel_node(calls: &[&str]) -> WorkflowNode {
 /// Canonical schema on an in-memory connection with foreign keys on and CHECK
 /// constraints enforced, opened as a host does: `open_checked`, then `migrate`.
 fn sqlite_persistence() -> Arc<SqliteWorkflowPersistence> {
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = runkon_test_support::sql::memory_conn();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     let ignoring: i64 = conn
         .query_row("PRAGMA ignore_check_constraints", [], |r| r.get(0))
         .unwrap();
     assert_eq!(ignoring, 0, "CHECK constraints must be enforced");
-    let p = SqliteWorkflowPersistence::open_checked(Arc::new(Mutex::new(conn))).unwrap();
+    let conn = runkon_test_support::sql::shared(conn);
+    let p = SqliteWorkflowPersistence::open_checked(Arc::clone(&conn)).unwrap();
     p.migrate().unwrap();
     Arc::new(p)
 }

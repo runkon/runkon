@@ -11,7 +11,7 @@ use chrono::{Duration, Utc};
 use common::{
     disk_error, empty, full_queue_ops, json_request, phases, queue_ops, request, send, working_ops,
     working_queue_ops, Fixed, Reply, Ticket, Tickets, BUSY_ITEM, DONE_ITEM, MAX_MARK_DAYS,
-    MAX_NOTE, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
+    MAX_NOTE, MAX_PAUSE_HOURS, MAX_PAUSE_REASON, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
 };
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::WorkflowRunStatus;
@@ -389,6 +389,33 @@ async fn the_queue_is_paused_and_resumed() {
     let reply = send(&router, json_request("PUT", "/queue/pause", &empty_reason)).await;
     assert_eq!(reply.status, 422);
     assert_eq!(reply.code(), "invalid_pause");
+}
+
+#[tokio::test]
+async fn the_host_refuses_a_pause_by_its_length_and_by_its_reasons_length() {
+    let router = changing(working_queue_ops());
+    let too_long = (Utc::now() + Duration::hours(MAX_PAUSE_HOURS + 1)).to_rfc3339();
+    let bodies = [
+        json!({ "reason": "release", "until": too_long }),
+        json!({ "reason": "r".repeat(MAX_PAUSE_REASON + 1) }),
+    ];
+    for body in bodies {
+        let reply = send(&router, json_request("PUT", "/queue/pause", &body)).await;
+        assert_eq!(reply.status, 409, "{}", reply.body);
+        assert_eq!(reply.code(), "not_allowed");
+        // Nothing stored.
+        let listed = send(&router, get("/queue")).await;
+        assert_eq!(listed.status, 200, "{}", listed.body);
+        assert_eq!(listed.body["pause"], json!(null));
+    }
+
+    // Within both limits, it is stored.
+    let within = (Utc::now() + Duration::hours(MAX_PAUSE_HOURS - 1)).to_rfc3339();
+    let body = json!({ "reason": "r".repeat(MAX_PAUSE_REASON), "until": within });
+    let reply = send(&router, json_request("PUT", "/queue/pause", &body)).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let listed = send(&router, get("/queue")).await;
+    assert_eq!(listed.body["pause"]["reason"], "r".repeat(MAX_PAUSE_REASON));
 }
 
 #[tokio::test]

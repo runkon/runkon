@@ -18,15 +18,14 @@ mod in_memory {
 
 #[cfg(feature = "sqlite")]
 mod sqlite {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use runkon_pool::{PoolError, PoolSpec, SchemaStore, SqlitePoolStore, POOL_SCHEMA_VERSION};
 
     /// A migrated in-memory database, opened as a host does.
     fn sqlite_store(specs: Vec<PoolSpec>) -> SqlitePoolStore {
-        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory database");
-        let store =
-            SqlitePoolStore::open_checked(Arc::new(Mutex::new(conn)), specs).expect("open_checked");
+        let conn = runkon_test_support::sql::memory_shared();
+        let store = SqlitePoolStore::open_checked(conn, specs).expect("open_checked");
         store.migrate().expect("migrate");
         store
     }
@@ -35,9 +34,7 @@ mod sqlite {
     /// in; and the result of opening that database again the checked way.
     fn sqlite_newer_schema() -> (Result<SqlitePoolStore, PoolError>, SqlitePoolStore) {
         let specs = || vec![PoolSpec::new("agent", 1)];
-        let conn = Arc::new(Mutex::new(
-            rusqlite::Connection::open_in_memory().expect("open in-memory database"),
-        ));
+        let conn = runkon_test_support::sql::memory_shared();
         let raw = SqlitePoolStore::open_checked(Arc::clone(&conn), specs()).expect("open_checked");
         raw.migrate().expect("migrate");
         conn.lock()

@@ -598,7 +598,9 @@ impl RunOps {
     ///
     /// - **The root is the current run of an open queue item:** a
     ///   [`retry`](QueueOps::retry) of the item with [`RetryOption::ResumeFrom`], when it is
-    ///   parked with an offer to resume that run. The runner resumes it, and the result is
+    ///   parked with an offer to resume that run, among the options the host's
+    ///   [`OpsHost::retry_options`](crate::OpsHost::retry_options) answers or else the
+    ///   stored ones. The runner resumes it, and the result is
     ///   [`RunResumed::Runner`]. A `host` value is refused: the runner takes none.
     /// - **Any other run:** the host's hook, set with [`with_resume`](Self::with_resume),
     ///   when the root is `failed` or `stopped`, or hasn't ended and no engine holds it (its
@@ -743,7 +745,9 @@ impl RunOps {
             .about(IdKind::Item, item.id.to_string())
             .into());
         }
-        let offered = item.park.as_ref().is_some_and(|park| {
+        // The options the park offers now, the host's or the stored ones.
+        let view = queue.changes.get(&item.id.to_string(), now)?;
+        let offered = view.park.as_ref().is_some_and(|park| {
             park.options.iter().any(
                 |option| matches!(option, RetryOption::ResumeFrom { run_id, .. } if run_id == root),
             )
@@ -883,7 +887,9 @@ impl RunOps {
     }
 
     /// What a person must act on, oldest first: each gate that waits for a person, and,
-    /// with a queue, each parked item nobody marked as being fixed.
+    /// with a queue, each parked item nobody marked as being fixed. An item's park shows
+    /// the options it offers now, the host's
+    /// ([`OpsHost::retry_options`](crate::OpsHost::retry_options)) or the stored ones.
     ///
     /// A gate is listed once, under its own run and step: a gate of a run under another one
     /// is listed with the run it is in, never again with an ancestor that shows its wait.

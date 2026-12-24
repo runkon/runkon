@@ -10212,6 +10212,7 @@ mod across_processes {
     use super::*;
     use runkon_pool::{SchemaStore as PoolSchemaStore, SqlitePoolStore, SqliteWakeSignal};
     use runkon_queue::{SchemaStore as QueueSchemaStore, SqliteQueueStore};
+    use runkon_test_support::sql::file_shared;
 
     struct Database {
         _dir: tempfile::TempDir,
@@ -10228,19 +10229,24 @@ mod across_processes {
         Database { _dir: dir, path }
     }
 
-    /// The other process's stores.
+    /// The other process's stores, each on a connection of its own as `open` makes it, whose
+    /// SQL the query plan check records.
     fn other(db: &Database) -> (SqlitePoolStore, SqliteQueueStore) {
         (
-            SqlitePoolStore::open(&db.path, pool_specs(1)).expect("open the pools"),
-            SqliteQueueStore::open(&db.path).expect("open the queue"),
+            SqlitePoolStore::open_checked(file_shared(&db.path), pool_specs(1))
+                .expect("open the pools"),
+            SqliteQueueStore::open_checked(file_shared(&db.path)).expect("open the queue"),
         )
     }
 
     /// The runner's process: its own stores on the file, the world's runs and host, and the
     /// wake signal of the file.
     fn sqlite_runner(w: &World, db: &Database) -> Runner<Value, FakeHost> {
-        let queue = Arc::new(SqliteQueueStore::open(&db.path).expect("open the queue"));
-        let pools = SqlitePoolStore::open(&db.path, pool_specs(1)).expect("open the pools");
+        let queue = Arc::new(
+            SqliteQueueStore::open_checked(file_shared(&db.path)).expect("open the queue"),
+        );
+        let pools = SqlitePoolStore::open_checked(file_shared(&db.path), pool_specs(1))
+            .expect("open the pools");
         Runner::start(
             RunnerStores {
                 queue: Arc::clone(&queue) as Arc<dyn QueueStore>,

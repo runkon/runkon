@@ -25,11 +25,11 @@ The operations of [`runkon-ops`](../runkon-ops/) as an [axum](https://crates.io/
 | `DELETE /queue/{item}/after` | end the hold | `item_parked`, `item_done`, `no_after_hold`, `changed_meanwhile` |
 | `POST /queue/{item}/fixing` | mark a parked item as being fixed by the caller: `{"note": "…", "until": "…"}` | `item_not_parked`, `invalid_until`, `changed_meanwhile` |
 | `DELETE /queue/{item}/fixing` | clear the mark | `item_not_parked`, `changed_meanwhile` |
-| `PUT /queue/pause` | pause the queue: `{"reason": "…", "until": "…", "allow": "finish_phases"}`, where `until` and `allow` are optional | `invalid_pause` |
-| `DELETE /queue/pause` | resume it | none |
-| `POST /queue/runner/stop` | ask the live runner to stop | none |
-| `POST /queue/runner/cancel-stop` | withdraw the stop before the runner is told | `stop_already_delivered` |
-| `POST /queue/runner/drop-holds` | drop the host's holds on starts | none |
+| `PUT /queue/pause` | pause the queue: `{"reason": "…", "until": "…", "allow": "finish_phases"}`, where `until` and `allow` are optional | `invalid_pause`, your `OpsHost::may_change_queue`'s |
+| `DELETE /queue/pause` | resume it | your `OpsHost::may_change_queue`'s |
+| `POST /queue/runner/stop` | ask the live runner to stop | your `OpsHost::may_change_queue`'s |
+| `POST /queue/runner/cancel-stop` | withdraw the stop before the runner is told | `stop_already_delivered`, your `OpsHost::may_change_queue`'s |
+| `POST /queue/runner/drop-holds` | drop the host's holds on starts | your `OpsHost::may_change_queue`'s |
 | `GET /runs` | a page of workflow runs, newest first: `?status=waiting,failed&workflow=…&roots=true&after=01J…&limit=50` | `invalid_cursor`, `invalid_limit` (`invalid_query` for a value it can't read) |
 | `GET /runs/{run}` | one run, with its steps and the runs it started | `run_not_found` |
 | `POST /runs/{run}/cancel` | cancel a run and the runs under it, or a `failed` or `stopped` run your `RunOps::with_planned_resume` hook plans to resume: `{"reason": "…"}`, where `reason` is optional | `run_not_found`, `run_ended`, `changed_meanwhile` |

@@ -165,7 +165,8 @@ mod sqlite {
     fn the_sqlite_store_raises_runkon_wake() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("queue.db");
-        let store = SqliteQueueStore::open(&path).expect("open");
+        let conn = runkon_test_support::sql::file_shared(&path);
+        let store = SqliteQueueStore::open_checked(conn).expect("open");
         store.migrate().expect("migrate");
         let signal = SqliteWakeSignal::open(&path).expect("open the signal");
         assert_eq!(signal.wake_count().expect("count"), 0);

@@ -153,6 +153,10 @@
 //! - **The host's own changes go in the same write.** [`OpsHost::change`] edits the item
 //!   that a person retries, holds, releases or marks, after runkon's change, and both are
 //!   stored in one fenced write. See [below](#the-hosts-own-changes-in-the-same-write).
+//! - **The host says which retries a parked item offers,** with
+//!   [`OpsHost::retry_options`], and takes part in a pause, a resume, a stop and a drop of
+//!   holds with [`OpsHost::may_change_queue`] and [`OpsHost::queue_changed`]. See
+//!   [below](#the-hosts-retry-options-and-its-part-in-queue-wide-changes).
 //! - **Lost races are tried again,** at most 5 times, each try reading and checking
 //!   everything again. Then the refusal is `changed_meanwhile`.
 //! - **`remove` is all or none,** and refuses an item whose run hasn't ended
@@ -350,6 +354,137 @@
 //! # }
 //! ```
 //!
+//! ## The host's retry options, and its part in queue-wide changes
+//!
+//! A host whose retries depend on what happened since an item was parked (a run that can no
+//! longer be resumed, a sign-off still missing) writes [`OpsHost::retry_options`]. Its list
+//! replaces the options stored with the park, the recommended one first, wherever they are
+//! read: the views, [`retry`](QueueOps::retry), [`set_after`](QueueOps::set_after) of a
+//! parked item, [`RunOps::resume`] of a queued run and [`RunOps::needs_person`]. It is
+//! never stored. It is called for every parked row of a view, so it must be quick and read
+//! local data only, as [`OpsHost::item`].
+//!
+//! [`OpsHost::may_change_queue`] is asked about a [`QueueAction`] after runkon's own checks
+//! and before the write, and can only add a refusal. [`OpsHost::queue_changed`] is told once
+//! after the write was stored, for the host's own notes and wake-ups; not after a refusal,
+//! nor when nothing was written. A host that writes neither behaves as before.
+//!
+//! ```
+//! use std::sync::{Arc, Mutex};
+//!
+//! use chrono::{Duration, Utc};
+//! use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+//! use runkon_ops::{
+//!     ItemText, OpError, OpsHost, PauseRequest, QueueAction, QueueOps, Refusal, RefusalCode,
+//! };
+//! use runkon_pool::{InMemoryPoolStore, PoolSpec};
+//! use runkon_queue::{
+//!     InMemoryQueueStore, NewItem, ParkReason, PauseAllow, PhaseDef, Phases, Placement,
+//!     QueueItem, QueueStore, RetryOption, RunnerStores,
+//! };
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Serialize, Deserialize)]
+//! struct Ticket {
+//!     number: u32,
+//! }
+//!
+//! /// Closes tickets in its tracker, never by a retry; pauses for a day at most; and notes
+//! /// each change of the queue.
+//! struct Tickets {
+//!     phases: Phases,
+//!     changes: Arc<Mutex<Vec<QueueAction>>>,
+//! }
+//!
+//! impl OpsHost<Ticket> for Tickets {
+//!     type ItemDetail = u32;
+//!     type AddRequest = Ticket;
+//!
+//!     fn item(&self, item: &QueueItem<Ticket>) -> ItemText<u32> {
+//!         ItemText::new(format!("Ticket {}", item.payload.number), item.payload.number)
+//!     }
+//!
+//!     fn new_item(&self, ticket: Ticket) -> Result<NewItem<Ticket>, Refusal> {
+//!         let plan = self.phases.plan(&[]).map_err(|error| {
+//!             Refusal::new(RefusalCode::InvalidRequest, error.to_string())
+//!         })?;
+//!         Ok(NewItem::new(ticket, plan))
+//!     }
+//!
+//!     fn retry_options(&self, item: &QueueItem<Ticket>) -> Option<Vec<RetryOption>> {
+//!         let park = item.park.as_ref()?;
+//!         let options = park.options.iter().filter(|option| {
+//!             **option != RetryOption::CloseAsDone
+//!         });
+//!         Some(options.cloned().collect())
+//!     }
+//!
+//!     fn may_change_queue(&self, action: &QueueAction) -> Result<(), Refusal> {
+//!         match action {
+//!             QueueAction::Pause { request } => match request.until {
+//!                 Some(until) if until <= Utc::now() + Duration::days(1) => Ok(()),
+//!                 _ => Err(Refusal::new(RefusalCode::NotAllowed, "a pause lasts a day at most")),
+//!             },
+//!             _ => Ok(()),
+//!         }
+//!     }
+//!
+//!     fn queue_changed(&self, action: &QueueAction) {
+//!         // A host logs its own failure here: the change stands.
+//!         if let Ok(mut changes) = self.changes.lock() {
+//!             changes.push(action.clone());
+//!         }
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let queue = Arc::new(InMemoryQueueStore::new());
+//! let stores = RunnerStores {
+//!     queue: queue.clone(),
+//!     runner: queue.clone(),
+//!     pools: Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)])?),
+//!     runs: Arc::new(InMemoryWorkflowPersistence::new()),
+//! };
+//! let phases = Phases::new(vec![PhaseDef::new("run", "ticket-to-pr", "agent")])?;
+//! let changes = Arc::new(Mutex::new(Vec::new()));
+//! let host = Tickets { phases: phases.clone(), changes: Arc::clone(&changes) };
+//! let ops = QueueOps::new(stores, phases, host);
+//! let now = Utc::now();
+//!
+//! let added = ops.add(vec![Ticket { number: 7 }], Placement::Last, now)?;
+//! let item_id = added.items[0].item.id;
+//! let id = item_id.to_string();
+//! let mut item = queue.get(&item_id)?.expect("stored");
+//! item.park(ParkReason::Held { note: "wait".into() }, now)?;
+//! assert!(queue.update(&item, now)?.is_applied());
+//!
+//! // The park stores starting over and closing; the host offers only starting over.
+//! let view = ops.get(&id, now)?;
+//! assert_eq!(view.park.expect("parked").options, vec![RetryOption::StartOver]);
+//! match ops.retry(&id, Some(RetryOption::CloseAsDone), now) {
+//!     Err(OpError::Refused(refusal)) => {
+//!         assert_eq!(refusal.code, RefusalCode::OptionNotOffered);
+//!     }
+//!     other => panic!("expected a refusal, got {other:?}"),
+//! }
+//! ops.retry(&id, None, now)?;
+//!
+//! // A pause with no end is refused, and nothing is stored; one for an hour is noted.
+//! let forever = PauseRequest {
+//!     reason: "freeze".into(),
+//!     until: None,
+//!     allow: PauseAllow::Nothing,
+//! };
+//! assert!(matches!(ops.pause(&forever, now), Err(OpError::Refused(_))));
+//! assert!(changes.lock().expect("not poisoned").is_empty());
+//! let hour = PauseRequest { until: Some(now + Duration::hours(1)), ..forever };
+//! ops.pause(&hour, now)?;
+//! let noted = changes.lock().expect("not poisoned").clone();
+//! assert_eq!(noted, vec![QueueAction::Pause { request: hour }]);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! [`QueueChanges`] has the same changes with the add requests and the detail as JSON, for a
 //! caller that isn't generic over the host, such as `runkon-http`.
 //!
@@ -509,7 +644,7 @@ pub mod runs;
 
 pub use changes::{ChangeWatcher, Changes, Topic};
 pub use error::{IdKind, OpError, Refusal, RefusalCode, RefusalKind, RefusedId};
-pub use host::{ItemAction, ItemText, NoAdd, OpsHost};
+pub use host::{ItemAction, ItemText, NoAdd, OpsHost, QueueAction};
 pub use pools::{CapacityReset, CapacitySet, HolderView, PoolOps, PoolRef, PoolView, SetCapacity};
 pub use queue::{ClaimView, ItemFilter, ItemView, QueueOps, QueueReads, QueueView, RunnerView};
 pub use queue_changes::{

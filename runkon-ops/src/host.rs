@@ -9,6 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{OpError, Refusal, RefusalCode};
+use crate::queue_changes::PauseRequest;
 
 /// What the operations ask of the host about its queue items, whose data `P` only the host
 /// can read.
@@ -27,7 +28,10 @@ use crate::error::{OpError, Refusal, RefusalCode};
 /// **A host can add a refusal, never lift one.** [`new_item`](Self::new_item) and
 /// [`may`](Self::may) are asked when a person changes the queue, and runkon's own checks run
 /// as well. [`change`](Self::change) adds the host's own edit of an item to a person's change,
-/// in the same write.
+/// in the same write. [`retry_options`](Self::retry_options) says which retries a parked item
+/// offers now. [`may_change_queue`](Self::may_change_queue) is asked about a pause, a resume,
+/// a stop and a drop of holds, and [`queue_changed`](Self::queue_changed) is told once one
+/// was stored.
 pub trait OpsHost<P>: Send + Sync {
     /// The host's own fields of an item, in [`ItemView::detail`](crate::ItemView::detail):
     /// a repository, a ticket number, whatever its screens show. With the `utoipa` feature of
@@ -146,6 +150,74 @@ pub trait OpsHost<P>: Send + Sync {
         let _ = (action, before, after);
         Ok(())
     }
+
+    /// The retry options the parked `item` offers now, the recommended one first, or `None`
+    /// for the options stored with its park. An empty list offers none. A host answers this
+    /// when what may be done depends on what happened since the park: a run that can no
+    /// longer be resumed, a sign-off that is still missing.
+    ///
+    /// **Where it is used:** wherever the options are read, so a person sees and chooses
+    /// from the same list: the park of every [`ItemView`](crate::ItemView) (the list, one
+    /// item, the result of every change, [`RunOps::needs_person`](crate::RunOps::needs_person)),
+    /// [`retry`](crate::QueueOps::retry) with and without an option,
+    /// [`set_after`](crate::QueueOps::set_after) of a parked item and
+    /// [`RunOps::resume`](crate::RunOps::resume) of a queued run. An option it doesn't offer
+    /// is refused with `option_not_offered`, whose message lists the host's options.
+    ///
+    /// **The answer is never stored:** the item keeps the options of its park. A retry
+    /// clears the park, so nothing of the answer outlives it.
+    ///
+    /// It is called for every parked row each time a queue is shown, so it must be quick and
+    /// read local data only, as [`item`](Self::item). It is called only for a parked item.
+    fn retry_options(&self, item: &QueueItem<P>) -> Option<Vec<RetryOption>> {
+        let _ = item;
+        None
+    }
+
+    /// Whether a person may make `action`, a change of the whole queue, for the host's own
+    /// reasons: a pause too long, or with too long a reason, say. Asked once, after runkon's
+    /// own checks passed and before the write.
+    ///
+    /// It can only add a refusal: runkon's checks run whatever this answers. The default
+    /// allows everything.
+    fn may_change_queue(&self, action: &QueueAction) -> Result<(), Refusal> {
+        let _ = action;
+        Ok(())
+    }
+
+    /// Told once after `action`'s write was stored, for the host's own notes and wake-ups:
+    /// a note that a person stopped the queue, say, or a wake-up of the runner so that it
+    /// stops at once.
+    ///
+    /// It isn't called after a refusal, nor when nothing was written: a resume with no
+    /// pause stored, a stop, cancel or drop with no runner live, or a cancel with no stop to
+    /// withdraw. It returns nothing: a host logs its own failure, and the operation stands.
+    /// The default does nothing.
+    fn queue_changed(&self, action: &QueueAction) {
+        let _ = action;
+    }
+}
+
+/// A person's change of the whole queue, for [`OpsHost::may_change_queue`] and
+/// [`OpsHost::queue_changed`]. A release may add actions, so a host decides about one it
+/// doesn't know.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum QueueAction {
+    /// Pause the runner, as [`pause`](crate::QueueOps::pause).
+    Pause {
+        /// The pause asked for, whole.
+        request: PauseRequest,
+    },
+    /// Clear the pause, as [`resume`](crate::QueueOps::resume).
+    Resume,
+    /// Ask the live runner to stop, as [`stop_runner`](crate::QueueOps::stop_runner).
+    StopRunner,
+    /// Withdraw a stop asked for, as [`cancel_stop`](crate::QueueOps::cancel_stop).
+    CancelStop,
+    /// Ask the live runner to drop its holds on pools, as
+    /// [`drop_holds`](crate::QueueOps::drop_holds).
+    DropHolds,
 }
 
 /// What a person asks to do to one item, for [`OpsHost::may`] and [`OpsHost::change`]. A

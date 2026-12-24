@@ -8,6 +8,19 @@
 //!
 //! The tables are described without SQLite's syntax in
 //! `docs/storage/workflow-tables.md`, for hosts that write another backend.
+//!
+//! Each method that writes in more than one statement, or reads before it writes and needs
+//! that read to hold, runs in one transaction that takes the write lock up front
+//! (`BEGIN IMMEDIATE`). A deferred transaction that reads first holds only a read snapshot:
+//! when another connection commits before its first write, SQLite refuses the write at once
+//! with `SQLITE_BUSY_SNAPSHOT` ("database is locked"), without waiting for the busy timeout.
+//! With the lock taken first, the method waits for the busy timeout instead. Every
+//! transaction the store opens comes from one private helper, `write_tx`.
+//!
+//! Inside a transaction the host opened on the shared connection, the helper opens a
+//! savepoint, and the write lock is the host's: a host that reads before it calls the store
+//! begins its own transaction with `BEGIN IMMEDIATE`. A method that writes in one statement
+//! runs it on its own, and a method that only reads takes no write lock.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -91,17 +104,28 @@ fn list_runs_query(
     let limit = Value::Integer(limit as i64);
     let created_floor = filter.created_since_floor();
     let mut params: Vec<Value> = Vec::new();
+    // With a parent given, its index finds the few children; a `+` keeps SQLite off the
+    // status and name indexes, which would read most of the runs.
+    let by_parent = matches!(filter.parent, RunParent::ChildrenOf(_));
     let mut select = |status: Option<&str>| {
         let mut conditions: Vec<&str> = Vec::new();
         if !filter.include_dismissed {
             conditions.push("dismissed = 0");
         }
         if let Some(status) = status {
-            conditions.push("status = ?");
+            conditions.push(if by_parent {
+                "+status = ?"
+            } else {
+                "status = ?"
+            });
             params.push(Value::Text(status.to_string()));
         }
         if let Some(name) = &filter.workflow_name {
-            conditions.push("workflow_name = ?");
+            conditions.push(if by_parent {
+                "+workflow_name = ?"
+            } else {
+                "workflow_name = ?"
+            });
             params.push(Value::Text(name.clone()));
         }
         match &filter.parent {
@@ -1187,7 +1211,8 @@ fn rebuild_table(
     )
     .replacen(old_check, new_check, 1);
 
-    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    // `widen_table_check` has made sure `conn` is in autocommit mode.
+    let tx = immediate(conn)?;
     // Violations that predate the rebuild belong to the host; only new ones fail it.
     let violations_before = foreign_key_violations(&tx)?;
     let dependents: Vec<String> = {
@@ -1381,7 +1406,7 @@ impl SqliteWorkflowPersistence {
     /// raw-SQL bypasses through trait *primitives*, not new trait methods).
     ///
     /// Conductor-core's `recover_stuck_steps` calls this directly. Wraps the
-    /// chunked CASE-based UPDATE in a savepoint so the bulk write is atomic;
+    /// chunked CASE-based UPDATE in one writing transaction so the bulk write is atomic;
     /// the `status NOT IN (terminal statuses)` predicate guards against
     /// overwriting already-terminal rows.
     ///
@@ -1397,7 +1422,7 @@ impl SqliteWorkflowPersistence {
             return Ok(());
         }
         let mut conn = self.lock()?;
-        let sp = conn.savepoint().map_err(db_err)?;
+        let sp = write_tx(&mut conn)?;
         for chunk in items.chunks(199) {
             let n = chunk.len();
             let case_arms = (0..n)
@@ -1444,7 +1469,7 @@ impl SqliteWorkflowPersistence {
             sp.execute(&sql, rusqlite::params_from_iter(params))
                 .map_err(db_err)?;
         }
-        sp.commit().map_err(db_err)?;
+        sp.commit()?;
         Ok(())
     }
 }
@@ -1452,6 +1477,59 @@ impl SqliteWorkflowPersistence {
 fn db_err(e: rusqlite::Error) -> EngineError {
     EngineError::Persistence(e.to_string())
 }
+
+// Write transactions: begin. Every transaction or savepoint the store opens is opened
+// here; `opens_transactions_only_through_write_tx` fails on one opened anywhere else.
+
+/// A writing transaction that holds SQLite's write lock from its first statement, or a
+/// savepoint inside a transaction the host opened. Dropping it without
+/// [`commit`](Self::commit) rolls back what it wrote.
+enum WriteTx<'c> {
+    Immediate(rusqlite::Transaction<'c>),
+    Nested(rusqlite::Savepoint<'c>),
+}
+
+impl std::ops::Deref for WriteTx<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        match self {
+            Self::Immediate(tx) => tx,
+            Self::Nested(sp) => sp,
+        }
+    }
+}
+
+impl WriteTx<'_> {
+    fn commit(self) -> Result<(), EngineError> {
+        match self {
+            Self::Immediate(tx) => tx.commit(),
+            Self::Nested(sp) => sp.commit(),
+        }
+        .map_err(db_err)
+    }
+}
+
+/// `BEGIN IMMEDIATE` on `conn`, which must be in autocommit mode: the transaction takes the
+/// write lock before its first statement, waiting for the busy timeout when another
+/// connection holds it.
+fn immediate(conn: &Connection) -> Result<rusqlite::Transaction<'_>, EngineError> {
+    rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(db_err)
+}
+
+/// The transaction of a method that writes in more than one statement, or reads before it
+/// writes: [`immediate`] when `conn` is in autocommit mode, otherwise a savepoint inside the
+/// host's own transaction, whose write lock is the host's to take.
+fn write_tx(conn: &mut Connection) -> Result<WriteTx<'_>, EngineError> {
+    if conn.is_autocommit() {
+        Ok(WriteTx::Immediate(immediate(conn)?))
+    } else {
+        conn.savepoint().map(WriteTx::Nested).map_err(db_err)
+    }
+}
+
+// Write transactions: end.
 
 impl GateDecisionStore for SqliteWorkflowPersistence {
     fn get_gate_approval(&self, step_id: &str) -> Result<GateApprovalState, EngineError> {
@@ -1511,19 +1589,20 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
             .filter(|s| !s.is_empty())
             .map(crate::helpers::format_gate_selection_context);
 
+        let selections_json = serialize_gate_selections(selections)?;
+        let now = now.to_rfc3339();
         let mut conn = self.lock()?;
+        // One transaction, so the checks hold for the answer, and the answer and the
+        // wake-up commit together.
+        let tx = write_tx(&mut conn)?;
         if let Some(sels) = selections {
             // Selections are checked against a gate of this run only: for any other
             // step the answer changes nothing, and says why, without an error.
-            if let Some(answer) = gate_unanswerable(&conn, run_id, step_id)? {
+            if let Some(answer) = gate_unanswerable(&tx, run_id, step_id)? {
                 return Ok(answer);
             }
-            validate_gate_selections(&conn, step_id, sels)?;
+            validate_gate_selections(&tx, step_id, sels)?;
         }
-        let selections_json = serialize_gate_selections(selections)?;
-        let now = now.to_rfc3339();
-        // A savepoint, so the answer and the wake-up commit together.
-        let tx = conn.savepoint().map_err(db_err)?;
         let changed = tx
             .execute(
                 &format!(
@@ -1557,8 +1636,8 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
     ) -> Result<GateAnswer, EngineError> {
         let mut conn = self.lock()?;
         let now = now.to_rfc3339();
-        // A savepoint, so the answer and the wake-up commit together.
-        let tx = conn.savepoint().map_err(db_err)?;
+        // One transaction, so the answer and the wake-up commit together.
+        let tx = write_tx(&mut conn)?;
         let changed = tx
             .execute(
                 &format!(
@@ -1579,18 +1658,19 @@ impl GateDecisionStore for SqliteWorkflowPersistence {
     }
 }
 
-/// Finish a gate answer's savepoint `tx`, whose update changed `changed` rows: a recorded
-/// answer raises the wake counter (the run can go on) and commits; otherwise the savepoint
-/// is dropped, rolling back nothing, and the answer is read as [`gate_answer`] does.
+/// Finish a gate answer's transaction `tx`, whose update changed `changed` rows: a recorded
+/// answer raises the wake counter (the run can go on) and commits; otherwise the
+/// transaction is dropped, rolling back nothing, and the answer is read as [`gate_answer`]
+/// does.
 fn answer_gate(
-    tx: rusqlite::Savepoint<'_>,
+    tx: WriteTx<'_>,
     run_id: &str,
     step_id: &str,
     changed: usize,
 ) -> Result<GateAnswer, EngineError> {
     if changed > 0 {
         raise_wake(&tx)?;
-        tx.commit().map_err(db_err)?;
+        tx.commit()?;
         return Ok(GateAnswer::Recorded);
     }
     gate_answer(&tx, run_id, step_id, changed)
@@ -1710,9 +1790,7 @@ fn write_run_status(
          WHERE id = :id AND (:fenced = 0 OR ({RUN_FENCE_SQL})) AND {RUN_TRANSITION_GUARD_SQL}"
     );
     let (token, generation) = fence.unwrap_or_default();
-    // A savepoint, so a host that shares the connection inside its own transaction can
-    // still write a status.
-    let tx = conn.savepoint().map_err(db_err)?;
+    let tx = write_tx(conn)?;
     let changed = tx
         .execute(
             &sql,
@@ -1739,7 +1817,7 @@ fn write_run_status(
         return Ok(RunStatusWrite::Kept { status: current });
     }
     after_status_write(&tx, run_id, &now, &status)?;
-    tx.commit().map_err(db_err)?;
+    tx.commit()?;
     Ok(RunStatusWrite::Applied)
 }
 
@@ -1777,7 +1855,7 @@ fn after_status_write(
     Ok(())
 }
 
-/// [`RunStore::cancel_ended_run`] in one savepoint: cancel a `failed` or `stopped` run
+/// [`RunStore::cancel_ended_run`] in one writing transaction: cancel a `failed` or `stopped` run
 /// whose lease is free at `now`, by the rule `acquire_lease` takes a lease by.
 fn cancel_ended_run(
     conn: &mut Connection,
@@ -1786,7 +1864,7 @@ fn cancel_ended_run(
     now: DateTime<Utc>,
 ) -> Result<bool, EngineError> {
     let ended_at = now.to_rfc3339();
-    let tx = conn.savepoint().map_err(db_err)?;
+    let tx = write_tx(conn)?;
     let changed = tx
         .execute(
             "UPDATE workflow_runs SET status = 'cancelled', ended_at = :ended_at, \
@@ -1806,7 +1884,7 @@ fn cancel_ended_run(
         return Ok(false);
     }
     after_status_write(&tx, run_id, &ended_at, &WorkflowRunStatus::Cancelled)?;
-    tx.commit().map_err(db_err)?;
+    tx.commit()?;
     Ok(true)
 }
 
@@ -1843,7 +1921,7 @@ impl AncestorWaitStore for SqliteAncestors<'_> {
             .0
             .prepare(
                 "SELECT id, started_at, blocked_on FROM workflow_runs \
-                 WHERE parent_workflow_run_id = ?1 AND status = 'waiting'",
+                 WHERE parent_workflow_run_id = ?1 AND +status = 'waiting'",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -2138,7 +2216,7 @@ impl RunStore for SqliteWorkflowPersistence {
     ) -> Result<bool, EngineError> {
         let json = waiting_on_json(waiting_on)?;
         let mut conn = self.lock()?;
-        let tx = conn.savepoint().map_err(db_err)?;
+        let tx = write_tx(&mut conn)?;
         let changed = tx
             .execute(
                 &format!(
@@ -2159,7 +2237,7 @@ impl RunStore for SqliteWorkflowPersistence {
             recompute_ancestor_waits_on(&tx, run_id)?;
             // The run suspended: the runner may resume it once it can go on.
             raise_wake(&tx)?;
-            tx.commit().map_err(db_err)?;
+            tx.commit()?;
         }
         Ok(changed > 0)
     }
@@ -2171,7 +2249,7 @@ impl RunStore for SqliteWorkflowPersistence {
         generation: i64,
     ) -> Result<bool, EngineError> {
         let mut conn = self.lock()?;
-        let tx = conn.savepoint().map_err(db_err)?;
+        let tx = write_tx(&mut conn)?;
         let changed = tx
             .execute(
                 &format!(
@@ -2183,7 +2261,7 @@ impl RunStore for SqliteWorkflowPersistence {
             .map_err(db_err)?;
         if changed > 0 {
             recompute_ancestor_waits_on(&tx, run_id)?;
-            tx.commit().map_err(db_err)?;
+            tx.commit()?;
         }
         Ok(changed > 0)
     }
@@ -2383,7 +2461,7 @@ fn run_waits_sql() -> String {
     format!("SELECT {WAIT_COLUMNS} FROM workflow_run_waits WHERE run_id IN ({{in}})")
 }
 
-/// Reopen a `failed` or `stopped` run, fenced, in one savepoint. With `now` (from
+/// Reopen a `failed` or `stopped` run, fenced, in one writing transaction. With `now` (from
 /// [`RunStore::reopen_ended_run_at`]) and a database that has `workflow_run_waits`, it
 /// also writes the closed `stopped` row from the run's old `ended_at` to `now` and closes
 /// the run's open `pool` rows.
@@ -2394,7 +2472,8 @@ fn reopen_run(
     generation: i64,
     now: Option<DateTime<Utc>>,
 ) -> Result<bool, EngineError> {
-    let tx = conn.savepoint().map_err(db_err)?;
+    // The write lock is taken here, so the read below holds for the update after it.
+    let tx = write_tx(conn)?;
     // The status and end the run had, read before the reopen clears them.
     let ended: Option<(String, Option<String>)> = tx
         .query_row(
@@ -2404,6 +2483,8 @@ fn reopen_run(
         )
         .optional()
         .map_err(db_err)?;
+    #[cfg(test)]
+    tests::between_reopen_read_and_write();
     let changed = tx
         .execute(
             &format!(
@@ -2432,7 +2513,7 @@ fn reopen_run(
             close_pool_waits_on(&tx, run_id, &now)?;
         }
         recompute_ancestor_waits_on(&tx, run_id)?;
-        tx.commit().map_err(db_err)?;
+        tx.commit()?;
         return Ok(true);
     }
     let (_, owner, run_generation) =
@@ -2511,10 +2592,12 @@ impl StepStore for SqliteWorkflowPersistence {
         update: StepUpdate,
         now: DateTime<Utc>,
     ) -> Result<(), EngineError> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         let now = now.to_rfc3339();
+        // One transaction: the terminal branch can write, read and write again.
+        let tx = write_tx(&mut conn)?;
         let affected = if update.status.is_starting() {
-            conn.execute(
+            tx.execute(
                 "UPDATE workflow_run_steps SET status = :status, child_run_id = :child_run_id, \
                  started_at = :started_at, progress = NULL, last_output_at = NULL WHERE id = :id \
                  AND (SELECT generation FROM workflow_runs \
@@ -2529,7 +2612,7 @@ impl StepStore for SqliteWorkflowPersistence {
             )
             .map_err(db_err)?
         } else if update.status.is_terminal() {
-            let n = conn
+            let n = tx
                 .execute(
                     &SQL_UPDATE_TERMINAL,
                     named_params![
@@ -2551,7 +2634,7 @@ impl StepStore for SqliteWorkflowPersistence {
             if n == 0 {
                 // Disambiguate: already terminal with correct generation (benign no-op) vs
                 // generation truly mismatched (caller lost the lease).
-                let already_terminal = conn
+                let already_terminal = tx
                     .query_row(
                         &SQL_CHECK_TERMINAL,
                         named_params![":id": step_id, ":generation": update.generation],
@@ -2569,10 +2652,10 @@ impl StepStore for SqliteWorkflowPersistence {
                             step_id = %step_id,
                             "update_step: step already terminal, skipping overwrite"
                         );
-                        return Ok(());
+                        return tx.commit();
                     }
                     let filled = if update.status == WorkflowStepStatus::Completed {
-                        conn.execute(
+                        tx.execute(
                             &SQL_BACKFILL_OUTPUTS,
                             named_params![
                                 ":context_out": update.context_out,
@@ -2601,13 +2684,13 @@ impl StepStore for SqliteWorkflowPersistence {
                              that carried outputs"
                         );
                     }
-                    return Ok(());
+                    return tx.commit();
                 }
                 return Err(lease_lost());
             }
             n
         } else {
-            conn.execute(
+            tx.execute(
                 "UPDATE workflow_run_steps SET status = :status WHERE id = :id \
                  AND (SELECT generation FROM workflow_runs \
                       WHERE id = workflow_run_steps.workflow_run_id) = :generation",
@@ -2622,7 +2705,7 @@ impl StepStore for SqliteWorkflowPersistence {
         if affected == 0 {
             return Err(lease_lost());
         }
-        Ok(())
+        tx.commit()
     }
 
     fn get_steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, EngineError> {
@@ -3011,8 +3094,8 @@ impl FanOutStore for SqliteWorkflowPersistence {
         if updates.is_empty() {
             return Ok(());
         }
-        let conn = self.lock()?;
-        let tx = conn.unchecked_transaction().map_err(db_err)?;
+        let mut conn = self.lock()?;
+        let tx = write_tx(&mut conn)?;
         let now = now.to_rfc3339();
         for (item_id, update) in updates {
             let rows_changed = match update {
@@ -3047,7 +3130,7 @@ impl FanOutStore for SqliteWorkflowPersistence {
                 )));
             }
         }
-        tx.commit().map_err(db_err)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -3098,8 +3181,10 @@ impl LeaseStore for SqliteWorkflowPersistence {
     ) -> Result<Option<i64>, EngineError> {
         // Both sides of the expiry check are `sqlite_time` text, from the caller's `now`.
         let lease_until = sqlite_time(lease_expiry(run_id, ttl_seconds, now)?);
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        // One transaction, so the generation read is the one this write produced.
+        let tx = write_tx(&mut conn)?;
+        tx.execute(
             "UPDATE workflow_runs \
              SET owner_token = :token, \
                  lease_until = :lease_until, \
@@ -3117,16 +3202,17 @@ impl LeaseStore for SqliteWorkflowPersistence {
         )
         .map_err(|e| EngineError::Persistence(format!("acquire_lease UPDATE: {e}")))?;
 
-        if conn.changes() == 0u64 {
+        if tx.changes() == 0u64 {
             return Ok(None);
         }
-        let gen: i64 = conn
+        let gen: i64 = tx
             .query_row(
                 "SELECT generation FROM workflow_runs WHERE id = ?1",
                 [run_id],
                 |r| r.get(0),
             )
             .map_err(|e| EngineError::Persistence(format!("acquire_lease read generation: {e}")))?;
+        tx.commit()?;
         Ok(Some(gen))
     }
 
@@ -3864,8 +3950,9 @@ mod tests {
     #[test]
     fn insert_step_persists_gate_metadata_at_insert() {
         use crate::traits::persistence::{GateOption, GateStepInfo, NewRun, NewStep};
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         let p = SqliteWorkflowPersistence::from_shared_connection(std::sync::Arc::new(
             std::sync::Mutex::new(conn),
         ));
@@ -3964,8 +4051,9 @@ mod tests {
     fn insert_step_stores_retry_count_zero_for_pending_and_given_value_for_running() {
         use crate::status::WorkflowStepStatus;
         use crate::traits::persistence::{GateStepInfo, NewRun, NewStep};
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         let p = SqliteWorkflowPersistence::from_shared_connection(std::sync::Arc::new(
             std::sync::Mutex::new(conn),
         ));
@@ -4049,8 +4137,9 @@ mod tests {
         use crate::status::WorkflowStepStatus;
         use crate::traits::persistence::{NewRun, NewStep, StepUpdate};
 
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).expect("schema setup must succeed");
+        runkon_test_support::sql::record_sql(&mut conn);
         let conn = Arc::new(Mutex::new(conn));
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::clone(&conn));
 
@@ -4205,8 +4294,9 @@ mod tests {
 
     fn make_run_db() -> (SqliteWorkflowPersistence, String) {
         use crate::traits::persistence::NewRun;
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)));
         let run = p
             .create_run(
@@ -5174,8 +5264,9 @@ mod tests {
     }
 
     fn fresh_db() -> SqliteWorkflowPersistence {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         super::create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)))
     }
 
@@ -5266,15 +5357,445 @@ mod tests {
     /// is bound from the caller's `now` (or, for `applied_at`, the crate's clock).
     #[test]
     fn no_query_reads_the_database_clock() {
-        let src = include_str!("persistence_sqlite.rs");
-        let code = src
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap()
-            .replace("DEFAULT (datetime('now'))", "");
+        let code = store_source().replace("DEFAULT (datetime('now'))", "");
         for clock in ["datetime(", "strftime(", "julianday(", "CURRENT_TIMESTAMP"] {
             assert!(!code.contains(clock), "non-test code calls {clock}");
         }
+    }
+
+    /// The store's own source, without this test module.
+    fn store_source() -> &'static str {
+        let src = include_str!("persistence_sqlite.rs");
+        let end = src
+            .find("\n#[cfg(test)]\nmod tests {")
+            .expect("the source has a tests module");
+        &src[..end]
+    }
+
+    // --- Writing transactions take the write lock up front (#460) ---
+
+    type Hook = Box<dyn FnOnce()>;
+
+    thread_local! {
+        static BETWEEN_REOPEN_READ_AND_WRITE: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by `reopen_run` between its read and its update: runs, once, the hook the
+    /// test on this thread set.
+    pub(super) fn between_reopen_read_and_write() {
+        let hook = BETWEEN_REOPEN_READ_AND_WRITE.with(|h| h.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    fn new_run() -> crate::traits::persistence::NewRun {
+        crate::traits::persistence::NewRun {
+            workflow_name: "wf".to_string(),
+            parent_run_id: String::new(),
+            dry_run: false,
+            trigger: "manual".to_string(),
+            definition_snapshot: None,
+            parent_workflow_run_id: None,
+        }
+    }
+
+    /// A store on a WAL file database in `dir`, with a `failed` run whose lease `tok`
+    /// holds and a second run. Returns the store, the database's path, the failed run, its
+    /// generation and the second run.
+    fn failed_run_on_file(
+        dir: &std::path::Path,
+    ) -> (
+        SqliteWorkflowPersistence,
+        std::path::PathBuf,
+        String,
+        i64,
+        String,
+    ) {
+        use crate::status::WorkflowRunStatus;
+        let path = dir.join("flow.db");
+        let conn = runkon_test_support::sql::file_conn(&path);
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        create_canonical_schema(&conn).unwrap();
+        let p = SqliteWorkflowPersistence::from_shared_connection(
+            runkon_test_support::sql::shared(conn),
+        );
+        let now = chrono::Utc::now();
+        let run = p.create_run(new_run(), now).unwrap().id;
+        let other = p.create_run(new_run(), now).unwrap().id;
+        let generation = p.acquire_lease(&run, "tok", 60, now).unwrap().unwrap();
+        assert_eq!(
+            p.update_run_status_fenced(
+                &run,
+                "tok",
+                generation,
+                WorkflowRunStatus::Failed,
+                None,
+                Some("boom"),
+                now,
+            )
+            .unwrap(),
+            RunStatusWrite::Applied
+        );
+        (p, path, run, generation, other)
+    }
+
+    /// The write another connection makes to run `other_run`.
+    fn write_other_run(conn: &rusqlite::Connection, other_run: &str) -> rusqlite::Result<usize> {
+        conn.execute(
+            "UPDATE workflow_runs SET error = 'written elsewhere' WHERE id = ?1",
+            [other_run],
+        )
+    }
+
+    /// Another connection tries to commit a write between the reopen's read and its update.
+    /// The reopen holds the write lock from its first statement, so that write is refused
+    /// at once (its busy timeout is 0), the reopen succeeds and the write commits after it.
+    /// With a deferred transaction the other write committed, and the reopen's update then
+    /// failed at once with "database is locked".
+    fn reopen_with_a_commit_in_between(
+        reopen: impl FnOnce(&SqliteWorkflowPersistence, &str, i64) -> Result<bool, EngineError>,
+    ) {
+        use crate::status::WorkflowRunStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let (p, path, run, generation, other_run) = failed_run_on_file(dir.path());
+        let other = std::rc::Rc::new(runkon_test_support::sql::file_conn(&path));
+        other.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let in_between = std::rc::Rc::new(std::cell::RefCell::new(None));
+        {
+            let other = other.clone();
+            let other_run = other_run.clone();
+            let in_between = in_between.clone();
+            BETWEEN_REOPEN_READ_AND_WRITE.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move || {
+                    *in_between.borrow_mut() = Some(write_other_run(&other, &other_run));
+                }))
+            });
+        }
+
+        let reopened = reopen(&p, &run, generation);
+
+        assert!(
+            matches!(reopened, Ok(true)),
+            "the reopen succeeds: {reopened:?}"
+        );
+        let refused = in_between.borrow_mut().take().expect("the hook ran");
+        match refused {
+            Err(rusqlite::Error::SqliteFailure(e, _)) => {
+                assert_eq!(e.code, rusqlite::ErrorCode::DatabaseBusy, "{e}")
+            }
+            result => {
+                panic!("the reopen holds the write lock, so the other write waits: {result:?}")
+            }
+        }
+        assert_eq!(
+            write_other_run(&other, &other_run).unwrap(),
+            1,
+            "the other write commits once the reopen has"
+        );
+        assert_eq!(
+            p.get_run(&run).unwrap().unwrap().status,
+            WorkflowRunStatus::Running
+        );
+        assert_eq!(
+            p.get_run(&other_run).unwrap().unwrap().error.as_deref(),
+            Some("written elsewhere")
+        );
+    }
+
+    #[test]
+    fn a_reopen_succeeds_when_another_connection_commits_between_its_read_and_write() {
+        reopen_with_a_commit_in_between(|p, run, generation| {
+            p.reopen_ended_run(run, "tok", generation)
+        });
+    }
+
+    #[test]
+    fn a_reopen_at_succeeds_when_another_connection_commits_between_its_read_and_write() {
+        reopen_with_a_commit_in_between(|p, run, generation| {
+            p.reopen_ended_run_at(run, "tok", generation, chrono::Utc::now())
+        });
+    }
+
+    /// Another connection holds the write lock, and writes, for 100 ms, well under the
+    /// 5-second busy timeout: the reopen waits for it and succeeds.
+    #[test]
+    fn a_reopen_waits_for_a_write_lock_another_connection_holds_for_a_moment() {
+        use crate::status::WorkflowRunStatus;
+        let dir = tempfile::tempdir().unwrap();
+        let (p, path, run, generation, other_run) = failed_run_on_file(dir.path());
+        let (locked, is_locked) = std::sync::mpsc::channel();
+        let holder = {
+            let other_run = other_run.clone();
+            std::thread::spawn(move || {
+                let other = runkon_test_support::sql::file_conn(&path);
+                other.execute_batch("BEGIN IMMEDIATE").unwrap();
+                write_other_run(&other, &other_run).unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                other.execute_batch("COMMIT").unwrap();
+            })
+        };
+        is_locked.recv().unwrap();
+
+        let reopened = p.reopen_ended_run(&run, "tok", generation);
+        holder.join().unwrap();
+
+        assert!(
+            matches!(reopened, Ok(true)),
+            "the reopen waits and succeeds: {reopened:?}"
+        );
+        assert_eq!(
+            p.get_run(&run).unwrap().unwrap().status,
+            WorkflowRunStatus::Running
+        );
+        assert_eq!(
+            p.get_run(&other_run).unwrap().unwrap().error.as_deref(),
+            Some("written elsewhere")
+        );
+    }
+
+    /// What the writers below change: the runs, their steps, the fan-out item, the waits
+    /// and the wake counter.
+    fn written_state(p: &SqliteWorkflowPersistence, runs: &[String], step: &str) -> String {
+        let runs_and_steps: Vec<String> = runs
+            .iter()
+            .map(|id| {
+                format!(
+                    "{:?}\n{:?}",
+                    p.get_run(id).unwrap(),
+                    p.get_steps(id).unwrap()
+                )
+            })
+            .collect();
+        format!(
+            "{}\n{:?}\n{:?}\nwake {}",
+            runs_and_steps.join("\n"),
+            p.get_fan_out_items(step, None).unwrap(),
+            p.run_waits(runs).unwrap(),
+            wake_count(p)
+        )
+    }
+
+    /// Inside a transaction the host opened on the shared connection, every writer that
+    /// runs in a writing transaction works, a write that changes nothing leaves the host's
+    /// transaction open, and the host's rollback undoes them all.
+    #[test]
+    fn the_writers_work_inside_a_host_transaction_and_roll_back_with_it() {
+        use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
+        use crate::traits::persistence::{FanOutItemStatus, FanOutItemUpdate, StepUpdate};
+        use crate::types::{PoolKey, WaitingOn};
+
+        let p = fresh_db();
+        let now = chrono::Utc::now();
+        let run = p.create_run(new_run(), now).unwrap().id;
+        let ended = p.create_run(new_run(), now).unwrap().id;
+        let step = p
+            .insert_step(new_step_with_generation(&run, 0), now)
+            .unwrap();
+        let stuck = p
+            .insert_step(new_step_with_generation(&run, 0), now)
+            .unwrap();
+        let approved = p
+            .insert_step(new_step_with_generation(&run, 0), now)
+            .unwrap();
+        let rejected = p
+            .insert_step(new_step_with_generation(&run, 0), now)
+            .unwrap();
+        for gate in [&approved, &rejected] {
+            p.lock()
+                .unwrap()
+                .execute(
+                    "UPDATE workflow_run_steps SET gate_type = 'human_review', status = 'waiting' \
+                     WHERE id = ?1",
+                    [gate],
+                )
+                .unwrap();
+        }
+        let item = p
+            .insert_fan_out_item(&step, "ticket", "t-1", "ref-1", &Default::default())
+            .unwrap();
+        let runs = [run.clone(), ended.clone()];
+        let before = written_state(&p, &runs, &step);
+
+        p.lock().unwrap().execute_batch("BEGIN").unwrap();
+
+        let generation = p.acquire_lease(&run, "tok", 60, now).unwrap().unwrap();
+        assert_eq!(generation, 1);
+        let step_update = |status| StepUpdate {
+            generation,
+            status,
+            child_run_id: None,
+            result_text: Some("done".into()),
+            context_out: Some("ctx".into()),
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+        };
+        p.update_step(&step, step_update(WorkflowStepStatus::Running), now)
+            .unwrap();
+        p.update_step(&step, step_update(WorkflowStepStatus::Completed), now)
+            .unwrap();
+        assert_eq!(
+            p.approve_gate(&run, &approved, "me", Some("ok"), None, now)
+                .unwrap(),
+            GateAnswer::Recorded
+        );
+        assert_eq!(
+            p.reject_gate(&run, &rejected, "me", Some("no"), now)
+                .unwrap(),
+            GateAnswer::Recorded
+        );
+        p.batch_update_fan_out_items(
+            &[(
+                item.clone(),
+                FanOutItemUpdate::Terminal {
+                    status: FanOutItemStatus::Completed,
+                },
+            )],
+            now,
+        )
+        .unwrap();
+        p.bulk_recover_steps(
+            &[(
+                stuck.clone(),
+                WorkflowStepStatus::Failed,
+                Some("recovered".into()),
+            )],
+            &now.to_rfc3339(),
+        )
+        .unwrap();
+        let waiting_on = WaitingOn::Resource {
+            run_id: run.clone(),
+            pool: PoolKey::new("p"),
+            step: "s".to_string(),
+            since: now.to_rfc3339(),
+        };
+        assert!(p
+            .set_run_waiting(&run, "tok", generation, &waiting_on)
+            .unwrap());
+        assert!(p.clear_run_waiting(&run, "tok", generation).unwrap());
+        assert_eq!(
+            p.update_run_status_fenced(
+                &run,
+                "tok",
+                generation,
+                WorkflowRunStatus::Failed,
+                None,
+                Some("boom"),
+                now,
+            )
+            .unwrap(),
+            RunStatusWrite::Applied
+        );
+        assert!(p.reopen_ended_run(&run, "tok", generation).unwrap());
+        // A running run isn't reopened: the write changes nothing and its savepoint is
+        // dropped, which leaves the host's transaction open.
+        assert!(!p.reopen_ended_run(&run, "tok", generation).unwrap());
+        assert!(!p.lock().unwrap().is_autocommit());
+        assert_eq!(
+            p.update_run_status_fenced(
+                &run,
+                "tok",
+                generation,
+                WorkflowRunStatus::Stopped,
+                None,
+                None,
+                now,
+            )
+            .unwrap(),
+            RunStatusWrite::Applied
+        );
+        assert!(p.reopen_ended_run_at(&run, "tok", generation, now).unwrap());
+        assert_eq!(
+            p.update_run_status(&ended, WorkflowRunStatus::Failed, None, Some("boom"), now)
+                .unwrap(),
+            RunStatusWrite::Applied
+        );
+        assert!(p.cancel_ended_run(&ended, "gone", now).unwrap());
+
+        // Each write took effect inside the host's transaction.
+        assert_eq!(
+            p.get_run(&run).unwrap().unwrap().status,
+            WorkflowRunStatus::Running
+        );
+        assert_eq!(
+            p.get_run(&ended).unwrap().unwrap().status,
+            WorkflowRunStatus::Cancelled
+        );
+        let statuses: HashMap<String, WorkflowStepStatus> = p
+            .get_steps(&run)
+            .unwrap()
+            .into_iter()
+            .map(|s| (s.id, s.status))
+            .collect();
+        assert_eq!(statuses[&step], WorkflowStepStatus::Completed);
+        assert_eq!(statuses[&stuck], WorkflowStepStatus::Failed);
+        assert_eq!(statuses[&approved], WorkflowStepStatus::Completed);
+        assert_eq!(statuses[&rejected], WorkflowStepStatus::Failed);
+        assert_eq!(
+            p.get_fan_out_items(&step, None).unwrap()[0].status,
+            "completed"
+        );
+        assert!(
+            !p.lock().unwrap().is_autocommit(),
+            "the host's transaction is open"
+        );
+
+        p.lock().unwrap().execute_batch("ROLLBACK").unwrap();
+
+        assert_eq!(
+            written_state(&p, &runs, &step),
+            before,
+            "the host's rollback undoes every write"
+        );
+    }
+
+    /// Every transaction or savepoint the store opens comes from `write_tx` (or, for the
+    /// migration's rebuild, `immediate`), so none can be deferred: the source outside the
+    /// helper and this test module opens none.
+    #[test]
+    fn opens_transactions_only_through_write_tx() {
+        let src = store_source();
+        let begin = "// Write transactions: begin.";
+        let end = "// Write transactions: end.";
+        let start = src.find(begin).expect("the helper's begin marker");
+        let stop = src.find(end).expect("the helper's end marker");
+        assert!(start < stop, "the markers are in order");
+        assert!(
+            src[start..stop].contains("fn write_tx(") && src[start..stop].contains("fn immediate("),
+            "the helpers sit between the markers"
+        );
+        let outside = format!("{}{}", &src[..start], &src[stop + end.len()..]);
+        let openers = [
+            ".savepoint(",
+            "savepoint_with_name(",
+            "Savepoint::",
+            ".transaction(",
+            "unchecked_transaction(",
+            "transaction_with_behavior(",
+            "Transaction::new",
+            "TransactionBehavior::",
+            "\"BEGIN",
+            "\"SAVEPOINT",
+        ];
+        let found: Vec<String> = outside
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| openers.iter().any(|o| line.contains(o)))
+            .map(|(n, line)| format!("{}: {}", n + 1, line.trim()))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "open writing transactions with write_tx, not:\n{}",
+            found.join("\n")
+        );
     }
 
     // --- Schema versioning (SchemaStore, open_checked) ---

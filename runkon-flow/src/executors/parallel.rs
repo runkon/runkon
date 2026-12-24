@@ -1697,8 +1697,9 @@ mod tests {
             }
         }
 
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         let persistence = Arc::new(SqliteWorkflowPersistence::from_shared_connection(Arc::new(
             Mutex::new(conn),
         )));
@@ -1785,8 +1786,9 @@ mod tests {
         ExecutionState,
     ) {
         use crate::persistence_sqlite::{create_canonical_schema, SqliteWorkflowPersistence};
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         let shared = Arc::new(std::sync::Mutex::new(conn));
         let persistence = Arc::new(SqliteWorkflowPersistence::from_shared_connection(
             Arc::clone(&shared),

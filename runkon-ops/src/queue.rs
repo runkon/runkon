@@ -11,8 +11,8 @@ use runkon_pool::PoolStatus;
 use runkon_queue::{
     after_status, find_after_target, holds_or_waits, pool_line, queue_busy_in, wait_for, After,
     Attempt, BaseConflict, Blocker, BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause,
-    PhaseName, PhaseState, Phases, PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState,
-    RunnerStores, SendBack, StartHold, StoredItem, Wait, WaitFacts,
+    PhaseName, PhaseState, Phases, PoolHold, PoolKey, QueueItem, RetryOption, RunnerRecord,
+    RunnerState, RunnerStores, SendBack, StartHold, StoredItem, Wait, WaitFacts,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,7 @@ use crate::host::{ItemText, OpsHost};
 /// [`list`](Self::list) reads the items once, the pools once ([`PoolStore::status`]), the
 /// runner once (and the pause once more when no runner ever started), and the runs once for
 /// [`busy`](QueueView::busy). After that it works from what it read, and asks the
-/// [`OpsHost`] about each row.
+/// [`OpsHost`] about each row, and [`OpsHost::retry_options`] about each parked one.
 ///
 /// One exception: when the list of active runs is as long as a store's cap on it, `busy`
 /// reads each run the list left out on its own, as it may have been cut off. See
@@ -184,7 +184,7 @@ where
             return Ok(items
                 .iter()
                 .zip(&decoded)
-                .map(|(stored, item)| item_view(stored, self.host.item(item), None))
+                .map(|(stored, item)| self.item_view(stored, item, None))
                 .collect());
         }
         let open = self.stores.queue.list_open().map_err(OpError::failed)?;
@@ -195,12 +195,41 @@ where
             .zip(&decoded)
             .map(|(stored, item)| {
                 if stored.is_done() {
-                    item_view(stored, self.host.item(item), None)
+                    self.item_view(stored, item, None)
                 } else {
                     self.view(stored, item, &reading, &others, now)
                 }
             })
             .collect())
+    }
+
+    /// The view of `stored`, decoded as `item`, with `wait`: the host's text, and its park
+    /// with the options the host offers ([`offered`](Self::offered)).
+    fn item_view(
+        &self,
+        stored: &StoredItem,
+        item: &QueueItem<P>,
+        wait: Option<Wait>,
+    ) -> ItemView<H::ItemDetail> {
+        let park = self.park_view(stored, item);
+        item_view(stored, self.host.item(item), park, wait)
+    }
+
+    /// The retry options `item`'s `park` offers now: the host's
+    /// ([`OpsHost::retry_options`]), or the ones stored with the park when it answers `None`.
+    pub(crate) fn offered(&self, item: &QueueItem<P>, park: &Park) -> Vec<RetryOption> {
+        self.host
+            .retry_options(item)
+            .unwrap_or_else(|| park.options.clone())
+    }
+
+    /// `stored`'s park as shown, with the options it offers now in place of the stored ones.
+    pub(crate) fn park_view(&self, stored: &StoredItem, item: &QueueItem<P>) -> Option<Park> {
+        stored.park.as_ref().map(|park| {
+            let mut shown = park.clone();
+            shown.options = self.offered(item, park);
+            shown
+        })
     }
 
     /// The view of `stored` with no wait, for an item that is no longer in the queue.
@@ -209,7 +238,7 @@ where
         stored: &StoredItem,
     ) -> Result<ItemView<H::ItemDetail>, OpError> {
         let item = decode::<P>(stored)?;
-        Ok(item_view(stored, self.host.item(&item), None))
+        Ok(self.item_view(stored, &item, None))
     }
 
     /// The pools and the runner at `now`, beside `items`.
@@ -245,7 +274,7 @@ where
     ) -> ItemView<H::ItemDetail> {
         let facts = self.facts(item, reading, decoded, now);
         let wait = wait_for(item, &facts, now);
-        item_view(stored, self.host.item(item), wait)
+        self.item_view(stored, item, wait)
     }
 
     /// Everything [`wait_for`] needs about `item`, from `reading` and the host.
@@ -435,7 +464,12 @@ fn lined_up(pools: &[PoolStatus], item: &ItemId, phase: &PhaseName) -> Option<Po
         .map(|status| status.pool.clone())
 }
 
-fn item_view<D>(stored: &StoredItem, text: ItemText<D>, wait: Option<Wait>) -> ItemView<D> {
+fn item_view<D>(
+    stored: &StoredItem,
+    text: ItemText<D>,
+    park: Option<Park>,
+    wait: Option<Wait>,
+) -> ItemView<D> {
     ItemView {
         id: stored.id,
         position: stored.position,
@@ -446,7 +480,7 @@ fn item_view<D>(stored: &StoredItem, text: ItemText<D>, wait: Option<Wait>) -> I
         next_phase: stored.next_phase().cloned(),
         depends_on: stored.depends_on.clone(),
         after: stored.after.clone(),
-        park: stored.park.clone(),
+        park,
         base_conflict: stored.base_conflict.clone(),
         send_backs: stored.send_backs.clone(),
         claim: stored.claim.as_ref().map(ClaimView::of),

@@ -1,0 +1,22 @@
+[package]
+name = "runkon-sql-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Check the SQLite query plan of every SQL statement a test suite runs: record the statements, explain each one on an empty database, and fail on a full read of a big table"
+readme = "README.md"
+keywords = ["sqlite", "query-plan", "testing", "ci", "runkon"]
+categories = ["development-tools::testing", "database"]
+
+[dependencies]
+regex-lite = "0.1"
+# `trace` for `Connection::profile`, which the recorder installs.
+rusqlite = { version = "0.32", features = ["bundled", "trace"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.8"
+
+[dev-dependencies]
+tempfile = "3"

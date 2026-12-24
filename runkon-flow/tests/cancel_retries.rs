@@ -241,7 +241,7 @@ fn memory() -> Arc<dyn WorkflowPersistence> {
 #[cfg(feature = "sqlite")]
 fn sqlite() -> Arc<dyn WorkflowPersistence> {
     use runkon_flow::{create_canonical_schema, SqliteWorkflowPersistence};
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = runkon_test_support::sql::memory_conn();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     create_canonical_schema(&conn).unwrap();
     Arc::new(SqliteWorkflowPersistence::from_shared_connection(Arc::new(
@@ -476,10 +476,112 @@ fn script_with_retries_is_not_retried() {
     }
 }
 
+/// A script that writes its pid to `pid`, appends to `count` and exits 0 at once. Its
+/// output goes to /dev/null first, so the executor's output readers are done before it
+/// exits.
+#[cfg(unix)]
+fn finishing_script(name: &str, dir: &Path) -> WorkflowNode {
+    WorkflowNode::Script(ScriptNode {
+        name: name.to_string(),
+        run: format!(
+            "exec >/dev/null 2>&1; echo $$ > '{pid}'; echo ran >> '{count}'; exit 0",
+            pid = dir.join("pid").display(),
+            count = dir.join("count").display(),
+        ),
+        env: HashMap::new(),
+        timeout: None,
+        retries: 2,
+        on_fail: None,
+        as_identity: None,
+        resource: None,
+    })
+}
+
+/// Whether the process whose pid is in `pid_file` has been reaped. A missing or partly
+/// written file, and a zombie not yet waited for, answer false.
+#[cfg(unix)]
+fn reaped(pid_file: &Path) -> bool {
+    let Some(pid) = std::fs::read_to_string(pid_file)
+        .ok()
+        .and_then(|s| s.trim().parse::<libc::pid_t>().ok())
+        .filter(|pid| *pid > 0)
+    else {
+        return false;
+    };
+    // SAFETY: `kill` with signal 0 sends no signal and has no memory effects; it only
+    // reports whether `pid` names a process, and `pid` is positive.
+    let ret = unsafe { libc::kill(pid, 0) };
+    ret == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+/// Run a `finishing_script` step and cancel the run `by` only once the script has ended,
+/// then check that it ran once and left one cancelled row, which is returned.
+///
+/// The order is certain: the cancel fires from inside a store read of the root's cancel
+/// state, and only once the shell has been reaped. Until then the token isn't set and the
+/// store doesn't read `cancelling`, so the executor's monitor can't see the cancel while
+/// the script runs. The monitor loop ends at the reap (`try_wait`), and the first store
+/// read after it is the executor's check after the attempt, which then sees the cancel.
+#[cfg(unix)]
+fn run_script_cancelled_after_its_end(by: CancelBy) -> WorkflowRunStep {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Weak;
+
+    use runkon_flow::test_helpers::CountingPersistence;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p = Arc::new(CountingPersistence::new());
+    let (h, _started_rx) = Harness::new(p.clone() as Arc<dyn WorkflowPersistence>, "top");
+    let def = common::make_def(
+        "top",
+        vec![
+            finishing_script("s", dir.path()),
+            common::call_node("after"),
+        ],
+    );
+    let engine = h.engine();
+    let fired = Arc::new(AtomicBool::new(false));
+    {
+        // Weak, so the store and the engine don't keep each other alive through the hook.
+        let store: Weak<CountingPersistence> = Arc::downgrade(&p);
+        let engine = Arc::downgrade(&engine);
+        let fired = Arc::clone(&fired);
+        let root = h.root.clone();
+        let pid_file = dir.path().join("pid");
+        p.set_cancel_read_hook(move |run_id| {
+            if run_id != root || fired.load(Ordering::SeqCst) || !reaped(&pid_file) {
+                return;
+            }
+            // Set before cancelling: `cancel_run` may read the cancel state again.
+            if fired.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            let (Some(store), Some(engine)) = (store.upgrade(), engine.upgrade()) else {
+                return;
+            };
+            cancel_root(store.as_ref(), &engine, &root, by);
+        });
+    }
+    let mut state = h.state(&h.root, "top");
+    let result = engine.run(&def, &mut state);
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "the cancel fired after the script ended"
+    );
+    assert!(!result.expect("the run returns a result").all_succeeded);
+
+    let runs = std::fs::read_to_string(dir.path().join("count")).unwrap();
+    assert_eq!(runs.lines().count(), 1, "no retry");
+    let row = assert_one_cancelled_row(&h, &h.root, "s");
+    assert_root_cancelled(&h);
+    row
+}
+
+#[cfg(unix)]
 #[test]
 fn script_that_finishes_after_the_cancel_is_not_recorded_completed() {
     for by in [CancelBy::Host, CancelBy::Engine] {
-        let row = run_cancelled_script(by, 0);
+        let row = run_script_cancelled_after_its_end(by);
         assert_eq!(row.result_text.as_deref(), Some(FINISHED_AFTER_CANCEL));
     }
 }
