@@ -314,7 +314,13 @@ where
         else {
             return None;
         };
-        let run = self.stores.runs.get_run(run_id).ok().flatten()?;
+        let run = match self.stores.runs.get_run(run_id) {
+            Ok(run) => run?,
+            Err(e) => {
+                tracing::warn!("could not read run {run_id} to see whether it is paused: {e}");
+                return None;
+            }
+        };
         if run.status != runkon_flow::status::WorkflowRunStatus::Waiting {
             return None;
         }

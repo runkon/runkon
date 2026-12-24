@@ -407,7 +407,7 @@ pub fn execute_parallel(
                 // with its failed attempt, and the resumed run runs it again.
                 if attempt > 0
                     && pausable
-                    && matches!(persistence.pause_request(&run_id), Ok(Some(_)))
+                    && crate::pause::read_pause(persistence.as_ref(), &run_id, "a retry").is_some()
                 {
                     break;
                 }

@@ -261,6 +261,23 @@ where
     }
 
     /// Take `holder` out of `pool`'s line.
+    /// Pause the tree under `root` now when its root has a pause request, and say so: the
+    /// tree is then not resumed, paused yet or not (a run of it an engine holds pauses
+    /// itself), and goes on when a person resumes it.
+    pub(super) fn pause_tree_asked(
+        &self,
+        root: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, QueueError> {
+        runkon_flow::pause::pause_instead_of_resume(
+            self.stores.runs.as_ref(),
+            Some(self.stores.pools.as_ref()),
+            root,
+            now,
+        )
+        .map_err(flow_err)
+    }
+
     fn leave_line(&self, pool: &PoolKey, holder: &Holder) -> Result<(), QueueError> {
         self.stores
             .pools
@@ -712,21 +729,8 @@ where
         let root = self.root_of(run_id)?;
         // A tree a person asked to pause isn't resumed on a grant: it leaves the line and is
         // paused now, and goes on when a person resumes it.
-        if self
-            .stores
-            .runs
-            .pause_request(&root)
-            .map_err(flow_err)?
-            .is_some()
-        {
+        if self.pause_tree_asked(&root, now)? {
             self.leave_line(pool, holder)?;
-            runkon_flow::pause::pause_now(
-                self.stores.runs.as_ref(),
-                Some(self.stores.pools.as_ref()),
-                &root,
-                now,
-            )
-            .map_err(flow_err)?;
             return Ok(Next::Continue);
         }
         // A run started since `items` was read may have suspended already. Resumed as a run of

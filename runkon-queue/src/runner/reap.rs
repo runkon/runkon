@@ -550,33 +550,6 @@ where
     /// next death that finds it never got back to one ([`GateDeath`]).
     ///
     /// A runner that lost its lease counts and resumes nothing: the error says so.
-    /// Pause the tree under `root`, whose engine died, when its root has a pause request.
-    /// `true` when it has one: the tree is then not resumed, paused or not (a run of it an
-    /// engine holds again pauses itself).
-    fn pause_dead_tree(&self, root: &str, now: DateTime<Utc>) -> Result<bool, QueueError> {
-        if self
-            .stores
-            .runs
-            .pause_request(root)
-            .map_err(flow_err)?
-            .is_none()
-        {
-            return Ok(false);
-        }
-        let paused = runkon_flow::pause::pause_now(
-            self.stores.runs.as_ref(),
-            Some(self.stores.pools.as_ref()),
-            root,
-            now,
-        )
-        .map_err(flow_err)?;
-        tracing::info!(
-            "runner: run {root}'s engine died with a pause asked for its tree; not resuming it \
-             (paused: {paused})"
-        );
-        Ok(true)
-    }
-
     fn handle_dead_tree(
         &self,
         root: &str,
@@ -589,7 +562,10 @@ where
         let runner = &self.stores.runner;
         // A tree a person asked to pause isn't resumed, and no resume is counted: it is
         // paused now, in place of its dead engine, and goes on when a person resumes it.
-        if self.pause_dead_tree(root, now)? {
+        if self.pause_tree_asked(root, now)? {
+            tracing::info!(
+                "runner: run {root}'s engine died with a pause asked for its tree; not resuming it"
+            );
             return Ok(());
         }
         // Stored before any run is marked: marking a run clears its wait and its ancestors'.

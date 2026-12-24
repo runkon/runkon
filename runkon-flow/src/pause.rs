@@ -25,7 +25,7 @@ use crate::engine::ExecutionState;
 use crate::engine_error::{EngineError, Result};
 use crate::status::WorkflowRunStatus;
 use crate::traits::persistence::{walk_descendants, WorkflowPersistence};
-use crate::types::{RunSuspension, SuspensionKind, WaitingOn, WorkflowRun};
+use crate::types::{PauseRequest, RunSuspension, SuspensionKind, WaitingOn, WorkflowRun};
 
 /// The lease [`pause_now`] holds on a run while it pauses it, in seconds.
 const PAUSE_LEASE_SECS: i64 = 30;
@@ -38,16 +38,10 @@ pub(crate) fn check_pause(state: &mut ExecutionState, step: &str) -> Result<()> 
     if state.pools.never_suspend() {
         return Ok(());
     }
-    match state.persistence.pause_request(&state.workflow_run_id) {
-        Ok(Some(pause)) => Err(crate::pools::pause_suspension(state, step, &pause)),
-        Ok(None) => Ok(()),
-        Err(e) => {
-            tracing::warn!(
-                "run {}: could not check for a pause before step '{step}': {e}",
-                state.workflow_run_id
-            );
-            Ok(())
-        }
+    let before = format!("step '{step}'");
+    match read_pause(state.persistence.as_ref(), &state.workflow_run_id, &before) {
+        Some(pause) => Err(crate::pools::pause_suspension(state, step, &pause)),
+        None => Ok(()),
     }
 }
 
@@ -172,10 +166,39 @@ pub fn pause_now(
             tracing::debug!("pause: run {run_id} changed while it was paused; left as it is");
         }
     }
-    Ok(runs.get_run(root)?.is_some_and(|r| {
-        r.status == WorkflowRunStatus::Waiting
-            && r.waiting_on.as_ref().is_some_and(WaitingOn::is_paused)
-    }))
+    Ok(runs.get_run(root)?.is_some_and(|r| r.is_paused()))
+}
+
+/// For something that resumes a tree by itself: when `root` has a pause request, pause its
+/// tree now ([`pause_now`]) and return `true`, so the caller doesn't resume it, paused yet
+/// or not (a run of it an engine holds pauses itself). `false` with no request.
+pub fn pause_instead_of_resume(
+    runs: &dyn WorkflowPersistence,
+    pools: Option<&dyn PoolStore>,
+    root: &str,
+    now: DateTime<Utc>,
+) -> Result<bool> {
+    if runs.pause_request(root)?.is_none() {
+        return Ok(false);
+    }
+    pause_now(runs, pools, root, now)?;
+    Ok(true)
+}
+
+/// The pause request on `run_id`'s tree, read before `before`. A failed read is logged and
+/// read as no request, as the cancel check does.
+pub(crate) fn read_pause(
+    persistence: &dyn WorkflowPersistence,
+    run_id: &str,
+    before: &str,
+) -> Option<PauseRequest> {
+    match persistence.pause_request(run_id) {
+        Ok(pause) => pause,
+        Err(e) => {
+            tracing::warn!("run {run_id}: could not check for a pause before {before}: {e}");
+            None
+        }
+    }
 }
 
 /// Set `run`, whose lease `token` holds at `generation`, `waiting` on `wait`. A run marked

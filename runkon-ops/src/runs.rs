@@ -577,7 +577,7 @@ impl RunOps {
         }
         let after = self.stored(&root)?;
         Ok(RunPaused {
-            in_effect: is_paused(&after),
+            in_effect: after.is_paused(),
             already_requested,
             run: self.view(&after, now),
         })
@@ -625,7 +625,7 @@ impl RunOps {
             self.stored(&root)?
         };
         if root_run.pause.is_some() {
-            if !is_paused(&root_run) {
+            if !root_run.is_paused() {
                 self.clear_pause(&root)?;
                 let after = self.stored(&root)?;
                 return Ok(RunResumed::PauseTakenBack {
@@ -988,7 +988,7 @@ impl RunOps {
         }
         if tree
             .iter()
-            .any(|member| member.id == root && is_paused(member))
+            .any(|member| member.id == root && member.is_paused())
         {
             return Ok(NextWait::Paused);
         }
@@ -1188,11 +1188,6 @@ fn check_selections(
 
 /// Whether `run` is paused: `waiting` on [`WaitingOn::Paused`], its own pause or one under
 /// it.
-fn is_paused(run: &WorkflowRun) -> bool {
-    run.status == WorkflowRunStatus::Waiting
-        && run.waiting_on.as_ref().is_some_and(WaitingOn::is_paused)
-}
-
 fn not_queued(run: &str) -> OpError {
     Refusal::new(
         RefusalCode::RunNotQueued,

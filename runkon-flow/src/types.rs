@@ -641,6 +641,13 @@ pub fn extract_workflow_title(snapshot: Option<&str>) -> Option<String> {
 }
 
 impl WorkflowRun {
+    /// Whether the run is paused: `waiting` on [`WaitingOn::Paused`], its own pause or one
+    /// under it.
+    pub fn is_paused(&self) -> bool {
+        self.status == WorkflowRunStatus::Waiting
+            && self.waiting_on.as_ref().is_some_and(WaitingOn::is_paused)
+    }
+
     /// Read a time a persistence backend wrote on a run (`started_at`, `lease_until`) or on
     /// a step (`started_at`, from which a resumed gate's time limit counts): RFC 3339, or `YYYY-MM-DD HH:MM:SS[.f]` in UTC. `None` for anything else.
     pub fn parse_stored_time(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
