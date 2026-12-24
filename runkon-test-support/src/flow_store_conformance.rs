@@ -1897,6 +1897,30 @@ macro_rules! flow_store_conformance {
                 assert_eq!(run(p, &ending).pause, None, "a terminal write clears the request");
             }
 
+            /// A `needs_resume` run takes no new pause request: both stores refuse it, with
+            /// the status, whether or not it already has a request.
+            #[test]
+            fn a_needs_resume_run_with_a_request_refuses_another_alike() {
+                use WorkflowRunStatus::NeedsResume;
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (root, _) = running_run(p, None, "tok", clock.now());
+                assert_eq!(
+                    p.request_pause(&root, &pause_by("ana", clock.now())).expect("request"),
+                    PauseWrite::Requested
+                );
+                assert_eq!(
+                    p.update_run_status(&root, NeedsResume, None, None, clock.advance(1))
+                        .expect("needs resume"),
+                    RunStatusWrite::Applied
+                );
+                assert_eq!(
+                    p.request_pause(&root, &pause_by("ben", clock.advance(1))).expect("again"),
+                    PauseWrite::Kept { status: NeedsResume }
+                );
+            }
+
             /// A `Paused` wait opens no wait row, and it shows on every ancestor ahead of an
             /// older wait for a person.
             #[test]

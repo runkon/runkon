@@ -879,10 +879,7 @@ impl RunStore for InMemoryWorkflowPersistence {
             .runs
             .get_mut(run_id)
             .ok_or_else(|| run_not_found(run_id))?;
-        if !matches!(
-            run.status,
-            WorkflowRunStatus::Pending | WorkflowRunStatus::Running | WorkflowRunStatus::Waiting
-        ) {
+        if !run.status.accepts_pause_request() {
             return Ok(PauseWrite::Kept {
                 status: run.status.clone(),
             });

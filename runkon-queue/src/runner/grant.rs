@@ -260,7 +260,6 @@ where
             .try_for_each(|pool| self.leave_line(pool, holder))
     }
 
-    /// Take `holder` out of `pool`'s line.
     /// Pause the tree under `root` now when its root has a pause request, and say so: the
     /// tree is then not resumed, paused yet or not (a run of it an engine holds pauses
     /// itself), and goes on when a person resumes it.
@@ -278,6 +277,7 @@ where
         .map_err(flow_err)
     }
 
+    /// Take `holder` out of `pool`'s line.
     fn leave_line(&self, pool: &PoolKey, holder: &Holder) -> Result<(), QueueError> {
         self.stores
             .pools

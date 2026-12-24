@@ -1186,8 +1186,6 @@ fn check_selections(
     Ok(())
 }
 
-/// Whether `run` is paused: `waiting` on [`WaitingOn::Paused`], its own pause or one under
-/// it.
 fn not_queued(run: &str) -> OpError {
     Refusal::new(
         RefusalCode::RunNotQueued,

@@ -2226,9 +2226,7 @@ impl RunStore for SqliteWorkflowPersistence {
             .map_err(db_err)?
             .ok_or_else(|| run_not_found(run_id))?;
         Ok(match pause {
-            Some(pause) if !status.is_terminal() && status != WorkflowRunStatus::Cancelling => {
-                PauseWrite::AlreadyRequested(pause)
-            }
+            Some(pause) if status.accepts_pause_request() => PauseWrite::AlreadyRequested(pause),
             _ => PauseWrite::Kept { status },
         })
     }

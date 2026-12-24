@@ -240,7 +240,10 @@ fn paused_step(runs: &dyn WorkflowPersistence, run: &WorkflowRun) -> Result<Stri
             .into_iter()
             .max_by(|a, b| (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id)))
             .map(|s| s.step_name)
-            .unwrap_or_default(),
+            .unwrap_or_else(|| {
+                tracing::warn!("pause: run {} has no recorded step to pause before", run.id);
+                String::new()
+            }),
     })
 }
 
