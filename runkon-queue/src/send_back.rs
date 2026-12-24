@@ -194,7 +194,9 @@ enum Sender<'a> {
 impl<P> QueueItem<P> {
     /// The item's send-backs to `phase`, oldest first.
     pub fn send_backs_to<'a>(&'a self, phase: &'a PhaseName) -> impl Iterator<Item = &'a SendBack> {
-        self.send_backs.iter().filter(move |record| &record.to == phase)
+        self.send_backs
+            .iter()
+            .filter(move |record| &record.to == phase)
     }
 
     /// How many [counted](SendBack::counted) send-backs to `phase` the item has.
@@ -277,14 +279,20 @@ impl<P> QueueItem<P> {
     ) -> Result<Vec<QueueEvent>, QueueError> {
         self.ensure_movable("be sent back")?;
         let id = self.id;
-        let refuse = |why: String| QueueError::InvalidSendBack { item: id, reason: why };
+        let refuse = |why: String| QueueError::InvalidSendBack {
+            item: id,
+            reason: why,
+        };
         if reason.kind.trim().is_empty() {
             return Err(refuse("a send-back needs a kind".into()));
         }
         if reason.text.trim().is_empty() {
             return Err(refuse("a send-back needs a text".into()));
         }
-        let PhaseState::InPhase { name: from, step, .. } = &self.phase else {
+        let PhaseState::InPhase {
+            name: from, step, ..
+        } = &self.phase
+        else {
             return Err(refuse(format!(
                 "it is {}, not in a phase",
                 self.phase.describe()
@@ -350,10 +358,15 @@ impl<P> QueueItem<P> {
         to: &PhaseName,
     ) -> Result<&'p PhaseDef, QueueError> {
         let id = self.id;
-        let refuse = |why: String| QueueError::InvalidSendBack { item: id, reason: why };
+        let refuse = |why: String| QueueError::InvalidSendBack {
+            item: id,
+            reason: why,
+        };
         let index = |name: &PhaseName| self.phases.iter().position(|p| p == name);
         let Some(target) = index(to) else {
-            return Err(refuse(format!("phase {to} is not one of the item's phases")));
+            return Err(refuse(format!(
+                "phase {to} is not one of the item's phases"
+            )));
         };
         let Some(current) = index(from) else {
             return Err(refuse(format!(
@@ -380,8 +393,8 @@ impl<P> QueueItem<P> {
 mod tests {
     use super::*;
     use crate::claim::{Attempt, AttemptEnd, Claimant};
-    use crate::park::RetryOption;
     use crate::item::NewItem;
+    use crate::park::RetryOption;
     use crate::test_util::{claim_until, item, t0};
     use chrono::Duration;
 
@@ -495,7 +508,10 @@ mod tests {
         let msg = invalid(it.send_back_ended(&phases, &name("run"), reason(), "r", true, t0()));
         assert_eq!(msg, "phase run is the phase it is in, not an earlier one");
         let msg = invalid(it.send_back_ended(&phases, &name("finish"), reason(), "r", true, t0()));
-        assert_eq!(msg, "phase finish comes after phase run, the phase it is in");
+        assert_eq!(
+            msg,
+            "phase finish comes after phase run, the phase it is in"
+        );
         assert_eq!(it, before);
         let err = it
             .send_back_ended(&phases, &name("finish"), reason(), "r", true, t0())
@@ -514,7 +530,8 @@ mod tests {
     fn a_phase_the_item_skips_is_refused() {
         let mut it = NewItem::new((), vec!["run".into(), "finish".into()]).into_item(0, t0());
         it.phase = PhaseState::in_phase("finish", PhaseStep::Running);
-        let msg = invalid(it.send_back_ended(&phases(3, 3), &name("check"), reason(), "r", true, t0()));
+        let msg =
+            invalid(it.send_back_ended(&phases(3, 3), &name("check"), reason(), "r", true, t0()));
         assert_eq!(msg, "phase check is not one of the item's phases");
     }
 
@@ -619,7 +636,9 @@ mod tests {
         // A claim whose lease ran out doesn't stop it.
         let mut expired = waiting("finish");
         expired.claim = Some(claim_until(&expired, t0() - Duration::minutes(5)));
-        assert!(expired.send_back(&phases, &name("check"), reason(), t0()).is_ok());
+        assert!(expired
+            .send_back(&phases, &name("check"), reason(), t0())
+            .is_ok());
 
         // The runner's own path doesn't take a waiting item.
         let mut idle = waiting("finish");
@@ -689,7 +708,10 @@ mod tests {
         );
         let json = serde_json::to_value(&record).unwrap();
         assert_eq!(json["reason"]["start"], "fresh");
-        assert_eq!(serde_json::from_value::<SendBack>(json.clone()).unwrap(), record);
+        assert_eq!(
+            serde_json::from_value::<SendBack>(json.clone()).unwrap(),
+            record
+        );
         let mut bare = json;
         bare.as_object_mut().unwrap().remove("counted");
         bare["reason"].as_object_mut().unwrap().remove("details");

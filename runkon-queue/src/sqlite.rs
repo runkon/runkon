@@ -42,8 +42,8 @@ use crate::runner_store::{
     acquire_runner_on, hold_log_plan, GateDeath, HoldLogEntry, Pause, PauseAllow, PoolHold,
     RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
-use crate::send_back::{SendBack, SendBackReason, SendBackStart};
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
+use crate::send_back::{SendBack, SendBackReason, SendBackStart};
 use crate::state::PhaseState;
 use crate::store::QueueStore;
 use crate::Fenced;
@@ -3093,7 +3093,11 @@ mod tests {
         let stored = store.update(&item, t0()).unwrap().applied().unwrap();
         let read = store.get(&item.id).unwrap().unwrap();
         assert_eq!(read, stored);
-        let kinds: Vec<&str> = read.send_backs.iter().map(|b| b.reason.kind.as_str()).collect();
+        let kinds: Vec<&str> = read
+            .send_backs
+            .iter()
+            .map(|b| b.reason.kind.as_str())
+            .collect();
         assert_eq!(kinds, ["k0", "k1", "k2"]);
         assert_eq!(read.send_backs[1].reason.details["n"], 1);
         assert_eq!(read.send_backs[0].reason.details, serde_json::Value::Null);

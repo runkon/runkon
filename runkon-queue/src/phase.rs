@@ -348,7 +348,11 @@ mod tests {
         assert_eq!(DEFAULT_MAX_SEND_BACKS, 3);
         assert_eq!(def.clone().with_max_send_backs(1).max_send_backs, 1);
         let mut json = serde_json::to_value(def).unwrap();
-        assert!(json.as_object_mut().unwrap().remove("max_send_backs").is_some());
+        assert!(json
+            .as_object_mut()
+            .unwrap()
+            .remove("max_send_backs")
+            .is_some());
         let read: PhaseDef = serde_json::from_value(json).unwrap();
         assert_eq!(read.max_send_backs, DEFAULT_MAX_SEND_BACKS);
     }

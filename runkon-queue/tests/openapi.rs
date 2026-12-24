@@ -169,12 +169,18 @@ fn the_schemas_match_the_json() {
         schemas["SendBack"]["properties"]["reason"]["$ref"],
         "#/components/schemas/SendBackReason"
     );
-    assert_eq!(schemas["SendBack"]["properties"]["at"]["format"], "date-time");
+    assert_eq!(
+        schemas["SendBack"]["properties"]["at"]["format"],
+        "date-time"
+    );
     let reason = &schemas["SendBackReason"];
     assert!(reason["properties"]["details"].is_object());
     let required = reason["required"].as_array().unwrap();
     assert!(required.contains(&json!("kind")) && required.contains(&json!("text")));
-    assert_eq!(schemas["SendBackStart"]["enum"], json!(["continue", "fresh"]));
+    assert_eq!(
+        schemas["SendBackStart"]["enum"],
+        json!(["continue", "fresh"])
+    );
 
     let reasons = schemas["ParkReason"]["oneOf"].as_array().unwrap();
     let nested = |reason: &Value| reason["properties"]["other_reason"].is_object();

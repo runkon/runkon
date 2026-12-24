@@ -10379,8 +10379,8 @@ fn an_item_sent_back_from_its_last_phase_runs_the_phases_again_in_order_in_sqlit
 }
 
 #[test]
-fn the_host_gets_the_record_when_it_creates_the_phases_next_run_also_after_failures_and_a_restart(
-) {
+fn the_host_gets_the_record_when_it_creates_the_phases_next_run_also_after_failures_and_a_restart()
+{
     let w = send_back_world();
     let id = w.enqueue_tries(&["prepare", "merge"], 4);
     let first = w.runner();
@@ -10489,7 +10489,10 @@ fn an_item_is_sent_back_over_more_than_one_phase() {
 /// and isn't left running: the claim is given back and no attempt is counted.
 fn assert_parked_as_failed(w: &World, id: ItemId, phase: &str, run: &str, message: &str) {
     let item = w.item(id);
-    assert!(item.send_backs.is_empty(), "no record of a refused send-back");
+    assert!(
+        item.send_backs.is_empty(),
+        "no record of a refused send-back"
+    );
     assert!(item.claim.is_none(), "the claim is given back");
     assert!(item.attempts.is_empty(), "not an attempt");
     assert_eq!(w.run_of(id), run, "the phase keeps its run");
@@ -10594,7 +10597,11 @@ fn a_send_back_is_no_failed_attempt_and_the_earlier_phase_starts_with_fresh_atte
             _ => None,
         })
         .collect();
-    assert_eq!(ended.last(), Some(&None), "the send-back's claim ends with no attempt");
+    assert_eq!(
+        ended.last(),
+        Some(&None),
+        "the send-back's claim ends with no attempt"
+    );
 
     // Two failed prepare runs would park an item with one attempt left; fresh attempts
     // take one and run again.
@@ -10657,7 +10664,10 @@ fn a_sent_back_item_keeps_its_place_in_the_order() {
     let position = w.item(id).position;
     w.pass(&runner, id, "merge");
     let item = w.item(id);
-    assert_eq!(item.phase, PhaseState::in_phase("prepare", PhaseStep::Waiting));
+    assert_eq!(
+        item.phase,
+        PhaseState::in_phase("prepare", PhaseStep::Waiting)
+    );
     assert_eq!(item.position, position, "its position is kept");
 
     // New items placed ahead of those that haven't started go after it.
@@ -10723,7 +10733,10 @@ fn each_phase_has_its_own_send_back_limit_and_a_persons_retry_resets_it() {
     w.pass(&runner, id, "merge");
     let item = w.item(id);
     assert!(!item.is_parked());
-    assert_eq!(item.phase, PhaseState::in_phase("prepare", PhaseStep::Waiting));
+    assert_eq!(
+        item.phase,
+        PhaseState::in_phase("prepare", PhaseStep::Waiting)
+    );
     assert_eq!(item.send_backs.len(), 5);
 }
 
@@ -10805,9 +10818,12 @@ impl QueueStore for Watched {
     ) -> Result<Fenced<StoredItem>, QueueError> {
         let before = self.inner.get(&item.id)?.map_or(0, |s| s.send_backs.len());
         let result = self.seen(self.inner.update(item, now));
-        let added = matches!(&result, Ok(Fenced::Applied(stored)) if stored.send_backs.len() > before);
+        let added =
+            matches!(&result, Ok(Fenced::Applied(stored)) if stored.send_backs.len() > before);
         if added && self.stop_after_send_back.swap(false, Ordering::SeqCst) {
-            return Err(QueueError::backend("the runner stopped right after the write"));
+            return Err(QueueError::backend(
+                "the runner stopped right after the write",
+            ));
         }
         result
     }
@@ -10912,9 +10928,15 @@ fn a_runner_that_stops_right_after_the_send_back_is_stored_goes_on_after_a_resta
 
     watched.stop_after_send_back.store(true, Ordering::SeqCst);
     let merge = w.pass_on(&*watched, &first, id, "merge");
-    assert!(!watched.stop_after_send_back.load(Ordering::SeqCst), "the write failed");
+    assert!(
+        !watched.stop_after_send_back.load(Ordering::SeqCst),
+        "the write failed"
+    );
     let item = w.item(id);
-    assert_eq!(item.phase, PhaseState::in_phase("prepare", PhaseStep::Waiting));
+    assert_eq!(
+        item.phase,
+        PhaseState::in_phase("prepare", PhaseStep::Waiting)
+    );
     assert_eq!(item.send_backs.len(), 1);
     let claim = item.claim.expect("the claim it never gave back");
     assert_eq!(claim.claimant, Claimant::agent(RUNNER_CLAIMANT));

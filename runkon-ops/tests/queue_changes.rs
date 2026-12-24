@@ -17,9 +17,9 @@ use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
     AfterTarget, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed, Fenced, InMemoryQueueStore,
     ItemId, ItemRevision, NewItem, ParkReason, Pause, PauseAllow, PhaseDef, PhaseName, PhaseState,
-    PhaseStep, Phases, Placement, QueueError, QueueItem, QueueStore, RememberedResult,
-    QueueEvent, RemoveOutcome, RetryOption, RunnerClaim, RunnerInfo, RunnerRecord, RunnerStore,
-    RunnerStores, SendBackReason, SendBackStart, SqliteQueueStore, StoredItem, Wait,
+    PhaseStep, Phases, Placement, QueueError, QueueEvent, QueueItem, QueueStore, RememberedResult,
+    RemoveOutcome, RetryOption, RunnerClaim, RunnerInfo, RunnerRecord, RunnerStore, RunnerStores,
+    SendBackReason, SendBackStart, SqliteQueueStore, StoredItem, Wait,
 };
 use runkon_test_support::FakeClock;
 use serde::{Deserialize, Serialize};
@@ -1575,7 +1575,10 @@ fn the_host_sends_a_waiting_item_back_and_its_view_shows_the_records(open: Open)
     let sent = ops
         .send_back(&i, &run, first.clone(), now())
         .expect("send_back");
-    assert_eq!(sent.item.phase, PhaseState::in_phase("run", PhaseStep::Waiting));
+    assert_eq!(
+        sent.item.phase,
+        PhaseState::in_phase("run", PhaseStep::Waiting)
+    );
     assert!(sent.item.park.is_none(), "never parked");
     assert_eq!(sent.item.send_backs.len(), 1);
     assert!(!sent.runner_live);
@@ -1598,17 +1601,18 @@ fn the_host_sends_a_waiting_item_back_and_its_view_shows_the_records(open: Open)
     // Back in finish, then sent back again with a fresh start.
     waiting_in_finish(&setup, &item);
     let later = now() + Duration::minutes(5);
-    let second = SendBackReason::new("checks_failed", "the checks failed")
-        .starting(SendBackStart::Fresh);
+    let second =
+        SendBackReason::new("checks_failed", "the checks failed").starting(SendBackStart::Fresh);
     ops.send_back(&i, &run, second.clone(), later)
         .expect("send_back again");
 
     let view = ops.get(&i, later).expect("get");
     let reasons: Vec<&SendBackReason> = view.send_backs.iter().map(|b| &b.reason).collect();
     assert_eq!(reasons, [&first, &second], "both records, oldest first");
-    assert!(view.send_backs.iter().all(|b| b.from.as_str() == "finish"
-        && b.to == run
-        && b.run_id.is_none()));
+    assert!(view
+        .send_backs
+        .iter()
+        .all(|b| b.from.as_str() == "finish" && b.to == run && b.run_id.is_none()));
     assert_eq!(view.send_backs[0].at, now());
     assert_eq!(view.send_backs[1].at, later);
     let stored = setup.get(&item).expect("stored");
@@ -1616,7 +1620,11 @@ fn the_host_sends_a_waiting_item_back_and_its_view_shows_the_records(open: Open)
     assert_eq!(stored.position, item.position, "it keeps its place");
     assert_eq!(order(&setup), before);
     let listed = ops.list(ItemFilter::default(), later).expect("list");
-    let in_list = listed.items.iter().find(|v| v.id == item.id).expect("listed");
+    let in_list = listed
+        .items
+        .iter()
+        .find(|v| v.id == item.id)
+        .expect("listed");
     assert_eq!(in_list.send_backs, view.send_backs);
 
     // The JSON a client reads has them too.
@@ -1689,7 +1697,11 @@ fn a_send_back_is_refused_with_a_clear_error_and_changes_nothing(open: Open) {
     });
     let refused = refusal(ops.send_back(&id(&first), &PhaseName::new("finish"), reason(), now()));
     assert_eq!(refused.code, RefusalCode::InvalidSendBack);
-    assert!(refused.message.contains("comes after phase run"), "{}", refused.message);
+    assert!(
+        refused.message.contains("comes after phase run"),
+        "{}",
+        refused.message
+    );
 
     // An item the runner is starting, or that runs, isn't waiting with no claim.
     setup.claim(&waiting, now());

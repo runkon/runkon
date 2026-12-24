@@ -522,7 +522,10 @@ async fn an_item_sent_back_shows_its_records() {
     assert_eq!(records[1]["reason"]["kind"], "checks_failed");
     assert_eq!(records[0]["from"], "merge");
     assert_eq!(records[0]["to"], "run");
-    assert_eq!(records[0]["reason"]["details"]["files"], json!(["src/cart.rs"]));
+    assert_eq!(
+        records[0]["reason"]["details"]["files"],
+        json!(["src/cart.rs"])
+    );
     assert_eq!(reply.body["park"], json!(null));
 
     let reply = send(&router, get("/queue")).await;

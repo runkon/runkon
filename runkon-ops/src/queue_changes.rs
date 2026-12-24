@@ -8,9 +8,9 @@ use std::str::FromStr;
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use runkon_flow::types::WorkflowRun;
 use runkon_queue::{
-    AfterTarget, Claim, ClaimEnd, Fenced, ItemId, ItemRevision, Park, Pause, PauseAllow,
-    PhaseName, PhaseState, Placement, QueueError, QueueEvent, QueueItem, RemoveOutcome,
-    RetryOption, SendBackReason, StoredItem,
+    AfterTarget, Claim, ClaimEnd, Fenced, ItemId, ItemRevision, Park, Pause, PauseAllow, PhaseName,
+    PhaseState, Placement, QueueError, QueueEvent, QueueItem, RemoveOutcome, RetryOption,
+    SendBackReason, StoredItem,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
