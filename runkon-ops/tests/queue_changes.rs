@@ -11,7 +11,7 @@ use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::{LeaseStore, NewRun, RunStore};
 use runkon_ops::{
     ItemAction, ItemFilter, ItemText, MarkBeingFixed, NoAdd, OpError, OpsHost, PauseRequest,
-    QueueChanges, QueueOps, Refusal, RefusalCode, RefusedId,
+    QueueChanges, QueueOps, Refusal, RefusalCode, RefusedId, SetAfter,
 };
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
@@ -372,6 +372,9 @@ on_every_store!(
     the_json_changes_read_the_hosts_request,
     the_host_sets_and_clears_a_base_conflict,
     a_base_conflict_is_refused_on_a_done_or_parked_item,
+    an_after_hold_can_name_a_phase,
+    an_after_hold_on_a_phase_the_item_lacks_is_in_or_is_past_is_refused,
+    an_after_hold_accepts_a_done_target_only_when_asked,
     the_host_sends_a_waiting_item_back_and_its_view_shows_the_records,
     a_send_back_is_refused_with_a_clear_error_and_changes_nothing,
 );
@@ -601,7 +604,7 @@ fn retrying_cases() -> Vec<RetryingCase> {
             change: |ops, item| {
                 // The other item is the first in the queue.
                 let other = ops.list(ItemFilter::Open, now())?.items[0].id.to_string();
-                ops.set_after(item, &other, None, now()).map(drop)
+                ops.set_after(item, &SetAfter::on(&other), now()).map(drop)
             },
         },
         RetryingCase {
@@ -914,6 +917,10 @@ fn each_refusal_leaves_the_store_unchanged(open: Open) {
         until,
     };
     let run_again = Some(RetryOption::RunPhaseAgain);
+    let with_option = |other: &str, option: Option<RetryOption>| SetAfter {
+        option,
+        ..SetAfter::on(other)
+    };
     let ticket = |number| AddTicket { number };
     let anchored = Placement::Before(ItemId::new());
     let cases: Vec<(&str, RefusalCode, Result<(), OpError>)> = vec![
@@ -951,32 +958,34 @@ fn each_refusal_leaves_the_store_unchanged(open: Open) {
         (
             "wait for itself",
             RefusalCode::InvalidAfter,
-            ops.set_after(&o, &o, None, now()).map(drop),
+            ops.set_after(&o, &SetAfter::on(&o), now()).map(drop),
         ),
         (
             "wait for a done item",
             RefusalCode::InvalidAfter,
-            ops.set_after(&o, &d, None, now()).map(drop),
+            ops.set_after(&o, &SetAfter::on(&d), now()).map(drop),
         ),
         (
             "wait for an item not there",
             RefusalCode::InvalidAfter,
-            ops.set_after(&o, &missing, None, now()).map(drop),
+            ops.set_after(&o, &SetAfter::on(&missing), now()).map(drop),
         ),
         (
             "a done item waits",
             RefusalCode::ItemDone,
-            ops.set_after(&d, &o, None, now()).map(drop),
+            ops.set_after(&d, &SetAfter::on(&o), now()).map(drop),
         ),
         (
             "an option for an item not parked",
             RefusalCode::ItemNotParked,
-            ops.set_after(&o, &p, run_again.clone(), now()).map(drop),
+            ops.set_after(&o, &with_option(&p, run_again.clone()), now())
+                .map(drop),
         ),
         (
             "an option not offered, with a hold",
             RefusalCode::OptionNotOffered,
-            ops.set_after(&p, &o, run_again.clone(), now()).map(drop),
+            ops.set_after(&p, &with_option(&o, run_again.clone()), now())
+                .map(drop),
         ),
         (
             "release a parked item",
@@ -1160,7 +1169,7 @@ fn runner_live_of_each(setup: &Setup) -> Vec<(&'static str, bool)> {
         ),
         (
             "set_after",
-            ops.set_after(&p, &o, None, now())
+            ops.set_after(&p, &SetAfter::on(&o), now())
                 .expect("set_after")
                 .runner_live,
         ),
@@ -1379,7 +1388,9 @@ fn the_changes_work_on_the_items(open: Open) {
     );
 
     // Held on the other item, then released.
-    let held = ops.set_after(&p, &o, None, now()).expect("set_after");
+    let held = ops
+        .set_after(&p, &SetAfter::on(&o), now())
+        .expect("set_after");
     assert_eq!(held.item.after.as_ref().unwrap().item, other.id);
     let released = ops.release_after(&p, now()).expect("release_after");
     assert_eq!(released.item.after, None);
@@ -1387,7 +1398,11 @@ fn the_changes_work_on_the_items(open: Open) {
     // A parked item held with an option is retried with it at the release.
     let again = setup.parked(3);
     let held = ops
-        .set_after(&id(&again), &o, Some(RetryOption::StartOver), now())
+        .set_after(
+            &id(&again),
+            &SetAfter::on(&o).with_option(RetryOption::StartOver),
+            now(),
+        )
         .expect("retry after");
     assert_eq!(held.item.park, None);
     let after = held.item.after.unwrap();
@@ -1398,6 +1413,143 @@ fn the_changes_work_on_the_items(open: Open) {
         .move_items(&[&o], Placement::First, now())
         .expect("move");
     assert_eq!(moved.order[0], other.id);
+}
+
+fn invalid_after<T: std::fmt::Debug>(result: Result<T, OpError>) -> String {
+    let refused = refusal(result);
+    assert_eq!(
+        refused.code,
+        RefusalCode::InvalidAfter,
+        "{}",
+        refused.message
+    );
+    refused.message
+}
+
+fn an_after_hold_can_name_a_phase(open: Open) {
+    let setup = open();
+    let ops = setup.ops();
+    let other = setup.ticket(1);
+    let item = setup.ticket(2);
+    let (o, i) = (id(&other), id(&item));
+
+    let held = ops
+        .set_after(&i, &SetAfter::on(&o).at_phase("finish"), now())
+        .expect("set_after");
+    let after = held.item.after.clone().expect("held");
+    assert_eq!((after.item, after.phase), (other.id, Some("finish".into())));
+    assert!(
+        !matches!(held.item.wait, Some(Wait::After { .. })),
+        "its run phase isn't held: {:?}",
+        held.item.wait
+    );
+
+    // At the held phase, the view says what it waits for.
+    setup.change(&item, |it| {
+        it.phase = PhaseState::in_phase("finish", PhaseStep::Waiting);
+    });
+    let view = ops.get(&i, now()).expect("get");
+    assert_eq!(
+        view.wait,
+        Some(Wait::After {
+            item: other.id,
+            phase: Some("finish".into())
+        })
+    );
+
+    // A parked item given a phase is retried now, and keeps a plain hold on it.
+    let parked = setup.parked(3);
+    let held = ops
+        .set_after(&id(&parked), &SetAfter::on(&o).at_phase("finish"), now())
+        .expect("set_after");
+    assert_eq!(held.item.park, None);
+    assert!(
+        matches!(
+            &held.item.phase,
+            PhaseState::InPhase { name, step: PhaseStep::Waiting, .. } if name.as_str() == "run"
+        ),
+        "started over now: {:?}",
+        held.item.phase
+    );
+    let after = held.item.after.expect("held");
+    assert_eq!((after.then, after.phase), (None, Some("finish".into())));
+}
+
+fn an_after_hold_on_a_phase_the_item_lacks_is_in_or_is_past_is_refused(open: Open) {
+    let setup = open();
+    let ops = setup.ops();
+    let other = setup.ticket(1);
+    let item = setup.ticket(2);
+    let (o, i) = (id(&other), id(&item));
+    let before = setup.snapshot();
+
+    let message = invalid_after(ops.set_after(&i, &SetAfter::on(&o).at_phase("deploy"), now()));
+    assert!(message.contains("has no phase deploy"), "{message}");
+    assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
+
+    setup.running(&item, "run-1");
+    let before_running = setup.snapshot();
+    let message = invalid_after(ops.set_after(&i, &SetAfter::on(&o).at_phase("run"), now()));
+    assert!(
+        message.contains("already running in phase run"),
+        "{message}"
+    );
+    assert_eq!(
+        setup.snapshot(),
+        before_running,
+        "a refusal changes nothing"
+    );
+
+    setup.change(&item, |it| {
+        it.phase = PhaseState::in_phase("finish", PhaseStep::Waiting);
+    });
+    let message = invalid_after(ops.set_after(&i, &SetAfter::on(&o).at_phase("run"), now()));
+    assert!(message.contains("past phase run"), "{message}");
+    assert_eq!(setup.get(&item).expect("stored").after, None);
+}
+
+fn an_after_hold_accepts_a_done_target_only_when_asked(open: Open) {
+    let setup = open();
+    let ops = setup.ops();
+    let done = setup.ticket(1);
+    let done = setup.change(&done, |it| {
+        it.close_as_done(now()).expect("close");
+    });
+    let d = id(&done);
+    let missing = ItemId::new().to_string();
+    let item = setup.ticket(2);
+    let parked = setup.parked(3);
+
+    for target in [&item, &parked] {
+        let t = id(target);
+        let before = setup.snapshot();
+        let message = invalid_after(ops.set_after(&t, &SetAfter::on(&d), now()));
+        assert!(message.contains("already done"), "{message}");
+        invalid_after(ops.set_after(&t, &SetAfter::on(&missing).accepting_done(), now()));
+        assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
+    }
+
+    // An item that isn't parked: held, and the view shows no wait for the done item.
+    let held = ops
+        .set_after(&id(&item), &SetAfter::on(&d).accepting_done(), now())
+        .expect("set_after");
+    assert_eq!(held.item.after.as_ref().map(|a| a.item), Some(done.id));
+    assert!(
+        !matches!(held.item.wait, Some(Wait::After { .. })),
+        "a done target is released, not waited for: {:?}",
+        held.item.wait
+    );
+
+    // A parked item: its park is cleared and its option waits for the release.
+    let held = ops
+        .set_after(&id(&parked), &SetAfter::on(&d).accepting_done(), now())
+        .expect("set_after");
+    assert_eq!(held.item.park, None);
+    let after = held.item.after.expect("held");
+    assert_eq!(
+        (after.item, after.then),
+        (done.id, Some(RetryOption::StartOver))
+    );
 }
 
 fn the_json_changes_read_the_hosts_request(open: Open) {

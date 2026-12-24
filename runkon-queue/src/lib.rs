@@ -140,7 +140,9 @@ pub mod state;
 pub mod store;
 pub mod wait;
 
-pub use after::{after_status, After, AfterEnd, AfterStatus, AfterTarget};
+pub use after::{
+    after_status, find_after_target, After, AfterEnd, AfterHold, AfterStatus, AfterTarget,
+};
 pub use cancel::{CancelFinished, RunEnder};
 pub use claim::{
     claim_on, claim_with_admission, end_claim_on, expire_claim_on, holds_claim, lease_until,

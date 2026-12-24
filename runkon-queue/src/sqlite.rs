@@ -97,7 +97,8 @@ CREATE TABLE IF NOT EXISTS runkon_queue_after (
                   REFERENCES runkon_queue_items (id) ON DELETE CASCADE,
     after_item_id TEXT NOT NULL,
     then_option   TEXT,
-    since         TEXT NOT NULL
+    since         TEXT NOT NULL,
+    phase         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_runkon_queue_after_after_item_id
     ON runkon_queue_after (after_item_id);
@@ -224,7 +225,7 @@ CREATE INDEX IF NOT EXISTS idx_runkon_queue_hold_log_pool_since
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
 /// adds only the tables and indexes of the later versions. Columns a later version added to
 /// a table are in [`ADDED_COLUMNS`], and are added first: an index may need one.
-const MIGRATIONS: [(i64, &str); 12] = [
+const MIGRATIONS: [(i64, &str); 13] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
@@ -239,14 +240,15 @@ const MIGRATIONS: [(i64, &str); 12] = [
     (9, "the wake counter"),
     (10, "base conflicts"),
     (11, "hold log"),
-    (12, "send-backs"),
+    (12, "after hold phase"),
+    (13, "send-backs"),
 ];
 
 /// The columns added to a table after the version that created it: the version that added
 /// it, the table, the column and its definition, the same as in [`QUEUE_SCHEMA_DDL`]. Each
 /// has a default or may be null, so stored rows are kept and a write by an older build still
 /// open works.
-const ADDED_COLUMNS: [(i64, &str, &str, &str); 5] = [
+const ADDED_COLUMNS: [(i64, &str, &str, &str); 6] = [
     (
         6,
         "runkon_queue_runner",
@@ -272,6 +274,7 @@ const ADDED_COLUMNS: [(i64, &str, &str, &str); 5] = [
         "start_holds",
         "TEXT NOT NULL DEFAULT '[]'",
     ),
+    (12, "runkon_queue_after", "phase", "TEXT"),
 ];
 
 const RUNNER_COLUMNS: &str = "runner_id, label, token, generation, started_at, heartbeat_at, \
@@ -466,7 +469,7 @@ fn read_item_row(r: &Row<'_>) -> rusqlite::Result<ItemRow> {
 }
 
 type ParkRow = (String, String, String, Option<String>);
-type AfterRow = (String, Option<String>, String);
+type AfterRow = (String, Option<String>, String, Option<String>);
 type BaseConflictRow = (String, String);
 type SendBackRow = (
     String,
@@ -538,12 +541,13 @@ fn send_back_from(row: SendBackRow, at: &str) -> Result<SendBack, QueueError> {
 }
 
 fn after_from(row: AfterRow, at: &str) -> Result<After, QueueError> {
-    let (after_item_id, then_option, since) = row;
+    let (after_item_id, then_option, since, phase) = row;
     Ok(After {
         item: item_id_from(&after_item_id, &format!("{at}: after_item_id"))?,
         then: then_option
             .map(|text| from_json(&text, &format!("{at}: then_option")))
             .transpose()?,
+        phase: phase.map(PhaseName::from),
         since: parse_time(&since, &format!("{at}: since"))?,
     })
 }
@@ -715,9 +719,9 @@ fn read_children(
         op,
         "read the after hold",
         "runkon_queue_after",
-        "after_item_id, then_option, since",
+        "after_item_id, then_option, since, phase",
         select,
-        |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| Ok((r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )? {
         children.entry(key).or_default().after = Some(row);
     }
@@ -1136,8 +1140,9 @@ fn save_item(conn: &Connection, op: &str, item: &StoredItem) -> Result<(), Queue
 
     if let Some(after) = &item.after {
         conn.execute(
-            "INSERT INTO runkon_queue_after (item_id, after_item_id, then_option, since) \
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO runkon_queue_after \
+             (item_id, after_item_id, then_option, since, phase) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 key,
                 after.item.to_string(),
@@ -1147,6 +1152,7 @@ fn save_item(conn: &Connection, op: &str, item: &StoredItem) -> Result<(), Queue
                     .map(|t| to_json(t, op, "the after hold's option"))
                     .transpose()?,
                 sqlite_time(after.since),
+                after.phase.as_ref().map(PhaseName::as_str),
             ],
         )
         .map_err(db_err(op, "write the after hold"))?;
@@ -2464,7 +2470,7 @@ impl SchemaStore for SqliteQueueStore {
     /// runner tables), 3 (the runner pause), 4 (the remembered results), 5 (the gate
     /// deaths), 6 (the columns for started runs under a pause, a delivered stop and dropped
     /// holds), 7 (the items' unique key), 8 (the runner's start holds), 9 (the wake counter,
-    /// `runkon_wake`), 10 (the items' base conflicts), 11 (the hold log) and 12 (the items'
+    /// `runkon_wake`), 10 (the items' base conflicts), 11 (the hold log), 12 (the phase an `after` hold keeps back) and 13 (the items'
     /// send-backs), in one transaction.
     /// Upgrades a database of any earlier version and keeps its rows. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
@@ -2541,7 +2547,7 @@ mod tests {
         (5, &["runkon_queue_gate_deaths"]),
         (10, &["runkon_queue_base_conflicts"]),
         (11, &["runkon_queue_hold_log"]),
-        (12, &["runkon_queue_send_backs"]),
+        (13, &["runkon_queue_send_backs"]),
     ];
 
     /// The number of tables a current database has.
@@ -2689,6 +2695,7 @@ mod tests {
         edited.after = Some(After {
             item: other.id,
             then: None,
+            phase: Some("run".into()),
             since: t0(),
         });
         edited
@@ -2792,9 +2799,14 @@ mod tests {
         store.migrate().unwrap();
         assert_current(&conn, &store);
         // A version 3 database has no base-conflict or send-back table, so neither.
+        // Nor a phase on the hold: it holds whichever phase starts next.
         let item = StoredItem {
             base_conflict: None,
             send_backs: Vec::new(),
+            after: item.after.map(|after| After {
+                phase: None,
+                ..after
+            }),
             ..item
         };
         assert_eq!(store.get(&item.id).unwrap(), Some(item));
@@ -2867,9 +2879,14 @@ mod tests {
         let store = migrated(&conn);
         let item = item_with_children(&store);
         // A version 6 database has no base-conflict or send-back table, so neither.
+        // Nor a phase on a hold: it holds whichever phase starts next.
         let unmarked = |item: StoredItem| StoredItem {
             base_conflict: None,
             send_backs: Vec::new(),
+            after: item.after.map(|after| After {
+                phase: None,
+                ..after
+            }),
             ..item
         };
         let before: Vec<StoredItem> = store.list().unwrap().into_iter().map(unmarked).collect();
@@ -3028,10 +3045,52 @@ mod tests {
         assert!(log[0].ended_at.is_none());
     }
 
-    /// What 0.25.0-alpha leaves: every table but the send-backs. Its items read back with
-    /// none, and a send-back is stored once the database is migrated.
+    /// What 0.25.0-alpha leaves (schema 11): no send-backs table, and no phase on an `after`
+    /// hold. Its holds read back with no phase once migrated, and a hold on a phase is kept.
     #[test]
-    fn migrate_upgrades_a_version_11_database_and_reads_its_items_with_no_send_backs() {
+    fn migrate_upgrades_a_version_11_database_and_keeps_its_after_holds() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let other = store.enqueue(new_item(), t0()).unwrap();
+        let phases = vec!["check".into(), "run".into()];
+        let mut item = store
+            .enqueue(NewItem::new(serde_json::json!({"n": 2}), phases), t0())
+            .unwrap();
+        item.after = Some(After {
+            item: other.id,
+            then: None,
+            phase: None,
+            since: t0(),
+        });
+        let item = store.update(&item, t0()).unwrap().applied().unwrap();
+        roll_back(&conn, &store, 11);
+        assert_eq!(table_count(&conn), CURRENT_TABLES - 1);
+        assert!(!has_column(&conn.lock().unwrap(), "test", "runkon_queue_after", "phase").unwrap());
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        let read = store.get(&item.id).unwrap().expect("the item is kept");
+        assert_eq!(
+            read.after.as_ref().map(|a| (a.item, a.phase.clone())),
+            Some((other.id, None))
+        );
+        assert_eq!(read, item);
+
+        let mut phased = read;
+        phased.after.as_mut().unwrap().phase = Some("run".into());
+        let phased = store.update(&phased, t0()).unwrap().applied().unwrap();
+        let back = store.get(&item.id).unwrap().unwrap();
+        assert_eq!(back.after.unwrap().phase, Some(PhaseName::new("run")));
+        assert_eq!(
+            store.list_open().unwrap().iter().find(|i| i.id == item.id),
+            Some(&phased)
+        );
+    }
+
+    /// What the last release leaves (schema 12): every table but the send-backs. Its items
+    /// read back with none, and a send-back is stored once the database is migrated.
+    #[test]
+    fn migrate_upgrades_a_version_12_database_and_reads_its_items_with_no_send_backs() {
         let conn = in_memory();
         let store = migrated(&conn);
         let plan = vec!["check".into(), "run".into(), "finish".into()];
@@ -3040,7 +3099,7 @@ mod tests {
             .unwrap();
         item.advance(t0()).unwrap();
         let item = store.update(&item, t0()).unwrap().applied().unwrap();
-        roll_back(&conn, &store, 11);
+        roll_back(&conn, &store, 12);
         assert_eq!(table_count(&conn), CURRENT_TABLES - 1);
 
         store.migrate().unwrap();

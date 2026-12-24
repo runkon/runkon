@@ -438,7 +438,7 @@ a phase or has a live claim, since the runner may be starting it (`InvalidSendBa
 `NewItem::into_item` and `PhaseDef::new` set them.
 
 The SQLite store keeps the records in `runkon_queue_send_backs`, added by queue schema
-version 12: run `SchemaStore::migrate` at startup.
+version 13: run `SchemaStore::migrate` at startup.
 
 ### Waiting for a run to come back
 
@@ -934,6 +934,30 @@ its `unique_key` and call `update`. When two open items already stand for the sa
 second `update` returns `QueueError::KeyTaken` with the item that has the key, and the host
 decides which one to keep.
 
+## `after` holds
+
+An item can wait for another item with `QueueItem::set_after` (or, parked, `retry_after`, which
+retries it once the other item is done). The runner releases the hold when the other item is
+done, applying the retry option chosen with it, and parks the item as `ParkReason::AfterEnded`
+when the other item fails, needs a person or leaves the queue. A hold may not close a cycle.
+
+`set_after_hold` and `retry_after_hold` take an `AfterHold`:
+
+- **A hold on one phase.** `AfterHold::on(other).at_phase("merge")` lets the item run its
+  earlier phases as usual and holds only `merge`: the hold applies once the item's next phase
+  is that phase or a later one (`QueueItem::after_applies`), and `Wait::After { item, phase }`
+  names it. Before then, a hold whose other item is done is released at once, and one that
+  ended doesn't stop the earlier phases: the item is parked as `AfterEnded` when it reaches the
+  held phase. A phase the item doesn't have, one it is running or gated in, and one it is past
+  are refused with `QueueError::InvalidAfter`; waiting in the phase with no run counts as
+  before it. A parked item given a phase is retried now, with the retry's `queue.item_retried`
+  event, and keeps a plain hold on that phase. The cycle check covers holds with a phase too.
+- **A target already done.** A done item is refused unless the hold accepts one
+  (`AfterHold::accepting_done()`). The hold is then stored, and the runner's next poll
+  releases it the usual way, as when the other item finishes after the hold is set: a parked
+  item's retry applies then, with its `queue.item_retried` event, and a plain hold ends with no
+  event. An item that isn't in the queue is always refused.
+
 ## Admission and holds
 
 Before a phase that runs agents starts, and before a run resumes in such a pool, the
@@ -993,8 +1017,9 @@ The runner asks `may_start` at every poll, for every item that is otherwise read
 or not its pool has room, and again just before it claims the item, so a rule such as "one
 start per repository" sees the starts made earlier in the same poll. Keep the method quick,
 since a slow answer delays every item, and repeatable. It isn't asked about items that are
-parked, blocked, held by `after`, claimed by someone else or paused, nor before a suspended
-or dead run resumes.
+parked, blocked, held by an `after` hold that applies to the phase, claimed by someone else or
+paused, nor before a suspended or dead run resumes. An item whose hold names a later phase is
+asked about its earlier phases, which it runs as usual.
 
 An error from `may_start` is logged and holds the item, with the error as the reason.
 

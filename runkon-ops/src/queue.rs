@@ -9,10 +9,10 @@ use std::sync::Arc;
 use chrono::{DateTime, Utc};
 use runkon_pool::PoolStatus;
 use runkon_queue::{
-    after_status, holds_or_waits, pool_line, queue_busy_in, wait_for, After, Attempt, BaseConflict,
-    Blocker, BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause, PhaseName, PhaseState,
-    Phases, PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState, RunnerStores, SendBack,
-    StartHold, StoredItem, Wait, WaitFacts,
+    after_status, find_after_target, holds_or_waits, pool_line, queue_busy_in, wait_for, After,
+    Attempt, BaseConflict, Blocker, BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause,
+    PhaseName, PhaseState, Phases, PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState,
+    RunnerStores, SendBack, StartHold, StoredItem, Wait, WaitFacts,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -262,10 +262,20 @@ where
         });
         let mut facts = WaitFacts {
             blockers: self.blockers(item, reading, decoded),
-            after: item
-                .after
-                .as_ref()
-                .map(|after| after_status(after, reading.get(&after.item), now)),
+            after: item.after.as_ref().map(|after| {
+                // `reading` has the open items only: read a missing target directly, so a
+                // done one reads as released, as the runner reads it, and not as gone. A
+                // failed read can't reach the caller here, so it is logged and the target
+                // counts as gone.
+                let other = find_after_target(reading.get(&after.item), || {
+                    self.stores.queue.get(&after.item)
+                })
+                .unwrap_or_else(|error| {
+                    tracing::warn!(item = %after.item, %error, "failed to read the after target");
+                    None
+                });
+                after_status(after, other.as_deref(), now)
+            }),
             runner: reading
                 .record
                 .as_ref()

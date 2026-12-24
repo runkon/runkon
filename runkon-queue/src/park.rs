@@ -647,6 +647,7 @@ mod tests {
         it.after = Some(After {
             item: ItemId::new(),
             then: None,
+            phase: None,
             since: t0(),
         });
         let chosen = RetryOption::ResumeFrom {

@@ -221,7 +221,8 @@ pub enum RefusalCode {
     /// The step is a step of another run.
     GateOfOtherRun,
     /// The gate isn't one a person answers: a resolver decides it (`pr_approval`,
-    /// `pr_checks`, `quality`).
+    /// `pr_checks`, `quality`), and the host didn't let a person answer its kind
+    /// (`RunOps::with_person_answers`).
     GateNotForPerson,
     /// No step id was given.
     StepIdMissing,

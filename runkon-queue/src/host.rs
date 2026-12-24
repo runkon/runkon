@@ -487,8 +487,9 @@ pub trait QueueHost<P>: Send + Sync {
     /// what else has started sees the starts made earlier in the same poll. The method must
     /// therefore be quick, since a slow answer delays every item, and repeatable.
     ///
-    /// It isn't asked about an item that is parked, blocked, held by `after`, claimed by
-    /// someone else or held by a pause, nor before a suspended or dead run resumes, nor by
+    /// It isn't asked about an item that is parked, blocked, held by an `after` hold that
+    /// applies to the phase (a hold on a later phase doesn't keep the item from its earlier
+    /// ones, so the item is asked about those), claimed by someone else or held by a pause, nor before a suspended or dead run resumes, nor by
     /// [`claim_with_admission`](crate::claim_with_admission).
     ///
     /// An error is logged and counts as [`StartGate::NotYet`], with the error as the

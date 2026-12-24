@@ -8,7 +8,8 @@
 //! 1. a person: the item is parked (or, while a being-fixed mark counts, being fixed), or
 //!    its run waits at a gate;
 //! 2. a blocker among its `depends_on`;
-//! 3. its `after` hold;
+//! 3. its `after` hold, once it applies to the phase the item starts next
+//!    ([`QueueItem::after_applies`]);
 //! 4. a base conflict the host's merge resolves at the item's turn
 //!    ([`QueueItem::base_conflict`]), for an item about to start a phase;
 //! 5. the runner's pause, for an item about to start a phase the pause holds;
@@ -54,6 +55,10 @@ pub enum Wait {
     After {
         /// The other item.
         item: ItemId,
+        /// The phase the hold keeps back, when it names one ([`After::phase`](crate::After::phase));
+        /// `None` for a hold on whichever phase the item starts next.
+        #[serde(default)]
+        phase: Option<PhaseName>,
     },
     /// Merging the new base into the item's work conflicts; the host's merge resolves it at
     /// the item's turn, with no person. The item keeps its place and its turn.
@@ -242,9 +247,12 @@ pub fn wait_for<P>(item: &QueueItem<P>, facts: &WaitFacts, now: DateTime<Utc>) -
             blockers: facts.blockers.clone(),
         });
     }
-    if let Some(after) = &item.after {
+    if let Some(after) = item.after.as_ref().filter(|_| item.after_applies()) {
         if matches!(facts.after, None | Some(AfterStatus::Holding)) {
-            return Some(Wait::After { item: after.item });
+            return Some(Wait::After {
+                item: after.item,
+                phase: after.phase.clone(),
+            });
         }
     }
     if let (true, Some(conflict)) = (starting, &item.base_conflict) {
@@ -364,6 +372,7 @@ mod tests {
         it.after = Some(After {
             item: other,
             then: None,
+            phase: None,
             since: t0(),
         });
         other
@@ -466,7 +475,10 @@ mod tests {
         };
         assert_eq!(
             wait_for(&it, &facts, t0()),
-            Some(Wait::After { item: other })
+            Some(Wait::After {
+                item: other,
+                phase: None
+            })
         );
         let unknown = WaitFacts {
             after: None,
@@ -474,7 +486,10 @@ mod tests {
         };
         assert_eq!(
             wait_for(&it, &unknown, t0()),
-            Some(Wait::After { item: other }),
+            Some(Wait::After {
+                item: other,
+                phase: None
+            }),
             "a hold with no status counts as holding"
         );
         let released = WaitFacts {
@@ -482,6 +497,52 @@ mod tests {
             ..facts
         };
         assert_eq!(wait_for(&it, &released, t0()), paused());
+    }
+
+    #[test]
+    fn a_hold_on_a_phase_names_it_once_it_applies() {
+        let mut it = item();
+        let other = after_on(&mut it);
+        it.after.as_mut().unwrap().phase = Some("run".into());
+        let facts = WaitFacts {
+            after: Some(AfterStatus::Holding),
+            ..WaitFacts::default()
+        };
+        assert_eq!(
+            wait_for(&it, &facts, t0()),
+            None,
+            "pending: its first phase runs"
+        );
+        it.advance(t0()).unwrap();
+        assert_eq!(wait_for(&it, &facts, t0()), None, "waiting in check");
+        let pooled = WaitFacts {
+            pool_line: Some(line(Some(1))),
+            ..facts.clone()
+        };
+        assert!(
+            matches!(wait_for(&it, &pooled, t0()), Some(Wait::Slot { .. })),
+            "a hold that doesn't apply yet hides no later wait"
+        );
+        it.phase_started("r", t0()).unwrap();
+        it.phase_done(t0()).unwrap();
+        let held = Wait::After {
+            item: other,
+            phase: Some("run".into()),
+        };
+        assert_eq!(
+            wait_for(&it, &facts, t0()),
+            Some(held.clone()),
+            "check is done"
+        );
+        it.advance(t0()).unwrap();
+        assert_eq!(
+            wait_for(&it, &facts, t0()),
+            Some(held.clone()),
+            "waiting in run"
+        );
+        let json = serde_json::to_value(&held).unwrap();
+        assert_eq!(json["wait"], "after");
+        assert_eq!(json["phase"], "run");
     }
 
     #[test]
@@ -537,7 +598,10 @@ mod tests {
         let other = after_on(&mut held);
         assert_eq!(
             wait_for(&held, &queue_wide, t0()),
-            Some(Wait::After { item: other })
+            Some(Wait::After {
+                item: other,
+                phase: None
+            })
         );
     }
 
