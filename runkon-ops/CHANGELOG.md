@@ -1,5 +1,11 @@
 # Changelog — runkon-ops
 
+## 0.25.0 — Breaking
+
+- **Added:** `RunOps::with_resume`, a host hook that resumes a run outside the queue once `RunOps` has checked it: a `failed` or `stopped` run, or one that hasn't ended and that no engine holds. The hook gets the root run of the tree and the `ResumeRun`, starts the engine, and returns; its error reaches the caller as it is. New refusals `run_held` (an engine holds the run, 409) and `step_not_found` (the run has no such step, 422); a `cancelling` run is refused as `run_not_resumable`, a `completed` or `cancelled` one as `run_ended`. Without a hook such a run is refused as `run_not_queued`, as before.
+- **Changed (breaking):** `RunOps::resume` takes a `&ResumeRun` instead of the step, and returns `RunResumed`: `Runner { changed }` for a queued run (the `ItemChanged` it returned before), or `Host { run }`, the root run as read after the hook returned. Pass `&ResumeRun { step, host: None }` and match on the result where you used the `ItemChanged`.
+- **Changed (breaking):** `ResumeRun` has a new field `host: Option<serde_json::Value>`, opaque to runkon and passed to the hook as it came; for a queued run it is refused as `invalid_request`. Add `host: None` to struct literals, or use `..Default::default()`.
+
 ## 0.24.0 — Breaking
 
 - **Added:** pool views show a process outside any run as a holder or waiter: `HolderView::holder` is `{"kind": "process", "id": …, "label": …}`, and its default label is the process's own label (`process <id>` when that is empty) unless the host's label hook names it. The `Holder` schema has the `process` variant, and `Waiter` a nullable `lease_until`.

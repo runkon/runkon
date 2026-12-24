@@ -1,5 +1,10 @@
 # Changelog — runkon-http
 
+## 0.25.0 — Breaking
+
+- **Added:** `POST /runs/{run}/resume` resumes a run outside the queue through the `RunOps` hook (`RunOps::with_resume`), with the refusals `run_held` (409), `step_not_found` (422), `run_ended` (409) and `run_not_resumable` (409) for a `cancelling` run. The body takes an optional `host` value, passed to the hook as it is.
+- **Changed (breaking):** a 200 from `POST /runs/{run}/resume` is a `RunResumed`: `{"by": "runner", "changed": {…}}` for a queued run, where `changed` is the `ItemChanged` the route returned before, or `{"by": "host", "run": {…}}`. Read the item from `changed`. A queued run's resume with `host` set is refused as `invalid_request` (422).
+
 ## 0.24.0 — Breaking
 
 - **Added:** the pool endpoints show a process outside any run among a pool's holders and waiters, as `{"kind": "process", "id": …, "label": …}` labelled by its own label, and the API description's `Holder` schema has the `process` variant.

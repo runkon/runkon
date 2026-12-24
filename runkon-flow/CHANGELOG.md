@@ -1,5 +1,13 @@
 # Changelog — runkon-flow
 
+## 0.25.0 — Breaking
+
+- **Changed:** `dsl::make_script_resolver`, `dsl::make_layered_script_resolver` and `dsl::validate_script_steps` are deprecated: build the lookup with `make_layered_script_lookup(working_dir, repo_path, fallback, config_dir)` and check with `check_script_steps(def, &lookup)`, which decide each `run` as the run does (shell commands included) and report the file and layer each step runs. `dsl::default_skills_dir` is deprecated too: neither a run nor `check_script_steps` searches the skills dir, so a script found only there would pass the old check and then fail the run. The deprecated functions still work and will be removed in a later breaking release.
+
+- **Added:** `dsl::ScriptExtensions`, the endings a script found by its name without the ending may have: the defaults in `SCRIPT_ENDINGS` plus extras a host adds with `ScriptExtensions::with_extras(["kts"])`. Extras only add, are kept in lower case and aren't repeated; an empty one, or one with a `.`, `/` or whitespace, is refused with the new `dsl::ScriptExtensionError`, which names it. The run gets the list from the new `RunContext::script_extensions()`, whose default is `SCRIPT_ENDINGS`; a host with extras overrides it. `NoopRunContext::with_script_extensions` sets it in tests.
+- **Added:** every script step sees the run's endings in `RUNKON_SCRIPT_EXTENSIONS`: space-separated, lower case, without dots, the defaults first. A value the step's own `env` sets wins.
+- **Changed (breaking):** `dsl::find_script` and `dsl::make_layered_script_lookup` take a trailing `&ScriptExtensions`. Pass the run context's `script_extensions()` so `check_script_steps` agrees with the run, or `&ScriptExtensions::default()` for the old behaviour. `resolve_script_path`, `resolve_script_path_checked` and the deprecated string resolvers keep their signatures and use the default list.
+
 ## 0.24.0 — Breaking
 
 - **Added:** runs' waits that aren't gates are stored in a new `workflow_run_waits` table: `pool` (waiting for a place in a resource pool), `external` (waiting on an outside source) and `stopped` (the gap between a failed or stopped run's end and its resume), each with its run, an optional step, a detail (the pool key or the ended status), `started_at` and `ended_at`. A reader of run history, such as runkon-stats, takes them out of a run's working time. See `docs/storage/workflow-tables.md`.
