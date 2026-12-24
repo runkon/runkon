@@ -2663,8 +2663,13 @@ mod tests {
         store.migrate().unwrap();
         assert_current(&conn, &store);
         // A version 3 database has no base-conflict table, so no mark.
+        // Nor a phase on the hold: it holds whichever phase starts next.
         let item = StoredItem {
             base_conflict: None,
+            after: item.after.map(|after| After {
+                phase: None,
+                ..after
+            }),
             ..item
         };
         assert_eq!(store.get(&item.id).unwrap(), Some(item));
@@ -2737,8 +2742,13 @@ mod tests {
         let store = migrated(&conn);
         let item = item_with_children(&store);
         // A version 6 database has no base-conflict table, so no mark.
+        // Nor a phase on a hold: it holds whichever phase starts next.
         let unmarked = |item: StoredItem| StoredItem {
             base_conflict: None,
+            after: item.after.map(|after| After {
+                phase: None,
+                ..after
+            }),
             ..item
         };
         let before: Vec<StoredItem> = store.list().unwrap().into_iter().map(unmarked).collect();
