@@ -1,5 +1,6 @@
 //! [`OpsHost`]: what the operations ask of the application that shows its queue.
 
+use chrono::{DateTime, Utc};
 use runkon_flow::types::WorkflowRun;
 use runkon_queue::{
     BlockerStatus, ItemId, ItemRef, NewItem, PhaseDef, PhaseName, PoolKey, QueueItem, RetryOption,
@@ -7,7 +8,7 @@ use runkon_queue::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{Refusal, RefusalCode};
+use crate::error::{OpError, Refusal, RefusalCode};
 
 /// What the operations ask of the host about its queue items, whose data `P` only the host
 /// can read.
@@ -25,7 +26,8 @@ use crate::error::{Refusal, RefusalCode};
 ///
 /// **A host can add a refusal, never lift one.** [`new_item`](Self::new_item) and
 /// [`may`](Self::may) are asked when a person changes the queue, and runkon's own checks run
-/// as well.
+/// as well. [`change`](Self::change) adds the host's own edit of an item to a person's change,
+/// in the same write.
 pub trait OpsHost<P>: Send + Sync {
     /// The host's own fields of an item, in [`ItemView::detail`](crate::ItemView::detail):
     /// a repository, a ticket number, whatever its screens show. With the `utoipa` feature of
@@ -90,15 +92,64 @@ pub trait OpsHost<P>: Send + Sync {
     /// on each try of an operation that tries again, with the item as that try read it.
     ///
     /// It can only add a refusal: runkon's checks run whatever this answers. The default
-    /// allows everything.
+    /// allows everything. To edit the item as well, write [`change`](Self::change).
     fn may(&self, item: &QueueItem<P>, action: &ItemAction) -> Result<(), Refusal> {
         let _ = (item, action);
         Ok(())
     }
+
+    /// The host's own edit of an item that a person changes with `action`, stored in the same
+    /// fenced write as runkon's change: a runner that reads the item sees both or neither.
+    /// `before` is the item as read, and `after` the item with runkon's change, which this
+    /// edits.
+    ///
+    /// **Which operations call it:** those a person makes on one item,
+    /// [`retry`](crate::QueueOps::retry), [`set_after`](crate::QueueOps::set_after),
+    /// [`release_after`](crate::QueueOps::release_after),
+    /// [`mark_being_fixed`](crate::QueueOps::mark_being_fixed) and
+    /// [`clear_being_fixed`](crate::QueueOps::clear_being_fixed), and so
+    /// [`RunOps::resume`](crate::RunOps::resume) of a queued run, which retries it. Not
+    /// [`add`](crate::QueueOps::add) (the host makes the item in [`new_item`](Self::new_item)),
+    /// [`move_items`](crate::QueueOps::move_items) (it changes the order, not an item),
+    /// [`remove`](crate::QueueOps::remove), nor the host's own
+    /// [`set_base_conflict`](crate::QueueOps::set_base_conflict) and
+    /// [`clear_base_conflict`](crate::QueueOps::clear_base_conflict).
+    ///
+    /// **When:** after runkon's checks and change, and after [`may`](Self::may) allowed
+    /// `action`, before the item is stored. When runkon changes nothing, as a clear with no
+    /// mark to clear, it isn't called and nothing is written.
+    ///
+    /// **What it may change:** the payload, and the phase, park, `after` hold and marks
+    /// through `QueueItem`'s own public transitions
+    /// ([`set_base_conflict`](QueueItem::set_base_conflict), say). The item's
+    /// [`id`](QueueItem::id), [`revision`](QueueItem::revision),
+    /// [`created_at`](QueueItem::created_at) and [`claim`](QueueItem::claim) (with
+    /// [`claim_generation`](QueueItem::claim_generation)) must stay as they are: if one
+    /// changes, the operation fails with [`OpError::Failed`] and nothing is stored.
+    ///
+    /// **Errors** refuse the change, and nothing is stored: [`OpError::Refused`] for a
+    /// refusal, which the caller gets as it is, any other error for a failure of the host's
+    /// own, such as a read of its database.
+    ///
+    /// **It runs again** on each try: when another process wrote the item in between, the
+    /// operation reads it again, checks it again, asks `may` again and calls this again,
+    /// with the item as that try read it. So it must have no side effects: no writes
+    /// elsewhere, no calls to the network.
+    ///
+    /// The default changes nothing.
+    fn change(
+        &self,
+        action: &ItemAction,
+        before: &QueueItem<P>,
+        after: &mut QueueItem<P>,
+    ) -> Result<(), OpError> {
+        let _ = (action, before, after);
+        Ok(())
+    }
 }
 
-/// What a person asks to do to one item, for [`OpsHost::may`]. A release may add actions,
-/// so a host decides about one it doesn't know.
+/// What a person asks to do to one item, for [`OpsHost::may`] and [`OpsHost::change`]. A
+/// release may add actions, so a host decides about one it doesn't know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ItemAction {
@@ -126,8 +177,16 @@ pub enum ItemAction {
     },
     /// Release it from its `after` hold now.
     ReleaseAfter,
-    /// Mark it, parked, as being fixed.
-    MarkBeingFixed,
+    /// Mark it, parked, as being fixed, as asked.
+    MarkBeingFixed {
+        /// Who is fixing it, as [`mark_being_fixed`](crate::QueueOps::mark_being_fixed) got
+        /// it: an HTTP layer's authorized caller.
+        by: Option<String>,
+        /// What is being done.
+        note: String,
+        /// When the mark runs out.
+        until: DateTime<Utc>,
+    },
     /// Clear its being-fixed mark.
     ClearBeingFixed,
 }
