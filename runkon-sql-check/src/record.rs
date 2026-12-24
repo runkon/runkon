@@ -298,7 +298,11 @@ mod tests {
             for value in [None, Some(Path::new(""))] {
                 let cwd = tempfile::tempdir().unwrap();
                 run_child(child, cwd.path(), value, false);
-                assert_eq!(files(cwd.path()), Vec::<PathBuf>::new(), "{child} {value:?}");
+                assert_eq!(
+                    files(cwd.path()),
+                    Vec::<PathBuf>::new(),
+                    "{child} {value:?}"
+                );
             }
         }
     }

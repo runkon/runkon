@@ -9976,8 +9976,9 @@ mod across_processes {
     /// The runner's process: its own stores on the file, the world's runs and host, and the
     /// wake signal of the file.
     fn sqlite_runner(w: &World, db: &Database) -> Runner<Value, FakeHost> {
-        let queue =
-            Arc::new(SqliteQueueStore::open_checked(file_shared(&db.path)).expect("open the queue"));
+        let queue = Arc::new(
+            SqliteQueueStore::open_checked(file_shared(&db.path)).expect("open the queue"),
+        );
         let pools = SqlitePoolStore::open_checked(file_shared(&db.path), pool_specs(1))
             .expect("open the pools");
         Runner::start(

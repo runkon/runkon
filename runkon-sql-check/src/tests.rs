@@ -250,7 +250,10 @@ fn other_values_and_list_lengths_count_as_one_statement() {
 
 #[test]
 fn another_shape_changes_the_key() {
-    assert_eq!(key("SELECT 1 WHERE +state = 'x'"), "SELECT ? WHERE +state = ?");
+    assert_eq!(
+        key("SELECT 1 WHERE +state = 'x'"),
+        "SELECT ? WHERE +state = ?"
+    );
     assert_ne!(
         key("SELECT 1 WHERE +state = 1"),
         key("SELECT 1 WHERE state = 1")
@@ -476,8 +479,16 @@ fn the_scan_finds_test_files() {
         "krate/src/store.rs",
         "const A: &str = \"SELECT a FROM t\";\n#[cfg(test)]\nmod tests;\n",
     );
-    write(root_path, "krate/src/store/tests.rs", "// \nrun(\"SELECT b FROM t\");");
-    write(root_path, "krate/src/helpers/deep/x.rs", "run(\"SELECT c FROM t\");");
+    write(
+        root_path,
+        "krate/src/store/tests.rs",
+        "// \nrun(\"SELECT b FROM t\");",
+    );
+    write(
+        root_path,
+        "krate/src/helpers/deep/x.rs",
+        "run(\"SELECT c FROM t\");",
+    );
     write(root_path, "krate/tests/api.rs", "run(\"SELECT d FROM t\");");
     write(root_path, "support/Cargo.toml", "");
     write(root_path, "support/src/lib.rs", "run(\"SELECT e FROM t\");");
@@ -539,10 +550,7 @@ fn missing_or_broken_records_are_an_error() {
         "{empty}"
     );
     let missing: [PathBuf; 1] = [dir.path().join("missing")];
-    assert!(matches!(
-        read_records(&missing, "V"),
-        Err(Error::Io { .. })
-    ));
+    assert!(matches!(read_records(&missing, "V"), Err(Error::Io { .. })));
     std::fs::write(dir.path().join("1-1.jsonl"), "SELECT 1\n").unwrap();
     assert!(matches!(
         read_records(&dirs, "V"),
@@ -572,7 +580,11 @@ fn the_crate_names_no_host() {
     for file in files {
         let text = std::fs::read_to_string(&file).unwrap();
         for word in &words {
-            assert!(!text.contains(word.as_str()), "{} names {word}", file.display());
+            assert!(
+                !text.contains(word.as_str()),
+                "{} names {word}",
+                file.display()
+            );
         }
     }
 }
