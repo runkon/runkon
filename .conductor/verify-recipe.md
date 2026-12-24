@@ -1,6 +1,6 @@
 # Verify recipe — runkon
 
-These are the steps `verify-acceptance` runs to check a reviewed PR against its issue. CI already gates fmt, clippy (`--all-features`), the workspace tests and `cargo publish --dry-run`, so don't re-run the whole suite. Run only what shows the issue's behaviour, and run everything from this worktree.
+These are the steps `verify-acceptance` runs to check a reviewed PR against its issue. The checks of `verify.toml` have already run before you and you get their results, so run only the single tests that show a criterion, and run everything from this worktree.
 
 runkon is a set of library crates; it has no binary or service of its own. A criterion is shown by tests, or by a host that embeds the crates.
 
@@ -14,7 +14,7 @@ runkon is a set of library crates; it has no binary or service of its own. A cri
 
 ## Exercise what the issue names
 
-- **Library behaviour:** run the targeted tests that show it: `cargo nextest run --workspace --features runkon-flow/test-utils,runkon-flow/sqlite <filter>`. Run from the workspace root with `--workspace` and the filter; `cargo nextest -p runkon-flow <test>` alone fails on the `test-utils` feature gating. Name each test that demonstrates a criterion.
+- **Library behaviour:** run the targeted tests that show it: `cargo nextest run --workspace --features runkon-flow/test-utils,runkon-flow/sqlite <filter>`. Run from the workspace root with `--workspace` and the filter; `cargo nextest -p runkon-flow <test>` alone fails on the `test-utils` feature gating. Name each test that demonstrates a criterion. A test the PR lists as proof that already passed on this commit is read, not run again.
 - **A new or changed public API:** show it compiles and behaves through a test or doc test that uses it the way a host would. When the change is breaking, check the crate's `CHANGELOG` fragment says so.
 - **Host check (when the issue names a host-visible change):** a scratch copy of conductor-ai (`git archive` of its current release branch or `main` into a temp dir) with `[patch.crates-io]` pointing each `runkon-*` crate at this worktree, then `cargo build` and the conductor tests that exercise the change. Never edit the real conductor-ai checkout, and never run that build against the real `~/.conductor`: set `CONDUCTOR_HOME=$(mktemp -d)`.
 
