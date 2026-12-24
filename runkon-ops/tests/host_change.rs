@@ -12,7 +12,7 @@ use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::{NewRun, RunStore};
 use runkon_ops::{
     ItemAction, ItemFilter, ItemText, MarkBeingFixed, OpError, OpsHost, QueueOps, Refusal,
-    RefusalCode, ResumeRun, RunOps, RunResumed,
+    RefusalCode, ResumeRun, RunOps, RunResumed, SetAfter,
 };
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
@@ -766,12 +766,14 @@ fn cases() -> Vec<Case> {
                 let action = ItemAction::SetAfter {
                     other: other.id,
                     then: None,
+                    phase: None,
+                    accept_done: false,
                 };
                 (item, action)
             },
             change: |ops, item| {
                 let other = ops.list(ItemFilter::Open, now())?.items[0].id.to_string();
-                ops.set_after(item, &other, None, now()).map(drop)
+                ops.set_after(item, &SetAfter::on(other), now()).map(drop)
             },
             done: |stored| stored.after.is_some(),
         },
