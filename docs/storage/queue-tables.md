@@ -70,7 +70,7 @@ Checks (optional for a backend): `max_attempts` is at least 1; `phase_name` is p
 
 ## Child tables
 
-Each child row belongs to one item, through `item_id`. `runkon_queue_parks`, `runkon_queue_after`, `runkon_queue_claims` and `runkon_queue_base_conflicts` hold zero or one row per item; `runkon_queue_attempts` holds zero or more, ordered by `ordinal`.
+Each child row belongs to one item, through `item_id`. `runkon_queue_parks`, `runkon_queue_after`, `runkon_queue_claims` and `runkon_queue_base_conflicts` hold zero or one row per item; `runkon_queue_attempts` and `runkon_queue_send_backs` hold zero or more, ordered by `ordinal`.
 
 `item_id` references `runkon_queue_items.id`, and the SQLite DDL declares `ON DELETE CASCADE`. The store doesn't rely on it: `remove` and `remove_unchanged` delete an item's child rows themselves before the item's row, because a host's shared connection may run with foreign keys off. A backend may enforce the reference or not.
 
@@ -158,6 +158,26 @@ An item's base conflict: the host found that merging the new base into the item'
 
 Primary key: `item_id`.
 
+### `runkon_queue_send_backs`
+
+Every time the item was sent back to an earlier phase, with why (`QueueItem::send_backs`): by the runner, when the host answers a run's ending with `RunVerdict::SendBack`, or by the host, with `QueueItem::send_back` on a waiting item written with `update`. The rows are kept as history for as long as the item is stored; a person's retry sets `counted` to 0 on each of them rather than deleting them. A reposition, a claim, its end and a reaped claim keep them. It came with schema version 13.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `item_id` | id | The item. |
+| `ordinal` | integer | The record's place, from 0, oldest first. |
+| `from_phase` | text | The phase the item was in. |
+| `to_phase` | text | The earlier phase it was sent back to. |
+| `run_id` | text, nullable | The run that sent it back; missing for an item the host sent back while it waited. Not a reference: the run tables are another crate's. |
+| `at` | timestamp | When it was sent back. |
+| `kind` | text | The host's short label for why, such as `base_moved`. Never empty. |
+| `text` | text | What happened, for people and agents. Never empty. |
+| `details` | JSON, nullable | The host's own JSON, stored and handed back unread. Missing when the host gave none (`null`). |
+| `start` | enum | `continue` or `fresh`: whether the phase goes on from the work that is there or starts fresh. The queue only hands it on. |
+| `counted` | integer | 1 while the record counts towards the phase's `max_send_backs` and the pass on which remembered results aren't reused; 0 after a person's retry. |
+
+Primary key: `(item_id, ordinal)`.
+
 ## `runkon_queue_results`
 
 How a remembered phase last ended for a subject, reused while the input's fingerprint stays the same. At most one row per subject and phase; `remember` replaces it whole. It came with schema version 4.
@@ -186,6 +206,7 @@ The JSON columns hold the serde form of the crate's types, so their rustdoc (on 
 - `ParkReason` is tagged by `reason`; `RetryOption` by `option` (`resume_from`, `run_phase_again`, `start_over`, `close_as_done`). An `attempts_exhausted` reason lists the attempts, each `{"claimant": {"kind": …, "id": …}, "run_id": …, "started": …, "ended": …, "end": {"end": "failed", "why": …}}` or with `"end": {"end": "expired"}`. An `after_ended` reason is `{"reason": "after_ended", "item": …, "end": …, "other_reason": …}`, with `end` one of `other_failed`, `other_left` and `other_needs_person`. `other_reason` is the other item's whole `ParkReason` as it was when the hold ended (the Rust field is `reason`, which is taken here by the tag), so it nests when that item was itself parked as `after_ended`. It is left out when the other item left the queue, and rows written before it existed don't have it; it came with no schema change.
 - `RememberedOutcome` is tagged by `outcome`: `{"outcome": "advance", "note": …}`, with `note` left out when there is none, or `{"outcome": "park", "kind": …, "reason": …}`.
 - `BeingFixed` is `{"note": …, "by": …, "since": …, "until": …}`.
+- A send-back's `details` is whatever JSON the host gave (`SendBackReason::details`).
 
 A backend stores these documents as the crate gives them. It needn't understand them.
 
@@ -292,6 +313,6 @@ One row per schema migration applied to the store.
 | `description` | text | |
 | `applied_at` | timestamp | Written by the crate from the wall clock when the migration is recorded. Informational: no contract compares it. |
 
-The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, version 5 adds `runkon_queue_gate_deaths`, version 6 adds the columns `stop_delivered` and `drop_holds_requested` to `runkon_queue_runner` and `allow_started_runs` to `runkon_queue_runner_pause`, version 7 adds the column `unique_key` to `runkon_queue_items`, with its unique index, version 8 adds the column `start_holds` to `runkon_queue_runner`, version 9 adds `runkon_wake`, the wake counter shared with the pool and workflow tables, version 10 adds `runkon_queue_base_conflicts`, version 11 adds `runkon_queue_hold_log` with its index, and version 12 adds the column `phase` to `runkon_queue_after`; `migrate` on an older database adds each table, column and index without losing a row. The defaults of version 6's columns leave a stored runner and pause with their meaning, and items stored before version 7 have no key until the host sets one with `update`. A runner stored before version 8 has no start holds until its next heartbeat, items stored before version 10 have no base conflict, and `after` holds stored before version 12 have no phase. The index needs its column, so a migration adds the column first. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
+The store's queue schema version is the highest `version`. Version 1 is the item tables; version 2 adds the runner tables, and `migrate` on a version-1 database adds them without touching its items; version 3 adds `runkon_queue_runner_pause`, version 4 adds `runkon_queue_results`, version 5 adds `runkon_queue_gate_deaths`, version 6 adds the columns `stop_delivered` and `drop_holds_requested` to `runkon_queue_runner` and `allow_started_runs` to `runkon_queue_runner_pause`, version 7 adds the column `unique_key` to `runkon_queue_items`, with its unique index, version 8 adds the column `start_holds` to `runkon_queue_runner`, version 9 adds `runkon_wake`, the wake counter shared with the pool and workflow tables, version 10 adds `runkon_queue_base_conflicts`, version 11 adds `runkon_queue_hold_log` with its index, version 12 adds the column `phase` to `runkon_queue_after`, and version 13 adds `runkon_queue_send_backs`; `migrate` on an older database adds each table, column and index without losing a row. The defaults of version 6's columns leave a stored runner and pause with their meaning, and items stored before version 7 have no key until the host sets one with `update`. A runner stored before version 8 has no start holds until its next heartbeat, items stored before version 10 have no base conflict, `after` holds stored before version 12 have no phase, and items stored before version 13 have no send-backs. The index needs its column, so a migration adds the column first. This build expects `runkon_queue::QUEUE_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent; it refuses a newer schema and changes nothing. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.
 
 These tables are versioned apart from runkon-flow's (`runkon_flow_schema_versions`) and runkon-pool's (`runkon_pool_schema_versions`), so the three crates migrate independently. A host may keep all three in one database and share one connection between their stores; no queue store method joins a transaction of another store.

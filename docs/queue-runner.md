@@ -287,6 +287,7 @@ decides what happens to the item:
 | `Park { kind, reason }` | Parks the item as `ParkReason::NeedsPerson { kind, message: reason }`. Items waiting for it with `after` end as `OtherNeedsPerson`. |
 | `Fail { error }` | Parks the item as `ParkReason::Failed { error }`, with no retry. Items waiting for it with `after` end as `OtherFailed`. |
 | `Wait` | Keeps the item in its phase with its claim and place, starts no other run, and asks again at the next poll. |
+| `SendBack { phase, reason }` | Sends the item back to the earlier `phase`, where it waits with no run, never parked on the way, with a record of `reason`. See [Sending an item back to an earlier phase](#sending-an-item-back-to-an-earlier-phase). |
 
 An item whose `after` hold ends this way is parked as `ParkReason::AfterEnded`, and its
 `reason` is a copy of the other item's `ParkReason` at that moment, also in the
@@ -347,6 +348,97 @@ and again when it couldn't store the outcome.
 
 An error is logged and counts as `Wait`, so a host bug never retries a run or moves an item
 the host didn't approve. An item payload that can't be decoded counts as an error too.
+
+### Sending an item back to an earlier phase
+
+A phase's run can end with "this item has to go through an earlier phase again": a merge
+finds the base moved and the item has to be prepared again, or a run finds the ticket
+unclear. Answer `RunVerdict::SendBack { phase, reason }`, naming the earlier phase:
+
+```rust
+WorkflowRunStatus::Completed if phase.name.as_str() == "merge" && self.base_moved(run)? => {
+    RunVerdict::SendBack {
+        phase: "prepare".into(),
+        reason: SendBackReason::new("base_moved", "main moved since the merge was prepared")
+            .with_details(serde_json::json!({ "conflicts": ["src/cart.rs"] }))
+            .starting(SendBackStart::Continue),
+    }
+}
+```
+
+`RunVerdict::send_back(phase, kind, text)` builds one with no details. The item goes
+straight to waiting, with no run and nothing to resume, in the named phase. It is never
+parked in between, so no view shows it as needing a person, and the host never edits the
+item's phase itself.
+
+**The record.** Every send-back stores a `SendBack` on the item, in
+`QueueItem::send_backs`, oldest first. The queue fills in where it came from: `from`, `to`,
+the `run_id` that sent it back and the time `at`. The host gives the `SendBackReason`:
+
+- `kind`, a short label code can act on, and `text`, for people and agents. Neither may be
+  empty.
+- `details`, JSON of the host's own, such as the files in conflict. The queue stores it and
+  hands it on, and never reads it.
+- `start`, `SendBackStart::Continue` (the default) or `Fresh`: whether the phase goes on
+  from the work that is there or starts fresh. The queue only hands it on.
+
+The host gets the records on the item it is handed when it creates the phase's next run, in
+`prepare`, `launch` and `create_run`, and passes them to the run, so the run knows why it
+runs again. `QueueItem::send_backs_to(phase)` gives the records for one phase. They stay on
+the item through a failed start, a failed run that runs again and a restart of the runner.
+runkon-ops' `ItemView` shows them as `send_backs`, and runkon-http's `GET /queue` and
+`GET /queue/{item}` with it.
+
+**The rules.**
+
+- The phase must be one of the item's phases and come before the current one; it may be
+  any earlier one. A phase that isn't the item's, the current phase or a later one is
+  `QueueError::InvalidSendBack`, as is an empty kind or text. The runner then parks the item
+  as `ParkReason::Failed` with that error in the text, so it isn't left running, and logs a
+  warning. No record is stored.
+- It isn't a failed attempt. The claim ends with no attempt, and the earlier phase starts
+  with fresh attempts.
+- The phases that run again, from the one sent back to up to the one that sent it back,
+  reuse no [remembered](#remembering-a-phases-ending) result on this pass, or the item would
+  skip the phase it was sent back to. Nothing is stored for the ending of the run that sent
+  it back. Once the item is past that phase, results are reused as before.
+- The item keeps its position, its dependencies, its `after` hold and its base conflict.
+  It counts as started for `Placement::BeforeUnstarted`, so new items placed ahead of those
+  that haven't started go after it.
+
+**The limit.** `PhaseDef::max_send_backs` limits how many times an item may be sent back to
+a phase, so it can't go back and forth for ever; set it with
+`PhaseDef::with_max_send_backs(n)`. It is per phase, because one phase can be cheap to run
+again and another expensive. The default is `DEFAULT_MAX_SEND_BACKS`, 3. The send-back past
+the limit parks the item for a person instead, as `ParkReason::NeedsPerson` with the
+record's `kind` as its kind and `text` as its message, in the phase that sent it back, which
+keeps its run. The record is kept. A limit of 0 parks the item at every send-back to the
+phase.
+
+**A person's retry** keeps the records, but no longer counts them (`SendBack::counted`
+becomes false), so the limits start again.
+
+**The event.** `QueueEvent::ItemSentBack { item, from, to, record }`, named
+`queue.item_sent_back`, reports each send-back, through `QueueHost::notify`. A send-back
+past the limit sends `queue.item_parked` instead.
+
+**A waiting item.** The host can also find out while the item waits for its phase that it
+must go back. Call `QueueItem::send_back(phases, to, reason, now)` on the stored item and
+write it with `QueueStore::update`, or, from a process with `runkon_ops::QueueOps`,
+`ops.send_back(item, to, reason, now)`, which returns the event for the host to deliver. The
+same rules and limit apply, and the record has no `run_id`. It is refused, changing nothing,
+for an item that is parked or done (`InvalidTransition`), and for one that isn't waiting in
+a phase or has a live claim, since the runner may be starting it (`InvalidSendBack`). The
+`QueueOps` call is the host's own: it doesn't ask `OpsHost::may`, and no HTTP route makes it.
+
+**For a host that matches on `RunVerdict`.** `RunVerdict` is `#[non_exhaustive]`, so a
+`match` on it already has a wildcard arm and needs no change. `QueueItem::send_backs` and
+`PhaseDef::max_send_backs` are new fields: a struct literal of either needs them
+(`send_backs: Vec::new()`, `max_send_backs: DEFAULT_MAX_SEND_BACKS`), while
+`NewItem::into_item` and `PhaseDef::new` set them.
+
+The SQLite store keeps the records in `runkon_queue_send_backs`, added by queue schema
+version 13: run `SchemaStore::migrate` at startup.
 
 ### Waiting for a run to come back
 
@@ -1136,6 +1228,7 @@ reports:
 | `PhaseSkipped` | `queue.phase_skipped`, when the host's `start_failed` lets an item go on without a phase that can't start, instead of `queue.phase_done` |
 | `PhaseReused` | `queue.phase_reused`, when a remembered result ends a phase with no run, before the `queue.phase_done` or `queue.item_parked` it causes |
 | `PhaseRechecked` | `queue.phase_rechecked`, when an item parked on a remembered answer goes back to its phase because its fingerprint changed |
+| `ItemSentBack` | `queue.item_sent_back`, when an item is sent back to an earlier phase, with the phases and the record |
 | the item's own events | `queue.phase_started`, `queue.item_gated`, `queue.item_parked`, … |
 | `Empty` | `queue.empty`, once each time every item is done or parked |
 
