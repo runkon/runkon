@@ -42,6 +42,7 @@ use crate::runner_store::{
     acquire_runner_on, hold_log_plan, GateDeath, HoldLogEntry, Pause, PauseAllow, PoolHold,
     RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
+use crate::send_back::{SendBack, SendBackReason, SendBackStart};
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
 use crate::state::PhaseState;
 use crate::store::QueueStore;
@@ -50,9 +51,9 @@ use crate::Fenced;
 /// The queue tables and their indexes, as [`SchemaStore::migrate`] creates them.
 ///
 /// The child tables (`runkon_queue_parks`, `runkon_queue_after`, `runkon_queue_claims`,
-/// `runkon_queue_attempts`, `runkon_queue_base_conflicts`) declare `ON DELETE CASCADE`, but
-/// the store deletes their rows itself, so it is correct on a shared connection with
-/// `foreign_keys` off.
+/// `runkon_queue_attempts`, `runkon_queue_base_conflicts`, `runkon_queue_send_backs`)
+/// declare `ON DELETE CASCADE`, but the store deletes their rows itself, so it is correct on a
+/// shared connection with `foreign_keys` off.
 /// `runkon_queue_after.after_item_id` is deliberately not a foreign key: the other item may
 /// be removed, which ends the hold ([`AfterEnd::OtherLeft`](crate::AfterEnd::OtherLeft)).
 /// `runkon_queue_results` refers to no item: a remembered result outlives the item.
@@ -137,6 +138,22 @@ CREATE TABLE IF NOT EXISTS runkon_queue_base_conflicts (
     since   TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS runkon_queue_send_backs (
+    item_id    TEXT    NOT NULL
+               REFERENCES runkon_queue_items (id) ON DELETE CASCADE,
+    ordinal    INTEGER NOT NULL,
+    from_phase TEXT    NOT NULL,
+    to_phase   TEXT    NOT NULL,
+    run_id     TEXT,
+    at         TEXT    NOT NULL,
+    kind       TEXT    NOT NULL,
+    text       TEXT    NOT NULL,
+    details    TEXT,
+    start      TEXT    NOT NULL CHECK (start IN ('continue', 'fresh')),
+    counted    INTEGER NOT NULL CHECK (counted IN (0, 1)),
+    PRIMARY KEY (item_id, ordinal)
+);
+
 CREATE TABLE IF NOT EXISTS runkon_queue_schema_versions (
     version     INTEGER PRIMARY KEY,
     description TEXT    NOT NULL,
@@ -207,7 +224,7 @@ CREATE INDEX IF NOT EXISTS idx_runkon_queue_hold_log_pool_since
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
 /// adds only the tables and indexes of the later versions. Columns a later version added to
 /// a table are in [`ADDED_COLUMNS`], and are added first: an index may need one.
-const MIGRATIONS: [(i64, &str); 11] = [
+const MIGRATIONS: [(i64, &str); 12] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
@@ -222,6 +239,7 @@ const MIGRATIONS: [(i64, &str); 11] = [
     (9, "the wake counter"),
     (10, "base conflicts"),
     (11, "hold log"),
+    (12, "send-backs"),
 ];
 
 /// The columns added to a table after the version that created it: the version that added
@@ -264,12 +282,13 @@ const ITEM_COLUMNS: &str = "id, position, payload, phases, phase, depends_on, ma
      claim_generation, revision, created_at, updated_at, unique_key";
 
 /// The child tables, each keyed by `item_id`, in the order their rows are deleted.
-const CHILD_TABLES: [&str; 5] = [
+const CHILD_TABLES: [&str; 6] = [
     "runkon_queue_parks",
     "runkon_queue_after",
     "runkon_queue_claims",
     "runkon_queue_attempts",
     "runkon_queue_base_conflicts",
+    "runkon_queue_send_backs",
 ];
 
 /// Wrap a SQLite error, saying which operation (`op`, with its item where there is one)
@@ -449,6 +468,17 @@ fn read_item_row(r: &Row<'_>) -> rusqlite::Result<ItemRow> {
 type ParkRow = (String, String, String, Option<String>);
 type AfterRow = (String, Option<String>, String);
 type BaseConflictRow = (String, String);
+type SendBackRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    i64,
+);
 type ClaimRow = (String, String, String, i64, String, String, Option<String>);
 type AttemptRow = (
     String,
@@ -478,6 +508,33 @@ fn base_conflict_from(row: BaseConflictRow, at: &str) -> Result<BaseConflict, Qu
         files: from_json(&files, &format!("{at}: files"))?,
         since: parse_time(&since, &format!("{at}: since"))?,
     })
+}
+
+fn send_back_from(row: SendBackRow, at: &str) -> Result<SendBack, QueueError> {
+    let (from, to, run_id, time, kind, text, details, start, counted) = row;
+    let mut reason = SendBackReason::new(kind, text);
+    if let Some(details) = details {
+        reason = reason.with_details(from_json(&details, &format!("{at}: details"))?);
+    }
+    let start = SendBackStart::parse(&start)
+        .ok_or_else(|| QueueError::backend(format!("{at}: start {start:?} is not known")))?;
+    let counted = match counted {
+        0 => false,
+        1 => true,
+        other => {
+            return Err(QueueError::backend(format!(
+                "{at}: counted {other} is not 0 or 1"
+            )))
+        }
+    };
+    Ok(SendBack::stored(
+        PhaseName::new(from),
+        PhaseName::new(to),
+        run_id,
+        parse_time(&time, &format!("{at}: at"))?,
+        reason.starting(start),
+        counted,
+    ))
 }
 
 fn after_from(row: AfterRow, at: &str) -> Result<After, QueueError> {
@@ -583,6 +640,7 @@ struct ChildRows {
     claim: Option<ClaimRow>,
     attempts: Vec<(i64, AttemptRow)>,
     base_conflict: Option<BaseConflictRow>,
+    send_backs: Vec<(i64, SendBackRow)>,
 }
 
 /// The selected rows of one child table, each with its `item_id`. `map` reads `columns`,
@@ -701,6 +759,32 @@ fn read_children(
     )? {
         children.entry(key).or_default().base_conflict = Some(row);
     }
+    for (key, row) in child_rows(
+        conn,
+        op,
+        "read the send-backs",
+        "runkon_queue_send_backs",
+        "ordinal, from_phase, to_phase, run_id, at, kind, text, details, start, counted",
+        select,
+        |r| {
+            Ok((
+                r.get(1)?,
+                (
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                    r.get(8)?,
+                    r.get(9)?,
+                    r.get(10)?,
+                ),
+            ))
+        },
+    )? {
+        children.entry(key).or_default().send_backs.push(row);
+    }
     Ok(children)
 }
 
@@ -737,6 +821,14 @@ fn item_from(op: &str, row: ItemRow, children: ChildRows) -> Result<StoredItem, 
         .base_conflict
         .map(|b| base_conflict_from(b, &child_at(op, "base conflict row", &key)))
         .transpose()?;
+    let mut send_back_rows = children.send_backs;
+    send_back_rows.sort_by_key(|(ordinal, _)| *ordinal);
+    let send_backs = send_back_rows
+        .into_iter()
+        .map(|(ordinal, b)| {
+            send_back_from(b, &child_at(op, &format!("send-back row {ordinal}"), &key))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(StoredItem {
         id,
@@ -752,6 +844,7 @@ fn item_from(op: &str, row: ItemRow, children: ChildRows) -> Result<StoredItem, 
         max_attempts: u32_from_sql(row.max_attempts, &format!("{at}: max_attempts"))?,
         unique_key: row.unique_key,
         base_conflict,
+        send_backs,
         claim_generation: u64_from_sql(row.claim_generation, &format!("{at}: claim_generation"))?,
         revision: u64_from_sql(row.revision, &format!("{at}: revision"))?,
         created_at: parse_time(&row.created_at, &format!("{at}: created_at"))?,
@@ -913,7 +1006,7 @@ fn list_items(
     Ok(list)
 }
 
-/// Delete the item's child rows (park, after, claim, attempts and base conflict).
+/// Delete the item's child rows (park, after, claim, attempts, base conflict and send-backs).
 fn delete_children(conn: &Connection, op: &str, key: &str) -> Result<(), QueueError> {
     for table in CHILD_TABLES {
         conn.execute(
@@ -1007,6 +1100,38 @@ fn save_item(conn: &Connection, op: &str, item: &StoredItem) -> Result<(), Queue
             ],
         )
         .map_err(db_err(op, "write the base conflict"))?;
+    }
+
+    for (ordinal, record) in item.send_backs.iter().enumerate() {
+        let ordinal = i64::try_from(ordinal).map_err(|_| {
+            QueueError::backend(format!(
+                "SQLite queue store: {op}: send-back ordinal {ordinal} is out of range"
+            ))
+        })?;
+        let details = match &record.reason.details {
+            serde_json::Value::Null => None,
+            details => Some(to_json(details, op, "a send-back's details")?),
+        };
+        conn.execute(
+            "INSERT INTO runkon_queue_send_backs \
+             (item_id, ordinal, from_phase, to_phase, run_id, at, kind, text, details, start, \
+             counted) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                key,
+                ordinal,
+                record.from.as_str(),
+                record.to.as_str(),
+                record.run_id,
+                sqlite_time(record.at),
+                record.reason.kind,
+                record.reason.text,
+                details,
+                record.reason.start.as_str(),
+                i64::from(record.counted),
+            ],
+        )
+        .map_err(db_err(op, "write a send-back"))?;
     }
 
     if let Some(after) = &item.after {
@@ -1147,8 +1272,8 @@ fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), QueueError> {
 /// a database whose queue schema is newer than this build's and never migrate, then call
 /// [`SchemaStore::migrate`] at startup to create the tables (`runkon_queue_items`,
 /// `runkon_queue_parks`, `runkon_queue_after`, `runkon_queue_claims`,
-/// `runkon_queue_attempts`, `runkon_queue_base_conflicts`, `runkon_queue_results`,
-/// `runkon_queue_schema_versions`, and the runner's `runkon_queue_runner`,
+/// `runkon_queue_attempts`, `runkon_queue_base_conflicts`, `runkon_queue_send_backs`,
+/// `runkon_queue_results`, `runkon_queue_schema_versions`, and the runner's `runkon_queue_runner`,
 /// `runkon_queue_run_resumes`, `runkon_queue_runner_pause` and `runkon_queue_gate_deaths`). It is also the [`RunnerStore`] the
 /// [`Runner`](crate::Runner) keeps its lease, pause, resume counts and gate deaths in.
 ///
@@ -2339,8 +2464,8 @@ impl SchemaStore for SqliteQueueStore {
     /// runner tables), 3 (the runner pause), 4 (the remembered results), 5 (the gate
     /// deaths), 6 (the columns for started runs under a pause, a delivered stop and dropped
     /// holds), 7 (the items' unique key), 8 (the runner's start holds), 9 (the wake counter,
-    /// `runkon_wake`), 10 (the items' base conflicts) and 11 (the hold log), in one
-    /// transaction.
+    /// `runkon_wake`), 10 (the items' base conflicts), 11 (the hold log) and 12 (the items'
+    /// send-backs), in one transaction.
     /// Upgrades a database of any earlier version and keeps its rows. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
@@ -2416,10 +2541,11 @@ mod tests {
         (5, &["runkon_queue_gate_deaths"]),
         (10, &["runkon_queue_base_conflicts"]),
         (11, &["runkon_queue_hold_log"]),
+        (12, &["runkon_queue_send_backs"]),
     ];
 
     /// The number of tables a current database has.
-    const CURRENT_TABLES: i64 = 13;
+    const CURRENT_TABLES: i64 = 14;
 
     /// The index version 7 added.
     const UNIQUE_KEY_INDEX: &str = "idx_runkon_queue_items_unique_key";
@@ -2540,7 +2666,7 @@ mod tests {
     }
 
     /// An item with a row in every child table: parked, held after another item, claimed,
-    /// with one failed attempt and a base conflict (set before the park).
+    /// with one failed attempt, a base conflict and a send-back (set before the park).
     fn item_with_children(store: &SqliteQueueStore) -> StoredItem {
         let other = store.enqueue(new_item(), t0()).unwrap();
         let item = store
@@ -2568,6 +2694,16 @@ mod tests {
         edited
             .set_base_conflict(vec!["src/lib.rs".into(), "Cargo.toml".into()], t0())
             .unwrap();
+        edited.send_backs.push(SendBack::stored(
+            "finish".into(),
+            "run".into(),
+            Some("r1".into()),
+            t0(),
+            SendBackReason::new("base_moved", "the base moved")
+                .with_details(serde_json::json!({ "files": ["src/lib.rs"] }))
+                .starting(SendBackStart::Fresh),
+            true,
+        ));
         edited
             .park(
                 ParkReason::Held {
@@ -2655,9 +2791,10 @@ mod tests {
 
         store.migrate().unwrap();
         assert_current(&conn, &store);
-        // A version 3 database has no base-conflict table, so no mark.
+        // A version 3 database has no base-conflict or send-back table, so neither.
         let item = StoredItem {
             base_conflict: None,
+            send_backs: Vec::new(),
             ..item
         };
         assert_eq!(store.get(&item.id).unwrap(), Some(item));
@@ -2729,9 +2866,10 @@ mod tests {
         let conn = in_memory();
         let store = migrated(&conn);
         let item = item_with_children(&store);
-        // A version 6 database has no base-conflict table, so no mark.
+        // A version 6 database has no base-conflict or send-back table, so neither.
         let unmarked = |item: StoredItem| StoredItem {
             base_conflict: None,
+            send_backs: Vec::new(),
             ..item
         };
         let before: Vec<StoredItem> = store.list().unwrap().into_iter().map(unmarked).collect();
@@ -2834,7 +2972,7 @@ mod tests {
         item.advance(t0()).unwrap();
         let item = store.update(&item, t0()).unwrap().applied().unwrap();
         roll_back(&conn, &store, 9);
-        assert_eq!(table_count(&conn), CURRENT_TABLES - 2);
+        assert_eq!(table_count(&conn), CURRENT_TABLES - 3);
 
         store.migrate().unwrap();
         assert_current(&conn, &store);
@@ -2867,7 +3005,7 @@ mod tests {
         let store = migrated(&conn);
         let lease = acquired(&store);
         roll_back(&conn, &store, 10);
-        assert_eq!(table_count(&conn), CURRENT_TABLES - 1);
+        assert_eq!(table_count(&conn), CURRENT_TABLES - 2);
         assert!(!store.records_hold_log());
 
         beat(&store, &lease, &[pool_hold("agents")], &[]);
@@ -2888,6 +3026,86 @@ mod tests {
         let log = store.hold_log(&pool, window.0, window.1).unwrap();
         assert_eq!(log.len(), 1);
         assert!(log[0].ended_at.is_none());
+    }
+
+    /// What 0.25.0-alpha leaves: every table but the send-backs. Its items read back with
+    /// none, and a send-back is stored once the database is migrated.
+    #[test]
+    fn migrate_upgrades_a_version_11_database_and_reads_its_items_with_no_send_backs() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let plan = vec!["check".into(), "run".into(), "finish".into()];
+        let mut item = store
+            .enqueue(NewItem::new(serde_json::json!({"n": 1}), plan), t0())
+            .unwrap();
+        item.advance(t0()).unwrap();
+        let item = store.update(&item, t0()).unwrap().applied().unwrap();
+        roll_back(&conn, &store, 11);
+        assert_eq!(table_count(&conn), CURRENT_TABLES - 1);
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        let read = store.get(&item.id).unwrap().expect("the item is kept");
+        assert!(read.send_backs.is_empty());
+        assert_eq!(read, item);
+
+        let phases = crate::Phases::new(vec![
+            crate::PhaseDef::new("check", "check-ticket", "check"),
+            crate::PhaseDef::new("run", "ticket-to-pr", "agent"),
+            crate::PhaseDef::new("finish", "verify-and-merge", "merge"),
+        ])
+        .unwrap();
+        let mut sent = read;
+        sent.phase = PhaseState::in_phase("finish", crate::PhaseStep::Waiting);
+        sent.send_back(
+            &phases,
+            &"run".into(),
+            SendBackReason::new("base_moved", "the base moved"),
+            t0(),
+        )
+        .unwrap();
+        let sent = store.update(&sent, t0()).unwrap().applied().unwrap();
+        assert_eq!(sent.send_backs.len(), 1);
+        assert_eq!(store.get(&item.id).unwrap(), Some(sent));
+        assert_eq!(count(&conn, "runkon_queue_send_backs"), 1);
+    }
+
+    #[test]
+    fn send_backs_are_stored_in_order_with_their_details() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let mut item = store.enqueue(new_item(), t0()).unwrap();
+        for (n, counted) in [(0, false), (1, true), (2, true)] {
+            let reason = SendBackReason::new(format!("k{n}"), format!("t{n}"));
+            let reason = match n {
+                1 => reason.with_details(serde_json::json!({ "files": ["a.rs"], "n": 1 })),
+                _ => reason,
+            };
+            item.send_backs.push(SendBack::stored(
+                "finish".into(),
+                "run".into(),
+                (n != 2).then(|| format!("r{n}")),
+                t0() + Duration::seconds(n),
+                reason,
+                counted,
+            ));
+        }
+        let stored = store.update(&item, t0()).unwrap().applied().unwrap();
+        let read = store.get(&item.id).unwrap().unwrap();
+        assert_eq!(read, stored);
+        let kinds: Vec<&str> = read.send_backs.iter().map(|b| b.reason.kind.as_str()).collect();
+        assert_eq!(kinds, ["k0", "k1", "k2"]);
+        assert_eq!(read.send_backs[1].reason.details["n"], 1);
+        assert_eq!(read.send_backs[0].reason.details, serde_json::Value::Null);
+        assert!(!read.send_backs[0].counted);
+        assert_eq!(read.send_backs[2].run_id, None);
+
+        // Fewer records written replace the stored ones.
+        let mut fewer = read;
+        fewer.send_backs.truncate(1);
+        let fewer = store.update(&fewer, t0()).unwrap().applied().unwrap();
+        assert_eq!(store.get(&item.id).unwrap(), Some(fewer));
+        assert_eq!(count(&conn, "runkon_queue_send_backs"), 1);
     }
 
     #[test]

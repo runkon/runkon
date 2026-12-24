@@ -145,11 +145,12 @@ The proposal is a `PoolId` worked out from the key: letters, digits and `:`, `.`
 | `set_after`, `release_after` | item id, the other item | the item | `item_not_found`, `item_not_parked`, `invalid_after` (a cycle, itself, a done item) |
 | `mark_being_fixed`, `clear_being_fixed` | item id, by whom, until | the item | `item_not_found`, `item_not_parked` |
 | `set_base_conflict`, `clear_base_conflict` (the host's own, no route) | item id, the conflicting files | the item; whether there was a mark | `item_not_found`, `item_done`, `item_parked` (set only) |
+| `send_back` (the host's own, no route) | item id, the earlier phase, the host's reason | the item; the `queue.item_sent_back` event (or the park's, past the phase's limit) for the host to deliver | `item_not_found`, `item_done`, `item_parked`, `invalid_send_back` |
 | `pause`, `resume` | reason, until, `PauseAllow` | the pause in force, or the one cleared | `invalid_pause` |
 | `stop_runner`, `cancel_stop` | none | whether a runner was live; whether a stop was withdrawn | `stop_already_delivered` |
 | `drop_holds` | none | whether a runner was live | none |
 
-`ItemView` has the fields runkon knows (id, position, phase, step, run, attempts, park with its options, `base_conflict`, `wait`, claim times) and one `detail` field with the host's `ItemDetail`. `base_conflict` is the host's mark that merging the new base conflicts, for its merge to resolve at the item's turn: the files and when they were found. It shows as the `base_conflict` wait, needs no person, and changes neither the item's place nor its turn. Setting and clearing it are the host's calls, so they don't ask `OpsHost::may`.
+`ItemView` has the fields runkon knows (id, position, phase, step, run, attempts, park with its options, `base_conflict`, `wait`, claim times) and one `detail` field with the host's `ItemDetail`. `base_conflict` is the host's mark that merging the new base conflicts, for its merge to resolve at the item's turn: the files and when they were found. It shows as the `base_conflict` wait, needs no person, and changes neither the item's place nor its turn. Setting and clearing it are the host's calls, so they don't ask `OpsHost::may`. `send_backs` lists every time the item was sent back to an earlier phase, oldest first, with the phases, the run, the time and the host's reason; `send_back` sends a waiting item back, as the host's call too.
 
 `remove` refuses an item whose run hasn't ended. An item whose run ended but that the runner hasn't noticed yet is removed: the operation ends the claim it read, and no newer one, and tries again.
 

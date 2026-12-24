@@ -169,7 +169,7 @@ impl<P> QueueItem<P> {
     /// A person retries the parked item with `option` once `other` is done (`retry
     /// --after`). The option must be offered, as for [`retry`](Self::retry).
     ///
-    /// Clears the park and the attempts, sets the current phase waiting with no run, and
+    /// Clears the park and the attempts, stops counting the send-backs, sets the current phase waiting with no run, and
     /// holds the item on `other` with `then = option`, which
     /// [`release_after`](Self::release_after) applies. No event: the retry's event comes
     /// at release.
@@ -186,6 +186,7 @@ impl<P> QueueItem<P> {
         check_after(self.id, other, lookup)?;
         self.park = None;
         self.attempts.clear();
+        self.uncount_send_backs();
         if let PhaseState::InPhase { name, .. } = &self.phase {
             // The release applies the option once the phase's run is gone from here, so a
             // resume of that run takes its start fingerprint along.

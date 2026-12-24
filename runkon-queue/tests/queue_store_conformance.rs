@@ -72,6 +72,33 @@ mod sqlite {
         runkon_test_support::runner_store_conformance!(upgraded_store);
     }
 
+    /// Both suites on a database that 0.25.0-alpha made and this build migrated: version
+    /// 11, before the send-backs.
+    mod from_0_25_0_alpha {
+        use std::sync::Arc;
+
+        use runkon_queue::{SchemaStore, SqliteQueueStore};
+
+        use crate::support::in_memory;
+
+        fn upgraded_store() -> SqliteQueueStore {
+            let conn = in_memory();
+            conn.lock()
+                .expect("connection mutex")
+                .execute_batch(include_str!("support/queue_schema_v11.sql"))
+                .expect("create the version 11 tables");
+            let store = SqliteQueueStore::open_checked(Arc::clone(&conn)).expect("open_checked");
+            let before = store.schema_version().expect("schema_version");
+            assert_eq!(before.stored, Some(11));
+            store.migrate().expect("migrate");
+            assert!(store.schema_version().expect("version").is_current());
+            store
+        }
+
+        runkon_test_support::queue_store_conformance!(upgraded_store);
+        runkon_test_support::runner_store_conformance!(upgraded_store);
+    }
+
     /// A reader with its own connection to the runner's database file sees which item the host
     /// holds and why, and sees it go.
     #[test]

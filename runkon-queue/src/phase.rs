@@ -93,6 +93,21 @@ pub struct PhaseDef {
     /// other. No effect on a phase that comes after one without the mark.
     #[serde(default)]
     pub preparatory: bool,
+    /// How many times an item may be [sent back](crate::RunVerdict::SendBack) to this phase
+    /// before the next send-back parks it for a person, with that send-back's kind and
+    /// text. Counted per item, since it was enqueued or a person last retried it.
+    /// [`DEFAULT_MAX_SEND_BACKS`] unless the host sets it; `0` parks the item at every
+    /// send-back to the phase.
+    #[serde(default = "default_max_send_backs")]
+    pub max_send_backs: u32,
+}
+
+/// How many times an item may be sent back to a phase, unless the phase says otherwise
+/// ([`PhaseDef::max_send_backs`]).
+pub const DEFAULT_MAX_SEND_BACKS: u32 = 3;
+
+fn default_max_send_backs() -> u32 {
+    DEFAULT_MAX_SEND_BACKS
 }
 
 impl PhaseDef {
@@ -112,6 +127,7 @@ impl PhaseDef {
             remembered: false,
             yields_at_gates: false,
             preparatory: false,
+            max_send_backs: DEFAULT_MAX_SEND_BACKS,
         }
     }
 
@@ -155,6 +171,14 @@ impl PhaseDef {
     /// such phases hasn't started, for [`Placement::BeforeUnstarted`].
     pub fn preparatory(mut self) -> Self {
         self.preparatory = true;
+        self
+    }
+
+    /// The phase, letting an item be [sent back](crate::RunVerdict::SendBack) to it at most
+    /// `max` times before the next send-back parks it for a person
+    /// ([`max_send_backs`](Self::max_send_backs)).
+    pub fn with_max_send_backs(mut self, max: u32) -> Self {
+        self.max_send_backs = max;
         self
     }
 }
@@ -315,6 +339,18 @@ mod tests {
         assert_eq!(def.pool, PoolKey::new("agent"));
         let def = PhaseDef::new("run", "wf", "agent");
         assert!(!def.runs_agents && !def.optional && !def.finishing && !def.remembered);
+    }
+
+    #[test]
+    fn a_phase_takes_three_send_backs_unless_it_says_otherwise() {
+        let def = PhaseDef::new("run", "wf", "agent");
+        assert_eq!(def.max_send_backs, DEFAULT_MAX_SEND_BACKS);
+        assert_eq!(DEFAULT_MAX_SEND_BACKS, 3);
+        assert_eq!(def.clone().with_max_send_backs(1).max_send_backs, 1);
+        let mut json = serde_json::to_value(def).unwrap();
+        assert!(json.as_object_mut().unwrap().remove("max_send_backs").is_some());
+        let read: PhaseDef = serde_json::from_value(json).unwrap();
+        assert_eq!(read.max_send_backs, DEFAULT_MAX_SEND_BACKS);
     }
 
     #[test]

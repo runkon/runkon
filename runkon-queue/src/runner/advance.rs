@@ -17,9 +17,18 @@ use crate::event::QueueEvent;
 use crate::host::{QueueHost, RunStart, RunVerdict};
 use crate::item::{ItemId, StoredItem};
 use crate::park::{options_without_resume, recommended_options, ParkReason};
-use crate::phase::PhaseDef;
+use crate::phase::{PhaseDef, PhaseName};
 use crate::remember::RememberedOutcome;
+use crate::send_back::SendBackReason;
 use crate::state::{PhaseState, PhaseStep, StartOutcome};
+
+/// Where the host sent an item back to, from the phase's run `run_id`.
+struct SendBackTo<'a> {
+    to: &'a PhaseName,
+    reason: SendBackReason,
+    run_id: &'a str,
+    resumable: bool,
+}
 
 /// A phase's run that ended, or that the store no longer has.
 #[derive(Clone, Copy)]
@@ -288,9 +297,68 @@ where
                 self.park_ended(item, place, resumable, reason, false, now)?;
                 report.advanced += 1;
             }
+            RunVerdict::SendBack { phase, reason } => {
+                let back = SendBackTo {
+                    to: &phase,
+                    reason,
+                    run_id,
+                    resumable,
+                };
+                self.phase_sent_back(item, def, place, back, now)?;
+                report.advanced += 1;
+            }
             RunVerdict::Wait => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// The host sent the item back to an earlier phase: it waits there with no run, and its
+    /// place and claim are given back with no attempt. Nothing is stored for the ending. A
+    /// send-back that may not be made parks the item as failed with the error, so it isn't
+    /// left running.
+    ///
+    /// The item's write comes first. A runner that stops right after it leaves the item
+    /// waiting in the earlier phase with the runner's claim and place, as
+    /// [`phase_completed`](Self::phase_completed) does, and the start path gives them back
+    /// as an interrupted start's.
+    fn phase_sent_back(
+        &self,
+        item: &StoredItem,
+        def: &PhaseDef,
+        place: Option<&Place>,
+        back: SendBackTo<'_>,
+        now: DateTime<Utc>,
+    ) -> Result<(), QueueError> {
+        let SendBackTo {
+            to,
+            reason,
+            run_id,
+            resumable,
+        } = back;
+        let phases = self.host.phases();
+        let sent = self.update_item(item, now, |it| {
+            it.send_back_ended(phases, to, reason.clone(), run_id, resumable, now)
+        });
+        match sent {
+            Ok(_) => {}
+            Err(QueueError::InvalidSendBack { reason: why, .. }) => {
+                tracing::warn!(
+                    "runner: the host sent item {} back from phase {} to {to}, which it can't                      be: {why}; parking it as failed",
+                    item.id,
+                    def.name
+                );
+                let error = format!("the send-back to phase {to} was refused: {why}");
+                let reason = ParkReason::failed(&def.name, Some(run_id.to_string()), error);
+                return self.park_ended(item, place, resumable, reason, false, now);
+            }
+            Err(e) => return Err(e),
+        }
+        self.release_place(place)?;
+        self.leave_gate_line(item)?;
+        // Not a failed claim: no attempt.
+        self.end_claim(item.claim.as_ref(), ClaimEnd::Succeeded, now)?;
+        self.stores.runner.clear_resumes(run_id)?;
+        Ok(())
     }
 
     /// Ask the host what to do about the phase's run, which ended or is missing. An error

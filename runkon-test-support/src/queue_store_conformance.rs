@@ -2235,6 +2235,93 @@ macro_rules! queue_store_conformance {
                 assert_eq!(get(p, &id(2)).base_conflict, None);
             }
 
+            /// An item's send-backs are stored whole and in order, with the host's details,
+            /// how the phase starts and whether each is counted, and read back by `get`,
+            /// `list` and `list_open`. A reposition, a claim, its end and a reaped claim keep
+            /// them; removing the item drops them, and an item enqueued again with its id has
+            /// none.
+            #[test]
+            fn send_backs_are_stored_in_order_and_kept() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                queue_of(p, 3, 10, clock.now());
+                let plan = vec!["check".into(), "run".into(), "finish".into()];
+                let phases = ::runkon_queue::Phases::new(vec![
+                    ::runkon_queue::PhaseDef::new("check", "check-ticket", "check"),
+                    ::runkon_queue::PhaseDef::new("run", "ticket-to-pr", "agent"),
+                    ::runkon_queue::PhaseDef::new("finish", "verify-and-merge", "merge"),
+                ])
+                .expect("valid phases");
+                let sent_id = id(9);
+                let new = NewItem::new(::serde_json::json!({ "n": 9 }), plan).with_id(sent_id);
+                let mut sent = enqueue(p, new, clock.now());
+                sent.phase = PhaseState::in_phase("finish", ::runkon_queue::PhaseStep::Waiting);
+                let at = clock.now() + ::chrono::Duration::nanoseconds(1_234_567);
+                let first = ::runkon_queue::SendBackReason::new("base_moved", "the base moved")
+                    .with_details(::serde_json::json!({ "files": ["src/z.rs", "a.md"] }))
+                    .starting(::runkon_queue::SendBackStart::Fresh);
+                sent.send_back(&phases, &"run".into(), first.clone(), at)
+                    .expect("send_back");
+                sent.phase = PhaseState::in_phase("run", ::runkon_queue::PhaseStep::Waiting);
+                let second = ::runkon_queue::SendBackReason::new("unclear", "the ticket is unclear");
+                sent.send_back(&phases, &"check".into(), second.clone(), at)
+                    .expect("send_back");
+                let stored = update(p, &sent, clock.advance(1));
+                assert_eq!(stored.send_backs, sent.send_backs);
+                let records = stored.send_backs.clone();
+                assert_eq!(records.len(), 2);
+                assert_eq!(records[0].reason, first, "oldest first, details and start kept");
+                assert_eq!(records[1].reason, second);
+                assert_eq!(records[0].at, trunc(at));
+                assert_eq!(records[0].from.as_str(), "finish");
+                assert_eq!(records[1].to.as_str(), "check");
+                assert!(records.iter().all(|r| r.counted && r.run_id.is_none()));
+                assert_eq!(get(p, &sent_id), stored);
+                let listed = p.list().expect("list");
+                assert!(listed.contains(&stored), "{listed:?}");
+                let open = p.list_open().expect("list_open");
+                assert!(open.contains(&stored), "{open:?}");
+                for other in [id(1), id(2), id(3)] {
+                    assert!(get(p, &other).send_backs.is_empty(), "only its own item");
+                }
+
+                // A record no longer counted is stored so.
+                let mut uncounted = stored;
+                uncounted
+                    .park(ParkReason::Held { note: "n".into() }, clock.now())
+                    .expect("park");
+                uncounted.retry(RetryOption::StartOver, clock.now()).expect("retry");
+                let uncounted = update(p, &uncounted, clock.advance(1));
+                assert!(uncounted.send_backs.iter().all(|r| !r.counted));
+                assert_eq!(get(p, &sent_id), uncounted);
+                let records = uncounted.send_backs.clone();
+
+                reposition(p, &[sent_id], Placement::First, clock.advance(1));
+                assert_eq!(order(p)[0], sent_id);
+                assert_eq!(get(p, &sent_id).send_backs, records, "a reposition keeps them");
+
+                let held = granted(p, &sent_id, "a", clock.now());
+                assert_eq!(get(p, &sent_id).send_backs, records, "a claim keeps them");
+                assert!(p
+                    .end_claim(&held, ClaimEnd::Succeeded, clock.advance(1))
+                    .expect("end_claim")
+                    .is_applied());
+                assert_eq!(get(p, &sent_id).send_backs, records, "its end keeps them");
+
+                granted(p, &sent_id, "a", clock.now());
+                let later = clock.now() + lease() + ::chrono::Duration::seconds(1);
+                p.reap_expired_claims(later).expect("reap");
+                let reaped = get(p, &sent_id);
+                assert!(reaped.claim.is_none(), "the claim was reaped");
+                assert_eq!(reaped.send_backs, records, "a reaped claim keeps them");
+
+                assert!(p.remove(&sent_id).expect("remove"));
+                let back = enqueue(p, new_item().with_id(sent_id), clock.now());
+                assert!(back.send_backs.is_empty());
+                assert!(get(p, &sent_id).send_backs.is_empty());
+            }
+
             /// `migrate` on a current schema changes nothing and can run again.
             #[test]
             fn migrate_is_idempotent() {

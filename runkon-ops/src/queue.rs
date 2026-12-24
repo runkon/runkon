@@ -11,8 +11,8 @@ use runkon_pool::PoolStatus;
 use runkon_queue::{
     after_status, holds_or_waits, pool_line, queue_busy_in, wait_for, After, Attempt, BaseConflict,
     Blocker, BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause, PhaseName, PhaseState,
-    Phases, PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState, RunnerStores, StartHold,
-    StoredItem, Wait, WaitFacts,
+    Phases, PoolHold, PoolKey, QueueItem, RunnerRecord, RunnerState, RunnerStores, SendBack,
+    StartHold, StoredItem, Wait, WaitFacts,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -64,7 +64,7 @@ use crate::host::{ItemText, OpsHost};
 /// [`PoolStore::status`]: runkon_pool::PoolStore::status
 pub struct QueueOps<P, H> {
     pub(crate) stores: RunnerStores,
-    phases: Phases,
+    pub(crate) phases: Phases,
     pub(crate) host: Arc<H>,
     payload: PhantomData<fn() -> P>,
 }
@@ -398,6 +398,7 @@ fn item_view<D>(stored: &StoredItem, text: ItemText<D>, wait: Option<Wait>) -> I
         after: stored.after.clone(),
         park: stored.park.clone(),
         base_conflict: stored.base_conflict.clone(),
+        send_backs: stored.send_backs.clone(),
         claim: stored.claim.as_ref().map(ClaimView::of),
         attempts: stored.attempts.clone(),
         max_attempts: stored.max_attempts,
@@ -523,6 +524,11 @@ pub struct ItemView<D> {
     /// item waits to start a phase, its [`wait`](Self::wait) is
     /// [`Wait::BaseConflict`](runkon_queue::Wait::BaseConflict).
     pub base_conflict: Option<BaseConflict>,
+    /// Every time it was sent back to an earlier phase, oldest first: from and to which
+    /// phase, the run, when, and the host's reason
+    /// ([`RunVerdict::SendBack`](runkon_queue::RunVerdict::SendBack)).
+    #[serde(default)]
+    pub send_backs: Vec<SendBack>,
     /// Who has claimed it, while someone has.
     pub claim: Option<ClaimView>,
     /// The claims that failed or expired since it was enqueued or last retried, oldest first.
@@ -645,6 +651,7 @@ impl<D> ItemView<D> {
             after,
             park,
             base_conflict,
+            send_backs,
             claim,
             attempts,
             max_attempts,
@@ -665,6 +672,7 @@ impl<D> ItemView<D> {
             after,
             park,
             base_conflict,
+            send_backs,
             claim,
             attempts,
             max_attempts,
@@ -743,7 +751,7 @@ pub(crate) mod schema {
 
     impl<D: ToSchema> PartialSchema for ItemView<D> {
         fn schema() -> RefOr<Schema> {
-            let fields: [(&str, RefOr<Schema>, bool); 18] = [
+            let fields: [(&str, RefOr<Schema>, bool); 19] = [
                 ("id", reference::<ItemId>(), true),
                 ("position", i64::schema(), true),
                 ("label", String::schema(), true),
@@ -759,6 +767,7 @@ pub(crate) mod schema {
                     nullable(reference::<BaseConflict>()),
                     false,
                 ),
+                ("send_backs", array(reference::<SendBack>()), true),
                 ("claim", nullable(reference::<ClaimView>()), false),
                 ("attempts", array(reference::<Attempt>()), true),
                 ("max_attempts", u32::schema(), true),
@@ -786,6 +795,7 @@ pub(crate) mod schema {
             collect::<After>(schemas);
             collect::<Park>(schemas);
             collect::<BaseConflict>(schemas);
+            collect::<SendBack>(schemas);
             collect::<ClaimView>(schemas);
             collect::<Attempt>(schemas);
             collect::<Wait>(schemas);

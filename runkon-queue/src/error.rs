@@ -31,6 +31,18 @@ pub enum QueueError {
         action: &'static str,
     },
 
+    /// A send-back that may not be made: an empty kind or text, a phase that isn't one of
+    /// the item's or doesn't come before its current one, or an item that isn't where a
+    /// send-back starts ([`QueueItem::send_back`](crate::QueueItem::send_back),
+    /// [`RunVerdict::SendBack`](crate::RunVerdict::SendBack)). Nothing changed.
+    #[error("queue item {item} can't be sent back: {reason}")]
+    InvalidSendBack {
+        /// The item.
+        item: ItemId,
+        /// Why not, in words.
+        reason: String,
+    },
+
     /// The item is malformed: an empty phase plan, a `max_attempts` of 0, or an empty
     /// unique key.
     #[error("invalid queue item: {0}")]

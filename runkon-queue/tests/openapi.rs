@@ -8,8 +8,8 @@ use runkon_queue::{
     Placement, PoolHold, PoolLine, QueueEvent, QueueItem, RememberedOutcome, RememberedResult,
     RemoveBlock, RemoveBlocked, RemoveOutcome, ResumeFrom, ResumeReason, RetryOption, RunResume,
     RunStart, RunVerdict, RunnerBeat, RunnerClaim, RunnerInfo, RunnerLease, RunnerRecord,
-    RunnerState, StartGate, StartHold, StartTries, StartVerdict, StoredItem, UsageHold, Wait,
-    WaitFacts,
+    RunnerState, SendBack, SendBackReason, SendBackStart, StartGate, StartHold, StartTries,
+    StartVerdict, StoredItem, UsageHold, Wait, WaitFacts,
 };
 use serde_json::{json, Value};
 use utoipa::{OpenApi, ToSchema};
@@ -87,6 +87,9 @@ api!(
     RunnerLease,
     RunnerRecord,
     RunnerState,
+    SendBack,
+    SendBackReason,
+    SendBackStart,
     StartGate,
     StartHold,
     StartTries,
@@ -157,6 +160,21 @@ fn the_schemas_match_the_json() {
         schemas["StartHold"]["required"],
         json!(["item", "phase", "reason"])
     );
+
+    assert_eq!(
+        schemas["QueueItem_Ticket"]["properties"]["send_backs"]["items"]["$ref"],
+        "#/components/schemas/SendBack"
+    );
+    assert_eq!(
+        schemas["SendBack"]["properties"]["reason"]["$ref"],
+        "#/components/schemas/SendBackReason"
+    );
+    assert_eq!(schemas["SendBack"]["properties"]["at"]["format"], "date-time");
+    let reason = &schemas["SendBackReason"];
+    assert!(reason["properties"]["details"].is_object());
+    let required = reason["required"].as_array().unwrap();
+    assert!(required.contains(&json!("kind")) && required.contains(&json!("text")));
+    assert_eq!(schemas["SendBackStart"]["enum"], json!(["continue", "fresh"]));
 
     let reasons = schemas["ParkReason"]["oneOf"].as_array().unwrap();
     let nested = |reason: &Value| reason["properties"]["other_reason"].is_object();

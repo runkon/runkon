@@ -26,7 +26,8 @@ use runkon_queue::{
     PhaseState, PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost,
     QueueItem, QueueStore, RememberedOutcome, RememberedResult, RemoveOutcome, ResumeReason,
     RetryOption, RunResume, RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore,
-    RunnerStores, StartGate, StartHold, StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
+    RunnerStores, SendBack, StartGate, StartHold, StartVerdict, StoredItem, Wait, WaitFacts,
+    RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -50,6 +51,12 @@ struct FakeHost {
     blockers: Mutex<HashMap<String, BlockerStatus>>,
     /// The answer to `run_ended` and `run_missing`; `None` answers `RunVerdict::Default`.
     verdict: Mutex<Option<RunVerdict>>,
+    /// Answers to `run_ended` and `run_missing` per phase, each given once, in order, before
+    /// `verdict`.
+    phase_verdicts: Mutex<HashMap<PhaseName, VecDeque<RunVerdict>>>,
+    /// What `create_run` saw of each item it made a run for: the item, the phase and the
+    /// item's send-backs.
+    created_for: Mutex<Vec<(ItemId, PhaseName, Vec<SendBack>)>>,
     /// How often `run_ended` was asked.
     verdicts_asked: AtomicUsize,
     /// The run ids `run_missing` was asked about.
@@ -130,6 +137,12 @@ fn next_answer<T: Clone>(answers: &mut VecDeque<T>) -> Option<T> {
 }
 
 impl FakeHost {
+    /// The next answer queued for `phase`, if any.
+    fn phase_verdict(&self, phase: &PhaseName) -> Option<RunVerdict> {
+        let mut verdicts = self.phase_verdicts.lock().unwrap();
+        verdicts.get_mut(phase).and_then(VecDeque::pop_front)
+    }
+
     fn source_error(&self) -> Option<QueueError> {
         let cause = (*self.cause.lock().unwrap())?;
         let io = std::io::Error::other(cause);
@@ -181,7 +194,7 @@ impl QueueHost<Value> for FakeHost {
     fn create_run(
         &self,
         item: &QueueItem<Value>,
-        _phase: &PhaseDef,
+        phase: &PhaseDef,
         launch: &PhaseLaunch,
     ) -> Result<String, QueueError> {
         if let Err(e) = self.check_item("create_run", item.id) {
@@ -208,6 +221,8 @@ impl QueueHost<Value> for FakeHost {
             )
             .map_err(|e| QueueError::host(e.to_string()))?;
         self.created.lock().unwrap().push(run.id.clone());
+        let seen = (item.id, phase.name.clone(), item.send_backs.clone());
+        self.created_for.lock().unwrap().push(seen);
         run_hook(&self.on_create_run);
         Ok(run.id)
     }
@@ -251,11 +266,14 @@ impl QueueHost<Value> for FakeHost {
     fn run_ended(
         &self,
         _item: &QueueItem<Value>,
-        _phase: &PhaseDef,
+        phase: &PhaseDef,
         _run: &WorkflowRun,
     ) -> Result<RunVerdict, QueueError> {
         self.verdicts_asked.fetch_add(1, Ordering::SeqCst);
         self.check("run_ended")?;
+        if let Some(verdict) = self.phase_verdict(&phase.name) {
+            return Ok(verdict);
+        }
         Ok(self
             .verdict
             .lock()
@@ -267,11 +285,14 @@ impl QueueHost<Value> for FakeHost {
     fn run_missing(
         &self,
         _item: &QueueItem<Value>,
-        _phase: &PhaseDef,
+        phase: &PhaseDef,
         run_id: &str,
     ) -> Result<RunVerdict, QueueError> {
         self.missing_asked.lock().unwrap().push(run_id.to_string());
         self.check("run_missing")?;
+        if let Some(verdict) = self.phase_verdict(&phase.name) {
+            return Ok(verdict);
+        }
         let verdict = self.verdict.lock().unwrap().clone();
         Ok(verdict.unwrap_or(RunVerdict::Default))
     }
@@ -490,6 +511,8 @@ fn world_with(agent_capacity: u32, phases: Phases) -> World {
         admission: Mutex::default(),
         blockers: Mutex::default(),
         verdict: Mutex::default(),
+        phase_verdicts: Mutex::default(),
+        created_for: Mutex::default(),
         verdicts_asked: AtomicUsize::new(0),
         missing_asked: Mutex::default(),
         start_verdict: Mutex::default(),
@@ -10144,4 +10167,785 @@ mod across_processes {
             );
         });
     }
+}
+
+// ---------------------------------------------------------------------------
+// Sending an item back to an earlier phase
+// ---------------------------------------------------------------------------
+
+/// `check` (remembered), `run` (the agent pool), `prepare` (remembered, its own merge lane)
+/// and `merge` (the main merge lane). `prepare` takes at most `prepare_max` send-backs and
+/// `run` at most `run_max`.
+fn send_back_phases(run_max: u32, prepare_max: u32) -> Phases {
+    Phases::new(vec![
+        PhaseDef::new("check", "check-ticket", "check").remembered(),
+        PhaseDef::new("run", "ticket-to-pr", "agent")
+            .running_agents()
+            .with_max_send_backs(run_max),
+        PhaseDef::new("prepare", "prepare-merge", "merge:prepare")
+            .remembered()
+            .with_max_send_backs(prepare_max),
+        PhaseDef::new("merge", "verify-and-merge", "merge:main"),
+    ])
+    .expect("valid phases")
+}
+
+/// A world with [`send_back_phases`] at the default limits.
+fn send_back_world() -> World {
+    world_with(1, send_back_phases(3, 3))
+}
+
+/// The item's phase, step and run, as `queue` has it.
+fn where_on(queue: &dyn QueueStore, id: ItemId) -> Option<(String, PhaseStep, Option<String>)> {
+    let item = queue.get(&id).expect("get").expect("the item exists");
+    match item.phase {
+        PhaseState::InPhase {
+            name, step, run_id, ..
+        } => Some((name.to_string(), step, run_id)),
+        _ => None,
+    }
+}
+
+/// A send-back to `phase` of `kind`, with a text naming it.
+fn sent_back_to(phase: &str, kind: &str) -> RunVerdict {
+    RunVerdict::send_back(phase, kind, format!("{kind}: go back to {phase}"))
+}
+
+impl World {
+    /// Have the host answer the runs of `phase` with `verdicts`, one each, in order.
+    fn answer_in(&self, phase: &str, verdicts: Vec<RunVerdict>) {
+        let mut queued = self.host.phase_verdicts.lock().unwrap();
+        queued.entry(phase.into()).or_default().extend(verdicts);
+    }
+
+    /// The phases `create_run` made a run of for the item, in order, with the item's
+    /// send-backs as `create_run` saw them.
+    fn created_for(&self, id: ItemId) -> Vec<(String, Vec<SendBack>)> {
+        let created = self.host.created_for.lock().unwrap();
+        created
+            .iter()
+            .filter(|(item, ..)| *item == id)
+            .map(|(_, phase, send_backs)| (phase.to_string(), send_backs.clone()))
+            .collect()
+    }
+
+    /// The phases `create_run` made a run of for the item, in order.
+    fn phases_run(&self, id: ItemId) -> Vec<String> {
+        self.created_for(id).into_iter().map(|(p, _)| p).collect()
+    }
+
+    /// A runner over `queue` and `runner`, with the world's pools and runs.
+    fn runner_over(
+        &self,
+        queue: Arc<dyn QueueStore>,
+        runner: Arc<dyn RunnerStore>,
+    ) -> Runner<Value, FakeHost> {
+        Runner::start(
+            RunnerStores {
+                queue,
+                runner,
+                ..self.stores()
+            },
+            Arc::clone(&self.host),
+            RunnerInfo::new("test host"),
+            config(),
+            self.clock.now(),
+        )
+        .expect("the runner starts")
+    }
+
+    /// Poll `runner` over `queue` until the item runs `phase`, at most five times, and
+    /// return the run.
+    fn running_on(
+        &self,
+        queue: &dyn QueueStore,
+        runner: &Runner<Value, FakeHost>,
+        id: ItemId,
+        phase: &str,
+    ) -> String {
+        for _ in 0..5 {
+            match where_on(queue, id) {
+                Some((at, PhaseStep::Running, Some(_))) if at == phase => break,
+                _ => {
+                    self.poll(runner);
+                }
+            }
+        }
+        match where_on(queue, id) {
+            Some((at, PhaseStep::Running, Some(run))) if at == phase => run,
+            other => panic!("item {id} doesn't run {phase}: {other:?}"),
+        }
+    }
+
+    /// Run the item's `phase` on `queue`: poll until it runs, let an engine complete the
+    /// run, and poll once more so the runner acts on the host's verdict. Returns the run.
+    fn pass_on(
+        &self,
+        queue: &dyn QueueStore,
+        runner: &Runner<Value, FakeHost>,
+        id: ItemId,
+        phase: &str,
+    ) -> String {
+        let run = self.running_on(queue, runner, id, phase);
+        self.engine_takes(&run);
+        self.complete(&run);
+        self.poll(runner);
+        run
+    }
+
+    /// [`pass_on`](Self::pass_on) on the world's queue.
+    fn pass(&self, runner: &Runner<Value, FakeHost>, id: ItemId, phase: &str) -> String {
+        self.pass_on(&*self.queue, runner, id, phase)
+    }
+
+    /// The `queue.item_sent_back` events about the item: from, to and the record.
+    fn sent_back_events(&self, id: ItemId) -> Vec<(String, String, SendBack)> {
+        let events = self.host.events.lock().unwrap();
+        events
+            .iter()
+            .filter_map(|event| match event {
+                QueueEvent::ItemSentBack {
+                    item,
+                    from,
+                    to,
+                    record,
+                } if *item == id => Some((from.to_string(), to.to_string(), record.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+/// Sent back from its last phase to an earlier one, the item waits there with no run, never
+/// parked; the phases from there run again in order, and the item finishes.
+fn sent_back_from_the_last_phase_runs_again_in_order(
+    w: &World,
+    queue: Arc<dyn QueueStore>,
+    runner_store: Arc<dyn RunnerStore>,
+) {
+    let new = NewItem::new(Value::Null, plan(&["check", "run", "prepare", "merge"]));
+    let id = queue.enqueue(new, w.clock.now()).expect("enqueue").id;
+    let runner = w.runner_over(Arc::clone(&queue), runner_store);
+    w.answer_in("merge", vec![sent_back_to("run", "base_moved")]);
+
+    for phase in ["check", "run", "prepare"] {
+        w.pass_on(&*queue, &runner, id, phase);
+    }
+    let merge_run = w.pass_on(&*queue, &runner, id, "merge");
+    let item = queue.get(&id).expect("get").expect("the item");
+    assert_eq!(item.phase, PhaseState::in_phase("run", PhaseStep::Waiting));
+    assert!(item.park.is_none(), "never parked");
+    assert!(item.claim.is_none(), "the claim is given back");
+    let record = item.send_backs.last().cloned().expect("a record");
+    assert_eq!(record.from.as_str(), "merge");
+    assert_eq!(record.to.as_str(), "run");
+    assert_eq!(record.run_id.as_deref(), Some(merge_run.as_str()));
+    assert_eq!(record.reason.kind, "base_moved");
+    assert_eq!(
+        w.sent_back_events(id),
+        [("merge".to_string(), "run".to_string(), record.clone())]
+    );
+
+    for phase in ["run", "prepare", "merge"] {
+        w.pass_on(&*queue, &runner, id, phase);
+    }
+    let item = queue.get(&id).expect("get").expect("the item");
+    assert!(item.is_done(), "{:?}", item.phase);
+    assert_eq!(item.send_backs, [record], "the record is kept");
+    assert_eq!(
+        w.phases_run(id),
+        ["check", "run", "prepare", "merge", "run", "prepare", "merge"]
+    );
+}
+
+#[test]
+fn an_item_sent_back_from_its_last_phase_runs_the_phases_again_in_order_in_memory() {
+    let w = send_back_world();
+    let queue = Arc::clone(&w.queue);
+    sent_back_from_the_last_phase_runs_again_in_order(&w, queue.clone(), queue);
+}
+
+#[cfg(feature = "sqlite")]
+#[test]
+fn an_item_sent_back_from_its_last_phase_runs_the_phases_again_in_order_in_sqlite() {
+    use runkon_queue::{SchemaStore as QueueSchemaStore, SqliteQueueStore};
+
+    let w = send_back_world();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("queue.db");
+    let queue = Arc::new(SqliteQueueStore::open(&path).expect("open"));
+    QueueSchemaStore::migrate(&*queue).expect("migrate");
+    sent_back_from_the_last_phase_runs_again_in_order(&w, queue.clone(), queue);
+}
+
+#[test]
+fn the_host_gets_the_record_when_it_creates_the_phases_next_run_also_after_failures_and_a_restart(
+) {
+    let w = send_back_world();
+    let id = w.enqueue_tries(&["prepare", "merge"], 4);
+    let first = w.runner();
+    w.answer_in("merge", vec![sent_back_to("prepare", "base_moved")]);
+    w.pass(&first, id, "prepare");
+    w.pass(&first, id, "merge");
+    let record = w.item(id).send_backs[0].clone();
+    let with_record = ("prepare".to_string(), vec![record.clone()]);
+    assert_eq!(w.created_for(id).len(), 2);
+
+    // A failed start: no run is made, then the next start's run gets the record.
+    w.fail_host("create_run");
+    w.poll(&first);
+    assert_eq!(w.item(id).attempts.len(), 1);
+    assert_eq!(w.created_for(id).len(), 2);
+    w.heal_host();
+    let run = w.running_on(&*w.queue, &first, id, "prepare");
+    assert_eq!(w.created_for(id).last(), Some(&with_record));
+
+    // A failed run, tried again.
+    w.engine_takes(&run);
+    w.fail(&run);
+    w.poll(&first);
+    assert_eq!(w.item(id).attempts.len(), 2);
+    let again = w.running_on(&*w.queue, &first, id, "prepare");
+    assert_ne!(again, run);
+    assert_eq!(w.created_for(id).len(), 4);
+    assert_eq!(w.created_for(id).last(), Some(&with_record));
+
+    // Failed once more, and a new runner starts the phase.
+    w.engine_takes(&again);
+    w.fail(&again);
+    w.poll(&first);
+    first.shutdown(w.clock.now()).expect("shutdown");
+    let second = w.runner();
+    w.running_on(&*w.queue, &second, id, "prepare");
+    assert_eq!(w.created_for(id).len(), 5);
+    assert_eq!(w.created_for(id).last(), Some(&with_record));
+
+    let prepare = w.run_of(id);
+    w.engine_takes(&prepare);
+    w.complete(&prepare);
+    w.poll(&second);
+    w.pass(&second, id, "merge");
+    let item = w.item(id);
+    assert!(item.is_done());
+    assert_eq!(item.send_backs, [record]);
+}
+
+#[test]
+fn an_item_sent_back_twice_hands_over_both_records_oldest_first() {
+    let w = send_back_world();
+    let id = w.enqueue(&["prepare", "merge"]);
+    let runner = w.runner();
+    w.answer_in(
+        "merge",
+        vec![
+            sent_back_to("prepare", "base_moved"),
+            sent_back_to("prepare", "checks_failed"),
+        ],
+    );
+    for phase in ["prepare", "merge", "prepare", "merge", "prepare"] {
+        w.pass(&runner, id, phase);
+    }
+    let created = w.created_for(id);
+    let kinds = |send_backs: &[SendBack]| -> Vec<String> {
+        send_backs.iter().map(|b| b.reason.kind.clone()).collect()
+    };
+    assert_eq!(created[2].0, "prepare");
+    assert_eq!(kinds(&created[2].1), ["base_moved"]);
+    assert_eq!(created[4].0, "prepare");
+    assert_eq!(kinds(&created[4].1), ["base_moved", "checks_failed"]);
+    let item = w.item(id);
+    assert_eq!(item.send_backs, created[4].1);
+    assert!(item.send_backs[0].at <= item.send_backs[1].at);
+    assert_eq!(w.sent_back_events(id).len(), 2);
+
+    w.pass(&runner, id, "merge");
+    assert!(w.item(id).is_done());
+}
+
+#[test]
+fn an_item_is_sent_back_over_more_than_one_phase() {
+    let w = send_back_world();
+    let id = w.enqueue(&["check", "run", "prepare", "merge"]);
+    let runner = w.runner();
+    w.answer_in("merge", vec![sent_back_to("check", "unclear")]);
+    for phase in ["check", "run", "prepare", "merge"] {
+        w.pass(&runner, id, phase);
+    }
+    assert_eq!(
+        w.item(id).phase,
+        PhaseState::in_phase("check", PhaseStep::Waiting)
+    );
+    for phase in ["check", "run", "prepare", "merge"] {
+        w.pass(&runner, id, phase);
+    }
+    assert!(w.item(id).is_done());
+    assert_eq!(
+        w.phases_run(id),
+        ["check", "run", "prepare", "merge", "check", "run", "prepare", "merge"]
+    );
+}
+
+/// The item is parked as failed by its `phase`'s run, with an error that has `message`,
+/// and isn't left running: the claim is given back and no attempt is counted.
+fn assert_parked_as_failed(w: &World, id: ItemId, phase: &str, run: &str, message: &str) {
+    let item = w.item(id);
+    assert!(item.send_backs.is_empty(), "no record of a refused send-back");
+    assert!(item.claim.is_none(), "the claim is given back");
+    assert!(item.attempts.is_empty(), "not an attempt");
+    assert_eq!(w.run_of(id), run, "the phase keeps its run");
+    match item.park.expect("parked").reason {
+        ParkReason::Failed {
+            phase: at,
+            run_id,
+            error,
+        } => {
+            assert_eq!(at.as_ref().map(PhaseName::as_str), Some(phase));
+            assert_eq!(run_id.as_deref(), Some(run));
+            assert!(error.contains(message), "{error}");
+        }
+        other => panic!("parked for {other:?}"),
+    }
+    assert!(w.sent_back_events(id).is_empty());
+}
+
+#[test]
+fn a_send_back_to_an_unknown_the_current_or_a_later_phase_parks_the_item_as_failed() {
+    for (from, to, message) in [
+        (
+            "merge",
+            "nope",
+            "the send-back to phase nope was refused: phase nope is not one of the item's \
+             phases",
+        ),
+        (
+            "merge",
+            "merge",
+            "the send-back to phase merge was refused: phase merge is the phase it is in, not \
+             an earlier one",
+        ),
+        (
+            "prepare",
+            "merge",
+            "the send-back to phase merge was refused: phase merge comes after phase prepare, \
+             the phase it is in",
+        ),
+    ] {
+        let w = send_back_world();
+        let id = w.enqueue(&["prepare", "merge"]);
+        let runner = w.runner();
+        w.answer_in(from, vec![sent_back_to(to, "base_moved")]);
+        if from == "merge" {
+            w.pass(&runner, id, "prepare");
+        }
+        let run = w.pass(&runner, id, from);
+        assert_parked_as_failed(&w, id, from, &run, message);
+    }
+}
+
+#[test]
+fn a_send_back_with_an_empty_kind_or_text_is_refused_and_parks_the_item_as_failed() {
+    for (verdict, message) in [
+        (
+            RunVerdict::send_back("prepare", "", "the base moved"),
+            "a send-back needs a kind",
+        ),
+        (
+            RunVerdict::send_back("prepare", "base_moved", " "),
+            "a send-back needs a text",
+        ),
+    ] {
+        let w = send_back_world();
+        let id = w.enqueue(&["prepare", "merge"]);
+        let runner = w.runner();
+        w.answer_in("merge", vec![verdict]);
+        w.pass(&runner, id, "prepare");
+        let run = w.pass(&runner, id, "merge");
+        assert_parked_as_failed(&w, id, "merge", &run, message);
+    }
+}
+
+#[test]
+fn a_send_back_is_no_failed_attempt_and_the_earlier_phase_starts_with_fresh_attempts() {
+    let w = send_back_world();
+    let id = w.enqueue_tries(&["prepare", "merge"], 2);
+    let runner = w.runner();
+    w.pass(&runner, id, "prepare");
+    // One failed merge run, tried again.
+    let failed = w.running_on(&*w.queue, &runner, id, "merge");
+    w.engine_takes(&failed);
+    w.fail(&failed);
+    w.poll(&runner);
+    assert_eq!(w.item(id).attempts.len(), 1);
+
+    w.answer_in("merge", vec![sent_back_to("prepare", "base_moved")]);
+    w.pass(&runner, id, "merge");
+    let item = w.item(id);
+    assert!(item.attempts.is_empty(), "{:?}", item.attempts);
+    assert!(item.claim.is_none());
+    assert!(!item.is_parked());
+    let ended: Vec<_> = w
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            QueueEvent::ClaimEnded { item, attempt, .. } if *item == id => Some(attempt.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended.last(), Some(&None), "the send-back's claim ends with no attempt");
+
+    // Two failed prepare runs would park an item with one attempt left; fresh attempts
+    // take one and run again.
+    let run = w.running_on(&*w.queue, &runner, id, "prepare");
+    w.engine_takes(&run);
+    w.fail(&run);
+    w.poll(&runner);
+    assert!(!w.item(id).is_parked());
+    assert_eq!(w.item(id).attempts.len(), 1);
+}
+
+#[test]
+fn the_phases_that_run_again_reuse_no_remembered_result_on_the_pass() {
+    let w = send_back_world();
+    let id = w.enqueue(&["check", "prepare", "merge"]);
+    w.input(id, &["v1"]);
+    let runner = w.runner();
+    w.answer_in("merge", vec![sent_back_to("prepare", "base_moved")]);
+    for phase in ["check", "prepare", "merge"] {
+        w.pass(&runner, id, phase);
+    }
+    let stored = w
+        .queue
+        .remembered(TICKET, &"prepare".into())
+        .expect("remembered")
+        .expect("prepare's result is stored");
+    assert_eq!(stored.fingerprint, "v1");
+
+    // The fingerprint still matches, but prepare runs again, and so does merge.
+    for phase in ["prepare", "merge"] {
+        w.pass(&runner, id, phase);
+    }
+    assert!(w.item(id).is_done());
+    assert_eq!(
+        w.phases_run(id),
+        ["check", "prepare", "merge", "prepare", "merge"]
+    );
+    assert!(w.reused().is_empty(), "nothing reused on the pass");
+
+    // An item for the same work with no send-back reuses both results.
+    assert!(w.queue.remove(&id).expect("remove"));
+    let again = w.enqueue(&["check", "prepare", "merge"]);
+    w.input(again, &["v1"]);
+    w.pass(&runner, again, "merge");
+    assert_eq!(w.phases_run(again), ["merge"]);
+    assert_eq!(w.reused().len(), 2);
+}
+
+#[test]
+fn a_sent_back_item_keeps_its_place_in_the_order() {
+    let w = send_back_world();
+    let id = w.enqueue(&["prepare", "merge"]);
+    let later = w.enqueue_item(
+        NewItem::new(Value::Null, plan(&["prepare", "merge"]))
+            .depending_on(vec![ItemRef::external("pr", "7")]),
+    );
+    let runner = w.runner();
+    w.answer_in("merge", vec![sent_back_to("prepare", "base_moved")]);
+    w.pass(&runner, id, "prepare");
+    let position = w.item(id).position;
+    w.pass(&runner, id, "merge");
+    let item = w.item(id);
+    assert_eq!(item.phase, PhaseState::in_phase("prepare", PhaseStep::Waiting));
+    assert_eq!(item.position, position, "its position is kept");
+
+    // New items placed ahead of those that haven't started go after it.
+    let ahead = w
+        .queue
+        .enqueue_at(
+            vec![NewItem::new(Value::Null, plan(&["prepare"]))],
+            w.host.phases.before_unstarted(),
+            w.clock.now(),
+        )
+        .expect("enqueue_at")[0]
+        .id;
+    let order: Vec<ItemId> = w.queue.list().expect("list").iter().map(|i| i.id).collect();
+    assert_eq!(order, [id, ahead, later]);
+}
+
+#[test]
+fn each_phase_has_its_own_send_back_limit_and_a_persons_retry_resets_it() {
+    // `run` takes two send-backs, `prepare` one.
+    let w = world_with(1, send_back_phases(2, 1));
+    let id = w.enqueue(&["run", "prepare", "merge"]);
+    let runner = w.runner();
+    w.answer_in(
+        "merge",
+        vec![
+            sent_back_to("prepare", "base_moved"),
+            sent_back_to("run", "checks_failed"),
+            sent_back_to("run", "checks_failed_again"),
+            sent_back_to("prepare", "base_moved_again"),
+        ],
+    );
+    for phase in [
+        "run", "prepare", "merge", // to prepare: its one
+        "prepare", "merge", // to run: the first of two
+        "run", "prepare", "merge", // to run: the second of two
+        "run", "prepare",
+    ] {
+        w.pass(&runner, id, phase);
+        assert!(!w.item(id).is_parked(), "after {phase}");
+    }
+    // A second send-back to prepare is past its limit.
+    let merge = w.pass(&runner, id, "merge");
+    let item = w.item(id);
+    assert_eq!(w.run_of(id), merge, "the phase keeps its run");
+    assert_eq!(item.current_phase().map(PhaseName::as_str), Some("merge"));
+    assert!(item.claim.is_none() && item.attempts.is_empty());
+    assert_eq!(
+        item.park.expect("parked at the limit").reason,
+        ParkReason::NeedsPerson {
+            phase: Some("merge".into()),
+            run_id: Some(merge.clone()),
+            kind: "base_moved_again".into(),
+            message: "base_moved_again: go back to prepare".into(),
+        }
+    );
+    assert_eq!(item.send_backs.len(), 4, "the record is kept");
+    assert_eq!(w.sent_back_events(id).len(), 3);
+
+    // A person runs merge again: the counts start over.
+    w.retry(id, RetryOption::RunPhaseAgain);
+    assert!(w.item(id).send_backs.iter().all(|b| !b.counted));
+    w.answer_in("merge", vec![sent_back_to("prepare", "base_moved")]);
+    w.pass(&runner, id, "merge");
+    let item = w.item(id);
+    assert!(!item.is_parked());
+    assert_eq!(item.phase, PhaseState::in_phase("prepare", PhaseStep::Waiting));
+    assert_eq!(item.send_backs.len(), 5);
+}
+
+/// The world's queue, read after every change to `item`; each park seen is kept. With
+/// `stop_after_send_back` set, the next write that adds a send-back is stored and then
+/// fails, as when the runner stops right after it.
+struct Watched {
+    inner: Arc<InMemoryQueueStore>,
+    item: Mutex<Option<ItemId>>,
+    parks: Mutex<Vec<ParkReason>>,
+    stop_after_send_back: AtomicBool,
+}
+
+impl Watched {
+    fn new(inner: &Arc<InMemoryQueueStore>) -> Self {
+        Self {
+            inner: Arc::clone(inner),
+            item: Mutex::new(None),
+            parks: Mutex::default(),
+            stop_after_send_back: AtomicBool::new(false),
+        }
+    }
+
+    fn look(&self) {
+        let watched = *self.item.lock().unwrap();
+        let Some(id) = watched else {
+            return;
+        };
+        if let Ok(Some(item)) = self.inner.get(&id) {
+            if let Some(park) = item.park {
+                self.parks.lock().unwrap().push(park.reason);
+            }
+        }
+    }
+
+    fn seen<T>(&self, result: T) -> T {
+        self.look();
+        result
+    }
+}
+
+impl QueueStore for Watched {
+    fn enqueue(
+        &self,
+        item: NewItem<Value>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<StoredItem, QueueError> {
+        self.seen(self.inner.enqueue(item, now))
+    }
+    fn enqueue_at(
+        &self,
+        items: Vec<NewItem<Value>>,
+        place: Placement,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        self.seen(self.inner.enqueue_at(items, place, now))
+    }
+    fn reposition(
+        &self,
+        items: &[ItemId],
+        place: Placement,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        self.seen(self.inner.reposition(items, place, now))
+    }
+    fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
+        self.inner.get(id)
+    }
+    fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.list()
+    }
+    fn list_open(&self) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.list_open()
+    }
+    fn update(
+        &self,
+        item: &StoredItem,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<StoredItem>, QueueError> {
+        let before = self.inner.get(&item.id)?.map_or(0, |s| s.send_backs.len());
+        let result = self.seen(self.inner.update(item, now));
+        let added = matches!(&result, Ok(Fenced::Applied(stored)) if stored.send_backs.len() > before);
+        if added && self.stop_after_send_back.swap(false, Ordering::SeqCst) {
+            return Err(QueueError::backend("the runner stopped right after the write"));
+        }
+        result
+    }
+    fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
+        self.inner.remove(id)
+    }
+    fn remove_unchanged(
+        &self,
+        items: &[ItemRevision],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<RemoveOutcome, QueueError> {
+        self.inner.remove_unchanged(items, now)
+    }
+    fn claim(
+        &self,
+        id: &ItemId,
+        claimant: &Claimant,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Claimed, QueueError> {
+        self.seen(self.inner.claim(id, claimant, lease, now))
+    }
+    fn renew_claim(
+        &self,
+        claim: &Claim,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<Claim>, QueueError> {
+        self.seen(self.inner.renew_claim(claim, lease, now))
+    }
+    fn attach_run(
+        &self,
+        claim: &Claim,
+        run_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<Claim>, QueueError> {
+        self.seen(self.inner.attach_run(claim, run_id, now))
+    }
+    fn end_claim(
+        &self,
+        claim: &Claim,
+        end: ClaimEnd,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<ClaimEnded>, QueueError> {
+        self.seen(self.inner.end_claim(claim, end, now))
+    }
+    fn reap_expired_claims(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<ClaimEnded>, QueueError> {
+        self.seen(self.inner.reap_expired_claims(now))
+    }
+    fn remembered(
+        &self,
+        subject: &str,
+        phase: &PhaseName,
+    ) -> Result<Option<RememberedResult>, QueueError> {
+        self.inner.remembered(subject, phase)
+    }
+    fn remember(&self, result: &RememberedResult) -> Result<(), QueueError> {
+        self.inner.remember(result)
+    }
+    fn forget(&self, subject: &str) -> Result<usize, QueueError> {
+        self.inner.forget(subject)
+    }
+}
+
+#[test]
+fn an_observer_that_reads_the_store_after_every_change_never_sees_the_item_parked() {
+    let w = send_back_world();
+    let watched = Arc::new(Watched::new(&w.queue));
+    let id = w.enqueue(&["run", "prepare", "merge"]);
+    *watched.item.lock().unwrap() = Some(id);
+    let runner = w.runner_over(watched.clone(), w.queue.clone());
+    w.answer_in(
+        "merge",
+        vec![
+            sent_back_to("prepare", "base_moved"),
+            sent_back_to("run", "checks_failed"),
+        ],
+    );
+    for phase in [
+        "run", "prepare", "merge", "prepare", "merge", "run", "prepare", "merge",
+    ] {
+        w.pass_on(&*watched, &runner, id, phase);
+    }
+    assert!(w.item(id).is_done());
+    assert_eq!(w.sent_back_events(id).len(), 2);
+    let parks = watched.parks.lock().unwrap();
+    assert!(parks.is_empty(), "the item was seen parked: {parks:?}");
+}
+
+#[test]
+fn a_runner_that_stops_right_after_the_send_back_is_stored_goes_on_after_a_restart() {
+    let w = send_back_world();
+    let watched = Arc::new(Watched::new(&w.queue));
+    let id = w.enqueue_tries(&["prepare", "merge"], 1);
+    *watched.item.lock().unwrap() = Some(id);
+    let first = w.runner_over(watched.clone(), w.queue.clone());
+    w.answer_in("merge", vec![sent_back_to("prepare", "base_moved")]);
+    w.pass_on(&*watched, &first, id, "prepare");
+
+    watched.stop_after_send_back.store(true, Ordering::SeqCst);
+    let merge = w.pass_on(&*watched, &first, id, "merge");
+    assert!(!watched.stop_after_send_back.load(Ordering::SeqCst), "the write failed");
+    let item = w.item(id);
+    assert_eq!(item.phase, PhaseState::in_phase("prepare", PhaseStep::Waiting));
+    assert_eq!(item.send_backs.len(), 1);
+    let claim = item.claim.expect("the claim it never gave back");
+    assert_eq!(claim.claimant, Claimant::agent(RUNNER_CLAIMANT));
+    assert_eq!(claim.run_id.as_deref(), Some(merge.as_str()));
+    first.shutdown(w.clock.now()).expect("shutdown");
+
+    // A new runner starts prepare once, with no attempt counted (one would park the item:
+    // it has a single attempt) and the one record.
+    w.clock.advance(5);
+    let second = w.runner_over(watched.clone(), w.queue.clone());
+    let prepare = w.running_on(&*watched, &second, id, "prepare");
+    let item = w.item(id);
+    assert!(item.attempts.is_empty(), "{:?}", item.attempts);
+    assert!(!item.is_parked());
+    assert_eq!(item.send_backs.len(), 1);
+    assert_eq!(
+        w.phases_run(id),
+        ["prepare", "merge", "prepare"],
+        "one run for the phase"
+    );
+    // Its event went with the runner that stopped; the record is what lasts.
+    assert!(w.sent_back_events(id).is_empty());
+    w.poll(&second);
+    assert_eq!(w.run_of(id), prepare, "not started twice");
+
+    w.engine_takes(&prepare);
+    w.complete(&prepare);
+    w.poll(&second);
+    w.pass_on(&*watched, &second, id, "merge");
+    let item = w.item(id);
+    assert!(item.is_done(), "{:?}", item.phase);
+    assert_eq!(item.send_backs.len(), 1);
+    assert!(watched.parks.lock().unwrap().is_empty());
 }

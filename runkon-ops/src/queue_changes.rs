@@ -9,7 +9,8 @@ use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use runkon_flow::types::WorkflowRun;
 use runkon_queue::{
     AfterTarget, Claim, ClaimEnd, Fenced, ItemId, ItemRevision, Park, Pause, PauseAllow,
-    PhaseState, Placement, QueueError, QueueItem, RemoveOutcome, RetryOption, StoredItem,
+    PhaseName, PhaseState, Placement, QueueError, QueueEvent, QueueItem, RemoveOutcome,
+    RetryOption, SendBackReason, StoredItem,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -436,6 +437,52 @@ where
         })
     }
 
+    /// Send `item`, which waits for its phase, back to the earlier phase `to`, for `reason`
+    /// ([`QueueItem::send_back`]): it waits there with no run, fresh attempts and its place
+    /// in the queue, and keeps a record of `reason` that the host hands to the phase's next
+    /// run. Past `to`'s [`max_send_backs`](runkon_queue::PhaseDef::max_send_backs) it is
+    /// parked for a person instead, with `reason`'s kind and text.
+    ///
+    /// This is the host's own call, as [`set_base_conflict`](Self::set_base_conflict) is: it
+    /// doesn't ask [`OpsHost::may`], and no HTTP route makes it. Nothing here delivers
+    /// events: [`SentBack::events`] has the
+    /// [`QueueEvent::ItemSentBack`] (or the park's event) for the host to deliver.
+    ///
+    /// Refusals: `invalid_item_id`; `item_not_found`; `item_done`; `item_parked`;
+    /// `invalid_send_back` (an empty kind or text, a phase that isn't one of the item's or
+    /// doesn't come before the one it waits in, or an item that isn't waiting for a phase or
+    /// is claimed); `changed_meanwhile`.
+    pub fn send_back(
+        &self,
+        item: &str,
+        to: &PhaseName,
+        reason: SendBackReason,
+        now: DateTime<Utc>,
+    ) -> Result<SentBack<H::ItemDetail>, OpError> {
+        let (stored, events) = self.write_item(item, now, |stored| {
+            if stored.is_done() {
+                return Err(done(item));
+            }
+            if stored.is_parked() {
+                return Err(item_refusal(
+                    RefusalCode::ItemParked,
+                    format!("item {item} is parked: retry it instead"),
+                    item,
+                ));
+            }
+            let events = stored
+                .send_back(&self.phases, to, reason.clone(), now)
+                .map_err(|error| send_back_refusal(error, item))?;
+            Ok((None, events))
+        })?;
+        let ItemChanged { item, runner_live } = self.changed(&stored, now)?;
+        Ok(SentBack {
+            item,
+            events,
+            runner_live,
+        })
+    }
+
     /// Pause the runner: it keeps the queue's books, but starts nothing new, except what
     /// `request.allow` permits, until [`resume`](Self::resume) or `request.until`. Replaces
     /// an earlier pause. It is stored apart from the runner, so it holds also for a runner
@@ -808,6 +855,18 @@ fn after_refusal(error: QueueError, item: &str, other: &str) -> OpError {
     }
 }
 
+/// What an item's error from a send-back is to the caller.
+fn send_back_refusal(error: QueueError, item: &str) -> OpError {
+    match error {
+        QueueError::InvalidSendBack { reason, .. } => item_refusal(
+            RefusalCode::InvalidSendBack,
+            format!("item {item} can't be sent back: {reason}"),
+            item,
+        ),
+        other => OpError::during(format!("send_back: item {item}"))(other),
+    }
+}
+
 /// `stored`'s park, or `item_not_parked`.
 fn parked<'a>(stored: &'a StoredItem, item: &str) -> Result<&'a Park, OpError> {
     stored.park.as_ref().ok_or_else(|| {
@@ -1059,6 +1118,19 @@ cleared_mark! {
 cleared_mark! {
     /// What [`QueueOps::clear_base_conflict`] did.
     BaseConflictCleared
+}
+
+/// What [`QueueOps::send_back`] did.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SentBack<D> {
+    /// The item, as stored after the send-back, with what it waits for now.
+    pub item: ItemView<D>,
+    /// What the send-back made, for the host to deliver:
+    /// [`QueueEvent::ItemSentBack`], or [`QueueEvent::ItemParked`] past the phase's limit.
+    pub events: Vec<QueueEvent>,
+    /// Whether a runner is live to start the item's phase.
+    pub runner_live: bool,
 }
 
 /// What [`QueueOps::pause`] did.

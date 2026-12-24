@@ -310,7 +310,9 @@ impl<P> QueueItem<P> {
     /// [`ResumeFrom`](RetryOption::ResumeFrom), the same run from any step).
     ///
     /// The retry clears the park, the item's `after` hold and its attempts (a person's
-    /// retry gives fresh attempts), then:
+    /// retry gives fresh attempts), and stops counting the item's
+    /// [send-backs](QueueItem::send_backs), which it keeps, so their limits start again.
+    /// Then:
     ///
     /// - resume: the current phase waits, set to resume the run;
     /// - run again: the current phase waits, with no run (a pending item stays pending);
@@ -332,6 +334,7 @@ impl<P> QueueItem<P> {
         self.park = None;
         self.after = None;
         self.attempts.clear();
+        self.uncount_send_backs();
         self.apply_retry(option, now)
     }
 

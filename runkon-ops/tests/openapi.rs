@@ -172,7 +172,8 @@ fn the_schemas_match_the_json() {
             "gate_of_other_run",
             "gate_not_for_person",
             "step_id_missing",
-            "unknown_selection"
+            "unknown_selection",
+            "invalid_send_back"
         ])
     );
     assert_eq!(
@@ -340,6 +341,8 @@ fn the_queue_views_have_schemas_with_the_hosts_detail() {
             "ClaimView",
             "Wait",
             "BaseConflict",
+            "SendBack",
+            "SendBackReason",
             "Pause",
             detail,
         ] {
@@ -355,6 +358,10 @@ fn the_queue_views_have_schemas_with_the_hosts_detail() {
             .unwrap()
             .contains(&serde_json::json!("detail")));
         assert!(schemas[detail]["properties"][field].is_object());
+        assert_eq!(
+            item["properties"]["send_backs"]["items"]["$ref"],
+            "#/components/schemas/SendBack"
+        );
         assert_eq!(
             schemas["QueueView"]["properties"]["items"]["items"]["$ref"],
             "#/components/schemas/ItemView"

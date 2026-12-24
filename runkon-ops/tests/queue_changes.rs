@@ -1,6 +1,6 @@
 //! The queue's changes, on every store: lost races and their tries, `remove`'s rule about
 //! runs that haven't ended, each refusal leaving the store as it was, the host's own
-//! refusals, `runner_live`, and the host's own base-conflict calls.
+//! refusals, `runner_live`, and the host's own base-conflict and send-back calls.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +18,8 @@ use runkon_queue::{
     AfterTarget, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed, Fenced, InMemoryQueueStore,
     ItemId, ItemRevision, NewItem, ParkReason, Pause, PauseAllow, PhaseDef, PhaseName, PhaseState,
     PhaseStep, Phases, Placement, QueueError, QueueItem, QueueStore, RememberedResult,
-    RemoveOutcome, RetryOption, RunnerClaim, RunnerInfo, RunnerRecord, RunnerStore, RunnerStores,
-    SqliteQueueStore, StoredItem, Wait,
+    QueueEvent, RemoveOutcome, RetryOption, RunnerClaim, RunnerInfo, RunnerRecord, RunnerStore,
+    RunnerStores, SendBackReason, SendBackStart, SqliteQueueStore, StoredItem, Wait,
 };
 use runkon_test_support::FakeClock;
 use serde::{Deserialize, Serialize};
@@ -372,6 +372,8 @@ on_every_store!(
     the_json_changes_read_the_hosts_request,
     the_host_sets_and_clears_a_base_conflict,
     a_base_conflict_is_refused_on_a_done_or_parked_item,
+    the_host_sends_a_waiting_item_back_and_its_view_shows_the_records,
+    a_send_back_is_refused_with_a_clear_error_and_changes_nothing,
 );
 
 // ---------------------------------------------------------------------------------------
@@ -1544,4 +1546,161 @@ fn a_base_conflict_is_refused_on_a_done_or_parked_item(open: Open) {
         .clear_base_conflict(&id(&marked), now())
         .expect("clear on a parked item");
     assert!(cleared.cleared);
+}
+
+/// `item` waiting in `finish`, its last phase, with no run.
+fn waiting_in_finish(setup: &Setup, item: &StoredItem) -> StoredItem {
+    setup.change(item, |it| {
+        it.phase = PhaseState::in_phase("finish", PhaseStep::Waiting);
+    })
+}
+
+fn the_host_sends_a_waiting_item_back_and_its_view_shows_the_records(open: Open) {
+    let setup = open();
+    setup.ticket(1);
+    let item = waiting_in_finish(&setup, &setup.ticket(2));
+    setup.ticket(3);
+    let i = id(&item);
+    // The host refuses every person's action, and isn't asked about its own call.
+    let ops = QueueOps::new(
+        setup.stores_over(Arc::clone(&setup.queue)),
+        phases(),
+        RefusesAll,
+    );
+    let before = order(&setup);
+    let run = PhaseName::new("run");
+
+    let first = SendBackReason::new("base_moved", "the base moved")
+        .with_details(serde_json::json!({ "files": ["src/cart.rs"] }));
+    let sent = ops
+        .send_back(&i, &run, first.clone(), now())
+        .expect("send_back");
+    assert_eq!(sent.item.phase, PhaseState::in_phase("run", PhaseStep::Waiting));
+    assert!(sent.item.park.is_none(), "never parked");
+    assert_eq!(sent.item.send_backs.len(), 1);
+    assert!(!sent.runner_live);
+    match &sent.events[..] {
+        [QueueEvent::ItemSentBack {
+            item: event_item,
+            from,
+            to,
+            record,
+        }] => {
+            assert_eq!(*event_item, item.id);
+            assert_eq!(from.as_str(), "finish");
+            assert_eq!(to, &run);
+            assert_eq!(record, &sent.item.send_backs[0]);
+        }
+        other => panic!("expected one item_sent_back, got {other:?}"),
+    }
+    assert_eq!(order(&setup), before, "it keeps its turn");
+
+    // Back in finish, then sent back again with a fresh start.
+    waiting_in_finish(&setup, &item);
+    let later = now() + Duration::minutes(5);
+    let second = SendBackReason::new("checks_failed", "the checks failed")
+        .starting(SendBackStart::Fresh);
+    ops.send_back(&i, &run, second.clone(), later)
+        .expect("send_back again");
+
+    let view = ops.get(&i, later).expect("get");
+    let reasons: Vec<&SendBackReason> = view.send_backs.iter().map(|b| &b.reason).collect();
+    assert_eq!(reasons, [&first, &second], "both records, oldest first");
+    assert!(view.send_backs.iter().all(|b| b.from.as_str() == "finish"
+        && b.to == run
+        && b.run_id.is_none()));
+    assert_eq!(view.send_backs[0].at, now());
+    assert_eq!(view.send_backs[1].at, later);
+    let stored = setup.get(&item).expect("stored");
+    assert_eq!(stored.send_backs, view.send_backs);
+    assert_eq!(stored.position, item.position, "it keeps its place");
+    assert_eq!(order(&setup), before);
+    let listed = ops.list(ItemFilter::default(), later).expect("list");
+    let in_list = listed.items.iter().find(|v| v.id == item.id).expect("listed");
+    assert_eq!(in_list.send_backs, view.send_backs);
+
+    // The JSON a client reads has them too.
+    let json = serde_json::to_value(&view).expect("json");
+    assert_eq!(json["send_backs"][0]["reason"]["kind"], "base_moved");
+    assert_eq!(json["send_backs"][1]["reason"]["start"], "fresh");
+}
+
+fn a_send_back_is_refused_with_a_clear_error_and_changes_nothing(open: Open) {
+    let setup = open();
+    let ops = setup.ops();
+    let run = PhaseName::new("run");
+    let reason = || SendBackReason::new("base_moved", "the base moved");
+
+    let refused = refusal(ops.send_back("not-an-id", &run, reason(), now()));
+    assert_eq!(refused.code, RefusalCode::InvalidItemId);
+    let missing = ItemId::new().to_string();
+    let refused = refusal(ops.send_back(&missing, &run, reason(), now()));
+    assert_eq!(refused.code, RefusalCode::ItemNotFound);
+
+    let parked = setup.parked(1);
+    let before = setup.snapshot();
+    let refused = refusal(ops.send_back(&id(&parked), &run, reason(), now()));
+    assert_eq!(refused.code, RefusalCode::ItemParked);
+    assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
+
+    let done = setup.change(&setup.ticket(2), |it| {
+        it.close_as_done(now()).expect("close");
+    });
+    let refused = refusal(ops.send_back(&id(&done), &run, reason(), now()));
+    assert_eq!(refused.code, RefusalCode::ItemDone);
+
+    let waiting = waiting_in_finish(&setup, &setup.ticket(3));
+    let w = id(&waiting);
+    let before = setup.snapshot();
+    for (to, reason, why) in [
+        (
+            "run",
+            SendBackReason::new("", "the base moved"),
+            "a send-back needs a kind",
+        ),
+        (
+            "run",
+            SendBackReason::new("base_moved", "  "),
+            "a send-back needs a text",
+        ),
+        (
+            "check",
+            reason(),
+            "phase check is not one of the item's phases",
+        ),
+        (
+            "finish",
+            reason(),
+            "phase finish is the phase it is in, not an earlier one",
+        ),
+    ] {
+        let refused = refusal(ops.send_back(&w, &PhaseName::new(to), reason, now()));
+        assert_eq!(refused.code, RefusalCode::InvalidSendBack);
+        assert_eq!(
+            refused.message,
+            format!("item {w} can't be sent back: {why}")
+        );
+        assert_eq!(setup.snapshot(), before, "a refusal changes nothing");
+    }
+
+    // A later phase, from an item waiting in the first.
+    let first = setup.change(&setup.ticket(4), |it| {
+        it.phase = PhaseState::in_phase("run", PhaseStep::Waiting);
+    });
+    let refused = refusal(ops.send_back(&id(&first), &PhaseName::new("finish"), reason(), now()));
+    assert_eq!(refused.code, RefusalCode::InvalidSendBack);
+    assert!(refused.message.contains("comes after phase run"), "{}", refused.message);
+
+    // An item the runner is starting, or that runs, isn't waiting with no claim.
+    setup.claim(&waiting, now());
+    let before = setup.snapshot();
+    let refused = refusal(ops.send_back(&w, &run, reason(), now()));
+    assert_eq!(refused.code, RefusalCode::InvalidSendBack);
+    assert!(refused.message.contains("claimed"), "{}", refused.message);
+    assert_eq!(setup.snapshot(), before);
+    let running = setup.change(&setup.ticket(5), |it| {
+        it.phase = PhaseState::in_phase("finish", PhaseStep::Running);
+    });
+    let refused = refusal(ops.send_back(&id(&running), &run, reason(), now()));
+    assert_eq!(refused.code, RefusalCode::InvalidSendBack);
 }

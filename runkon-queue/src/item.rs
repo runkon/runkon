@@ -14,6 +14,7 @@ use crate::conflict::BaseConflict;
 use crate::error::QueueError;
 use crate::park::Park;
 use crate::phase::PhaseName;
+use crate::send_back::SendBack;
 use crate::state::{PhaseState, PhaseStep};
 
 /// How many claims an item may fail or let expire before it goes to a person, unless the
@@ -135,6 +136,15 @@ pub struct QueueItem<P> {
     /// [`clear_base_conflict`](Self::clear_base_conflict)); no transition touches it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_conflict: Option<BaseConflict>,
+    /// Every time the item was sent back to an earlier phase, oldest first: where from and
+    /// to, the run, when, and the host's reason
+    /// ([`RunVerdict::SendBack`](crate::RunVerdict::SendBack),
+    /// [`send_back`](Self::send_back)). The host passes them to the run it creates for the
+    /// phase. A person's retry keeps them, no longer [counted](SendBack::counted). The queue's
+    /// to change: [`QueueStore::update`](crate::QueueStore::update) writes the caller's copy,
+    /// so a host keeps the records it read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub send_backs: Vec<SendBack>,
     /// The highest claim generation granted on this item. Store-owned.
     pub claim_generation: u64,
     /// The item's revision, which fences [`QueueStore::update`](crate::QueueStore::update).
@@ -213,7 +223,9 @@ impl<P> QueueItem<P> {
     ///
     /// Everything else has started: a run or a gate in a phase that counts, a chosen resume,
     /// any later phase (a preparatory one too), and a done item, also one a person closed. A
-    /// park changes nothing: a parked item follows the phase state it keeps.
+    /// park changes nothing: a parked item follows the phase state it keeps. An item
+    /// [sent back](Self::send_backs) from a phase that counts has started too, wherever it
+    /// waits, until a person's retry; so it keeps its place ahead of new items.
     ///
     /// The runner moves an item from its last preparatory phase to the next phase just before
     /// it ends its claim. In between, the item reads as started, as one about to start does.
@@ -223,6 +235,13 @@ impl<P> QueueItem<P> {
     pub fn has_started(&self, preparatory: &[PhaseName], now: DateTime<Utc>) -> bool {
         let counts = |phase: &PhaseName| !preparatory.contains(phase);
         if self.has_live_claim(truncate(now)) && self.next_phase().is_some_and(counts) {
+            return true;
+        }
+        if self
+            .send_backs
+            .iter()
+            .any(|record| record.counted && counts(&record.from))
+        {
             return true;
         }
         match &self.phase {
@@ -274,6 +293,7 @@ impl<P> QueueItem<P> {
             max_attempts: self.max_attempts,
             unique_key: self.unique_key.clone(),
             base_conflict: self.base_conflict.clone(),
+            send_backs: self.send_backs.clone(),
             claim_generation: self.claim_generation,
             revision: self.revision,
             created_at: self.created_at,
@@ -409,6 +429,7 @@ impl<P> NewItem<P> {
             max_attempts: self.max_attempts,
             unique_key: self.unique_key,
             base_conflict: None,
+            send_backs: Vec::new(),
             claim_generation: 0,
             revision: 1,
             created_at: now,
@@ -457,11 +478,13 @@ fn check_shape(
 /// Whether writing `next` over `stored` can let something start, so a store raises the
 /// wake counter in the same write: it clears a park (a retry, or an `after` hold set on a
 /// parked item), clears or changes an `after` hold, reopens a done item, changes the
-/// dependencies or moves the item. The runner's own writes (a phase started, ended or
-/// moved, a park, an attempt) match none of these, except clearing an `after` hold whose
-/// other item is done, which gives at most one more poll.
+/// dependencies, moves the item or sends it back to an earlier phase. The runner's own
+/// writes (a phase started, ended or moved, a park, an attempt) match none of these, except
+/// clearing an `after` hold whose other item is done and a send-back, which give at most
+/// one more poll.
 pub(crate) fn wakes<P>(stored: &QueueItem<P>, next: &QueueItem<P>) -> bool {
     (stored.park.is_some() && next.park.is_none())
+        || next.send_backs.len() > stored.send_backs.len()
         || (stored.after.is_some() && stored.after != next.after)
         || (stored.is_done() && !next.is_done())
         || stored.depends_on != next.depends_on
@@ -596,6 +619,7 @@ mod tests {
         let json = serde_json::to_value(&it).unwrap();
         assert!(json.get("unique_key").is_none());
         assert!(json.get("base_conflict").is_none());
+        assert!(json.get("send_backs").is_none());
         assert_eq!(serde_json::from_value::<QueueItem<()>>(json).unwrap(), it);
         let new = NewItem::new((), vec!["a".into()]);
         let json = serde_json::to_value(&new).unwrap();
