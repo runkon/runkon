@@ -979,9 +979,8 @@ fn pause_refusal(error: QueueError) -> OpError {
 
 /// Whether `record` is a live runner that was told to stop already.
 fn delivered(record: Option<&RunnerRecord>, now: DateTime<Utc>) -> bool {
-    record.is_some_and(|record| {
-        record.is_live(now) && record.stop_requested && record.stop_delivered
-    })
+    record
+        .is_some_and(|record| record.is_live(now) && record.stop_requested && record.stop_delivered)
 }
 
 /// `stop_already_delivered`.

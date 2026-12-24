@@ -299,7 +299,10 @@ fn the_hosts_options_replace_the_stored_ones_in_the_list_and_in_one_items_view(o
     let setup = open();
     let item = setup.parked(1);
     let pending = setup.ticket(2);
-    setup.host.offer(Some(vec![RetryOption::StartOver, RetryOption::RunPhaseAgain]));
+    setup.host.offer(Some(vec![
+        RetryOption::StartOver,
+        RetryOption::RunPhaseAgain,
+    ]));
     let ops = setup.ops();
 
     let view = ops.get(&id(&item), now()).expect("get");
@@ -337,7 +340,10 @@ fn without_an_answer_the_views_show_the_stored_options(open: Open) {
     let ops = setup.ops();
 
     let view = ops.get(&id(&item), now()).expect("get");
-    assert_eq!(view.park.expect("parked").options, vec![RetryOption::CloseAsDone]);
+    assert_eq!(
+        view.park.expect("parked").options,
+        vec![RetryOption::CloseAsDone]
+    );
     let list = ops.list(ItemFilter::Open, now()).expect("list");
     assert_eq!(
         list.items[0].park.as_ref().expect("parked").options,
@@ -348,7 +354,9 @@ fn without_an_answer_the_views_show_the_stored_options(open: Open) {
 fn a_retry_without_an_option_takes_the_hosts_first(open: Open) {
     let setup = open();
     let item = setup.parked(1);
-    setup.host.offer(Some(vec![RetryOption::StartOver, RetryOption::CloseAsDone]));
+    setup
+        .host
+        .offer(Some(vec![RetryOption::StartOver, RetryOption::CloseAsDone]));
 
     let changed = setup.ops().retry(&id(&item), None, now()).expect("retry");
     assert!(changed.item.park.is_none());
@@ -366,7 +374,10 @@ fn a_retry_without_an_option_takes_the_hosts_first(open: Open) {
 fn an_option_the_host_does_not_offer_is_refused_listing_the_hosts_options(open: Open) {
     let setup = open();
     let item = setup.parked(1);
-    setup.host.offer(Some(vec![RetryOption::StartOver, RetryOption::RunPhaseAgain]));
+    setup.host.offer(Some(vec![
+        RetryOption::StartOver,
+        RetryOption::RunPhaseAgain,
+    ]));
 
     // The stored park offers it, the host doesn't.
     let refused = refusal(
@@ -518,7 +529,10 @@ fn a_resume_of_a_queued_run_is_refused_when_the_host_does_not_offer_it(open: Ope
     let (run, item) = setup.parked_on_run(1);
     // The stored park offers to resume the run; the host no longer does.
     assert_eq!(setup.stored_options(&item)[0], resume_from(&run));
-    setup.host.offer(Some(vec![RetryOption::RunPhaseAgain, RetryOption::StartOver]));
+    setup.host.offer(Some(vec![
+        RetryOption::RunPhaseAgain,
+        RetryOption::StartOver,
+    ]));
 
     let refused = refusal(setup.run_ops().resume(&run, &ResumeRun::default(), now()));
     assert_eq!(refused.code, RefusalCode::RunNotResumable);

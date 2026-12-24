@@ -241,7 +241,10 @@ fn a_pause_longer_than_the_host_allows_is_refused_and_nothing_is_stored(open: Op
     assert_eq!(refused.code, RefusalCode::NotAllowed);
     assert!(refused.message.contains("24 hours"), "{}", refused.message);
     assert_eq!(setup.runner.pause().expect("pause"), None);
-    assert_eq!(setup.host.asked(), vec![QueueAction::Pause { request: long }]);
+    assert_eq!(
+        setup.host.asked(),
+        vec![QueueAction::Pause { request: long }]
+    );
     assert!(setup.host.told().is_empty());
 }
 
