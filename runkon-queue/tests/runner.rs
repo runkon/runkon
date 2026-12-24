@@ -20,13 +20,14 @@ use runkon_pool::{
     PoolStore, WakeCounter, WakeSignal,
 };
 use runkon_queue::{
-    after_status, wait_for, Admission, AfterEnd, AfterHold, AfterTarget, AttemptEnd, BlockerStatus, Claim, ClaimEnd, ClaimEnded,
-    Claimant, Claimed, GateDeath, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, ItemRevision,
-    NewItem, ParkReason, Pause, PauseAllow, PersonRequest, PhaseDef, PhaseLaunch, PhaseName,
-    PhaseState, PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost,
-    QueueItem, QueueStore, RememberedOutcome, RememberedResult, RemoveOutcome, ResumeReason,
-    RetryOption, RunResume, RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore,
-    RunnerStores, StartGate, StartHold, StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
+    after_status, wait_for, Admission, AfterEnd, AfterHold, AfterTarget, AttemptEnd, BlockerStatus,
+    Claim, ClaimEnd, ClaimEnded, Claimant, Claimed, GateDeath, InMemoryQueueStore, ItemId,
+    ItemLabel, ItemRef, ItemRevision, NewItem, ParkReason, Pause, PauseAllow, PersonRequest,
+    PhaseDef, PhaseLaunch, PhaseName, PhaseState, PhaseStep, Phases, Placement, PollReport,
+    QueueError, QueueEvent, QueueHost, QueueItem, QueueStore, RememberedOutcome, RememberedResult,
+    RemoveOutcome, ResumeReason, RetryOption, RunResume, RunStart, RunVerdict, Runner,
+    RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate, StartHold, StartVerdict,
+    StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -1990,7 +1991,11 @@ fn an_after_hold_on_the_last_phase_lets_the_earlier_ones_run_and_holds_the_last(
 
     w.poll(&runner);
     assert_eq!(w.phase_of(held), Some("run".into()));
-    assert_eq!(w.step_of(held), Some(PhaseStep::Running), "its run phase starts");
+    assert_eq!(
+        w.step_of(held),
+        Some(PhaseStep::Running),
+        "its run phase starts"
+    );
     assert_eq!(w.after_wait(held), None);
     let run_other = w.run_of(other);
     w.engine_takes(&run_other);
@@ -1999,7 +2004,11 @@ fn an_after_hold_on_the_last_phase_lets_the_earlier_ones_run_and_holds_the_last(
     w.complete(&run_held);
     w.polls(&runner, 3);
     assert_eq!(w.phase_of(held), Some("finish".into()));
-    assert_eq!(w.step_of(held), Some(PhaseStep::Waiting), "its last phase waits");
+    assert_eq!(
+        w.step_of(held),
+        Some(PhaseStep::Waiting),
+        "its last phase waits"
+    );
     assert_eq!(
         w.after_wait(held),
         Some(Wait::After {
@@ -2007,7 +2016,10 @@ fn an_after_hold_on_the_last_phase_lets_the_earlier_ones_run_and_holds_the_last(
             phase: Some("finish".into())
         })
     );
-    assert!(w.waiters("merge:main").is_empty(), "it doesn't wait for a place");
+    assert!(
+        w.waiters("merge:main").is_empty(),
+        "it doesn't wait for a place"
+    );
 
     w.complete(&run_other);
     w.polls(&runner, 4);

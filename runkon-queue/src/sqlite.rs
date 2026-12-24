@@ -2922,7 +2922,10 @@ mod tests {
         store.migrate().unwrap();
         assert_current(&conn, &store);
         let read = store.get(&item.id).unwrap().expect("the item is kept");
-        assert_eq!(read.after.as_ref().map(|a| (a.item, a.phase.clone())), Some((other.id, None)));
+        assert_eq!(
+            read.after.as_ref().map(|a| (a.item, a.phase.clone())),
+            Some((other.id, None))
+        );
         assert_eq!(read, item);
 
         let mut phased = read;
@@ -2930,7 +2933,10 @@ mod tests {
         let phased = store.update(&phased, t0()).unwrap().applied().unwrap();
         let back = store.get(&item.id).unwrap().unwrap();
         assert_eq!(back.after.unwrap().phase, Some(PhaseName::new("run")));
-        assert_eq!(store.list_open().unwrap().iter().find(|i| i.id == item.id), Some(&phased));
+        assert_eq!(
+            store.list_open().unwrap().iter().find(|i| i.id == item.id),
+            Some(&phased)
+        );
     }
 
     #[test]

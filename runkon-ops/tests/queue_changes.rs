@@ -1386,7 +1386,9 @@ fn the_changes_work_on_the_items(open: Open) {
     );
 
     // Held on the other item, then released.
-    let held = ops.set_after(&p, &SetAfter::on(&o), now()).expect("set_after");
+    let held = ops
+        .set_after(&p, &SetAfter::on(&o), now())
+        .expect("set_after");
     assert_eq!(held.item.after.as_ref().unwrap().item, other.id);
     let released = ops.release_after(&p, now()).expect("release_after");
     assert_eq!(released.item.after, None);
@@ -1413,7 +1415,12 @@ fn the_changes_work_on_the_items(open: Open) {
 
 fn invalid_after<T: std::fmt::Debug>(result: Result<T, OpError>) -> String {
     let refused = refusal(result);
-    assert_eq!(refused.code, RefusalCode::InvalidAfter, "{}", refused.message);
+    assert_eq!(
+        refused.code,
+        RefusalCode::InvalidAfter,
+        "{}",
+        refused.message
+    );
     refused.message
 }
 
@@ -1481,8 +1488,15 @@ fn an_after_hold_on_a_phase_the_item_lacks_is_in_or_is_past_is_refused(open: Ope
     setup.running(&item, "run-1");
     let before_running = setup.snapshot();
     let message = invalid_after(ops.set_after(&i, &SetAfter::on(&o).at_phase("run"), now()));
-    assert!(message.contains("already running in phase run"), "{message}");
-    assert_eq!(setup.snapshot(), before_running, "a refusal changes nothing");
+    assert!(
+        message.contains("already running in phase run"),
+        "{message}"
+    );
+    assert_eq!(
+        setup.snapshot(),
+        before_running,
+        "a refusal changes nothing"
+    );
 
     setup.change(&item, |it| {
         it.phase = PhaseState::in_phase("finish", PhaseStep::Waiting);
@@ -1530,7 +1544,10 @@ fn an_after_hold_accepts_a_done_target_only_when_asked(open: Open) {
         .expect("set_after");
     assert_eq!(held.item.park, None);
     let after = held.item.after.expect("held");
-    assert_eq!((after.item, after.then), (done.id, Some(RetryOption::StartOver)));
+    assert_eq!(
+        (after.item, after.then),
+        (done.id, Some(RetryOption::StartOver))
+    );
 }
 
 fn the_json_changes_read_the_hosts_request(open: Open) {
