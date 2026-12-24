@@ -101,7 +101,8 @@ impl WorkflowRunStatus {
     /// The guard every persistence backend applies to run-status writes:
     /// - nothing leaves a terminal status ([`is_terminal`](Self::is_terminal), which
     ///   includes `Stopped`); a failed or stopped run is reopened only through
-    ///   `RunStore::reopen_ended_run`;
+    ///   `RunStore::reopen_ended_run`, and cancelled for a planned resume only through
+    ///   `RunStore::cancel_ended_run`;
     /// - a `Cancelling` run can only become `Cancelled` (or stay `Cancelling`);
     /// - any other move is allowed.
     pub fn can_transition_to(&self, next: &WorkflowRunStatus) -> bool {

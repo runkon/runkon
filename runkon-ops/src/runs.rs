@@ -31,6 +31,30 @@ type LabelHook = dyn Fn(&RunView) -> Option<String> + Send + Sync;
 /// The host's resume of a run outside the queue: it starts the run's engine.
 type ResumeHook = dyn Fn(&WorkflowRun, &ResumeRun) -> Result<(), OpError> + Send + Sync;
 
+/// The host's plan to resume an ended run later, as [`RunOps::cancel`] asks for it: set
+/// with [`RunOps::with_planned_resume`].
+///
+/// A host may plan to resume a `failed` or `stopped` run at a later time, for example when
+/// a usage limit resets. runkon stores no such plan: the host keeps it, and `cancel` asks.
+pub trait PlannedResume: Send + Sync {
+    /// Whether the host plans to resume `run`, a root run that is `failed` or `stopped` as
+    /// stored. A read, with no side effects: `cancel` may ask and then not cancel. Its
+    /// error goes back to the caller of `cancel` as it is, and nothing has changed.
+    fn is_planned(&self, run: &WorkflowRun, now: DateTime<Utc>) -> Result<bool, OpError>;
+
+    /// `run` was cancelled (it is the run as read after the write, `cancelled`): drop the
+    /// plan, by stopping a process that waits or clearing a time. A plan that fires before
+    /// this is refused by the engine's resume, since `cancelled` is final. An error is
+    /// logged, and the cancel stands.
+    fn drop_plan(&self, run: &WorkflowRun, now: DateTime<Utc>) -> Result<(), OpError>;
+}
+
+/// How many times [`RunOps::cancel`] reads a run again while a resume holds it but hasn't
+/// reopened it yet, and how long it waits between two reads.
+const RESUME_WAIT_ROUNDS: u32 = 50;
+/// See [`RESUME_WAIT_ROUNDS`].
+const RESUME_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+
 /// How many runs [`RunOps::list`] returns when the query sets no limit.
 pub const DEFAULT_RUN_PAGE: usize = 50;
 
@@ -51,7 +75,10 @@ pub const DEFAULT_RUN_PAGE: usize = 50;
 ///   [`needs_person`](Self::needs_person) lists parked items too.
 /// - **runkon owns the rules, the host owns the process.** With
 ///   [`with_resume`](Self::with_resume), [`resume`](Self::resume) checks a run outside the
-///   queue and hands it to the host's hook, which starts its engine.
+///   queue and hands it to the host's hook, which starts its engine. With
+///   [`with_planned_resume`](Self::with_planned_resume), [`cancel`](Self::cancel) also
+///   ends a `failed` or `stopped` run the host plans to resume later, and the host drops
+///   its plan.
 ///
 /// # Cost
 ///
@@ -65,6 +92,7 @@ pub struct RunOps {
     queue: Option<RunQueue>,
     label: Option<Arc<LabelHook>>,
     resume: Option<Arc<ResumeHook>>,
+    planned: Option<Arc<dyn PlannedResume>>,
 }
 
 /// The queue's stores and changes, as [`RunOps`] uses them.
@@ -94,6 +122,7 @@ impl fmt::Debug for RunOps {
             .field("has_queue", &self.queue.is_some())
             .field("has_labels", &self.label.is_some())
             .field("has_resume", &self.resume.is_some())
+            .field("has_planned_resume", &self.planned.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -108,6 +137,7 @@ impl RunOps {
             queue: None,
             label: None,
             resume: None,
+            planned: None,
         }
     }
 
@@ -157,6 +187,20 @@ impl RunOps {
         resume: impl Fn(&WorkflowRun, &ResumeRun) -> Result<(), OpError> + Send + Sync + 'static,
     ) -> Self {
         self.resume = Some(Arc::new(resume));
+        self
+    }
+
+    /// Ask `planned` whether the host plans to resume an ended run, so that
+    /// [`cancel`](Self::cancel) can end it. Without it, `cancel` refuses every ended run as
+    /// `run_ended`.
+    ///
+    /// - It is asked only about a root run that is `failed` or `stopped`, at a cancel of
+    ///   that run.
+    /// - When it answers yes, `cancel` makes the run `cancelled` in one guarded write, then
+    ///   calls [`drop_plan`](PlannedResume::drop_plan).
+    #[must_use]
+    pub fn with_planned_resume(mut self, planned: impl PlannedResume + 'static) -> Self {
+        self.planned = Some(Arc::new(planned));
         self
     }
 
@@ -245,7 +289,20 @@ impl RunOps {
     /// The result has the run as it is now: `cancelling` while an engine or the runner still
     /// has to act, `cancelled` once ended.
     ///
-    /// Refusals: `run_not_found`; `run_ended`, with the run's status.
+    /// **A run the host plans to resume.** A `failed` or `stopped` root run is cancelled
+    /// when the host's [`PlannedResume`] (set with
+    /// [`with_planned_resume`](Self::with_planned_resume)) says a resume of it is planned.
+    /// One guarded write, the store's
+    /// [`cancel_ended_run`](runkon_flow::traits::persistence::RunStore::cancel_ended_run),
+    /// makes it `cancelled` while no engine holds it; then the host drops its plan. If a
+    /// resume took the run first, the write doesn't apply, and the run is cancelled as a run
+    /// under way once the resume has reopened it. A queued item whose run is cancelled so
+    /// ends at the runner's next poll as for any cancelled run. Without the hook, for a run
+    /// under another one, and when no resume is planned, an ended run is refused as before.
+    ///
+    /// Refusals: `run_not_found`; `run_ended`, with the run's status; `changed_meanwhile`
+    /// when an engine holds a failed run the host plans to resume and doesn't reopen it
+    /// within about a second; [`PlannedResume::is_planned`]'s own.
     pub fn cancel(
         &self,
         run: &str,
@@ -253,13 +310,97 @@ impl RunOps {
         now: DateTime<Utc>,
     ) -> Result<Cancelled, OpError> {
         let stored = self.stored(run)?;
-        if stored.status.is_terminal() {
-            return Err(run_ended(run, &stored.status));
-        }
         let reason = match reason.trim() {
             "" => "cancelled by a person",
             reason => reason,
         };
+        match stored.status {
+            WorkflowRunStatus::Completed | WorkflowRunStatus::Cancelled => {
+                Err(run_ended(run, &stored.status))
+            }
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped => {
+                self.cancel_planned(&stored, reason, now)
+            }
+            _ => self.cancel_under_way(run, reason, now),
+        }
+    }
+
+    /// [`cancel`](Self::cancel) of a `failed` or `stopped` run: refused as `run_ended`
+    /// unless it is a root whose resume the host plans.
+    fn cancel_planned(
+        &self,
+        stored: &WorkflowRun,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Cancelled, OpError> {
+        let run = stored.id.as_str();
+        let Some(planned) = &self.planned else {
+            return Err(run_ended(run, &stored.status));
+        };
+        if self.root(stored)? != run || !planned.is_planned(stored, now)? {
+            return Err(run_ended(run, &stored.status));
+        }
+        for _ in 0..RESUME_WAIT_ROUNDS {
+            let current = self.stored(run)?;
+            match current.status {
+                WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+                    if !is_held(&current, now) =>
+                {
+                    let applied = self
+                        .runs
+                        .cancel_ended_run(run, reason, now)
+                        .map_err(OpError::during(format!("cancelling run {run}")))?;
+                    if applied {
+                        let after = self.stored(run)?;
+                        if let Err(e) = planned.drop_plan(&after, now) {
+                            tracing::warn!(
+                                "run {run} was cancelled, but the host could not drop its \
+                                 planned resume: {e}"
+                            );
+                        }
+                        return Ok(Cancelled {
+                            run: self.view(&after, now),
+                            runner_live: self.runner_live(now)?,
+                        });
+                    }
+                    // Something changed between the read and the write: read again.
+                }
+                WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped => {
+                    // A resume holds the run and hasn't reopened it yet.
+                    std::thread::sleep(RESUME_WAIT_STEP);
+                }
+                WorkflowRunStatus::Cancelled => {
+                    // Another cancel ended it.
+                    return Ok(Cancelled {
+                        run: self.view(&current, now),
+                        runner_live: self.runner_live(now)?,
+                    });
+                }
+                WorkflowRunStatus::Completed => return Err(run_ended(run, &current.status)),
+                // A resume reopened it: cancel it as a run under way.
+                _ => return self.cancel_under_way(run, reason, now),
+            }
+        }
+        Err(Refusal::new(
+            RefusalCode::ChangedMeanwhile,
+            format!(
+                "an engine holds run {run} ({}) and hasn't resumed it, so it can't be \
+                 cancelled now",
+                stored.status
+            ),
+        )
+        .about(IdKind::Run, run)
+        .into())
+    }
+
+    /// [`cancel`](Self::cancel) of a run that hasn't ended: write `cancelling`, and end the
+    /// run when neither an engine nor a runner will.
+    fn cancel_under_way(
+        &self,
+        run: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Cancelled, OpError> {
         let write = self
             .runs
             .update_run_status(run, WorkflowRunStatus::Cancelling, None, Some(reason), now)

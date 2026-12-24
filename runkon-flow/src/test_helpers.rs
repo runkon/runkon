@@ -440,6 +440,15 @@ impl RunStore for CountingPersistence {
         self.inner.reopen_ended_run(id, token, generation)
     }
 
+    fn cancel_ended_run(
+        &self,
+        id: &str,
+        error: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, crate::engine_error::EngineError> {
+        self.inner.cancel_ended_run(id, error, now)
+    }
+
     fn set_run_waiting(
         &self,
         id: &str,
