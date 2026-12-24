@@ -2277,7 +2277,12 @@ mod tests {
         let step_id = foreach_step(&p);
         let mut map = HashMap::new();
 
-        let cases: Vec<(&str, Option<FanOutItemStatus>, Option<Vec<Option<&str>>>)> = vec![
+        type Case<'a> = (
+            &'a str,
+            Option<FanOutItemStatus>,
+            Option<Vec<Option<&'a str>>>,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "a-output",
                 Some(FanOutItemStatus::Completed),
