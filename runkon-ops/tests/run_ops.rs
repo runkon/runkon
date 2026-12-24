@@ -12,7 +12,7 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
-use runkon_flow::traits::{GateAnswer, GateApprovalState, GateDecisionStore};
+use runkon_flow::traits::{GateAnswer, GateApprovalState};
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 use runkon_ops::{
     AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, QueueOps, Refusal,
