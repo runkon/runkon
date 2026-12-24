@@ -404,15 +404,15 @@ pub(super) fn child_suspension(
     res: crate::engine_error::Result<crate::types::WorkflowResult>,
 ) -> std::result::Result<
     crate::engine_error::Result<crate::types::WorkflowResult>,
-    (Option<String>, crate::types::RunSuspension),
+    Box<(Option<String>, crate::types::RunSuspension)>,
 > {
     match res {
         Ok(crate::types::WorkflowResult {
             suspended: Some(suspension),
             workflow_run_id,
             ..
-        }) => Err((Some(workflow_run_id), suspension)),
-        Err(EngineError::Suspended(suspension)) => Err((None, suspension)),
+        }) => Err(Box::new((Some(workflow_run_id), suspension))),
+        Err(EngineError::Suspended(suspension)) => Err(Box::new((None, suspension))),
         other => Ok(other),
     }
 }

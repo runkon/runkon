@@ -436,7 +436,8 @@ pub fn execute_call_workflow(
             let resume_outcome = match super::child_suspension(resume_outcome) {
                 Ok(outcome) => outcome,
                 // The child suspended again: this run suspends with it.
-                Err((run_id, suspension)) => {
+                Err(boxed) => {
+                    let (run_id, suspension) = *boxed;
                     let run_id = run_id.unwrap_or_else(|| prior_child.id.clone());
                     return super::suspend_step(state, &step_id, Some(run_id), suspension);
                 }
@@ -671,7 +672,8 @@ pub fn execute_call_workflow(
             Ok(outcome) => outcome,
             // The child suspended on a pool: this run suspends with it, leaving the step
             // row waiting so the resumed run reuses it and resumes the child.
-            Err((run_id, suspension)) => {
+            Err(boxed) => {
+                let (run_id, suspension) = *boxed;
                 return super::suspend_step(state, &step_id, run_id, suspension);
             }
         };

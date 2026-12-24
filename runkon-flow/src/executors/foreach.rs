@@ -216,7 +216,10 @@ fn child_outcome(
         }
     };
     let (outcome, run_id) = match super::child_suspension(res) {
-        Err((run_id, s)) => (ChildOutcome::Suspended(s), run_id),
+        Err(boxed) => {
+            let (run_id, s) = *boxed;
+            (ChildOutcome::Suspended(s), run_id)
+        }
         Ok(Ok(r)) if r.all_succeeded => (ChildOutcome::Succeeded, Some(r.workflow_run_id)),
         Ok(Ok(r)) => (ChildOutcome::Failed, Some(r.workflow_run_id)),
         Ok(Err(e)) => {

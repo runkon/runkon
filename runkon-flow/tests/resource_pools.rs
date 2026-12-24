@@ -4276,7 +4276,9 @@ fn a_pause_during_a_call_workflow_pauses_the_child_and_its_parent(p: Arc<dyn Wor
 
     let result = run_new(&h, &def, &run.id);
     assert_paused(&h, &store, &run.id, &result, Some("c2"));
-    let children = p.child_runs(&[run.id.clone()]).expect("child_runs");
+    let children = p
+        .child_runs(std::slice::from_ref(&run.id))
+        .expect("child_runs");
     assert_eq!(children.len(), 1);
     let child_id = children[0].id.clone();
     // The child paused before its next step, and the root shows the child's pause.
