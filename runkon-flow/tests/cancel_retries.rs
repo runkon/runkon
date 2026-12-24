@@ -241,7 +241,7 @@ fn memory() -> Arc<dyn WorkflowPersistence> {
 #[cfg(feature = "sqlite")]
 fn sqlite() -> Arc<dyn WorkflowPersistence> {
     use runkon_flow::{create_canonical_schema, SqliteWorkflowPersistence};
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let conn = runkon_test_support::sql::memory_conn();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     create_canonical_schema(&conn).unwrap();
     Arc::new(SqliteWorkflowPersistence::from_shared_connection(Arc::new(

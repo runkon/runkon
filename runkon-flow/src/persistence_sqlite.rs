@@ -90,17 +90,28 @@ fn list_runs_query(
     let limit = Value::Integer(limit as i64);
     let created_floor = filter.created_since_floor();
     let mut params: Vec<Value> = Vec::new();
+    // With a parent given, its index finds the few children; a `+` keeps SQLite off the
+    // status and name indexes, which would read most of the runs.
+    let by_parent = matches!(filter.parent, RunParent::ChildrenOf(_));
     let mut select = |status: Option<&str>| {
         let mut conditions: Vec<&str> = Vec::new();
         if !filter.include_dismissed {
             conditions.push("dismissed = 0");
         }
         if let Some(status) = status {
-            conditions.push("status = ?");
+            conditions.push(if by_parent {
+                "+status = ?"
+            } else {
+                "status = ?"
+            });
             params.push(Value::Text(status.to_string()));
         }
         if let Some(name) = &filter.workflow_name {
-            conditions.push("workflow_name = ?");
+            conditions.push(if by_parent {
+                "+workflow_name = ?"
+            } else {
+                "workflow_name = ?"
+            });
             params.push(Value::Text(name.clone()));
         }
         match &filter.parent {
@@ -1787,7 +1798,7 @@ impl AncestorWaitStore for SqliteAncestors<'_> {
             .0
             .prepare(
                 "SELECT id, started_at, blocked_on FROM workflow_runs \
-                 WHERE parent_workflow_run_id = ?1 AND status = 'waiting'",
+                 WHERE parent_workflow_run_id = ?1 AND +status = 'waiting'",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -3713,8 +3724,9 @@ mod tests {
     #[test]
     fn insert_step_persists_gate_metadata_at_insert() {
         use crate::traits::persistence::{GateOption, GateStepInfo, NewRun, NewStep};
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         let p = SqliteWorkflowPersistence::from_shared_connection(std::sync::Arc::new(
             std::sync::Mutex::new(conn),
         ));
@@ -3813,8 +3825,9 @@ mod tests {
     fn insert_step_stores_retry_count_zero_for_pending_and_given_value_for_running() {
         use crate::status::WorkflowStepStatus;
         use crate::traits::persistence::{GateStepInfo, NewRun, NewStep};
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         let p = SqliteWorkflowPersistence::from_shared_connection(std::sync::Arc::new(
             std::sync::Mutex::new(conn),
         ));
@@ -3898,8 +3911,9 @@ mod tests {
         use crate::status::WorkflowStepStatus;
         use crate::traits::persistence::{NewRun, NewStep, StepUpdate};
 
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).expect("schema setup must succeed");
+        runkon_test_support::sql::record_sql(&mut conn);
         let conn = Arc::new(Mutex::new(conn));
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::clone(&conn));
 
@@ -4054,8 +4068,9 @@ mod tests {
 
     fn make_run_db() -> (SqliteWorkflowPersistence, String) {
         use crate::traits::persistence::NewRun;
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         let p = SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)));
         let run = p
             .create_run(
@@ -5023,8 +5038,9 @@ mod tests {
     }
 
     fn fresh_db() -> SqliteWorkflowPersistence {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         super::create_canonical_schema(&conn).unwrap();
+        runkon_test_support::sql::record_sql(&mut conn);
         SqliteWorkflowPersistence::from_shared_connection(Arc::new(Mutex::new(conn)))
     }
 

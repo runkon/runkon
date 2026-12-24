@@ -1666,8 +1666,9 @@ mod tests {
         vec![PoolSpec::new("agent", 2)]
     }
 
+    /// A new in-memory database whose SQL the query plan check records.
     fn shared() -> Arc<Mutex<Connection>> {
-        Arc::new(Mutex::new(Connection::open_in_memory().unwrap()))
+        runkon_test_support::sql::memory_shared()
     }
 
     fn table_count(conn: &Arc<Mutex<Connection>>) -> i64 {
@@ -2758,6 +2759,8 @@ mod tests {
         conn.lock().unwrap().trace(Some(count_statement));
         let status = store.status(t0()).unwrap();
         conn.lock().unwrap().trace(None);
+        // SQLite's legacy trace turned the recorder's profile callback off; turn it back on.
+        runkon_test_support::sql::record_shared(&conn);
 
         assert_eq!(status.len(), pools);
         for s in &status {

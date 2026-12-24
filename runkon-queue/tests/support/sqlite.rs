@@ -7,11 +7,10 @@ use rusqlite::Connection;
 
 use super::{SchemaStore, SqliteQueueStore, QUEUE_SCHEMA_VERSION};
 
-/// A new in-memory database, to share between stores.
+/// A new in-memory database, to share between stores, whose SQL the query plan check
+/// records.
 pub fn in_memory() -> Arc<Mutex<Connection>> {
-    Arc::new(Mutex::new(
-        Connection::open_in_memory().expect("open in-memory database"),
-    ))
+    runkon_test_support::sql::memory_shared()
 }
 
 /// A store on `conn`, opened as a host does and migrated.

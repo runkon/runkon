@@ -83,11 +83,14 @@ fn sqlite() -> Setup {
     use runkon_queue::SchemaStore as _;
 
     let dir = tempfile::tempdir().expect("a temporary directory");
-    let runs = SqliteWorkflowPersistence::open(&dir.path().join("flow.db")).expect("open");
+    // Each store on a connection as its `open` makes it, whose SQL the query plan check
+    // records.
+    let file = |name: &str| runkon_test_support::sql::file_shared(&dir.path().join(name));
+    let runs = SqliteWorkflowPersistence::open_checked(file("flow.db")).expect("open");
     runs.migrate().expect("migrate");
-    let pools = SqlitePoolStore::open(&dir.path().join("pools.db"), specs()).expect("open");
+    let pools = SqlitePoolStore::open_checked(file("pools.db"), specs()).expect("open");
     pools.migrate().expect("migrate");
-    let queue = SqliteQueueStore::open(&dir.path().join("queue.db")).expect("open");
+    let queue = SqliteQueueStore::open_checked(file("queue.db")).expect("open");
     queue.migrate().expect("migrate");
     let queue = Arc::new(queue);
     Setup {
