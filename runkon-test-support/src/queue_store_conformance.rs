@@ -43,7 +43,8 @@
 /// an expired claim that hasn't been ended; the attempt cap parking the item with the
 /// attempts, their runs and why each ended; `update` fenced by revision, keeping the
 /// store's claim fields, and stale after an attempt; `update` storing the phase's
-/// `PhaseMemo`; `after` holds over store reads; the other item's reason kept by an ended
+/// `PhaseMemo`; `after` holds over store reads, with a phase and with a done target
+/// accepted or refused; the other item's reason kept by an ended
 /// hold, nested too; removing twice; times from the caller,
 /// truncated to microseconds; JSON payloads; item
 /// and lease validation; idempotent migration and, with `newer_schema`, refusing a newer
@@ -75,7 +76,8 @@ macro_rules! queue_store_conformance {
 
             use ::chrono::DurationRound as _;
             use ::runkon_queue::{
-                after_status, AfterEnd, AfterStatus, AfterTarget, AttemptEnd, Claim, ClaimEnd,
+                after_status, AfterEnd, AfterHold, AfterStatus, AfterTarget, AttemptEnd, Claim,
+                ClaimEnd,
                 ClaimRefusal, Claimant, Claimed, ItemId, ItemRevision, NewItem, ParkReason,
                 PhaseMemo, PhaseState, Placement, PoolKey, QueueError, QueueStore,
                 RememberedOutcome, RememberedResult, RemoveBlock, RemoveBlocked,
@@ -704,6 +706,74 @@ macro_rules! queue_store_conformance {
 
                 assert!(p.remove(&other.id).expect("remove"));
                 assert_eq!(status(clock.now()), AfterStatus::Ended(AfterEnd::OtherLeft));
+            }
+
+            /// An `after` hold on one phase round-trips through `update`, `get` and
+            /// `list_open` with its phase, and a hold on a phase the item lacks is refused.
+            #[test]
+            fn phased_after_holds_over_store_reads() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let phases = vec!["check".into(), "merge".into()];
+                let mut waiting = enqueue(
+                    p,
+                    NewItem::new(::serde_json::json!({ "n": 2 }), phases),
+                    clock.now(),
+                );
+                let other = enqueue(p, new_item(), clock.now());
+
+                let lookup = |id: &ItemId| {
+                    p.get(id).map(|item| item.as_ref().map(AfterTarget::of))
+                };
+                assert!(matches!(
+                    waiting.clone().set_after_hold(
+                        AfterHold::on(other.id).at_phase("deploy"),
+                        lookup,
+                        clock.now()
+                    ),
+                    Err(QueueError::InvalidAfter(_))
+                ));
+                waiting
+                    .set_after_hold(AfterHold::on(other.id).at_phase("merge"), lookup, clock.now())
+                    .expect("set_after_hold");
+                let waiting = update(p, &waiting, clock.advance(1));
+                let after = get(p, &waiting.id).after.expect("the hold is stored");
+                assert_eq!(after.item, other.id);
+                assert_eq!(after.phase.as_ref().map(|p| p.as_str()), Some("merge"));
+                let open = p.list_open().expect("list_open");
+                let listed = open.iter().find(|i| i.id == waiting.id).expect("listed");
+                assert_eq!(listed.after.as_ref(), Some(&after));
+                assert!(!listed.after_applies(), "its first phase runs");
+            }
+
+            /// A target that is already done is refused without `accept_done`; with it the
+            /// hold is stored, and `after_status` over store reads says it is released.
+            #[test]
+            fn an_after_hold_accepts_a_done_target_only_when_asked() {
+                let store = ($make_store)();
+                let p: &dyn QueueStore = &store;
+                let clock = FakeClock::new();
+                let mut waiting = enqueue(p, new_item(), clock.now());
+                let mut other = enqueue(p, new_item(), clock.now());
+                other.close_as_done(clock.now()).expect("close");
+                let other = update(p, &other, clock.advance(1));
+
+                let lookup = |id: &ItemId| {
+                    p.get(id).map(|item| item.as_ref().map(AfterTarget::of))
+                };
+                assert!(matches!(
+                    waiting.set_after(other.id, lookup, clock.now()),
+                    Err(QueueError::InvalidAfter(_))
+                ));
+                assert_eq!(waiting.after, None);
+                waiting
+                    .set_after_hold(AfterHold::on(other.id).accepting_done(), lookup, clock.now())
+                    .expect("set_after_hold");
+                let waiting = update(p, &waiting, clock.advance(1));
+                let after = get(p, &waiting.id).after.expect("the hold is stored");
+                let status = after_status(&after, p.get(&other.id).expect("get").as_ref(), clock.now());
+                assert_eq!(status, AfterStatus::Released);
             }
 
             /// An ended hold's park keeps the other item's reason, also when that item was

@@ -739,9 +739,9 @@ fn retry_item(mut call: Call) -> Handling {
 
 fn set_after(mut call: Call) -> Handling {
     Box::pin(async move {
-        let SetAfter { other, option } = call.json().await?;
+        let request: SetAfter = call.json().await?;
         let item = call.item();
-        call.run(move |ops, now| ops.queue()?.set_after(&item, &other, option, now))
+        call.run(move |ops, now| ops.queue()?.set_after(&item, &request, now))
             .await
     })
 }
