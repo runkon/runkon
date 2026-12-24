@@ -232,7 +232,11 @@ pub struct CountingPersistence {
     fail_usage_writes: std::sync::atomic::AtomicBool,
     get_steps_calls: std::sync::atomic::AtomicUsize,
     get_steps_many_calls: std::sync::atomic::AtomicUsize,
+    cancel_read_hook: CancelReadHook,
 }
+
+/// A hook [`CountingPersistence::set_cancel_read_hook`] sets.
+type CancelReadHook = std::sync::Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>;
 
 impl Default for CountingPersistence {
     fn default() -> Self {
@@ -255,7 +259,19 @@ impl CountingPersistence {
             fail_usage_writes: std::sync::atomic::AtomicBool::new(false),
             get_steps_calls: std::sync::atomic::AtomicUsize::new(0),
             get_steps_many_calls: std::sync::atomic::AtomicUsize::new(0),
+            cancel_read_hook: Default::default(),
         }
+    }
+    /// Call `hook` with the run id at the start of every `is_run_cancelled`, before the
+    /// injected failure and `set_cancelled` checks and before the inner store is read, so a
+    /// test can change the store from inside the read. The hook runs with no lock held, so
+    /// it may call back into this store or into `FlowEngine::cancel_run`. Replaces any
+    /// earlier hook.
+    pub fn set_cancel_read_hook(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
+        *self
+            .cancel_read_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(hook));
     }
     /// How many `get_steps` calls were made so far, failed ones included.
     pub fn get_steps_calls(&self) -> usize {
@@ -695,6 +711,15 @@ impl LeaseStore for CountingPersistence {
     }
 
     fn is_run_cancelled(&self, run_id: &str) -> Result<bool, crate::engine_error::EngineError> {
+        // Clone the hook out and drop the lock before calling it: it may read this again.
+        let hook = self
+            .cancel_read_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(run_id);
+        }
         if self
             .failing_cancel_reads
             .load(std::sync::atomic::Ordering::Relaxed)
