@@ -31,7 +31,7 @@ The crate has no async code and no HTTP: calls block on the store.
 
 ```toml
 [dependencies]
-runkon-stats = "0.24.0-alpha"
+runkon-stats = "0.25.0-alpha"
 ```
 
 Optional features:
