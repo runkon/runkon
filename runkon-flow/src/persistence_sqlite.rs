@@ -99,7 +99,11 @@ fn list_runs_query(
             conditions.push("dismissed = 0");
         }
         if let Some(status) = status {
-            conditions.push(if by_parent { "+status = ?" } else { "status = ?" });
+            conditions.push(if by_parent {
+                "+status = ?"
+            } else {
+                "status = ?"
+            });
             params.push(Value::Text(status.to_string()));
         }
         if let Some(name) = &filter.workflow_name {
