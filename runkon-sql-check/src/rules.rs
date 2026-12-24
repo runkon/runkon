@@ -107,7 +107,7 @@ impl<'a> Planner<'a> {
             sql: sql.to_owned(),
         };
         if let Some((table, _)) = before.iter().find(|(_, a)| *a == Access::Full) {
-            return Ok(Some(problem(*table, Reason::FullRead)));
+            return Ok(Some(problem(table, Reason::FullRead)));
         }
         for (table, conn) in &self.without_broad {
             if !before.contains(&(*table, Access::Broad)) {
@@ -119,7 +119,7 @@ impl<'a> Planner<'a> {
             if count(&after, (*table, Access::ById)) > count(&before, (*table, Access::ById))
                 && weak_reads(&after) < weak_reads(&before)
             {
-                return Ok(Some(problem(*table, Reason::BroadSearch)));
+                return Ok(Some(problem(table, Reason::BroadSearch)));
             }
         }
         Ok(None)

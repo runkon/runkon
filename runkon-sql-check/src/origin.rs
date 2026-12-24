@@ -76,7 +76,7 @@ impl Origins {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let all_test = config.test_crates.iter().any(|c| *c == name);
+            let all_test = config.test_crates.contains(&name);
             for (dir, is_test) in [("src", all_test), ("tests", true)] {
                 let dir = krate.join(dir);
                 if dir.is_dir() {
