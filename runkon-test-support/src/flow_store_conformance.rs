@@ -1620,6 +1620,80 @@ macro_rules! flow_store_conformance {
                 assert!(many[&empty].is_empty());
             }
 
+            /// `get_steps_many` with no run ids returns an empty map; an unknown run id
+            /// and a run with no steps each get an empty entry; a known run's rows sit only
+            /// under its own id.
+            #[test]
+            fn get_steps_many_handles_no_ids_unknown_ids_and_runs_without_steps() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                assert!(p.get_steps_many(&[]).expect("get_steps_many").is_empty());
+
+                let (known, generation) = running_run(p, None, "tok-a", clock.now());
+                let (no_steps, _) = running_run(p, None, "tok-b", clock.now());
+                for position in 0..2 {
+                    let mut step = new_step(&known, generation, true);
+                    step.position = position;
+                    p.insert_step(step, clock.now()).expect("insert_step");
+                }
+                let unknown = "no-such-run".to_string();
+
+                let only_unknown = p
+                    .get_steps_many(std::slice::from_ref(&unknown))
+                    .expect("get_steps_many");
+                assert_eq!(only_unknown.len(), 1);
+                assert!(only_unknown[&unknown].is_empty());
+
+                let ids = vec![unknown.clone(), known.clone(), no_steps.clone()];
+                let many = p.get_steps_many(&ids).expect("get_steps_many");
+                assert_eq!(many.len(), 3);
+                assert!(many[&unknown].is_empty(), "an unknown run has no rows");
+                assert!(many[&no_steps].is_empty(), "a run with no steps has no rows");
+                assert_eq!(many[&known].len(), 2);
+                assert!(many[&known].iter().all(|s| s.workflow_run_id == known));
+            }
+
+            /// `get_steps_many` over more run ids than one bounded query holds (the SQLite
+            /// store reads 500 at a time) gives every id an entry, and the real runs, spread
+            /// across the list, the same rows as `get_steps`.
+            #[test]
+            fn get_steps_many_reads_more_ids_than_one_chunk() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let mut ids: Vec<String> = (0..1_200).map(|i| format!("unknown-{i}")).collect();
+                let mut real = Vec::new();
+                for (n, slot) in [0usize, 499, 500, 999, 1_001, 1_199].into_iter().enumerate() {
+                    let (run_id, generation) =
+                        running_run(p, None, &format!("tok-{n}"), clock.now());
+                    for position in 0..=(n as i64 % 3) {
+                        let mut step = new_step(&run_id, generation, true);
+                        step.position = position;
+                        p.insert_step(step, clock.now()).expect("insert_step");
+                    }
+                    ids[slot] = run_id.clone();
+                    real.push(run_id);
+                }
+
+                let many = p.get_steps_many(&ids).expect("get_steps_many");
+                assert_eq!(many.len(), ids.len());
+                let keys = |rows: &[WorkflowRunStep]| -> Vec<(String, i64)> {
+                    rows.iter().map(|s| (s.id.clone(), s.position)).collect()
+                };
+                for id in &real {
+                    assert!(!many[id].is_empty(), "run {id}");
+                    assert_eq!(
+                        keys(&many[id]),
+                        keys(&p.get_steps(id).expect("get_steps")),
+                        "run {id}"
+                    );
+                }
+                for id in ids.iter().filter(|id| id.starts_with("unknown-")) {
+                    assert!(many[id].is_empty(), "{id}");
+                }
+            }
+
             /// With `include_children`, `run_usage` adds the run's children and their
             /// children, never another root's; without it, only the run's own rows.
             #[test]
