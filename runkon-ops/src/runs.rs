@@ -351,16 +351,31 @@ impl RunOps {
                         .cancel_ended_run(run, reason, now)
                         .map_err(OpError::during(format!("cancelling run {run}")))?;
                     if applied {
-                        let after = self.stored(run)?;
+                        // The cancel is stored: a failed read from here on must not
+                        // skip `drop_plan` or turn the cancel into an error.
+                        let after = self.stored(run).unwrap_or_else(|e| {
+                            tracing::warn!(
+                                "run {run} was cancelled, but reading it again failed: {e}"
+                            );
+                            let mut after = current.clone();
+                            after.status = WorkflowRunStatus::Cancelled;
+                            after
+                        });
                         if let Err(e) = planned.drop_plan(&after, now) {
                             tracing::warn!(
                                 "run {run} was cancelled, but the host could not drop its \
                                  planned resume: {e}"
                             );
                         }
+                        let runner_live = self.runner_live(now).unwrap_or_else(|e| {
+                            tracing::warn!(
+                                "run {run} was cancelled, but reading the runner failed: {e}"
+                            );
+                            false
+                        });
                         return Ok(Cancelled {
                             run: self.view(&after, now),
-                            runner_live: self.runner_live(now)?,
+                            runner_live,
                         });
                     }
                     // Something changed between the read and the write: read again.
