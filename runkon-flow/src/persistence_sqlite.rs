@@ -1765,7 +1765,7 @@ fn after_status_write(
     recompute_ancestor_waits_on(conn, run_id)?;
     if status.is_terminal() {
         // An ended run has nothing left to pause.
-        tx.execute(
+        conn.execute(
             "UPDATE workflow_runs SET pause_requested_by = NULL, pause_reason = NULL, \
              pause_requested_at = NULL WHERE id = ?1 AND pause_requested_by IS NOT NULL",
             [run_id],
