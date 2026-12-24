@@ -20,13 +20,14 @@ use runkon_pool::{
     PoolStore, WakeCounter, WakeSignal,
 };
 use runkon_queue::{
-    Admission, AfterEnd, AfterTarget, AttemptEnd, BlockerStatus, Claim, ClaimEnd, ClaimEnded,
-    Claimant, Claimed, GateDeath, InMemoryQueueStore, ItemId, ItemLabel, ItemRef, ItemRevision,
-    NewItem, ParkReason, Pause, PauseAllow, PersonRequest, PhaseDef, PhaseLaunch, PhaseName,
-    PhaseState, PhaseStep, Phases, Placement, PollReport, QueueError, QueueEvent, QueueHost,
-    QueueItem, QueueStore, RememberedOutcome, RememberedResult, RemoveOutcome, ResumeReason,
-    RetryOption, RunResume, RunStart, RunVerdict, Runner, RunnerConfig, RunnerInfo, RunnerStore,
-    RunnerStores, StartGate, StartHold, StartVerdict, StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
+    after_status, wait_for, Admission, AfterEnd, AfterHold, AfterTarget, AttemptEnd, BlockerStatus,
+    Claim, ClaimEnd, ClaimEnded, Claimant, Claimed, GateDeath, InMemoryQueueStore, ItemId,
+    ItemLabel, ItemRef, ItemRevision, NewItem, ParkReason, Pause, PauseAllow, PersonRequest,
+    PhaseDef, PhaseLaunch, PhaseName, PhaseState, PhaseStep, Phases, Placement, PollReport,
+    QueueError, QueueEvent, QueueHost, QueueItem, QueueStore, RememberedOutcome, RememberedResult,
+    RemoveOutcome, ResumeReason, RetryOption, RunResume, RunStart, RunVerdict, Runner,
+    RunnerConfig, RunnerInfo, RunnerStore, RunnerStores, StartGate, StartHold, StartVerdict,
+    StoredItem, Wait, WaitFacts, RUNNER_CLAIMANT,
 };
 use runkon_test_support::FakeClock;
 use serde_json::Value;
@@ -1921,6 +1922,249 @@ fn an_after_hold_on_an_item_already_done_is_released_and_on_a_removed_one_ends()
         w.item(ended).park.expect("parked").reason,
         ParkReason::AfterEnded { item, end: AfterEnd::OtherLeft, reason: None } if item == removed
     ));
+}
+
+impl World {
+    /// Set `hold` on `id`, reading targets from the queue.
+    fn hold(&self, id: ItemId, hold: AfterHold) -> Result<(), QueueError> {
+        let mut item = self.item(id);
+        item.set_after_hold(
+            hold,
+            |id| Ok(self.queue.get(id)?.map(|i| AfterTarget::of(&i))),
+            self.clock.now(),
+        )?;
+        self.update(&item);
+        Ok(())
+    }
+
+    /// A person retries the parked `id` with `option` and `hold`.
+    fn retry_held(
+        &self,
+        id: ItemId,
+        option: RetryOption,
+        hold: AfterHold,
+    ) -> Result<(), QueueError> {
+        let mut item = self.item(id);
+        item.retry_after_hold(
+            option,
+            hold,
+            |id| Ok(self.queue.get(id)?.map(|i| AfterTarget::of(&i))),
+            self.clock.now(),
+        )?;
+        self.update(&item);
+        Ok(())
+    }
+
+    /// What `id` waits for, with its `after` status read from the queue.
+    fn after_wait(&self, id: ItemId) -> Option<Wait> {
+        let item = self.item(id);
+        let after = item.after.as_ref().map(|after| {
+            let other = self.queue.get(&after.item).expect("get");
+            after_status(after, other.as_ref(), self.clock.now())
+        });
+        let facts = WaitFacts {
+            after,
+            ..WaitFacts::default()
+        };
+        wait_for(&item, &facts, self.clock.now())
+    }
+
+    fn phase_of(&self, id: ItemId) -> Option<PhaseName> {
+        self.item(id).current_phase().cloned()
+    }
+
+    fn polls(&self, runner: &Runner<Value, FakeHost>, n: usize) {
+        for _ in 0..n {
+            self.poll(runner);
+        }
+    }
+}
+
+#[test]
+fn an_after_hold_on_the_last_phase_lets_the_earlier_ones_run_and_holds_the_last() {
+    let w = world(2);
+    let other = w.enqueue(&["check"]);
+    let held = w.enqueue(&["run", "finish"]);
+    w.hold(held, AfterHold::on(other).at_phase("finish"))
+        .expect("set_after_hold");
+    let runner = w.runner();
+
+    w.poll(&runner);
+    assert_eq!(w.phase_of(held), Some("run".into()));
+    assert_eq!(
+        w.step_of(held),
+        Some(PhaseStep::Running),
+        "its run phase starts"
+    );
+    assert_eq!(w.after_wait(held), None);
+    let run_other = w.run_of(other);
+    w.engine_takes(&run_other);
+    let run_held = w.run_of(held);
+    w.engine_takes(&run_held);
+    w.complete(&run_held);
+    w.polls(&runner, 3);
+    assert_eq!(w.phase_of(held), Some("finish".into()));
+    assert_eq!(
+        w.step_of(held),
+        Some(PhaseStep::Waiting),
+        "its last phase waits"
+    );
+    assert_eq!(
+        w.after_wait(held),
+        Some(Wait::After {
+            item: other,
+            phase: Some("finish".into())
+        })
+    );
+    assert!(
+        w.waiters("merge:main").is_empty(),
+        "it doesn't wait for a place"
+    );
+
+    w.complete(&run_other);
+    w.polls(&runner, 4);
+    assert!(w.item(other).is_done());
+    assert_eq!(w.item(held).after, None, "released");
+    assert_eq!(w.phase_of(held), Some("finish".into()));
+    assert_eq!(w.step_of(held), Some(PhaseStep::Running));
+}
+
+#[test]
+fn a_hold_on_a_phase_whose_target_leaves_or_is_parked_parks_the_item_at_that_phase() {
+    let failed = ParkReason::Failed {
+        phase: None,
+        run_id: None,
+        error: "boom".into(),
+    };
+    let held_by_person = ParkReason::Held { note: "n".into() };
+    for (park, end) in [
+        (None, AfterEnd::OtherLeft),
+        (Some(failed), AfterEnd::OtherFailed),
+        (Some(held_by_person), AfterEnd::OtherNeedsPerson),
+    ] {
+        let w = world(2);
+        let other = w.enqueue(&["check"]);
+        let held = w.enqueue(&["run", "finish"]);
+        w.hold(held, AfterHold::on(other).at_phase("finish"))
+            .expect("set_after_hold");
+        match park.clone() {
+            None => assert!(w.queue.remove(&other).expect("remove")),
+            Some(reason) => {
+                let mut parked = w.item(other);
+                parked.park(reason, w.clock.now()).expect("park");
+                w.update(&parked);
+            }
+        }
+        let runner = w.runner();
+
+        w.poll(&runner);
+        assert_eq!(w.phase_of(held), Some("run".into()), "{end:?}");
+        assert_eq!(
+            w.step_of(held),
+            Some(PhaseStep::Running),
+            "{end:?}: the earlier phase still runs"
+        );
+        assert!(!w.item(held).is_parked(), "{end:?}");
+        let run = w.run_of(held);
+        w.engine_takes(&run);
+        w.complete(&run);
+        w.polls(&runner, 3);
+
+        let item = w.item(held);
+        assert_eq!(item.current_phase(), Some(&"finish".into()), "{end:?}");
+        assert_eq!(w.step_of(held), Some(PhaseStep::Waiting), "{end:?}");
+        assert_eq!(item.after, None, "{end:?}");
+        assert_eq!(
+            item.park.expect("parked at the held phase").reason,
+            ParkReason::AfterEnded {
+                item: other,
+                end,
+                reason: park.map(Box::new),
+            },
+        );
+    }
+}
+
+#[test]
+fn a_done_target_is_accepted_with_the_option_and_released_at_the_next_poll() {
+    let w = world(2);
+    let other = w.enqueue(&["check"]);
+    let mut done = w.item(other);
+    done.close_as_done(w.clock.now()).expect("close");
+    w.update(&done);
+    let held = w.enqueue(&["run"]);
+
+    assert!(matches!(
+        w.hold(held, AfterHold::on(other)),
+        Err(QueueError::InvalidAfter(_))
+    ));
+    assert_eq!(w.item(held).after, None, "refused without the option");
+    w.hold(held, AfterHold::on(other).accepting_done())
+        .expect("set_after_hold");
+    assert!(w.item(held).after.is_some());
+    let runner = w.runner();
+    w.clear_events();
+
+    w.poll(&runner);
+    assert_eq!(w.item(held).after, None, "released at the next poll");
+    assert!(
+        !w.events().iter().any(|e| e.starts_with("queue.item_")),
+        "a plain hold's release has no item event: {:?}",
+        w.events()
+    );
+    w.poll(&runner);
+    assert_eq!(w.step_of(held), Some(PhaseStep::Running));
+}
+
+#[test]
+fn a_parked_item_retried_after_a_done_target_is_released_with_the_retry_event() {
+    let w = world(2);
+    let other = w.enqueue(&["check"]);
+    let mut done = w.item(other);
+    done.close_as_done(w.clock.now()).expect("close");
+    w.update(&done);
+    let held = w.enqueue(&["run"]);
+    let runner = w.runner();
+    w.poll(&runner);
+    let run = w.run_of(held);
+    w.engine_takes(&run);
+    w.fail(&run);
+    w.poll(&runner);
+    assert!(w.item(held).is_parked());
+
+    let again = RetryOption::RunPhaseAgain;
+    assert!(matches!(
+        w.retry_held(held, again.clone(), AfterHold::on(other)),
+        Err(QueueError::InvalidAfter(_))
+    ));
+    assert!(w.item(held).is_parked(), "refused without the option");
+    w.retry_held(held, again.clone(), AfterHold::on(other).accepting_done())
+        .expect("retry_after_hold");
+    assert!(!w.item(held).is_parked());
+    w.clear_events();
+
+    w.poll(&runner);
+    assert_eq!(w.item(held).after, None, "released at the next poll");
+    let retried: Vec<_> = w
+        .host
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| matches!(e, QueueEvent::ItemRetried { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(
+        retried,
+        vec![QueueEvent::ItemRetried {
+            item: held,
+            option: again
+        }],
+        "the host sees the retry's event at release"
+    );
+    w.poll(&runner);
+    assert_eq!(w.step_of(held), Some(PhaseStep::Running));
+    assert_ne!(w.run_of(held), run, "the phase runs again");
 }
 
 #[test]
@@ -10126,6 +10370,160 @@ mod across_processes {
                 "c starts"
             );
         });
+    }
+
+    fn run_in(queue: &SqliteQueueStore, id: ItemId) -> String {
+        match queue.get(&id).expect("get").expect("the item").phase {
+            PhaseState::InPhase {
+                run_id: Some(run_id),
+                ..
+            } => run_id,
+            other => panic!("item {id} has no phase run: {other:?}"),
+        }
+    }
+
+    /// What an engine does when it takes `run_id`, as [`World::engine_takes`], with the
+    /// start place in `pools`.
+    fn engine_takes_in(w: &World, pools: &SqlitePoolStore, run_id: &str) {
+        let now = w.clock.now();
+        let token = ulid::Ulid::new().to_string();
+        let generation = w
+            .runs
+            .acquire_lease(run_id, &token, RUN_TTL, now)
+            .expect("acquire_lease")
+            .expect("the lease is free");
+        let _ = w
+            .runs
+            .update_run_status_fenced(
+                run_id,
+                &token,
+                generation,
+                WorkflowRunStatus::Running,
+                None,
+                None,
+                now,
+            )
+            .expect("mark running");
+        let start = w
+            .host
+            .starts
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(id, _)| id == run_id)
+            .and_then(|(_, start)| start.start_place.clone());
+        if let Some(place) = start {
+            let _ = pools
+                .transfer(
+                    &place,
+                    &Holder::run(run_id, "<start>"),
+                    Duration::seconds(RUN_TTL),
+                    now,
+                )
+                .expect("transfer");
+        }
+    }
+
+    /// `run_id` completes, giving back the places it holds in `pools`.
+    fn complete_in(w: &World, pools: &SqlitePoolStore, run_id: &str) {
+        let now = w.clock.now();
+        for status in pools.status(now).expect("status") {
+            for place in status.places {
+                if matches!(&place.holder, Holder::Run { run_id: r, .. } if r == run_id) {
+                    let _ = pools.release(&place).expect("release");
+                }
+            }
+        }
+        let _ = w
+            .runs
+            .update_run_status(run_id, WorkflowRunStatus::Completed, None, None, now)
+            .expect("update_run_status");
+    }
+
+    #[test]
+    fn an_after_hold_on_the_last_phase_lets_the_earlier_ones_run_in_sqlite_stores() {
+        let w = world(1);
+        let db = database();
+        let (pools, queue) = other(&db);
+        let (pools, queue) = (Arc::new(pools), Arc::new(queue));
+        let now = w.clock.now();
+        let runner = Runner::start(
+            RunnerStores {
+                queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+                runner: Arc::clone(&queue) as Arc<dyn RunnerStore>,
+                pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
+                runs: Arc::clone(&w.runs) as Arc<dyn WorkflowPersistence>,
+            },
+            Arc::clone(&w.host),
+            RunnerInfo::new("test host"),
+            config(),
+            now,
+        )
+        .expect("start");
+        let target = queue
+            .enqueue(NewItem::new(Value::Null, plan(&["check"])), now)
+            .expect("enqueue")
+            .id;
+        let held = queue
+            .enqueue(NewItem::new(Value::Null, plan(&["run", "finish"])), now)
+            .expect("enqueue")
+            .id;
+        let mut item = queue.get(&held).expect("get").expect("the item");
+        item.set_after_hold(
+            AfterHold::on(target).at_phase("finish"),
+            |id| Ok(queue.get(id)?.map(|i| AfterTarget::of(&i))),
+            now,
+        )
+        .expect("set_after_hold");
+        assert!(queue.update(&item, now).expect("update").is_applied());
+        let phase_of = |id: ItemId| {
+            queue
+                .get(&id)
+                .expect("get")
+                .expect("the item")
+                .current_phase()
+                .cloned()
+        };
+        let polls = |n: usize| {
+            for _ in 0..n {
+                runner.poll_once(now).expect("poll");
+            }
+        };
+
+        polls(1);
+        assert_eq!(phase_of(held), Some("run".into()));
+        assert_eq!(step_of(&queue, held), Some(PhaseStep::Running));
+        let run_target = run_in(&queue, target);
+        engine_takes_in(&w, &pools, &run_target);
+        let run_held = run_in(&queue, held);
+        engine_takes_in(&w, &pools, &run_held);
+        complete_in(&w, &pools, &run_held);
+        polls(3);
+        assert_eq!(phase_of(held), Some("finish".into()));
+        assert_eq!(step_of(&queue, held), Some(PhaseStep::Waiting));
+        let item = queue.get(&held).expect("get").expect("the item");
+        let after = item.after.clone().expect("still held");
+        assert_eq!(after.phase, Some("finish".into()));
+        let status = after_status(&after, queue.get(&target).expect("get").as_ref(), now);
+        let facts = WaitFacts {
+            after: Some(status),
+            ..WaitFacts::default()
+        };
+        assert_eq!(
+            wait_for(&item, &facts, now),
+            Some(Wait::After {
+                item: target,
+                phase: Some("finish".into())
+            })
+        );
+
+        complete_in(&w, &pools, &run_target);
+        polls(4);
+        let item = queue.get(&held).expect("get").expect("the item");
+        assert_eq!(item.after, None, "released");
+        assert_eq!(phase_of(held), Some("finish".into()));
+        assert_eq!(step_of(&queue, held), Some(PhaseStep::Running));
     }
 
     #[test]

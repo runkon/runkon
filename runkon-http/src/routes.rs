@@ -510,10 +510,15 @@ static ROUTES: &[Route] = &[
         requires: Requires::Runs,
         #[cfg(feature = "utoipa")]
         docs: Docs {
-            summary: "Cancel a run, and the runs under it",
+            summary: "Cancel a run and the runs under it, or a failed or stopped run the host \
+                      plans to resume",
             request: Some(Body::Json(SchemaOf::of::<CancelRun>())),
             success: Success::Json(SchemaOf::of::<Cancelled>()),
-            refusals: &[RefusalCode::RunNotFound, RefusalCode::RunEnded],
+            refusals: &[
+                RefusalCode::RunNotFound,
+                RefusalCode::RunEnded,
+                RefusalCode::ChangedMeanwhile,
+            ],
             query: &[],
         },
     },
@@ -734,9 +739,9 @@ fn retry_item(mut call: Call) -> Handling {
 
 fn set_after(mut call: Call) -> Handling {
     Box::pin(async move {
-        let SetAfter { other, option } = call.json().await?;
+        let request: SetAfter = call.json().await?;
         let item = call.item();
-        call.run(move |ops, now| ops.queue()?.set_after(&item, &other, option, now))
+        call.run(move |ops, now| ops.queue()?.set_after(&item, &request, now))
             .await
     })
 }

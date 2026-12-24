@@ -31,6 +31,56 @@ type LabelHook = dyn Fn(&RunView) -> Option<String> + Send + Sync;
 /// The host's resume of a run outside the queue: it starts the run's engine.
 type ResumeHook = dyn Fn(&WorkflowRun, &ResumeRun) -> Result<(), OpError> + Send + Sync;
 
+/// The host's plan to resume an ended run later, as [`RunOps::cancel`] asks for it: set
+/// with [`RunOps::with_planned_resume`].
+///
+/// A host may plan to resume a `failed` or `stopped` run at a later time, for example when
+/// a usage limit resets. runkon stores no such plan: the host keeps it, and `cancel` asks.
+pub trait PlannedResume: Send + Sync {
+    /// Whether the host plans to resume `run`, a root run that is `failed` or `stopped` as
+    /// stored. A read, with no side effects: `cancel` may ask and then not cancel. Its
+    /// error goes back to the caller of `cancel` as it is, and nothing has changed.
+    fn is_planned(&self, run: &WorkflowRun, now: DateTime<Utc>) -> Result<bool, OpError>;
+
+    /// `run` was cancelled (it is the run as read after the write, `cancelled`): drop the
+    /// plan, by stopping a process that waits or clearing a time. A plan that fires before
+    /// this is refused by the engine's resume, since `cancelled` is final. An error is
+    /// logged, and the cancel stands.
+    fn drop_plan(&self, run: &WorkflowRun, now: DateTime<Utc>) -> Result<(), OpError>;
+}
+
+/// How many times [`RunOps::cancel`] reads a run again while a resume holds it but hasn't
+/// reopened it yet, and how long it waits between two reads.
+const RESUME_WAIT_ROUNDS: u32 = 50;
+/// See [`RESUME_WAIT_ROUNDS`].
+const RESUME_WAIT_STEP: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// Which gates a resolver decides a person may also answer through
+/// [`RunOps::answer_gate`], as the host allows with [`RunOps::with_person_answers`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ResolverGateAnswers {
+    /// Every gate a resolver decides (`pr_approval`, `pr_checks`, `quality`).
+    All,
+    /// Only the gates of the kinds named.
+    Only(Vec<GateKind>),
+}
+
+impl ResolverGateAnswers {
+    /// Only the gates of the kinds in `kinds`.
+    pub fn only(kinds: impl IntoIterator<Item = GateKind>) -> Self {
+        Self::Only(kinds.into_iter().collect())
+    }
+
+    /// Whether a person may answer a gate of `kind`.
+    fn allows(&self, kind: &GateKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(kinds) => kinds.contains(kind),
+        }
+    }
+}
+
 /// How many runs [`RunOps::list`] returns when the query sets no limit.
 pub const DEFAULT_RUN_PAGE: usize = 50;
 
@@ -51,7 +101,13 @@ pub const DEFAULT_RUN_PAGE: usize = 50;
 ///   [`needs_person`](Self::needs_person) lists parked items too.
 /// - **runkon owns the rules, the host owns the process.** With
 ///   [`with_resume`](Self::with_resume), [`resume`](Self::resume) checks a run outside the
-///   queue and hands it to the host's hook, which starts its engine.
+///   queue and hands it to the host's hook, which starts its engine. With
+///   [`with_planned_resume`](Self::with_planned_resume), [`cancel`](Self::cancel) also
+///   ends a `failed` or `stopped` run the host plans to resume later, and the host drops
+///   its plan.
+/// - **A resolver's gate is the resolver's, unless the host says otherwise.** With
+///   [`with_person_answers`](Self::with_person_answers), a person may also answer a gate a
+///   resolver decides, for all such gates or for the kinds the host names.
 ///
 /// # Cost
 ///
@@ -65,6 +121,8 @@ pub struct RunOps {
     queue: Option<RunQueue>,
     label: Option<Arc<LabelHook>>,
     resume: Option<Arc<ResumeHook>>,
+    planned: Option<Arc<dyn PlannedResume>>,
+    person_answers: Option<ResolverGateAnswers>,
 }
 
 /// The queue's stores and changes, as [`RunOps`] uses them.
@@ -94,6 +152,8 @@ impl fmt::Debug for RunOps {
             .field("has_queue", &self.queue.is_some())
             .field("has_labels", &self.label.is_some())
             .field("has_resume", &self.resume.is_some())
+            .field("has_planned_resume", &self.planned.is_some())
+            .field("person_answers", &self.person_answers)
             .finish_non_exhaustive()
     }
 }
@@ -108,6 +168,8 @@ impl RunOps {
             queue: None,
             label: None,
             resume: None,
+            planned: None,
+            person_answers: None,
         }
     }
 
@@ -157,6 +219,38 @@ impl RunOps {
         resume: impl Fn(&WorkflowRun, &ResumeRun) -> Result<(), OpError> + Send + Sync + 'static,
     ) -> Self {
         self.resume = Some(Arc::new(resume));
+        self
+    }
+
+    /// Ask `planned` whether the host plans to resume an ended run, so that
+    /// [`cancel`](Self::cancel) can end it. Without it, `cancel` refuses every ended run as
+    /// `run_ended`.
+    ///
+    /// - It is asked only about a root run that is `failed` or `stopped`, at a cancel of
+    ///   that run.
+    /// - When it answers yes, `cancel` makes the run `cancelled` in one guarded write, then
+    ///   calls [`drop_plan`](PlannedResume::drop_plan).
+    #[must_use]
+    pub fn with_planned_resume(mut self, planned: impl PlannedResume + 'static) -> Self {
+        self.planned = Some(Arc::new(planned));
+        self
+    }
+
+    /// Let a person answer the gates a resolver decides that `allowed` names, through
+    /// [`answer_gate`](Self::answer_gate). Without it, such an answer is refused as
+    /// `gate_not_for_person`.
+    ///
+    /// - The answer is written as a person's gate's is: in the same guarded write, so the
+    ///   first answer stored is kept, whether the person's or the resolver's, and the other
+    ///   changes nothing. `gate_approved_by` names the person.
+    /// - The engine prefers a decision it finds stored over asking its resolver, and goes on
+    ///   from it, or fails the gate, as for a person's gate.
+    /// - [`needs_person`](Self::needs_person) still doesn't list such a gate: it waits for its
+    ///   resolver, and a person only may answer it.
+    /// - A `quality` gate never waits, so an answer to it is refused as `gate_not_waiting`.
+    #[must_use]
+    pub fn with_person_answers(mut self, allowed: ResolverGateAnswers) -> Self {
+        self.person_answers = Some(allowed);
         self
     }
 
@@ -245,7 +339,20 @@ impl RunOps {
     /// The result has the run as it is now: `cancelling` while an engine or the runner still
     /// has to act, `cancelled` once ended.
     ///
-    /// Refusals: `run_not_found`; `run_ended`, with the run's status.
+    /// **A run the host plans to resume.** A `failed` or `stopped` root run is cancelled
+    /// when the host's [`PlannedResume`] (set with
+    /// [`with_planned_resume`](Self::with_planned_resume)) says a resume of it is planned.
+    /// One guarded write, the store's
+    /// [`cancel_ended_run`](runkon_flow::traits::persistence::RunStore::cancel_ended_run),
+    /// makes it `cancelled` while no engine holds it; then the host drops its plan. If a
+    /// resume took the run first, the write doesn't apply, and the run is cancelled as a run
+    /// under way once the resume has reopened it. A queued item whose run is cancelled so
+    /// ends at the runner's next poll as for any cancelled run. Without the hook, for a run
+    /// under another one, and when no resume is planned, an ended run is refused as before.
+    ///
+    /// Refusals: `run_not_found`; `run_ended`, with the run's status; `changed_meanwhile`
+    /// when an engine holds a failed run the host plans to resume and doesn't reopen it
+    /// within about a second; [`PlannedResume::is_planned`]'s own.
     pub fn cancel(
         &self,
         run: &str,
@@ -253,13 +360,112 @@ impl RunOps {
         now: DateTime<Utc>,
     ) -> Result<Cancelled, OpError> {
         let stored = self.stored(run)?;
-        if stored.status.is_terminal() {
-            return Err(run_ended(run, &stored.status));
-        }
         let reason = match reason.trim() {
             "" => "cancelled by a person",
             reason => reason,
         };
+        match stored.status {
+            WorkflowRunStatus::Completed | WorkflowRunStatus::Cancelled => {
+                Err(run_ended(run, &stored.status))
+            }
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped => {
+                self.cancel_planned(&stored, reason, now)
+            }
+            _ => self.cancel_under_way(run, reason, now),
+        }
+    }
+
+    /// [`cancel`](Self::cancel) of a `failed` or `stopped` run: refused as `run_ended`
+    /// unless it is a root whose resume the host plans.
+    fn cancel_planned(
+        &self,
+        stored: &WorkflowRun,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Cancelled, OpError> {
+        let run = stored.id.as_str();
+        let Some(planned) = &self.planned else {
+            return Err(run_ended(run, &stored.status));
+        };
+        if self.root(stored)? != run || !planned.is_planned(stored, now)? {
+            return Err(run_ended(run, &stored.status));
+        }
+        for _ in 0..RESUME_WAIT_ROUNDS {
+            let current = self.stored(run)?;
+            match current.status {
+                WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+                    if !is_held(&current, now) =>
+                {
+                    let applied = self
+                        .runs
+                        .cancel_ended_run(run, reason, now)
+                        .map_err(OpError::during(format!("cancelling run {run}")))?;
+                    if applied {
+                        // The cancel is stored: a failed read from here on must not
+                        // skip `drop_plan` or turn the cancel into an error.
+                        let after = self.stored(run).unwrap_or_else(|e| {
+                            tracing::warn!(
+                                "run {run} was cancelled, but reading it again failed: {e}"
+                            );
+                            let mut after = current.clone();
+                            after.status = WorkflowRunStatus::Cancelled;
+                            after
+                        });
+                        if let Err(e) = planned.drop_plan(&after, now) {
+                            tracing::warn!(
+                                "run {run} was cancelled, but the host could not drop its \
+                                 planned resume: {e}"
+                            );
+                        }
+                        let runner_live = self.runner_live(now).unwrap_or_else(|e| {
+                            tracing::warn!(
+                                "run {run} was cancelled, but reading the runner failed: {e}"
+                            );
+                            false
+                        });
+                        return Ok(Cancelled {
+                            run: self.view(&after, now),
+                            runner_live,
+                        });
+                    }
+                    // Something changed between the read and the write: read again.
+                }
+                WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped => {
+                    // A resume holds the run and hasn't reopened it yet.
+                    std::thread::sleep(RESUME_WAIT_STEP);
+                }
+                WorkflowRunStatus::Cancelled => {
+                    // Another cancel ended it.
+                    return Ok(Cancelled {
+                        run: self.view(&current, now),
+                        runner_live: self.runner_live(now)?,
+                    });
+                }
+                WorkflowRunStatus::Completed => return Err(run_ended(run, &current.status)),
+                // A resume reopened it: cancel it as a run under way.
+                _ => return self.cancel_under_way(run, reason, now),
+            }
+        }
+        Err(Refusal::new(
+            RefusalCode::ChangedMeanwhile,
+            format!(
+                "an engine holds run {run} ({}) and hasn't resumed it, so it can't be \
+                 cancelled now",
+                stored.status
+            ),
+        )
+        .about(IdKind::Run, run)
+        .into())
+    }
+
+    /// [`cancel`](Self::cancel) of a run that hasn't ended: write `cancelling`, and end the
+    /// run when neither an engine nor a runner will.
+    fn cancel_under_way(
+        &self,
+        run: &str,
+        reason: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Cancelled, OpError> {
         let write = self
             .runs
             .update_run_status(run, WorkflowRunStatus::Cancelling, None, Some(reason), now)
@@ -458,11 +664,12 @@ impl RunOps {
     /// status, and an answer for another run's step or an earlier gate changes nothing.
     /// Only a gate that waits for a person ([`GateKind::waits_on_person`]) is answered: a
     /// resolver decides a `pr_approval`, `pr_checks` or `quality` gate, and no answer here
-    /// skips it.
+    /// skips it, unless the host allowed it with
+    /// [`with_person_answers`](Self::with_person_answers).
     /// The result has the gate and run as they are now, and what the run waits for next.
     ///
     /// Refusals: `step_id_missing`; `run_not_found`; `gate_not_for_person` for a gate a
-    /// resolver decides; `unknown_selection` for a selection
+    /// resolver decides that the host didn't allow; `unknown_selection` for a selection
     /// that isn't among the gate's options, or for selections with a rejection or to a
     /// gate without options; `gate_of_other_run`; `gate_not_found`; `gate_not_waiting`,
     /// with the gate's status.
@@ -481,7 +688,11 @@ impl RunOps {
         self.stored(run)?;
         // A gate's kind never changes, so it is safe to check before the write.
         if let Some(gate) = gate_at(&self.steps(run)?, step) {
-            if !gate.kind.waits_on_person() {
+            let allowed = self
+                .person_answers
+                .as_ref()
+                .is_some_and(|answers| answers.allows(&gate.kind));
+            if !gate.kind.waits_on_person() && !allowed {
                 return Err(gate_not_for_person(run, step, &gate.kind));
             }
             check_selections(&gate, answer, run, step)?;
@@ -542,6 +753,8 @@ impl RunOps {
     ///
     /// A gate is listed once, under its own run and step: a gate of a run under another one
     /// is listed with the run it is in, never again with an ancestor that shows its wait.
+    /// A gate a resolver decides isn't listed, even when the host lets a person answer it
+    /// ([`with_person_answers`](Self::with_person_answers)): it waits for its resolver.
     ///
     /// Never refused.
     pub fn needs_person(&self, now: DateTime<Utc>) -> Result<NeedsPerson, OpError> {

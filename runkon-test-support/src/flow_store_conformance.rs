@@ -42,6 +42,8 @@
 /// It covers: stale-writer fencing after a lease takeover, the lease-expiry boundary and
 /// refresh, an out-of-range TTL, release then takeover, run-status transitions and their guards, the fenced reopen of a
 /// failed or stopped run (and its refusal of completed and cancelled runs), the
+/// guarded cancel of an unheld failed or stopped run (and its refusal of every other
+/// status and of a held run), the
 /// waiting/cleared contract with propagation to a parent, times taken from the caller,
 /// crate-made ULID ids, idempotent fan-out inserts, a `NULL` `gate_timeout` for a gate
 /// with no time limit, a step's script source written at insert, idempotent migration, and `list_runs`: each filter (statuses,
@@ -575,6 +577,124 @@ macro_rules! flow_store_conformance {
 
                 assert!(matches!(
                     p.reopen_ended_run("missing", "tok", 1),
+                    Err(EngineError::Persistence(_))
+                ));
+            }
+
+            /// `cancel_ended_run` cancels a `failed` or `stopped` run no engine holds, with
+            /// the reason and the caller's `now`, settling its waiting steps. It refuses
+            /// every other status and a run whose lease is live, changing nothing, and a
+            /// run it cancelled can't be reopened.
+            #[test]
+            fn cancel_ended_run_cancels_an_unheld_failed_or_stopped_run_only() {
+                use WorkflowRunStatus::*;
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+
+                // A run that ended with `status`, a gate left waiting, and its engine gone.
+                let ended_run = |status: WorkflowRunStatus| -> (String, String) {
+                    let (id, gen) = running_run(p, None, "tok", clock.now());
+                    let gate = waiting_gate(p, &id, gen, clock.now());
+                    assert_eq!(
+                        p.update_run_status_fenced(
+                            &id,
+                            "tok",
+                            gen,
+                            status,
+                            Some("sum"),
+                            Some("boom"),
+                            clock.now()
+                        )
+                        .unwrap(),
+                        RunStatusWrite::Applied
+                    );
+                    assert!(p.release_lease(&id, "tok", gen).unwrap());
+                    (id, gate)
+                };
+
+                for ended in [Failed, Stopped] {
+                    let (id, gate) = ended_run(ended.clone());
+                    let at = clock.advance(5);
+                    assert!(p.cancel_ended_run(&id, "no resume", at).unwrap(), "{ended}");
+                    let got = run(p, &id);
+                    assert_eq!(got.status, Cancelled, "{ended}");
+                    assert_eq!(got.error.as_deref(), Some("no resume"));
+                    assert_eq!(got.result_summary.as_deref(), Some("sum"), "kept");
+                    assert!(got.waiting_on.is_none());
+                    assert_time(got.ended_at.as_deref(), at, "ended_at of the cancel");
+                    assert!(p.is_run_cancelled(&id).unwrap());
+                    let gate_row = p
+                        .get_steps(&id)
+                        .unwrap()
+                        .into_iter()
+                        .find(|s| s.id == gate)
+                        .expect("gate row");
+                    assert_eq!(gate_row.status, WorkflowStepStatus::Failed, "{ended}");
+                    assert_eq!(gate_row.step_error.as_deref(), Some("cancelled"));
+                    assert_time(gate_row.ended_at.as_deref(), at, "settled gate's ended_at");
+
+                    // Final: a second cancel and a later resume change nothing.
+                    let cancelled = snapshot(p, &id);
+                    assert!(!p.cancel_ended_run(&id, "again", clock.now()).unwrap());
+                    let gen = p
+                        .acquire_lease(&id, "resume", TTL, clock.now())
+                        .unwrap()
+                        .expect("the cancelled run's lease is free");
+                    assert!(!p.reopen_ended_run(&id, "resume", gen).unwrap(), "{ended}");
+                    assert!(!p.reopen_ended_run_at(&id, "resume", gen, clock.now()).unwrap());
+                    let got = run(p, &id);
+                    assert_eq!(got.status, Cancelled, "the resume is refused");
+                    assert_eq!(got.error.as_deref(), Some("no resume"));
+                    assert_eq!(cancelled.5, snapshot(p, &id).5, "steps unchanged");
+                }
+
+                // Every other status, with no engine holding the run, is refused.
+                let mut refused = Vec::new();
+                for terminal in [Completed, Cancelled] {
+                    refused.push((terminal.to_string(), ended_run(terminal).0));
+                }
+                refused.push(("pending".to_string(), new_run(p, None, clock.now())));
+                let (running, gen) = running_run(p, None, "tok", clock.now());
+                assert!(p.release_lease(&running, "tok", gen).unwrap());
+                refused.push(("running".to_string(), running));
+                let (cancelling, gen) = running_run(p, None, "tok", clock.now());
+                assert_eq!(
+                    p.update_run_status(&cancelling, Cancelling, None, None, clock.now())
+                        .unwrap(),
+                    RunStatusWrite::Applied
+                );
+                assert!(p.release_lease(&cancelling, "tok", gen).unwrap());
+                refused.push(("cancelling".to_string(), cancelling));
+                for (what, id) in refused {
+                    let before = snapshot(p, &id);
+                    let error = run(p, &id).error;
+                    assert!(!p.cancel_ended_run(&id, "no resume", clock.now()).unwrap(), "{what}");
+                    assert_eq!(snapshot(p, &id), before, "{what} is unchanged");
+                    assert_eq!(run(p, &id).error, error, "{what} keeps its error");
+                }
+
+                // A failed run whose lease is live (a resume holds it) is refused until
+                // the lease runs out.
+                let (held, gen) = running_run(p, None, "tok", clock.now());
+                assert_eq!(
+                    p.update_run_status_fenced(&held, "tok", gen, Failed, None, Some("boom"), clock.now())
+                        .unwrap(),
+                    RunStatusWrite::Applied
+                );
+                let before = snapshot(p, &held);
+                assert!(!p.cancel_ended_run(&held, "no resume", clock.now()).unwrap(), "held");
+                assert_eq!(snapshot(p, &held), before, "a held run is unchanged");
+                assert_eq!(run(p, &held).error.as_deref(), Some("boom"));
+                let expired = clock.advance(TTL + 1);
+                assert!(p.cancel_ended_run(&held, "no resume", expired).unwrap(), "expired");
+                let got = run(p, &held);
+                assert_eq!(got.status, Cancelled);
+                assert_eq!(got.owner_token.as_deref(), Some("tok"), "the owner is left");
+                assert_eq!(got.generation, gen, "the generation is left");
+
+                assert!(matches!(
+                    p.cancel_ended_run("missing", "no resume", clock.now()),
                     Err(EngineError::Persistence(_))
                 ));
             }
@@ -1498,6 +1618,80 @@ macro_rules! flow_store_conformance {
                 let positions: Vec<i64> = many[&first].iter().map(|s| s.position).collect();
                 assert_eq!(positions, vec![0, 1, 2]);
                 assert!(many[&empty].is_empty());
+            }
+
+            /// `get_steps_many` with no run ids returns an empty map; an unknown run id
+            /// and a run with no steps each get an empty entry; a known run's rows sit only
+            /// under its own id.
+            #[test]
+            fn get_steps_many_handles_no_ids_unknown_ids_and_runs_without_steps() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                assert!(p.get_steps_many(&[]).expect("get_steps_many").is_empty());
+
+                let (known, generation) = running_run(p, None, "tok-a", clock.now());
+                let (no_steps, _) = running_run(p, None, "tok-b", clock.now());
+                for position in 0..2 {
+                    let mut step = new_step(&known, generation, true);
+                    step.position = position;
+                    p.insert_step(step, clock.now()).expect("insert_step");
+                }
+                let unknown = "no-such-run".to_string();
+
+                let only_unknown = p
+                    .get_steps_many(std::slice::from_ref(&unknown))
+                    .expect("get_steps_many");
+                assert_eq!(only_unknown.len(), 1);
+                assert!(only_unknown[&unknown].is_empty());
+
+                let ids = vec![unknown.clone(), known.clone(), no_steps.clone()];
+                let many = p.get_steps_many(&ids).expect("get_steps_many");
+                assert_eq!(many.len(), 3);
+                assert!(many[&unknown].is_empty(), "an unknown run has no rows");
+                assert!(many[&no_steps].is_empty(), "a run with no steps has no rows");
+                assert_eq!(many[&known].len(), 2);
+                assert!(many[&known].iter().all(|s| s.workflow_run_id == known));
+            }
+
+            /// `get_steps_many` over more run ids than one bounded query holds (the SQLite
+            /// store reads 500 at a time) gives every id an entry, and the real runs, spread
+            /// across the list, the same rows as `get_steps`.
+            #[test]
+            fn get_steps_many_reads_more_ids_than_one_chunk() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let mut ids: Vec<String> = (0..1_200).map(|i| format!("unknown-{i}")).collect();
+                let mut real = Vec::new();
+                for (n, slot) in [0usize, 499, 500, 999, 1_001, 1_199].into_iter().enumerate() {
+                    let (run_id, generation) =
+                        running_run(p, None, &format!("tok-{n}"), clock.now());
+                    for position in 0..=(n as i64 % 3) {
+                        let mut step = new_step(&run_id, generation, true);
+                        step.position = position;
+                        p.insert_step(step, clock.now()).expect("insert_step");
+                    }
+                    ids[slot] = run_id.clone();
+                    real.push(run_id);
+                }
+
+                let many = p.get_steps_many(&ids).expect("get_steps_many");
+                assert_eq!(many.len(), ids.len());
+                let keys = |rows: &[WorkflowRunStep]| -> Vec<(String, i64)> {
+                    rows.iter().map(|s| (s.id.clone(), s.position)).collect()
+                };
+                for id in &real {
+                    assert!(!many[id].is_empty(), "run {id}");
+                    assert_eq!(
+                        keys(&many[id]),
+                        keys(&p.get_steps(id).expect("get_steps")),
+                        "run {id}"
+                    );
+                }
+                for id in ids.iter().filter(|id| id.starts_with("unknown-")) {
+                    assert!(many[id].is_empty(), "{id}");
+                }
             }
 
             /// With `include_children`, `run_usage` adds the run's children and their

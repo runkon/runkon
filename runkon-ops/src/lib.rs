@@ -150,6 +150,9 @@
 //!   host that adds none writes `type AddRequest = NoAdd;`.
 //! - **The host can refuse, never allow.** [`OpsHost::may`] is asked about each
 //!   [`ItemAction`] after runkon's own checks passed.
+//! - **The host's own changes go in the same write.** [`OpsHost::change`] edits the item
+//!   that a person retries, holds, releases or marks, after runkon's change, and both are
+//!   stored in one fenced write. See [below](#the-hosts-own-changes-in-the-same-write).
 //! - **Lost races are tried again,** at most 5 times, each try reading and checking
 //!   everything again. Then the refusal is `changed_meanwhile`.
 //! - **`remove` is all or none,** and refuses an item whose run hasn't ended
@@ -238,6 +241,112 @@
 //! # }
 //! ```
 //!
+//! ## The host's own changes in the same write
+//!
+//! A host whose retry changes more than runkon's (a field of its payload, a mark, the phase)
+//! writes [`OpsHost::change`]. It runs in the write of [`retry`](QueueOps::retry),
+//! [`set_after`](QueueOps::set_after), [`release_after`](QueueOps::release_after),
+//! [`mark_being_fixed`](QueueOps::mark_being_fixed) and
+//! [`clear_being_fixed`](QueueOps::clear_being_fixed), after runkon's change and
+//! [`OpsHost::may`], so a runner never reads the item with one change and not the other. An
+//! error stores nothing. It may not change the item's id, revision, creation time or claim.
+//!
+//! It runs again on each try, when another process wrote the item in between, with the item
+//! as that try read it. So it must have no side effects.
+//!
+//! ```
+//! use std::sync::Arc;
+//!
+//! use chrono::{Duration, Utc};
+//! use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+//! use runkon_ops::{
+//!     ItemAction, ItemText, MarkBeingFixed, OpError, OpsHost, QueueOps, Refusal, RefusalCode,
+//! };
+//! use runkon_pool::{InMemoryPoolStore, PoolSpec};
+//! use runkon_queue::{
+//!     InMemoryQueueStore, NewItem, ParkReason, PhaseDef, Phases, Placement, QueueItem,
+//!     QueueStore, RunnerStores,
+//! };
+//! use serde::{Deserialize, Serialize};
+//!
+//! #[derive(Serialize, Deserialize)]
+//! struct Ticket {
+//!     number: u32,
+//!     retried: u32,
+//! }
+//!
+//! /// Counts the retries in the payload, and keeps a mark's note short.
+//! struct Tickets(Phases);
+//!
+//! impl OpsHost<Ticket> for Tickets {
+//!     type ItemDetail = u32;
+//!     type AddRequest = Ticket;
+//!
+//!     fn item(&self, item: &QueueItem<Ticket>) -> ItemText<u32> {
+//!         ItemText::new(format!("Ticket {}", item.payload.number), item.payload.number)
+//!     }
+//!
+//!     fn new_item(&self, ticket: Ticket) -> Result<NewItem<Ticket>, Refusal> {
+//!         let plan = self.0.plan(&[]).map_err(|error| {
+//!             Refusal::new(RefusalCode::InvalidRequest, error.to_string())
+//!         })?;
+//!         Ok(NewItem::new(ticket, plan))
+//!     }
+//!
+//!     fn change(
+//!         &self,
+//!         action: &ItemAction,
+//!         _before: &QueueItem<Ticket>,
+//!         after: &mut QueueItem<Ticket>,
+//!     ) -> Result<(), OpError> {
+//!         match action {
+//!             ItemAction::Retry { .. } => after.payload.retried += 1,
+//!             ItemAction::MarkBeingFixed { note, .. } if note.len() > 80 => {
+//!                 let refusal = Refusal::new(RefusalCode::NotAllowed, "the note is too long");
+//!                 return Err(refusal.into());
+//!             }
+//!             _ => {}
+//!         }
+//!         Ok(())
+//!     }
+//! }
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let queue = Arc::new(InMemoryQueueStore::new());
+//! let stores = RunnerStores {
+//!     queue: queue.clone(),
+//!     runner: queue.clone(),
+//!     pools: Arc::new(InMemoryPoolStore::new(vec![PoolSpec::new("agent", 1)])?),
+//!     runs: Arc::new(InMemoryWorkflowPersistence::new()),
+//! };
+//! let phases = Phases::new(vec![PhaseDef::new("run", "ticket-to-pr", "agent")])?;
+//! let ops = QueueOps::new(stores, phases.clone(), Tickets(phases));
+//! let now = Utc::now();
+//!
+//! let ticket = Ticket { number: 7, retried: 0 };
+//! let added = ops.add(vec![ticket], Placement::Last, now)?;
+//! let item_id = added.items[0].item.id;
+//! let id = item_id.to_string();
+//! let mut item = queue.get(&item_id)?.expect("stored");
+//! item.park(ParkReason::Held { note: "wait".into() }, now)?;
+//! assert!(queue.update(&item, now)?.is_applied());
+//!
+//! // Too long a note: refused, and nothing is stored.
+//! let mark = MarkBeingFixed { note: "x".repeat(81), until: now + Duration::hours(1) };
+//! match ops.mark_being_fixed(&id, &mark, None, now) {
+//!     Err(OpError::Refused(refusal)) => assert_eq!(refusal.code, RefusalCode::NotAllowed),
+//!     other => panic!("expected a refusal, got {other:?}"),
+//! }
+//!
+//! // The retry clears the park, and the host's count goes up, in the same write.
+//! ops.retry(&id, None, now)?;
+//! let stored: QueueItem<Ticket> = queue.get(&item_id)?.expect("stored").decode()?;
+//! assert!(!stored.is_parked());
+//! assert_eq!(stored.payload.retried, 1);
+//! # Ok(())
+//! # }
+//! ```
+//!
 //! [`QueueChanges`] has the same changes with the add requests and the detail as JSON, for a
 //! caller that isn't generic over the host, such as `runkon-http`.
 //!
@@ -258,7 +367,10 @@
 //!   can't name it.
 //! - **`cancel` writes `cancelling`,** which an engine in any process and the queue runner act
 //!   on. With no runner live and no engine holding the run, it ends the run and the runs
-//!   under it itself.
+//!   under it itself. An ended run is refused as `run_ended`, but for a `failed` or
+//!   `stopped` root that the host plans to resume, given with
+//!   [`with_planned_resume`](RunOps::with_planned_resume): that one is cancelled, and the
+//!   host drops its plan.
 //! - **`resume`: runkon owns the rules, the host owns the process.** A run whose tree's root
 //!   is a queue item's current run, given [`with_queue`](RunOps::with_queue), is resumed by a
 //!   retry with `ResumeFrom`, and the runner resumes it ([`RunResumed::Runner`]). Any other
@@ -398,6 +510,7 @@ pub use queue_changes::{
 };
 pub use runs::{
     AnswerGate, CancelRun, Cancelled, FanOutView, GateAnswerView, GateAnswered, GateChoice,
-    GateDecision, GateView, NeedsPerson, NextWait, PersonTask, ResumeRun, RunDetail, RunOps,
-    RunPage, RunQuery, RunResumed, RunView, StepGate, StepView, DEFAULT_RUN_PAGE,
+    GateDecision, GateView, NeedsPerson, NextWait, PersonTask, PlannedResume, ResolverGateAnswers,
+    ResumeRun, RunDetail, RunOps, RunPage, RunQuery, RunResumed, RunView, StepGate, StepView,
+    DEFAULT_RUN_PAGE,
 };

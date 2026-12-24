@@ -637,6 +637,13 @@ fn assert_run_routes(ops: &Ops) {
     let answer = &api["paths"]["/runs/{run}/gates/{step}"]["post"]["responses"]["409"];
     assert!(!answer.is_null(), "a second answer is described");
 
+    // A cancel of a run the host plans to resume can meet a resume that holds the run.
+    let cancel = &api["paths"]["/runs/{run}/cancel"]["post"]["responses"]["409"];
+    for code in ["run_ended", "changed_meanwhile"] {
+        let examples = &cancel["content"]["application/json"]["examples"];
+        assert!(examples[code].is_object(), "409 {code}: {examples}");
+    }
+
     // A resume is the runner's or the host's, and its refusals include the hook path's.
     let resume = &api["paths"]["/runs/{run}/resume"]["post"]["responses"];
     let done = &resume["200"]["content"]["application/json"]["schema"]["$ref"];

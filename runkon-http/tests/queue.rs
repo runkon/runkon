@@ -10,8 +10,8 @@ use axum::Router;
 use chrono::{Duration, Utc};
 use common::{
     disk_error, empty, full_queue_ops, json_request, phases, queue_ops, request, send, working_ops,
-    working_queue_ops, Fixed, Reply, Ticket, Tickets, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM,
-    PARKED_ITEM,
+    working_queue_ops, Fixed, Reply, Ticket, Tickets, BUSY_ITEM, DONE_ITEM, MAX_MARK_DAYS,
+    MAX_NOTE, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
 };
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::WorkflowRunStatus;
@@ -276,6 +276,53 @@ async fn whoever_is_fixing_an_item_is_the_caller() {
 }
 
 #[tokio::test]
+async fn the_host_refuses_a_mark_by_its_note_and_its_time() {
+    let router = changing(full_queue_ops());
+    let path = format!("/queue/{PARKED_ITEM}/fixing");
+    let soon = Utc::now() + Duration::hours(1);
+
+    // The host's `may` gets the note, and refuses one too long.
+    let note = "x".repeat(MAX_NOTE + 1);
+    let reply = post(&router, &path, json!({ "note": note, "until": soon })).await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert_eq!(reply.code(), "not_allowed");
+    assert!(
+        reply.body["message"]
+            .as_str()
+            .unwrap()
+            .contains(&MAX_NOTE.to_string()),
+        "{}",
+        reply.body
+    );
+
+    // And the time, and refuses one too far off.
+    let far = Utc::now() + Duration::days(MAX_MARK_DAYS + 1);
+    let reply = post(&router, &path, json!({ "note": "on it", "until": far })).await;
+    assert_eq!(reply.status, 409, "{}", reply.body);
+    assert_eq!(reply.code(), "not_allowed");
+    assert!(
+        reply.body["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{MAX_MARK_DAYS} days")),
+        "{}",
+        reply.body
+    );
+
+    let reply = send(&router, get(&format!("/queue/{PARKED_ITEM}"))).await;
+    assert_eq!(reply.body["park"]["being_fixed"], json!(null));
+
+    // Within the limits, the mark is stored.
+    let note = "x".repeat(MAX_NOTE);
+    let reply = post(&router, &path, json!({ "note": note, "until": soon })).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        reply.body["item"]["park"]["being_fixed"]["note"],
+        note.as_str()
+    );
+}
+
+#[tokio::test]
 async fn an_item_is_held_on_another_and_released() {
     let router = changing(full_queue_ops());
     let path = format!("/queue/{OPEN_ITEM}/after");
@@ -291,6 +338,33 @@ async fn an_item_is_held_on_another_and_released() {
     let reply = post(&router, &path, json!({ "other": BUSY_ITEM })).await;
     assert_eq!(reply.status, 422);
     assert_eq!(reply.code(), "invalid_after");
+}
+
+#[tokio::test]
+async fn an_item_is_held_before_one_phase_and_after_an_item_already_done() {
+    let router = changing(full_queue_ops());
+    let path = format!("/queue/{OPEN_ITEM}/after");
+    let body = json!({ "other": PARKED_ITEM, "phase": "merge" });
+    let reply = post(&router, &path, body).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["item"]["after"]["item"], PARKED_ITEM);
+    assert_eq!(reply.body["item"]["after"]["phase"], "merge");
+
+    // A phase the item doesn't have.
+    let body = json!({ "other": PARKED_ITEM, "phase": "deploy" });
+    let reply = post(&router, &path, body).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.code(), "invalid_after");
+
+    // A done item, refused unless the body accepts one.
+    let reply = post(&router, &path, json!({ "other": DONE_ITEM })).await;
+    assert_eq!(reply.status, 422);
+    assert_eq!(reply.code(), "invalid_after");
+    let body = json!({ "other": DONE_ITEM, "accept_done": true });
+    let reply = post(&router, &path, body).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["item"]["after"]["item"], DONE_ITEM);
+    assert_eq!(reply.body["item"]["after"]["phase"], json!(null));
 }
 
 #[tokio::test]

@@ -1700,22 +1700,69 @@ fn write_run_status(
         }
         return Ok(RunStatusWrite::Kept { status: current });
     }
-    if status == WorkflowRunStatus::Cancelled {
-        tx.execute(
+    after_status_write(&tx, run_id, &now, &status)?;
+    tx.commit().map_err(db_err)?;
+    Ok(RunStatusWrite::Applied)
+}
+
+/// What every applied run-status write does after the run row, on the caller's savepoint:
+/// settle the run's waiting steps when `status` is `cancelled`, close its open `pool`
+/// waits at `now`, recompute its ancestors' waits, and raise the wake when `status` is
+/// terminal.
+fn after_status_write(
+    conn: &Connection,
+    run_id: &str,
+    now: &str,
+    status: &WorkflowRunStatus,
+) -> Result<(), EngineError> {
+    if *status == WorkflowRunStatus::Cancelled {
+        conn.execute(
             "UPDATE workflow_run_steps SET status = 'failed', step_error = 'cancelled', \
              ended_at = :now WHERE workflow_run_id = :id AND status = 'waiting'",
             named_params![":now": now, ":id": run_id],
         )
         .map_err(db_err)?;
     }
-    close_pool_waits_on(&tx, run_id, &now)?;
-    recompute_ancestor_waits_on(&tx, run_id)?;
+    close_pool_waits_on(conn, run_id, now)?;
+    recompute_ancestor_waits_on(conn, run_id)?;
     if status.is_terminal() {
         // The run ended: its item can move on, and its places are free.
-        raise_wake(&tx)?;
+        raise_wake(conn)?;
     }
+    Ok(())
+}
+
+/// [`RunStore::cancel_ended_run`] in one savepoint: cancel a `failed` or `stopped` run
+/// whose lease is free at `now`, by the rule `acquire_lease` takes a lease by.
+fn cancel_ended_run(
+    conn: &mut Connection,
+    run_id: &str,
+    error: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, EngineError> {
+    let ended_at = now.to_rfc3339();
+    let tx = conn.savepoint().map_err(db_err)?;
+    let changed = tx
+        .execute(
+            "UPDATE workflow_runs SET status = 'cancelled', ended_at = :ended_at, \
+             blocked_on = NULL, error = :error \
+             WHERE id = :id AND status IN ('failed', 'stopped') \
+             AND (owner_token IS NULL OR lease_until < :now)",
+            named_params![
+                ":ended_at": ended_at,
+                ":error": error,
+                ":id": run_id,
+                ":now": sqlite_time(now),
+            ],
+        )
+        .map_err(db_err)?;
+    if changed == 0 {
+        run_status_and_fence(&tx, run_id)?.ok_or_else(|| run_not_found(run_id))?;
+        return Ok(false);
+    }
+    after_status_write(&tx, run_id, &ended_at, &WorkflowRunStatus::Cancelled)?;
     tx.commit().map_err(db_err)?;
-    Ok(RunStatusWrite::Applied)
+    Ok(true)
 }
 
 /// The ancestor-wait walk's reads and writes on one connection, transaction or savepoint,
@@ -2024,6 +2071,16 @@ impl RunStore for SqliteWorkflowPersistence {
     ) -> Result<bool, EngineError> {
         let mut conn = self.lock()?;
         reopen_run(&mut conn, run_id, token, generation, None)
+    }
+
+    fn cancel_ended_run(
+        &self,
+        run_id: &str,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EngineError> {
+        let mut conn = self.lock()?;
+        cancel_ended_run(&mut conn, run_id, error, now)
     }
 
     fn set_run_waiting(

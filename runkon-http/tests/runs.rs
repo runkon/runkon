@@ -1,4 +1,5 @@
-//! The runs' routes, end to end: listing and reading runs, cancelling, a resume without a
+//! The runs' routes, end to end: listing and reading runs, cancelling (a failed run the host
+//! plans to resume included), a resume without a
 //! queue through the host's hook, reading and answering a gate as the caller, what needs a person, and no lease
 //! token in any body.
 
@@ -7,13 +8,17 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use common::{empty, json_request, request, send, Events, Fixed, Reply};
+use runkon_flow::dsl::GateKind;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
+use runkon_flow::types::WorkflowRun;
 use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation, Ops};
-use runkon_ops::{PoolOps, Refusal, RefusalCode, ResumeRun, RunOps};
+use runkon_ops::{
+    OpError, PlannedResume, PoolOps, Refusal, RefusalCode, ResolverGateAnswers, ResumeRun, RunOps,
+};
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
 use serde_json::{json, Value};
 
@@ -295,6 +300,49 @@ async fn a_gate_is_answered_as_the_caller_and_a_second_answer_is_a_conflict() {
 }
 
 #[tokio::test]
+async fn a_resolver_gate_is_answered_only_when_the_host_allows_it() {
+    let runs = Runs::new();
+    let run = runs.run("ticket-to-pr", None);
+    runs.set_status(&run, WorkflowRunStatus::Waiting);
+    let info = GateStepInfo {
+        gate_type: GateKind::PrChecks,
+        ..person_gate(vec![])
+    };
+    let gate =
+        run_fixtures::waiting_step(runs.runs.as_ref(), &run, "checks", Some(info), Utc::now());
+    let path = format!("/runs/{run}/gates/{gate}");
+    let answer = json!({ "decision": "approve", "feedback": "flaky" });
+
+    let refusing = runs.changes(Fixed::yes());
+    let reply = send(&refusing, json_request("POST", &path, &answer)).await;
+    assert_eq!((reply.status, reply.code()), (422, "gate_not_for_person"));
+
+    let ops =
+        runs.ops_with(|r| r.with_person_answers(ResolverGateAnswers::only([GateKind::PrChecks])));
+    let allowing = with_changes(ops, HttpConfig::default(), Fixed::yes());
+    let reply = send(&allowing, json_request("POST", &path, &answer)).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["gate"]["answer"]["decision"], "approve");
+    assert_eq!(reply.body["gate"]["answer"]["by"], "ann");
+    assert_eq!(reply.body["gate"]["answer"]["feedback"], "flaky");
+    let step = runs
+        .runs
+        .get_steps(&run)
+        .unwrap()
+        .into_iter()
+        .find(|step| step.id == gate)
+        .unwrap();
+    assert_eq!(step.gate_approved_by.as_deref(), Some("ann"));
+
+    let reply = send(
+        &allowing,
+        json_request("POST", &path, &json!({ "decision": "reject" })),
+    )
+    .await;
+    assert_eq!((reply.status, reply.code()), (409, "gate_not_waiting"));
+}
+
+#[tokio::test]
 async fn a_gate_of_another_run_is_refused() {
     let runs = Runs::new();
     let (_, gate) = runs.held_gate();
@@ -342,6 +390,50 @@ async fn a_cancel_ends_a_run_no_engine_holds() {
 
     let reply = send(&router, json_request("POST", &path, &json!({}))).await;
     assert_eq!((reply.status, reply.code()), (409, "run_ended"));
+}
+
+/// A host that plans to resume every run, and records the plans it dropped.
+#[derive(Clone, Default)]
+struct Plans(Arc<Mutex<Vec<String>>>);
+
+impl PlannedResume for Plans {
+    fn is_planned(&self, _run: &WorkflowRun, _now: DateTime<Utc>) -> Result<bool, OpError> {
+        Ok(true)
+    }
+
+    fn drop_plan(&self, run: &WorkflowRun, _now: DateTime<Utc>) -> Result<(), OpError> {
+        self.0.lock().expect("the record").push(run.id.clone());
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_ends_a_failed_run_the_host_plans_to_resume() {
+    let runs = Runs::new();
+    let run = runs.run("ticket-to-pr", None);
+    runs.set_status(&run, WorkflowRunStatus::Failed);
+    let path = format!("/runs/{run}/cancel");
+
+    // Without the hook, a failed run has ended.
+    let router = runs.changes(Fixed::yes());
+    let reply = send(&router, json_request("POST", &path, &json!({}))).await;
+    assert_eq!((reply.status, reply.code()), (409, "run_ended"));
+
+    let plans = Plans::default();
+    let hook = plans.clone();
+    let ops = runs.ops_with(|r| r.with_planned_resume(hook));
+    let router = with_changes(ops, HttpConfig::default(), Fixed::yes());
+    let reply = send(
+        &router,
+        json_request("POST", &path, &json!({ "reason": "not after the reset" })),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["run"]["status"], "cancelled");
+    assert_eq!(reply.body["run"]["error"], "not after the reset");
+    assert_eq!(runs.status(&run), WorkflowRunStatus::Cancelled);
+    assert_eq!(*plans.0.lock().expect("the record"), vec![run.clone()]);
+    no_lease(&reply);
 }
 
 #[tokio::test]

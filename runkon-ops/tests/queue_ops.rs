@@ -429,7 +429,10 @@ fn an_after_hold_is_a_wait(open: Open) {
     setup.hold_after(&item, &other);
     assert_eq!(
         wait_of(&setup.tickets(), &item),
-        Some(Wait::After { item: other.id })
+        Some(Wait::After {
+            item: other.id,
+            phase: None
+        })
     );
 
     // Once the other item is done, the hold holds no more, and the item waits for its place

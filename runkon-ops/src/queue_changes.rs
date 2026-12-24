@@ -1,6 +1,7 @@
 //! [`QueueOps`]' changes: add, move, remove, retry, hold and mark items, and pause, stop and
 //! ask the runner. Each checks what runkon checks and what the host's [`OpsHost::may`] adds,
-//! and tries again when another process wrote the item in between.
+//! stores the host's own edit from [`OpsHost::change`] in the same write as runkon's change
+//! of an item, and tries again when another process wrote the item in between.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -8,8 +9,9 @@ use std::str::FromStr;
 use chrono::{DateTime, DurationRound, TimeDelta, Utc};
 use runkon_flow::types::WorkflowRun;
 use runkon_queue::{
-    AfterTarget, Claim, ClaimEnd, Fenced, ItemId, ItemRevision, Park, Pause, PauseAllow,
-    PhaseState, Placement, QueueError, QueueItem, RemoveOutcome, RetryOption, StoredItem,
+    AfterHold, AfterTarget, Claim, ClaimEnd, Fenced, ItemId, ItemRevision, Park, Pause, PauseAllow,
+    PhaseName, PhaseState, Placement, QueueError, QueueItem, RemoveOutcome, RetryOption,
+    StoredItem,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -79,7 +81,7 @@ where
 
 impl<P, H> QueueOps<P, H>
 where
-    P: DeserializeOwned,
+    P: Serialize + DeserializeOwned,
     H: OpsHost<P>,
 {
     /// Move `items` as one block, in the order given, to `place`. Every other item keeps its
@@ -219,28 +221,45 @@ where
         self.changed(&stored, now)
     }
 
-    /// Hold `item` until `other` is done.
+    /// Hold `item` until `request.other` is done.
     ///
     /// An item that isn't parked then carries on where it is. A parked one is retried once
-    /// `other` is done, with `option` or the park's recommended one: its park and attempts
-    /// are cleared now, and the option applies at the release. `option` is only for a parked
-    /// item.
+    /// `other` is done, with `request.option` or the park's recommended one: its park and
+    /// attempts are cleared now, and the option applies at the release. The option is only
+    /// for a parked item.
+    ///
+    /// With `request.phase`, the item runs its earlier phases as usual and waits only before
+    /// that phase. A parked item given a phase is retried now, with the option, and keeps a
+    /// plain hold on that phase.
+    ///
+    /// With `request.accept_done`, an `other` that is already done is accepted: the hold is
+    /// set, and the runner's next poll releases it as when `other` finishes meanwhile (for a
+    /// parked item, with the retry's `queue.item_retried` event). Without it, a done `other`
+    /// is refused.
     ///
     /// `other` is read in the same try, but the write is fenced by `item` only: `other`
     /// finishing meanwhile releases the hold at the runner's next poll.
     ///
     /// Refusals: `invalid_item_id`; `item_not_found`; `item_done`; `invalid_after` (the
-    /// item itself, a done item or one not in the queue, or a cycle); `item_not_parked` for
-    /// an option on an item that isn't parked; `option_not_offered`; the host's;
-    /// `changed_meanwhile`.
+    /// item itself, a done item without `accept_done` or one not in the queue, a cycle, a
+    /// phase the item doesn't have, and a phase it is running or gated in, or is past);
+    /// `item_not_parked` for an option on an item that isn't parked; `option_not_offered`;
+    /// the host's; `changed_meanwhile`.
     pub fn set_after(
         &self,
         item: &str,
-        other: &str,
-        option: Option<RetryOption>,
+        request: &SetAfter,
         now: DateTime<Utc>,
     ) -> Result<ItemChanged<H::ItemDetail>, OpError> {
+        let SetAfter {
+            other,
+            option,
+            phase,
+            accept_done,
+        } = request;
+        let other = other.as_str();
         let other_id = parse_item_id(other)?;
+        let hold = request.hold(other_id);
         let queue = &self.stores.queue;
         let lookup = |id: &ItemId| -> Result<Option<AfterTarget>, QueueError> {
             Ok(queue.get(id)?.map(|stored| AfterTarget::of(&stored)))
@@ -259,14 +278,14 @@ where
                         ));
                     }
                     stored
-                        .set_after(other_id, lookup, now)
+                        .set_after_hold(hold.clone(), lookup, now)
                         .map_err(|error| after_refusal(error, item, other))?;
                     None
                 }
                 Some(park) => {
                     let chosen = chosen_option(&park, option.as_ref(), item)?;
                     stored
-                        .retry_after(chosen.clone(), other_id, lookup, now)
+                        .retry_after_hold(chosen.clone(), hold.clone(), lookup, now)
                         .map_err(|error| match error {
                             QueueError::InvalidTransition { .. } => {
                                 retry_refusal(error, &park, &chosen, item)
@@ -279,6 +298,8 @@ where
             let action = ItemAction::SetAfter {
                 other: other_id,
                 then,
+                phase: phase.clone(),
+                accept_done: *accept_done,
             };
             Ok((action, ()))
         })?;
@@ -348,7 +369,12 @@ where
             stored
                 .mark_being_fixed(request.note.clone(), by.clone(), request.until, now)
                 .map_err(OpError::during(format!("mark_being_fixed: item {item}")))?;
-            Ok((ItemAction::MarkBeingFixed, ()))
+            let action = ItemAction::MarkBeingFixed {
+                by: by.clone(),
+                note: request.note.clone(),
+                until: request.until,
+            };
+            Ok((action, ()))
         })?;
         self.changed(&stored, now)
     }
@@ -574,9 +600,11 @@ where
         }
     }
 
-    /// Read `item`, let `decide` check it and change a copy, ask the host, and write the copy
-    /// fenced by the revision read. A stale write starts the next try, which reads and checks
-    /// everything again. A copy that `decide` left as it was isn't written.
+    /// Read `item`, let `decide` check it and change a copy, ask the host whether it may, let
+    /// the host change the copy too ([`OpsHost::change`]), and write the copy fenced by the
+    /// revision read, in one write. A stale write starts the next try, which reads, checks and
+    /// asks everything again. A copy that `decide` left as it was isn't written, and the host
+    /// isn't asked to change it.
     ///
     /// Returns the item as stored after the write, and what `decide` returned with the action.
     fn change_item<T>(
@@ -609,6 +637,9 @@ where
             if changed == read {
                 return Ok(Try::Done((read, value)));
             }
+            if let Some(action) = &action {
+                changed = self.host_change(action, &read, changed, item)?;
+            }
             match self.stores.queue.update(&changed, now) {
                 Ok(Fenced::Applied(stored)) => Ok(Try::Done((stored, value))),
                 Ok(Fenced::Stale) => Ok(Try::Again),
@@ -616,6 +647,54 @@ where
                 Err(error) => Err(OpError::during(format!("updating item {item}"))(error)),
             }
         })
+    }
+
+    /// `changed`, runkon's change of `read` for `action`, with the host's own edit
+    /// ([`OpsHost::change`]). Fails when the host changed what belongs to the store or the
+    /// item's identity.
+    fn host_change(
+        &self,
+        action: &ItemAction,
+        read: &StoredItem,
+        changed: StoredItem,
+        item: &str,
+    ) -> Result<StoredItem, OpError> {
+        let before: QueueItem<P> = decode(read)?;
+        let mut after: QueueItem<P> = decode(&changed)?;
+        let what = format!("item {item}: encoding the host's change");
+        // The payload as it reads back before the host's edit, to tell whether it edited it.
+        let unedited =
+            serde_json::to_value(&after.payload).map_err(OpError::during(what.as_str()))?;
+        self.host.change(action, &before, &mut after)?;
+        let touched = if after.id != changed.id {
+            Some("id")
+        } else if after.revision != changed.revision {
+            Some("revision")
+        } else if after.created_at != changed.created_at {
+            Some("creation time")
+        } else if after.claim != changed.claim || after.claim_generation != changed.claim_generation
+        {
+            Some("claim")
+        } else {
+            None
+        };
+        if let Some(field) = touched {
+            return Err(OpError::failed(format!(
+                "the host's change of item {item} changed its {field}; only the payload, \
+                 phase, park, hold and marks may change"
+            )));
+        }
+        let edited = after.encode().map_err(OpError::during(what))?;
+        // A payload the host didn't edit keeps its JSON as stored, also when it doesn't read
+        // back the same.
+        if edited.payload == unedited {
+            Ok(QueueItem {
+                payload: changed.payload,
+                ..edited
+            })
+        } else {
+            Ok(edited)
+        }
     }
 
     /// The result of a change to `stored`: its view, with what it waits for now.
@@ -938,9 +1017,57 @@ pub struct SetAfter {
     /// The id of the item to wait for.
     pub other: String,
     /// For a parked item, the retry option applied once `other` is done, or `None` for the
-    /// recommended one. Not for an item that isn't parked.
+    /// recommended one. Not for an item that isn't parked. With `phase`, it is applied
+    /// now.
     #[serde(default)]
     pub option: Option<RetryOption>,
+    /// The phase to hold: the item runs its earlier phases as usual and waits before this
+    /// one. `None` holds whichever phase it starts next.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<PhaseName>,
+    /// Accept an `other` that is already done: the hold is released at the runner's next
+    /// poll. Without it, a done `other` is refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_done: bool,
+}
+
+impl SetAfter {
+    /// A hold on `other`, on whichever phase the item starts next, with no option.
+    pub fn on(other: impl Into<String>) -> Self {
+        Self {
+            other: other.into(),
+            option: None,
+            phase: None,
+            accept_done: false,
+        }
+    }
+
+    /// With the retry option `option`, for a parked item.
+    pub fn with_option(mut self, option: RetryOption) -> Self {
+        self.option = Some(option);
+        self
+    }
+
+    /// Holding only the phase `phase`.
+    pub fn at_phase(mut self, phase: impl Into<PhaseName>) -> Self {
+        self.phase = Some(phase.into());
+        self
+    }
+
+    /// Accepting an `other` that is already done.
+    pub fn accepting_done(mut self) -> Self {
+        self.accept_done = true;
+        self
+    }
+
+    /// The hold this asks for, on the item `other` as the caller parsed its id.
+    pub fn hold(&self, other: ItemId) -> AfterHold {
+        AfterHold {
+            item: other,
+            phase: self.phase.clone(),
+            accept_done: self.accept_done,
+        }
+    }
 }
 
 /// What [`QueueOps::mark_being_fixed`] marks. Who is fixing it isn't part of it: that is the
@@ -1199,8 +1326,7 @@ pub trait QueueChanges: QueueReads {
     fn set_after(
         &self,
         item: &str,
-        other: &str,
-        option: Option<RetryOption>,
+        request: &SetAfter,
         now: DateTime<Utc>,
     ) -> Result<ItemChanged<serde_json::Value>, OpError>;
 
@@ -1296,11 +1422,10 @@ where
     fn set_after(
         &self,
         item: &str,
-        other: &str,
-        option: Option<RetryOption>,
+        request: &SetAfter,
         now: DateTime<Utc>,
     ) -> Result<ItemChanged<serde_json::Value>, OpError> {
-        QueueOps::set_after(self, item, other, option, now)?.into_json()
+        QueueOps::set_after(self, item, request, now)?.into_json()
     }
 
     fn release_after(

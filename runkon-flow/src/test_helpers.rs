@@ -230,6 +230,8 @@ pub struct CountingPersistence {
     wait_write_fault: std::sync::Mutex<Option<WaitWriteFault>>,
     progress_writes: std::sync::Mutex<Vec<crate::traits::persistence::StepProgressUpdate>>,
     fail_usage_writes: std::sync::atomic::AtomicBool,
+    get_steps_calls: std::sync::atomic::AtomicUsize,
+    get_steps_many_calls: std::sync::atomic::AtomicUsize,
 }
 
 impl Default for CountingPersistence {
@@ -251,7 +253,19 @@ impl CountingPersistence {
             wait_write_fault: Default::default(),
             progress_writes: Default::default(),
             fail_usage_writes: std::sync::atomic::AtomicBool::new(false),
+            get_steps_calls: std::sync::atomic::AtomicUsize::new(0),
+            get_steps_many_calls: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+    /// How many `get_steps` calls were made so far, failed ones included.
+    pub fn get_steps_calls(&self) -> usize {
+        self.get_steps_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// How many `get_steps_many` calls were made so far, failed ones included.
+    pub fn get_steps_many_calls(&self) -> usize {
+        self.get_steps_many_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
     /// While `v` is true, `record_step_usage` returns an error.
     pub fn set_usage_writes_failing(&self, v: bool) {
@@ -294,7 +308,7 @@ impl CountingPersistence {
         self.failing_cancel_reads
             .store(v, std::sync::atomic::Ordering::Relaxed);
     }
-    /// While `v` is true, `get_steps` returns an error.
+    /// While `v` is true, `get_steps` and `get_steps_many` return an error.
     pub fn set_step_reads_failing(&self, v: bool) {
         self.failing_step_reads
             .store(v, std::sync::atomic::Ordering::Relaxed);
@@ -440,6 +454,15 @@ impl RunStore for CountingPersistence {
         self.inner.reopen_ended_run(id, token, generation)
     }
 
+    fn cancel_ended_run(
+        &self,
+        id: &str,
+        error: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<bool, crate::engine_error::EngineError> {
+        self.inner.cancel_ended_run(id, error, now)
+    }
+
     fn set_run_waiting(
         &self,
         id: &str,
@@ -531,6 +554,8 @@ impl StepStore for CountingPersistence {
         &self,
         run_id: &str,
     ) -> Result<Vec<crate::types::WorkflowRunStep>, crate::engine_error::EngineError> {
+        self.get_steps_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if self
             .failing_step_reads
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -540,6 +565,26 @@ impl StepStore for CountingPersistence {
             ));
         }
         self.inner.get_steps(run_id)
+    }
+
+    fn get_steps_many(
+        &self,
+        run_ids: &[String],
+    ) -> Result<
+        std::collections::HashMap<String, Vec<crate::types::WorkflowRunStep>>,
+        crate::engine_error::EngineError,
+    > {
+        self.get_steps_many_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self
+            .failing_step_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(crate::engine_error::EngineError::Persistence(
+                "injected step read failure".to_string(),
+            ));
+        }
+        self.inner.get_steps_many(run_ids)
     }
 
     fn set_step_progress(
