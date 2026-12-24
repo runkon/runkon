@@ -1,0 +1,33 @@
+# Statements whose query plan fails the check (docs/development.md, "Query plan check") and stays
+# as it is for now, each with the reason. Fix a query rather than add it here: a `+` before the
+# broad column is often enough. A violation that needs an index gets a ticket of its own, and an
+# entry here until the index is made.
+#
+# A statement counts by its shape: the whitespace, the values and the number of entries in an
+# `IN` list don't matter. The check's report prints an entry ready to paste. On a full run, an
+# entry that matches no recorded statement is an error.
+
+[[exception]]
+reason = """runkon-flow: cancelling a run fails its waiting steps (SqliteWorkflowPersistence's run status write). SQLite searches the steps by status, through idx_steps_status_gate, although the run's id is given. Few steps wait at a time, so the search stays small."""
+statement = """
+UPDATE workflow_run_steps SET status = 'failed', step_error = 'cancelled', ended_at = :now WHERE workflow_run_id = :id AND status = 'waiting'"""
+
+[[exception]]
+reason = """runkon-flow: the gates a run waits for (the run status of a waiting run). SQLite searches the steps by status, through idx_steps_status_gate, although the run's id is given. Few steps wait at a time, so the search stays small."""
+statement = """
+SELECT id, workflow_run_id, step_name, role, can_commit, condition_expr, status, child_run_id, position, started_at, ended_at, result_text, condition_met, iteration, parallel_group_id, context_out, markers_out, retry_count, gate_type, gate_prompt, gate_timeout, gate_approved_by, gate_approved_at, gate_feedback, structured_output, output_file, gate_options, gate_selections, fan_out_total, fan_out_completed, fan_out_failed, fan_out_skipped, step_error, progress, last_output_at, script_file, script_layer FROM workflow_run_steps WHERE workflow_run_id = ?1 AND status = 'waiting' AND gate_type IS NOT NULL"""
+
+[[exception]]
+reason = """runkon-flow's run list, which runkon-ops lists runs with: the newest page of all runs, by id. It reads the primary key index from the newest run and stops at the limit."""
+statement = """
+WITH page AS MATERIALIZED (SELECT id, workflow_name, parent_run_id, status, dry_run, trigger, started_at, ended_at, result_summary, inputs, parent_workflow_run_id, iteration, blocked_on, total_duration_ms, error, dismissed, workflow_title, owner_token, lease_until, generation, definition_snapshot IS NOT NULL AS has_definition_snapshot FROM workflow_runs ORDER BY id DESC LIMIT ?) SELECT page.*, u.cost_usd AS usage_cost_usd, u.input_tokens AS usage_input_tokens, u.output_tokens AS usage_output_tokens, u.cache_read_tokens AS usage_cache_read_tokens, u.cache_write_tokens AS usage_cache_write_tokens FROM page LEFT JOIN (SELECT run_id, SUM (cost_usd) AS cost_usd, SUM (input_tokens) AS input_tokens, SUM (output_tokens) AS output_tokens, SUM (cache_read_tokens) AS cache_read_tokens, SUM (cache_write_tokens) AS cache_write_tokens FROM workflow_step_usage WHERE run_id IN (SELECT id FROM page) GROUP BY run_id) AS u ON u.run_id = page.id ORDER BY page.id DESC"""
+
+[[exception]]
+reason = """runkon-flow's run list, which runkon-ops lists runs with: the newest page of the runs that aren't dismissed, by id. It reads the primary key index from the newest run and stops at the limit."""
+statement = """
+WITH page AS MATERIALIZED (SELECT id, workflow_name, parent_run_id, status, dry_run, trigger, started_at, ended_at, result_summary, inputs, parent_workflow_run_id, iteration, blocked_on, total_duration_ms, error, dismissed, workflow_title, owner_token, lease_until, generation, definition_snapshot IS NOT NULL AS has_definition_snapshot FROM workflow_runs WHERE dismissed = ? ORDER BY id DESC LIMIT ?) SELECT page.*, u.cost_usd AS usage_cost_usd, u.input_tokens AS usage_input_tokens, u.output_tokens AS usage_output_tokens, u.cache_read_tokens AS usage_cache_read_tokens, u.cache_write_tokens AS usage_cache_write_tokens FROM page LEFT JOIN (SELECT run_id, SUM (cost_usd) AS cost_usd, SUM (input_tokens) AS input_tokens, SUM (output_tokens) AS output_tokens, SUM (cache_read_tokens) AS cache_read_tokens, SUM (cache_write_tokens) AS cache_write_tokens FROM workflow_step_usage WHERE run_id IN (SELECT id FROM page) GROUP BY run_id) AS u ON u.run_id = page.id ORDER BY page.id DESC"""
+
+[[exception]]
+reason = """runkon-flow's run list, which runkon-ops lists runs with: the newest page of the runs that aren't dismissed and have an input, by id. It reads the primary key index from the newest run and stops at the limit."""
+statement = """
+WITH page AS MATERIALIZED (SELECT id, workflow_name, parent_run_id, status, dry_run, trigger, started_at, ended_at, result_summary, inputs, parent_workflow_run_id, iteration, blocked_on, total_duration_ms, error, dismissed, workflow_title, owner_token, lease_until, generation, definition_snapshot IS NOT NULL AS has_definition_snapshot FROM workflow_runs WHERE dismissed = ? AND CASE WHEN json_valid (inputs) THEN EXISTS (SELECT ? FROM json_each (inputs) WHERE json_each.key = ? AND json_each.value = ?) ELSE ? END ORDER BY id DESC LIMIT ?) SELECT page.*, u.cost_usd AS usage_cost_usd, u.input_tokens AS usage_input_tokens, u.output_tokens AS usage_output_tokens, u.cache_read_tokens AS usage_cache_read_tokens, u.cache_write_tokens AS usage_cache_write_tokens FROM page LEFT JOIN (SELECT run_id, SUM (cost_usd) AS cost_usd, SUM (input_tokens) AS input_tokens, SUM (output_tokens) AS output_tokens, SUM (cache_read_tokens) AS cache_read_tokens, SUM (cache_write_tokens) AS cache_write_tokens FROM workflow_step_usage WHERE run_id IN (SELECT id FROM page) GROUP BY run_id) AS u ON u.run_id = page.id ORDER BY page.id DESC"""

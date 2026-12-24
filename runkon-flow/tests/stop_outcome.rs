@@ -51,9 +51,10 @@ fn memory() -> Backend {
 #[cfg(feature = "sqlite")]
 fn sqlite() -> Backend {
     use runkon_flow::{create_canonical_schema, SqliteWorkflowPersistence};
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     create_canonical_schema(&conn).unwrap();
+    runkon_test_support::sql::record_sql(&mut conn);
     let p = Arc::new(SqliteWorkflowPersistence::from_shared_connection(Arc::new(
         Mutex::new(conn),
     )));

@@ -1,0 +1,2 @@
+"SELECT id, error FROM workflow_runs WHERE error LIKE ? ORDER BY ended_at"
+"SELECT status FROM workflow_runs WHERE id = ?"

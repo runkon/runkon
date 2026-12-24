@@ -22,8 +22,10 @@ mod sqlite {
     fn sqlite_store() -> SqliteWorkflowPersistence {
         let conn = rusqlite::Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
-        let store = SqliteWorkflowPersistence::open_checked(Arc::new(Mutex::new(conn))).unwrap();
+        let conn = Arc::new(Mutex::new(conn));
+        let store = SqliteWorkflowPersistence::open_checked(Arc::clone(&conn)).unwrap();
         store.migrate().unwrap();
+        runkon_test_support::sql::record_shared(&conn);
         store
     }
 

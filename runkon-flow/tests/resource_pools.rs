@@ -60,9 +60,10 @@ fn memory() -> Arc<dyn WorkflowPersistence> {
 #[cfg(feature = "sqlite")]
 fn sqlite() -> Arc<dyn WorkflowPersistence> {
     use runkon_flow::{create_canonical_schema, SqliteWorkflowPersistence};
-    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
     create_canonical_schema(&conn).unwrap();
+    runkon_test_support::sql::record_sql(&mut conn);
     Arc::new(SqliteWorkflowPersistence::from_shared_connection(Arc::new(
         Mutex::new(conn),
     )))
@@ -125,7 +126,8 @@ fn pool_store(specs: &[(&str, u32)]) -> Pools {
 }
 
 fn sqlite_pool_store(specs: &[(&str, u32)]) -> Pools {
-    let store = SqlitePoolStore::open(Path::new(":memory:"), pool_specs(specs)).expect("open");
+    let conn = runkon_test_support::sql::file_shared(Path::new(":memory:"));
+    let store = SqlitePoolStore::open_checked(conn, pool_specs(specs)).expect("open");
     store.migrate().expect("migrate");
     Arc::new(store)
 }
@@ -3881,8 +3883,8 @@ fn a_run_start_closes_an_external_wait_a_dead_engine_left_open(p: Arc<dyn Workfl
 /// The external pool works on the SQLite pool store too: one wait per step, each closed.
 #[test]
 fn an_external_pool_on_the_sqlite_pool_store_records_its_waits() {
-    let store = SqlitePoolStore::open(
-        Path::new(":memory:"),
+    let store = SqlitePoolStore::open_checked(
+        runkon_test_support::sql::file_shared(Path::new(":memory:")),
         vec![PoolSpec::new("agent", 1), PoolSpec::new("ci", 0).external()],
     )
     .expect("open");

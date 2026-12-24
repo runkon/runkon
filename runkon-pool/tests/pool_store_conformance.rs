@@ -24,9 +24,8 @@ mod sqlite {
 
     /// A migrated in-memory database, opened as a host does.
     fn sqlite_store(specs: Vec<PoolSpec>) -> SqlitePoolStore {
-        let conn = rusqlite::Connection::open_in_memory().expect("open in-memory database");
-        let store =
-            SqlitePoolStore::open_checked(Arc::new(Mutex::new(conn)), specs).expect("open_checked");
+        let conn = runkon_test_support::sql::memory_shared();
+        let store = SqlitePoolStore::open_checked(conn, specs).expect("open_checked");
         store.migrate().expect("migrate");
         store
     }

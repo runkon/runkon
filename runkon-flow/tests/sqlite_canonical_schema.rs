@@ -93,8 +93,10 @@ fn sqlite_persistence() -> Arc<SqliteWorkflowPersistence> {
         .query_row("PRAGMA ignore_check_constraints", [], |r| r.get(0))
         .unwrap();
     assert_eq!(ignoring, 0, "CHECK constraints must be enforced");
-    let p = SqliteWorkflowPersistence::open_checked(Arc::new(Mutex::new(conn))).unwrap();
+    let conn = Arc::new(Mutex::new(conn));
+    let p = SqliteWorkflowPersistence::open_checked(Arc::clone(&conn)).unwrap();
     p.migrate().unwrap();
+    runkon_test_support::sql::record_shared(&conn);
     Arc::new(p)
 }
 

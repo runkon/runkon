@@ -51,8 +51,11 @@ fn in_memory() -> Handles {
     }
 }
 
+/// A store on a connection to `path` as `open` makes it, whose SQL the query plan check
+/// records.
 fn open(path: &Path) -> SqlitePoolStore {
-    SqlitePoolStore::open(path, specs()).expect("open")
+    SqlitePoolStore::open_checked(runkon_test_support::sql::file_shared(path), specs())
+        .expect("open")
 }
 
 /// Two connections to one file, as two processes have.

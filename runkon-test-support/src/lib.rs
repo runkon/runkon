@@ -3,7 +3,8 @@
 //! conformance suite ([`pool_store_conformance!`]), the queue store conformance suite
 //! ([`queue_store_conformance!`]), the runner store conformance suite
 //! ([`runner_store_conformance!`]) and their [`FakeClock`], and the run fixtures of the runs'
-//! operations and routes ([`run_fixtures!`]).
+//! operations and routes ([`run_fixtures!`]), and the SQLite connections whose SQL the query
+//! plan check records ([`sql`]).
 //!
 //! A probe test re-runs its own test binary with a pipe holding [`STDIN_PAYLOAD`] as stdin.
 //! In that child it spawns the code under test, then checks the payload is still unread.
@@ -16,6 +17,7 @@ pub mod process;
 mod queue_store_conformance;
 mod run_fixtures;
 mod runner_store_conformance;
+pub mod sql;
 
 pub use clock::FakeClock;
 
