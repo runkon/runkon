@@ -170,6 +170,12 @@ fn resolve_gate_options(state: &ExecutionState, node: &GateNode) -> Result<Vec<G
 /// `gate_resolver:<gate_type>`.
 pub const GATE_RESOLVER_ACTOR_PREFIX: &str = "gate_resolver";
 
+/// The actor recorded when a `GateResolver` decides a gate of `kind`:
+/// `gate_resolver:<gate_type>`.
+pub fn gate_resolver_actor(kind: &crate::dsl::GateKind) -> String {
+    format!("{GATE_RESOLVER_ACTOR_PREFIX}:{kind}")
+}
+
 /// A gate's value for `{{gate_feedback}}`: non-empty selections joined with ", ", else its
 /// feedback.
 pub(crate) fn gate_feedback_value(
@@ -401,7 +407,7 @@ fn poll_resolver(
             return None;
         }
     }
-    let actor = format!("{GATE_RESOLVER_ACTOR_PREFIX}:{}", node.gate_type);
+    let actor = gate_resolver_actor(&node.gate_type);
     match poll {
         GatePoll::Approved(feedback) => {
             let recorded = state.persistence.approve_gate(
@@ -1468,6 +1474,36 @@ mod tests {
         let step = gate_step(&cp, &run_id);
         assert_eq!(step.gate_approved_by.as_deref(), Some("alice"));
         assert_eq!(step.status, WorkflowStepStatus::Completed);
+    }
+
+    #[test]
+    fn a_manual_rejection_of_a_resolver_gate_fails_it() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let cp2 = Arc::clone(&cp);
+        let rid = run_id.clone();
+        // At its first poll, "alice" rejects the gate while the resolver still waits.
+        let (polls, _seen) = install_resolver(&mut state, move |n, params| {
+            if n == 1 {
+                assert_eq!(
+                    cp2.reject_gate(
+                        &rid,
+                        &params.step_id,
+                        "alice",
+                        Some("flaky check"),
+                        chrono::Utc::now()
+                    )
+                    .unwrap(),
+                    GateAnswer::Recorded
+                );
+            }
+            GatePoll::Pending
+        });
+        let err = execute_gate(&mut state, &pr_checks_node(), 0).unwrap_err();
+        assert!(err.to_string().contains("flaky check"), "{err}");
+        assert!(polls.load(Ordering::SeqCst) >= 1);
+        let step = gate_step(&cp, &run_id);
+        assert_eq!(step.gate_approved_by.as_deref(), Some("alice"));
+        assert_eq!(step.status, WorkflowStepStatus::Failed);
     }
 
     #[test]
