@@ -1471,6 +1471,36 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_rejection_of_a_resolver_gate_fails_it() {
+        let (mut state, cp, run_id) = make_state(VecSink::new());
+        let cp2 = Arc::clone(&cp);
+        let rid = run_id.clone();
+        // At its first poll, "alice" rejects the gate while the resolver still waits.
+        let (polls, _seen) = install_resolver(&mut state, move |n, params| {
+            if n == 1 {
+                assert_eq!(
+                    cp2.reject_gate(
+                        &rid,
+                        &params.step_id,
+                        "alice",
+                        Some("flaky check"),
+                        chrono::Utc::now()
+                    )
+                    .unwrap(),
+                    GateAnswer::Recorded
+                );
+            }
+            GatePoll::Pending
+        });
+        let err = execute_gate(&mut state, &pr_checks_node(), 0).unwrap_err();
+        assert!(err.to_string().contains("flaky check"), "{err}");
+        assert!(polls.load(Ordering::SeqCst) >= 1);
+        let step = gate_step(&cp, &run_id);
+        assert_eq!(step.gate_approved_by.as_deref(), Some("alice"));
+        assert_eq!(step.status, WorkflowStepStatus::Failed);
+    }
+
+    #[test]
     fn a_decision_on_a_cancelled_run_cancels_the_gate() {
         let (mut state, cp, _run_id) = make_state(VecSink::new());
         cp.set_cancelled(true);

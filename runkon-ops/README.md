@@ -72,7 +72,7 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 
 ### Runs
 
-`RunOps::new(runs, pools)` works on the workflow store and the pool store the engines use, from any process. `with_queue(queue_ops)` adds the queue, for `resume` of queued runs, for whether a runner is live, and for parked items in `needs_person`. `with_resume(hook)` adds the host's resume of any other run: `RunOps` checks the run, and the hook starts its engine.
+`RunOps::new(runs, pools)` works on the workflow store and the pool store the engines use, from any process. `with_queue(queue_ops)` adds the queue, for `resume` of queued runs, for whether a runner is live, and for parked items in `needs_person`. `with_resume(hook)` adds the host's resume of any other run: `RunOps` checks the run, and the hook starts its engine. `with_person_answers(allowed)` lets a person answer gates a resolver decides.
 
 | Operation | What it returns | Refusals |
 |---|---|---|
@@ -87,7 +87,7 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 
 - **The lease token is never shown.** A `RunView` is a chosen set of fields, without the lease token, generation, inputs or definition snapshot; a `StepView` leaves out the step's outputs.
 - **An answer names its run and step.** The store checks that the step is a waiting gate of that run in the same write, so of two answers the first is kept and the second refused as `gate_not_waiting`, with the gate's `status` in the refusal. An answer to another run's step, or to an earlier gate of the same run, changes nothing.
-- **Only a person's gate is answered.** A `pr_approval`, `pr_checks` or `quality` gate is decided by its resolver, so an answer to it is refused as `gate_not_for_person`.
+- **Only a person's gate is answered, unless the host allows more.** A `pr_approval`, `pr_checks` or `quality` gate is decided by its resolver, so an answer to it is refused as `gate_not_for_person`. With `with_person_answers(allowed)` a host lets a person answer such gates too: `ResolverGateAnswers::All`, or `ResolverGateAnswers::only([GateKind::PrChecks])` for the kinds it names. The answer is then written as a person's gate's is: whichever of the person's and the resolver's answers is stored first is kept, the other changes nothing, `gate_approved_by` names the person, and the engine goes on from it or fails the gate. `needs_person` still doesn't list such a gate, which waits for its resolver. A `quality` gate never waits, so an answer to it is refused as `gate_not_waiting`.
 - **Who answers** is the caller's `by`, recorded as the gate's `approved_by`, never part of the request.
 - **`cancel`** writes `cancelling` with the reason. An engine holding the run, in any process, ends it at its next step boundary or gate poll, and a live runner ends one that no engine holds. With neither, the operation ends the run and the runs under it itself, and frees their pool places, through `runkon_queue::cancel::RunEnder`.
 - **`resume`: runkon owns the rules, the host owns the process.** A run resumes through the root of its tree. When the root is an open queue item's current run, the resume is a retry of the parked item with `ResumeFrom`, and the runner resumes it; a `host` value is refused as `invalid_request`. Any other run goes to the hook given with `with_resume`, with the stored root run and the `ResumeRun` as it came, `host` included, once `RunOps` has checked it:

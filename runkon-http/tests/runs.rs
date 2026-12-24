@@ -10,10 +10,11 @@ use axum::Router;
 use chrono::{Duration, Utc};
 use common::{empty, json_request, request, send, Events, Fixed, Reply};
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
+use runkon_flow::dsl::GateKind;
 use runkon_flow::status::WorkflowRunStatus;
-use runkon_flow::traits::persistence::WorkflowPersistence;
+use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
 use runkon_http::{read_only, with_changes, Action, HttpConfig, Operation, Ops};
-use runkon_ops::{PoolOps, Refusal, RefusalCode, ResumeRun, RunOps};
+use runkon_ops::{PoolOps, Refusal, RefusalCode, ResolverGateAnswers, ResumeRun, RunOps};
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
 use serde_json::{json, Value};
 
@@ -292,6 +293,49 @@ async fn a_gate_is_answered_as_the_caller_and_a_second_answer_is_a_conflict() {
     .await;
     assert_eq!((reply.status, reply.code()), (409, "gate_not_waiting"));
     assert_eq!(reply.body["status"], "completed");
+}
+
+#[tokio::test]
+async fn a_resolver_gate_is_answered_only_when_the_host_allows_it() {
+    let runs = Runs::new();
+    let run = runs.run("ticket-to-pr", None);
+    runs.set_status(&run, WorkflowRunStatus::Waiting);
+    let info = GateStepInfo {
+        gate_type: GateKind::PrChecks,
+        ..person_gate(vec![])
+    };
+    let gate =
+        run_fixtures::waiting_step(runs.runs.as_ref(), &run, "checks", Some(info), Utc::now());
+    let path = format!("/runs/{run}/gates/{gate}");
+    let answer = json!({ "decision": "approve", "feedback": "flaky" });
+
+    let refusing = runs.changes(Fixed::yes());
+    let reply = send(&refusing, json_request("POST", &path, &answer)).await;
+    assert_eq!((reply.status, reply.code()), (422, "gate_not_for_person"));
+
+    let ops =
+        runs.ops_with(|r| r.with_person_answers(ResolverGateAnswers::only([GateKind::PrChecks])));
+    let allowing = with_changes(ops, HttpConfig::default(), Fixed::yes());
+    let reply = send(&allowing, json_request("POST", &path, &answer)).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(reply.body["gate"]["answer"]["decision"], "approve");
+    assert_eq!(reply.body["gate"]["answer"]["by"], "ann");
+    assert_eq!(reply.body["gate"]["answer"]["feedback"], "flaky");
+    let step = runs
+        .runs
+        .get_steps(&run)
+        .unwrap()
+        .into_iter()
+        .find(|step| step.id == gate)
+        .unwrap();
+    assert_eq!(step.gate_approved_by.as_deref(), Some("ann"));
+
+    let reply = send(
+        &allowing,
+        json_request("POST", &path, &json!({ "decision": "reject" })),
+    )
+    .await;
+    assert_eq!((reply.status, reply.code()), (409, "gate_not_waiting"));
 }
 
 #[tokio::test]

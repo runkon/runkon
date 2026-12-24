@@ -10,11 +10,13 @@ use runkon_flow::dsl::GateKind;
 use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
+use runkon_flow::executors::gate::GATE_RESOLVER_ACTOR_PREFIX;
 use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
+use runkon_flow::traits::{GateAnswer, GateApprovalState, GateDecisionStore};
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 use runkon_ops::{
     AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, QueueOps, Refusal,
-    RefusalCode, ResumeRun, RunOps, RunQuery, RunResumed,
+    RefusalCode, ResolverGateAnswers, ResumeRun, RunOps, RunQuery, RunResumed,
 };
 use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
@@ -164,6 +166,15 @@ impl Setup {
         self.waiting_step(run, "sign_off", Some(person_gate(vec![])))
     }
 
+    /// A waiting gate of `run` that a resolver of `kind` decides.
+    fn resolver_gate(&self, run: &str, kind: GateKind) -> String {
+        let info = GateStepInfo {
+            gate_type: kind,
+            ..person_gate(vec![])
+        };
+        self.waiting_step(run, "checks", Some(info))
+    }
+
     fn step(&self, run: &str, step: &str) -> WorkflowRunStep {
         self.runs
             .get_steps(run)
@@ -305,6 +316,11 @@ on_every_store!(
     selections_must_be_the_gates_options,
     an_answer_needs_a_step_and_a_run,
     a_gate_a_resolver_decides_is_not_answered,
+    a_person_answers_a_resolver_gate_when_allowed,
+    a_resolver_gate_not_named_is_refused,
+    a_second_answer_to_an_allowed_resolver_gate_changes_nothing,
+    a_person_answer_after_the_resolvers_changes_nothing,
+    an_allowed_resolver_gate_is_not_listed_as_needing_a_person,
     a_listed_run_is_held_while_its_lease_lasts,
     a_gate_is_read_while_it_waits,
     the_answer_says_what_the_run_waits_for_next,
@@ -486,11 +502,7 @@ fn a_gate_a_resolver_decides_is_not_answered(open: Open) {
     let ops = s.ops();
     let run = s.run();
     for kind in [GateKind::PrChecks, GateKind::PrApproval] {
-        let info = GateStepInfo {
-            gate_type: kind,
-            ..person_gate(vec![])
-        };
-        let gate = s.waiting_step(&run, "checks", Some(info));
+        let gate = s.resolver_gate(&run, kind);
         for answer in [AnswerGate::approve(), AnswerGate::reject()] {
             let refused = refusal(ops.answer_gate(&run, &gate, &answer, "ann", now()));
             assert_eq!(refused.code, RefusalCode::GateNotForPerson);
@@ -499,6 +511,192 @@ fn a_gate_a_resolver_decides_is_not_answered(open: Open) {
         assert_eq!(row.status, WorkflowStepStatus::Waiting);
         assert!(row.gate_approved_by.is_none());
     }
+}
+
+/// The resolver's own actor, as the engine records it for a gate of `kind`.
+fn resolver_actor(kind: &GateKind) -> String {
+    format!("{GATE_RESOLVER_ACTOR_PREFIX}:{kind}")
+}
+
+/// Whether the engine reads `state` as the decision `decision`.
+fn is_decision(state: &GateApprovalState, decision: GateDecision) -> bool {
+    match decision {
+        GateDecision::Approve => matches!(state, GateApprovalState::Approved { .. }),
+        GateDecision::Reject => matches!(state, GateApprovalState::Rejected { .. }),
+    }
+}
+
+/// With the opt-in, a person's answer to a resolver gate is stored as a person's gate's is,
+/// so the engine, which reads `get_gate_approval`, goes on from it or fails the gate.
+fn a_person_answers_a_resolver_gate_when_allowed(open: Open) {
+    let s = open();
+    for kind in [GateKind::PrChecks, GateKind::PrApproval] {
+        for allowed in [
+            ResolverGateAnswers::All,
+            ResolverGateAnswers::only([kind.clone()]),
+        ] {
+            let ops = s.ops().with_person_answers(allowed.clone());
+            for decision in [GateDecision::Approve, GateDecision::Reject] {
+                let answer = match decision {
+                    GateDecision::Approve => AnswerGate::approve(),
+                    GateDecision::Reject => AnswerGate::reject(),
+                }
+                .with_feedback("flaky");
+
+                // A person's gate, answered the same way in the same store.
+                let person_run = s.run();
+                let person = s.gate(&person_run);
+                let expected = ops
+                    .answer_gate(&person_run, &person, &answer, "ann", now())
+                    .expect("a person's gate");
+
+                let run = s.run();
+                let gate = s.resolver_gate(&run, kind.clone());
+                let answered = ops
+                    .answer_gate(&run, &gate, &answer, "ann", now())
+                    .unwrap_or_else(|e| panic!("{kind} with {allowed:?}: {e:?}"));
+                assert_eq!(answered.gate.status, expected.gate.status, "{kind}");
+                assert_eq!(answered.run.status, expected.run.status, "{kind}");
+                assert_eq!(answered.next, expected.next, "{kind}");
+                let view = answered.gate.answer.expect("an answer");
+                assert_eq!(view.decision, decision);
+                assert_eq!(view.by.as_deref(), Some("ann"));
+
+                let row = s.step(&run, &gate);
+                assert_eq!(row.status, s.step(&person_run, &person).status);
+                assert_eq!(row.gate_approved_by.as_deref(), Some("ann"));
+                assert_eq!(row.gate_feedback.as_deref(), Some("flaky"));
+                let state = s.runs.get_gate_approval(&gate).expect("get_gate_approval");
+                assert!(is_decision(&state, decision), "{kind}: {state:?}");
+            }
+        }
+    }
+}
+
+fn a_resolver_gate_not_named_is_refused(open: Open) {
+    let s = open();
+    let ops = s
+        .ops()
+        .with_person_answers(ResolverGateAnswers::only([GateKind::PrChecks]));
+    let run = s.run();
+    let gate = s.resolver_gate(&run, GateKind::PrApproval);
+    for answer in [AnswerGate::approve(), AnswerGate::reject()] {
+        let refused = refusal(ops.answer_gate(&run, &gate, &answer, "ann", now()));
+        assert_eq!(refused.code, RefusalCode::GateNotForPerson);
+    }
+    let row = s.step(&run, &gate);
+    assert_eq!(row.status, WorkflowStepStatus::Waiting);
+    assert!(row.gate_approved_by.is_none());
+    assert!(matches!(
+        s.runs.get_gate_approval(&gate).expect("get_gate_approval"),
+        GateApprovalState::Pending
+    ));
+}
+
+/// A person answers first: a second person's answer is refused, and the resolver's own
+/// write, as the engine makes it, is ignored. The first answer is kept.
+fn a_second_answer_to_an_allowed_resolver_gate_changes_nothing(open: Open) {
+    let s = open();
+    let ops = s.ops().with_person_answers(ResolverGateAnswers::All);
+    let kind = GateKind::PrChecks;
+    let resolver = resolver_actor(&kind);
+    let run = s.run();
+    let gate = s.resolver_gate(&run, kind);
+    let first = ops
+        .answer_gate(
+            &run,
+            &gate,
+            &AnswerGate::approve().with_feedback("flaky"),
+            "ann",
+            now(),
+        )
+        .expect("the first answer");
+    let status = first.gate.status.clone();
+
+    let refused = refusal(ops.answer_gate(&run, &gate, &AnswerGate::reject(), "bob", now()));
+    assert_eq!(refused.code, RefusalCode::GateNotWaiting);
+    assert_eq!(refused.status.as_deref(), Some(status.to_string().as_str()));
+
+    let written = s
+        .runs
+        .reject_gate(&run, &gate, &resolver, Some("red"), now())
+        .expect("reject_gate");
+    assert_eq!(
+        written,
+        GateAnswer::NotWaiting {
+            status: status.clone()
+        }
+    );
+    let written = s
+        .runs
+        .approve_gate(&run, &gate, &resolver, None, None, now())
+        .expect("approve_gate");
+    assert_eq!(
+        written,
+        GateAnswer::NotWaiting {
+            status: status.clone()
+        }
+    );
+
+    let row = s.step(&run, &gate);
+    assert_eq!(row.status, status);
+    assert_eq!(row.gate_approved_by.as_deref(), Some("ann"));
+    assert_eq!(row.gate_feedback.as_deref(), Some("flaky"));
+    assert!(matches!(
+        s.runs.get_gate_approval(&gate).expect("get_gate_approval"),
+        GateApprovalState::Approved { .. }
+    ));
+}
+
+/// The resolver's decision is stored first: a person's answer is refused and changes
+/// nothing.
+fn a_person_answer_after_the_resolvers_changes_nothing(open: Open) {
+    let s = open();
+    let ops = s.ops().with_person_answers(ResolverGateAnswers::All);
+    let kind = GateKind::PrChecks;
+    let resolver = resolver_actor(&kind);
+    let run = s.run();
+    let gate = s.resolver_gate(&run, kind);
+    let written = s
+        .runs
+        .reject_gate(&run, &gate, &resolver, Some("red"), now())
+        .expect("reject_gate");
+    assert_eq!(written, GateAnswer::Recorded);
+    let status = s.step(&run, &gate).status;
+
+    for answer in [AnswerGate::approve(), AnswerGate::reject()] {
+        let refused = refusal(ops.answer_gate(&run, &gate, &answer, "ann", now()));
+        assert_eq!(refused.code, RefusalCode::GateNotWaiting);
+        assert_eq!(refused.status.as_deref(), Some(status.to_string().as_str()));
+    }
+
+    let row = s.step(&run, &gate);
+    assert_eq!(row.status, status);
+    assert_eq!(row.gate_approved_by.as_deref(), Some(resolver.as_str()));
+    assert_eq!(row.gate_feedback.as_deref(), Some("red"));
+    assert!(matches!(
+        s.runs.get_gate_approval(&gate).expect("get_gate_approval"),
+        GateApprovalState::Rejected { .. }
+    ));
+}
+
+/// A resolver gate waits for its resolver: a person may answer it, but isn't asked to.
+fn an_allowed_resolver_gate_is_not_listed_as_needing_a_person(open: Open) {
+    let s = open();
+    let ops = s.ops().with_person_answers(ResolverGateAnswers::All);
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Waiting);
+    let checks = s.resolver_gate(&run, GateKind::PrChecks);
+    let person = s.gate(&run);
+
+    let tasks = ops.needs_person(now()).expect("needs_person").tasks;
+    let listed: Vec<_> = tasks
+        .iter()
+        .filter_map(|task| task.gate.as_ref())
+        .map(|gate| gate.step_id.clone())
+        .collect();
+    assert_eq!(listed, [person], "{tasks:?}");
+    assert!(!listed.contains(&checks));
 }
 
 fn a_listed_run_is_held_while_its_lease_lasts(open: Open) {
