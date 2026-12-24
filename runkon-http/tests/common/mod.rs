@@ -103,6 +103,12 @@ pub struct TicketDetail {
 pub struct Tickets;
 
 /// The test host's refusal.
+/// The longest note [`Tickets`] takes on a being-fixed mark, in characters.
+pub const MAX_NOTE: usize = 200;
+
+/// How long a being-fixed mark of [`Tickets`] may last, in days.
+pub const MAX_MARK_DAYS: i64 = 7;
+
 pub fn not_allowed(why: &str) -> Refusal {
     Refusal::new(RefusalCode::NotAllowed, why)
 }
@@ -130,6 +136,14 @@ impl OpsHost<Ticket> for Tickets {
             ItemAction::SetAfter {
                 then: Some(option), ..
             } if closes(option) => Err(not_allowed("tickets are closed in the tracker")),
+            ItemAction::MarkBeingFixed { note, .. } if note.chars().count() > MAX_NOTE => {
+                Err(not_allowed("a note is at most 200 characters"))
+            }
+            ItemAction::MarkBeingFixed { until, .. }
+                if *until > Utc::now() + Duration::days(MAX_MARK_DAYS) =>
+            {
+                Err(not_allowed("a mark lasts at most 7 days"))
+            }
             _ => Ok(()),
         }
     }

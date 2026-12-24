@@ -1,6 +1,7 @@
 //! [`QueueOps`]' changes: add, move, remove, retry, hold and mark items, and pause, stop and
 //! ask the runner. Each checks what runkon checks and what the host's [`OpsHost::may`] adds,
-//! and tries again when another process wrote the item in between.
+//! stores the host's own edit from [`OpsHost::change`] in the same write as runkon's change
+//! of an item, and tries again when another process wrote the item in between.
 
 use std::collections::HashSet;
 use std::str::FromStr;
@@ -79,7 +80,7 @@ where
 
 impl<P, H> QueueOps<P, H>
 where
-    P: DeserializeOwned,
+    P: Serialize + DeserializeOwned,
     H: OpsHost<P>,
 {
     /// Move `items` as one block, in the order given, to `place`. Every other item keeps its
@@ -348,7 +349,12 @@ where
             stored
                 .mark_being_fixed(request.note.clone(), by.clone(), request.until, now)
                 .map_err(OpError::during(format!("mark_being_fixed: item {item}")))?;
-            Ok((ItemAction::MarkBeingFixed, ()))
+            let action = ItemAction::MarkBeingFixed {
+                by: by.clone(),
+                note: request.note.clone(),
+                until: request.until,
+            };
+            Ok((action, ()))
         })?;
         self.changed(&stored, now)
     }
@@ -574,9 +580,11 @@ where
         }
     }
 
-    /// Read `item`, let `decide` check it and change a copy, ask the host, and write the copy
-    /// fenced by the revision read. A stale write starts the next try, which reads and checks
-    /// everything again. A copy that `decide` left as it was isn't written.
+    /// Read `item`, let `decide` check it and change a copy, ask the host whether it may, let
+    /// the host change the copy too ([`OpsHost::change`]), and write the copy fenced by the
+    /// revision read, in one write. A stale write starts the next try, which reads, checks and
+    /// asks everything again. A copy that `decide` left as it was isn't written, and the host
+    /// isn't asked to change it.
     ///
     /// Returns the item as stored after the write, and what `decide` returned with the action.
     fn change_item<T>(
@@ -609,6 +617,9 @@ where
             if changed == read {
                 return Ok(Try::Done((read, value)));
             }
+            if let Some(action) = &action {
+                changed = self.host_change(action, &read, changed, item)?;
+            }
             match self.stores.queue.update(&changed, now) {
                 Ok(Fenced::Applied(stored)) => Ok(Try::Done((stored, value))),
                 Ok(Fenced::Stale) => Ok(Try::Again),
@@ -616,6 +627,54 @@ where
                 Err(error) => Err(OpError::during(format!("updating item {item}"))(error)),
             }
         })
+    }
+
+    /// `changed`, runkon's change of `read` for `action`, with the host's own edit
+    /// ([`OpsHost::change`]). Fails when the host changed what belongs to the store or the
+    /// item's identity.
+    fn host_change(
+        &self,
+        action: &ItemAction,
+        read: &StoredItem,
+        changed: StoredItem,
+        item: &str,
+    ) -> Result<StoredItem, OpError> {
+        let before: QueueItem<P> = decode(read)?;
+        let mut after: QueueItem<P> = decode(&changed)?;
+        let what = format!("item {item}: encoding the host's change");
+        // The payload as it reads back before the host's edit, to tell whether it edited it.
+        let unedited =
+            serde_json::to_value(&after.payload).map_err(OpError::during(what.as_str()))?;
+        self.host.change(action, &before, &mut after)?;
+        let touched = if after.id != changed.id {
+            Some("id")
+        } else if after.revision != changed.revision {
+            Some("revision")
+        } else if after.created_at != changed.created_at {
+            Some("creation time")
+        } else if after.claim != changed.claim || after.claim_generation != changed.claim_generation
+        {
+            Some("claim")
+        } else {
+            None
+        };
+        if let Some(field) = touched {
+            return Err(OpError::failed(format!(
+                "the host's change of item {item} changed its {field}; only the payload, \
+                 phase, park, hold and marks may change"
+            )));
+        }
+        let edited = after.encode().map_err(OpError::during(what))?;
+        // A payload the host didn't edit keeps its JSON as stored, also when it doesn't read
+        // back the same.
+        if edited.payload == unedited {
+            Ok(QueueItem {
+                payload: changed.payload,
+                ..edited
+            })
+        } else {
+            Ok(edited)
+        }
     }
 
     /// The result of a change to `stored`: its view, with what it waits for now.
