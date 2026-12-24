@@ -16,15 +16,16 @@ use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
 use runkon_flow::traits::{GateAnswer, GateApprovalState};
 use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 use runkon_ops::{
-    AnswerGate, GateDecision, ItemText, NextWait, NoAdd, OpError, OpsHost, PlannedResume, QueueOps,
-    Refusal, RefusalCode, ResolverGateAnswers, ResumeRun, RunOps, RunQuery, RunResumed,
+    AnswerGate, GateDecision, ItemFilter, ItemText, NextWait, NoAdd, OpError, OpsHost,
+    PlannedResume, QueueOps, Refusal, RefusalCode, ResolverGateAnswers, ResumeRun, RunOps,
+    RunQuery, RunResumed,
 };
 use runkon_pool::{Holder, InMemoryPoolStore, PoolKey, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
     Fenced, InMemoryQueueStore, ItemLabel, NewItem, ParkReason, PhaseDef, PhaseLaunch, PhaseName,
     PhaseState, PhaseStep, Phases, QueueError, QueueHost, QueueItem, QueueStore, RetryOption,
     RunResume, RunStart, Runner, RunnerClaim, RunnerConfig, RunnerInfo, RunnerStore, RunnerStores,
-    SqliteQueueStore, StoredItem,
+    SqliteQueueStore, StoredItem, Wait,
 };
 use runkon_test_support::FakeClock;
 use serde::{Deserialize, Serialize};
@@ -365,6 +366,7 @@ on_every_store!(
     an_item_with_a_base_conflict_needs_no_person,
     a_pause_of_a_tree_no_engine_holds_takes_effect_at_once,
     a_pause_of_a_held_run_waits_for_its_engine_and_a_resume_takes_it_back,
+    a_queue_listing_shows_the_pause_of_the_paused_item_only,
     a_pause_of_an_ended_or_cancelling_run_is_refused,
     a_paused_run_outside_the_queue_resumes_through_the_hook,
     a_cancel_ends_a_paused_run,
@@ -2127,4 +2129,58 @@ fn a_paused_queued_run_is_left_to_the_runner(open: Open) {
     // Still paused until the runner resumes it; the hook isn't called.
     assert!(is_paused(&s, &run));
     assert!(calls(&resumes).is_empty());
+}
+
+/// The wait of `item` in a listing of the queue.
+fn listed_wait(s: &Setup, item: &StoredItem) -> Option<Wait> {
+    let listed = s.queue_ops().list(ItemFilter::Open, now()).expect("list");
+    listed
+        .items
+        .into_iter()
+        .find(|row| row.id == item.id)
+        .expect("listed")
+        .wait
+}
+
+fn a_queue_listing_shows_the_pause_of_the_paused_item_only(open: Open) {
+    let s = open();
+    let paused_run = s.run();
+    let other_run = s.run();
+    let running_run = s.run();
+    for run in [&paused_run, &other_run] {
+        s.set_status(run, WorkflowRunStatus::Waiting);
+    }
+    s.set_status(&running_run, WorkflowRunStatus::Running);
+    s.lease(&running_run, now(), 3600);
+    let paused_item = s.item_running(1, &paused_run);
+    let other_item = s.item_running(2, &other_run);
+    let running_item = s.item_running(3, &running_run);
+    s.live_runner();
+
+    s.ops()
+        .pause(&paused_run, "ann", Some("upgrade the host"), now())
+        .expect("pause");
+    assert!(is_paused(&s, &paused_run));
+
+    match listed_wait(&s, &paused_item) {
+        Some(Wait::RunPaused(pause)) => {
+            assert_eq!(pause.run_id, paused_run);
+            assert_eq!(pause.by, "ann");
+            assert_eq!(pause.reason.as_deref(), Some("upgrade the host"));
+        }
+        other => panic!("expected the pause, got {other:?}"),
+    }
+    assert!(
+        !matches!(listed_wait(&s, &other_item), Some(Wait::RunPaused(_))),
+        "a waiting run nobody paused shows no pause"
+    );
+    // A run that isn't waiting shows no pause, even with a request stored on it.
+    s.ops()
+        .pause(&running_run, "bob", None, now())
+        .expect("request");
+    assert_eq!(s.status(&running_run), WorkflowRunStatus::Running);
+    assert!(
+        !matches!(listed_wait(&s, &running_item), Some(Wait::RunPaused(_))),
+        "a run that isn't waiting shows no pause"
+    );
 }
