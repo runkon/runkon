@@ -157,7 +157,9 @@ pub trait OpsHost<P>: Send + Sync {
     /// longer be resumed, a sign-off that is still missing.
     ///
     /// **Where it is used:** wherever the options are read, so a person sees and chooses
-    /// from the same list: the park of every [`ItemView`](crate::ItemView) (the list, one
+    /// from the same list: the park of every [`ItemView`](crate::ItemView) and its
+    /// [`wait`](crate::ItemView::wait) for a person about the park
+    /// ([`PersonRequest::Parked`](runkon_queue::PersonRequest::Parked)) (the list, one
     /// item, the result of every change, [`RunOps::needs_person`](crate::RunOps::needs_person)),
     /// [`retry`](crate::QueueOps::retry) with and without an option,
     /// [`set_after`](crate::QueueOps::set_after) of a parked item and

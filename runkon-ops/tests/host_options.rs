@@ -13,13 +13,13 @@ use chrono::Duration;
 use runkon_flow::status::WorkflowRunStatus;
 use runkon_flow::traits::persistence::{NewRun, RunStore};
 use runkon_ops::{
-    ItemAction, ItemFilter, ItemText, MarkBeingFixed, OpsHost, QueueOps, Refusal, RefusalCode,
+    ItemAction, ItemFilter, ItemText, ItemView, MarkBeingFixed, OpsHost, QueueOps, Refusal, RefusalCode,
     ResumeRun, RunOps, RunResumed, SetAfter,
 };
 use runkon_pool::PoolSpec;
 use runkon_queue::{
-    Fenced, NewItem, ParkReason, PhaseDef, PhaseName, PhaseState, PhaseStep, Phases, QueueItem,
-    RetryOption, StoredItem,
+    Fenced, NewItem, ParkReason, PersonRequest, PhaseDef, PhaseName, PhaseState, PhaseStep,
+    Phases, QueueItem, RetryOption, StoredItem, Wait,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -219,6 +219,9 @@ on_every_store!(
     a_resume_of_a_queued_run_is_refused_with_an_empty_list,
     needs_person_shows_the_hosts_options,
     the_stored_options_are_unchanged_after_a_refused_retry_and_a_being_fixed_mark,
+    the_wait_shows_the_hosts_options_in_the_list_one_item_and_a_change,
+    with_an_empty_list_the_wait_offers_no_retry,
+    without_an_answer_the_wait_shows_the_stored_options,
 );
 
 // ---------------------------------------------------------------------------------------
@@ -551,4 +554,67 @@ fn the_stored_options_are_unchanged_after_a_refused_retry_and_a_being_fixed_mark
     let stored = setup.get(&item).park.expect("parked");
     assert_eq!(stored.options, vec![RetryOption::CloseAsDone]);
     assert!(stored.being_fixed.is_some());
+}
+
+// ---------------------------------------------------------------------------------------
+// The wait
+
+/// The options of `view`'s wait for a person about its park.
+fn wait_options(view: &ItemView<u32>) -> Vec<RetryOption> {
+    match &view.wait {
+        Some(Wait::Person(PersonRequest::Parked { options, .. })) => options.clone(),
+        other => panic!("not waiting for a person about its park: {other:?}"),
+    }
+}
+
+/// The options of `view`'s park.
+fn park_options(view: &ItemView<u32>) -> Vec<RetryOption> {
+    view.park.as_ref().expect("parked").options.clone()
+}
+
+/// With the host answering `offer` about an item whose park stores only closing it, the
+/// wait and the park of its view both offer `expected`: in one item's view, in the list and
+/// in the result of a change that leaves it parked. The store keeps its own options.
+fn wait_matches_park(open: Open, offer: Option<Vec<RetryOption>>, expected: Vec<RetryOption>) {
+    let setup = open();
+    let item = setup.parked(1);
+    setup.host.offer(offer);
+    let ops = setup.ops();
+
+    let view = ops.get(&id(&item), now()).expect("get");
+    assert_eq!(park_options(&view), expected, "one item's park");
+    assert_eq!(wait_options(&view), expected, "one item's wait");
+
+    let list = ops.list(ItemFilter::Open, now()).expect("list");
+    let row = list
+        .items
+        .iter()
+        .find(|row| row.id == item.id)
+        .expect("listed");
+    assert_eq!(park_options(row), expected, "the row's park");
+    assert_eq!(wait_options(row), expected, "the row's wait");
+
+    // A change that keeps the item parked and waiting for a person: no mark to clear.
+    let changed = ops
+        .clear_being_fixed(&id(&item), now())
+        .expect("clear_being_fixed");
+    assert!(!changed.cleared);
+    assert_eq!(park_options(&changed.item), expected, "the change's park");
+    assert_eq!(wait_options(&changed.item), expected, "the change's wait");
+
+    // Shown, never stored.
+    assert_eq!(setup.get(&item), item);
+}
+
+fn the_wait_shows_the_hosts_options_in_the_list_one_item_and_a_change(open: Open) {
+    let offered = vec![RetryOption::StartOver, RetryOption::RunPhaseAgain];
+    wait_matches_park(open, Some(offered.clone()), offered);
+}
+
+fn with_an_empty_list_the_wait_offers_no_retry(open: Open) {
+    wait_matches_park(open, Some(Vec::new()), Vec::new());
+}
+
+fn without_an_answer_the_wait_shows_the_stored_options(open: Open) {
+    wait_matches_park(open, None, vec![RetryOption::CloseAsDone]);
 }

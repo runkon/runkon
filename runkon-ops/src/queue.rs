@@ -11,8 +11,8 @@ use runkon_pool::PoolStatus;
 use runkon_queue::{
     after_status, find_after_target, holds_or_waits, pool_line, queue_busy_in, wait_for, After,
     Attempt, BaseConflict, Blocker, BlockerStatus, Claim, Claimant, ItemId, ItemRef, Park, Pause,
-    PhaseName, PhaseState, Phases, PoolHold, PoolKey, QueueItem, RetryOption, RunnerRecord,
-    RunnerState, RunnerStores, SendBack, StartHold, StoredItem, Wait, WaitFacts,
+    PersonRequest, PhaseName, PhaseState, Phases, PoolHold, PoolKey, QueueItem, RetryOption,
+    RunnerRecord, RunnerState, RunnerStores, SendBack, StartHold, StoredItem, Wait, WaitFacts,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -36,7 +36,8 @@ use crate::host::{ItemText, OpsHost};
 /// [`list`](Self::list) reads the items once, the pools once ([`PoolStore::status`]), the
 /// runner once (and the pause once more when no runner ever started), and the runs once for
 /// [`busy`](QueueView::busy). After that it works from what it read, and asks the
-/// [`OpsHost`] about each row, and [`OpsHost::retry_options`] about each parked one.
+/// [`OpsHost`] about each row, and [`OpsHost::retry_options`] about each parked one, whose
+/// answer both its park and its wait for a person show.
 ///
 /// One exception: when the list of active runs is as long as a store's cap on it, `busy`
 /// reads each run the list left out on its own, as it may have been cut off. See
@@ -204,14 +205,21 @@ where
     }
 
     /// The view of `stored`, decoded as `item`, with `wait`: the host's text, and its park
-    /// with the options the host offers ([`offered`](Self::offered)).
+    /// with the options the host offers ([`offered`](Self::offered)). A wait for a person
+    /// about the park ([`PersonRequest::Parked`]) offers the same options as the park: the
+    /// host is asked once, and its answer is shown in both.
     fn item_view(
         &self,
         stored: &StoredItem,
         item: &QueueItem<P>,
-        wait: Option<Wait>,
+        mut wait: Option<Wait>,
     ) -> ItemView<H::ItemDetail> {
         let park = self.park_view(stored, item);
+        if let (Some(Wait::Person(PersonRequest::Parked { options, .. })), Some(shown)) =
+            (&mut wait, &park)
+        {
+            options.clone_from(&shown.options);
+        }
         item_view(stored, self.host.item(item), park, wait)
     }
 

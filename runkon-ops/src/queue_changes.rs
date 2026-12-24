@@ -201,7 +201,8 @@ where
     /// Retry the parked `item` with `option`, or with the park's recommended option when
     /// `None`. The retry clears the park, the item's `after` hold and its attempts.
     ///
-    /// The park offers the options [`OpsHost::retry_options`] answers, or the stored ones.
+    /// The park offers the options [`OpsHost::retry_options`] answers, or the stored ones,
+    /// the same its view's park and wait show.
     ///
     /// Refusals: `invalid_item_id`; `item_not_found`; `item_not_parked`;
     /// `option_not_offered`, whose message lists the options the park offers; the host's;
