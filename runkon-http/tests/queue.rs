@@ -286,14 +286,22 @@ async fn the_host_refuses_a_mark_by_its_note_and_its_time() {
     let reply = post(&router, &path, json!({ "note": note, "until": soon })).await;
     assert_eq!(reply.status, 409, "{}", reply.body);
     assert_eq!(reply.code(), "not_allowed");
-    assert!(reply.body["message"].as_str().unwrap().contains("200"), "{}", reply.body);
+    assert!(
+        reply.body["message"].as_str().unwrap().contains("200"),
+        "{}",
+        reply.body
+    );
 
     // And the time, and refuses one too far off.
     let far = Utc::now() + Duration::days(MAX_MARK_DAYS + 1);
     let reply = post(&router, &path, json!({ "note": "on it", "until": far })).await;
     assert_eq!(reply.status, 409, "{}", reply.body);
     assert_eq!(reply.code(), "not_allowed");
-    assert!(reply.body["message"].as_str().unwrap().contains("7 days"), "{}", reply.body);
+    assert!(
+        reply.body["message"].as_str().unwrap().contains("7 days"),
+        "{}",
+        reply.body
+    );
 
     let reply = send(&router, get(&format!("/queue/{PARKED_ITEM}"))).await;
     assert_eq!(reply.body["park"]["being_fixed"], json!(null));
@@ -302,7 +310,10 @@ async fn the_host_refuses_a_mark_by_its_note_and_its_time() {
     let note = "x".repeat(MAX_NOTE);
     let reply = post(&router, &path, json!({ "note": note, "until": soon })).await;
     assert_eq!(reply.status, 200, "{}", reply.body);
-    assert_eq!(reply.body["item"]["park"]["being_fixed"]["note"], note.as_str());
+    assert_eq!(
+        reply.body["item"]["park"]["being_fixed"]["note"],
+        note.as_str()
+    );
 }
 
 #[tokio::test]

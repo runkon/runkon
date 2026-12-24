@@ -17,9 +17,9 @@ use runkon_ops::{
 use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore, SqlitePoolStore};
 use runkon_queue::{
     AfterTarget, Claim, ClaimEnd, ClaimEnded, Claimant, Claimed, Fenced, InMemoryQueueStore,
-    ItemId, ItemRevision, NewItem, ParkReason, PhaseDef, PhaseName, PhaseState, PhaseStep,
-    Phases, Placement, QueueError, QueueItem, QueueStore, RememberedResult, RemoveOutcome,
-    RetryOption, RunnerStore, RunnerStores, SqliteQueueStore, StoredItem,
+    ItemId, ItemRevision, NewItem, ParkReason, PhaseDef, PhaseName, PhaseState, PhaseStep, Phases,
+    Placement, QueueError, QueueItem, QueueStore, RememberedResult, RemoveOutcome, RetryOption,
+    RunnerStore, RunnerStores, SqliteQueueStore, StoredItem,
 };
 use runkon_test_support::FakeClock;
 use serde::{Deserialize, Serialize};
@@ -218,7 +218,11 @@ impl Setup {
             updates: AtomicUsize::new(0),
             seen: Mutex::new(Vec::new()),
         });
-        let ops = QueueOps::new(self.stores_over(watched.clone()), phases(), self.host.clone());
+        let ops = QueueOps::new(
+            self.stores_over(watched.clone()),
+            phases(),
+            self.host.clone(),
+        );
         (ops, watched)
     }
 
@@ -263,8 +267,13 @@ impl Setup {
     fn marked(&self, number: u32) -> StoredItem {
         let item = self.parked(number);
         self.change(&item, |it| {
-            it.mark_being_fixed("on it", Some("ann".into()), now() + Duration::hours(1), now())
-                .expect("mark");
+            it.mark_being_fixed(
+                "on it",
+                Some("ann".into()),
+                now() + Duration::hours(1),
+                now(),
+            )
+            .expect("mark");
         })
     }
 
@@ -283,7 +292,12 @@ impl Setup {
     fn some_claim(&self) -> Claim {
         let other = self.ticket(99);
         self.queue
-            .claim(&other.id, &Claimant::agent("runner"), Duration::hours(1), now())
+            .claim(
+                &other.id,
+                &Claimant::agent("runner"),
+                Duration::hours(1),
+                now(),
+            )
             .expect("claim")
             .into_granted()
             .expect("granted")
@@ -589,8 +603,16 @@ fn a_retry_and_the_hosts_edit_arrive_in_one_write(open: Open) {
     for stored in &seen {
         let ticket: Ticket = serde_json::from_value(stored.payload.clone()).expect("a ticket");
         let retried = stored.park.is_none();
-        assert_eq!(retried, ticket.edited == 1, "a half-changed item: {stored:?}");
-        assert_eq!(retried, stored.base_conflict.is_some(), "a half-changed item: {stored:?}");
+        assert_eq!(
+            retried,
+            ticket.edited == 1,
+            "a half-changed item: {stored:?}"
+        );
+        assert_eq!(
+            retried,
+            stored.base_conflict.is_some(),
+            "a half-changed item: {stored:?}"
+        );
     }
     let stored = setup.get(&item);
     assert!(stored.park.is_none());
@@ -622,10 +644,17 @@ fn a_mark_and_the_hosts_edit_arrive_in_one_write(open: Open) {
             .park
             .as_ref()
             .is_some_and(|park| park.being_fixed.is_some());
-        assert_eq!(marked, ticket.edited == 7, "a half-changed item: {stored:?}");
+        assert_eq!(
+            marked,
+            ticket.edited == 7,
+            "a half-changed item: {stored:?}"
+        );
     }
     let stored = setup.get(&item);
-    let being_fixed = stored.park.and_then(|park| park.being_fixed).expect("marked");
+    let being_fixed = stored
+        .park
+        .and_then(|park| park.being_fixed)
+        .expect("marked");
     assert_eq!(being_fixed.note, "bumping the lock file");
     assert_eq!(setup.payload(&item).edited, 7);
 }
@@ -812,7 +841,12 @@ fn each_operation_calls_the_hook_with_its_action(open: Open) {
         assert_eq!(watched.updates(), 1, "{}", case.name);
         let stored = setup.get(&item);
         assert!((case.done)(&stored), "{}: runkon's change", case.name);
-        assert_eq!(setup.payload(&item).edited, 1, "{}: the host's edit", case.name);
+        assert_eq!(
+            setup.payload(&item).edited,
+            1,
+            "{}: the host's edit",
+            case.name
+        );
     }
 }
 
@@ -889,7 +923,10 @@ fn a_hook_that_changes_what_the_store_owns_fails_and_stores_nothing(open: Open) 
         let (ops, watched) = setup.watched();
 
         let failed = failure(ops.retry(&id(&item), None, now()));
-        assert!(failed.contains(&format!("changed its {field}")), "{field}: {failed}");
+        assert!(
+            failed.contains(&format!("changed its {field}")),
+            "{field}: {failed}"
+        );
         assert_eq!(setup.host.calls().len(), 1, "{field}");
         assert_eq!(watched.updates(), 0, "{field}");
         assert_eq!(setup.get(&item), item, "{field}");
@@ -944,7 +981,11 @@ fn the_other_operations_do_not_call_the_hook(open: Open) {
         .expect("move");
     ops.set_base_conflict(&first, vec!["Cargo.lock".into()], now())
         .expect("set_base_conflict");
-    assert!(ops.clear_base_conflict(&first, now()).expect("clear").cleared);
+    assert!(
+        ops.clear_base_conflict(&first, now())
+            .expect("clear")
+            .cleared
+    );
     ops.remove(&[first, id(&second)], now()).expect("remove");
 
     assert!(setup.host.calls().is_empty());
