@@ -136,13 +136,15 @@ impl OpsHost<Ticket> for Tickets {
             ItemAction::SetAfter {
                 then: Some(option), ..
             } if closes(option) => Err(not_allowed("tickets are closed in the tracker")),
-            ItemAction::MarkBeingFixed { note, .. } if note.chars().count() > MAX_NOTE => {
-                Err(not_allowed(&format!("a note is at most {MAX_NOTE} characters")))
-            }
+            ItemAction::MarkBeingFixed { note, .. } if note.chars().count() > MAX_NOTE => Err(
+                not_allowed(&format!("a note is at most {MAX_NOTE} characters")),
+            ),
             ItemAction::MarkBeingFixed { until, .. }
                 if *until > Utc::now() + Duration::days(MAX_MARK_DAYS) =>
             {
-                Err(not_allowed(&format!("a mark lasts at most {MAX_MARK_DAYS} days")))
+                Err(not_allowed(&format!(
+                    "a mark lasts at most {MAX_MARK_DAYS} days"
+                )))
             }
             _ => Ok(()),
         }
