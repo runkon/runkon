@@ -2272,7 +2272,7 @@ impl RunStore for SqliteWorkflowPersistence {
         request: &PauseRequest,
     ) -> Result<PauseWrite, EngineError> {
         let mut conn = self.lock()?;
-        let tx = conn.savepoint().map_err(db_err)?;
+        let tx = write_tx(&mut conn)?;
         let changed = tx
             .execute(
                 "UPDATE workflow_runs SET pause_requested_by = :by, pause_reason = :reason, \
@@ -2290,7 +2290,7 @@ impl RunStore for SqliteWorkflowPersistence {
         if changed > 0 {
             // The runner looks at the run: its item may give its place back.
             raise_wake(&tx)?;
-            tx.commit().map_err(db_err)?;
+            tx.commit()?;
             return Ok(PauseWrite::Requested);
         }
         let (status, pause) = tx
@@ -2311,7 +2311,7 @@ impl RunStore for SqliteWorkflowPersistence {
 
     fn clear_pause_request(&self, run_id: &str) -> Result<Option<PauseRequest>, EngineError> {
         let mut conn = self.lock()?;
-        let tx = conn.savepoint().map_err(db_err)?;
+        let tx = write_tx(&mut conn)?;
         let pause = tx
             .query_row(
                 "SELECT pause_requested_by, pause_reason, pause_requested_at \
@@ -2331,7 +2331,7 @@ impl RunStore for SqliteWorkflowPersistence {
             .map_err(db_err)?;
             // A queue runner resumes the item whose run was paused.
             raise_wake(&tx)?;
-            tx.commit().map_err(db_err)?;
+            tx.commit()?;
         }
         Ok(pause)
     }
@@ -5587,8 +5587,10 @@ mod tests {
     #[test]
     fn the_writers_work_inside_a_host_transaction_and_roll_back_with_it() {
         use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
-        use crate::traits::persistence::{FanOutItemStatus, FanOutItemUpdate, StepUpdate};
-        use crate::types::{PoolKey, WaitingOn};
+        use crate::traits::persistence::{
+            FanOutItemStatus, FanOutItemUpdate, PauseWrite, StepUpdate,
+        };
+        use crate::types::{PauseRequest, PoolKey, WaitingOn};
 
         let p = fresh_db();
         let now = chrono::Utc::now();
@@ -5681,6 +5683,22 @@ mod tests {
             .set_run_waiting(&run, "tok", generation, &waiting_on)
             .unwrap());
         assert!(p.clear_run_waiting(&run, "tok", generation).unwrap());
+        let pause = PauseRequest {
+            by: "me".into(),
+            reason: None,
+            requested_at: now.to_rfc3339(),
+        };
+        assert_eq!(
+            p.request_pause(&run, &pause).unwrap(),
+            PauseWrite::Requested
+        );
+        // A second request changes nothing and leaves the host's transaction open.
+        assert_eq!(
+            p.request_pause(&run, &pause).unwrap(),
+            PauseWrite::AlreadyRequested(pause.clone())
+        );
+        assert!(!p.lock().unwrap().is_autocommit());
+        assert_eq!(p.clear_pause_request(&run).unwrap(), Some(pause));
         assert_eq!(
             p.update_run_status_fenced(
                 &run,
