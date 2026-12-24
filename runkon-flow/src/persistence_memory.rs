@@ -253,6 +253,17 @@ fn run_holds_fence(run: &WorkflowRun, token: &str, generation: i64) -> bool {
     )
 }
 
+/// Whether an engine holds `run`'s lease at `now`: it has an owner whose `lease_until` is
+/// not before `now` (or can't be read). The rule `acquire_lease` takes a lease by.
+fn lease_held(run: &WorkflowRun, now: DateTime<Utc>) -> bool {
+    run.owner_token.is_some()
+        && !run.lease_until.as_deref().is_some_and(|until| {
+            chrono::DateTime::parse_from_rfc3339(until)
+                .map(|exp| exp < now)
+                .unwrap_or(false)
+        })
+}
+
 impl AncestorWaitStore for InMemoryStore {
     fn ancestor(&mut self, run_id: &str) -> Result<Option<AncestorState>, EngineError> {
         Ok(self.runs.get(run_id).map(|r| AncestorState {
@@ -337,7 +348,20 @@ impl InMemoryStore {
         if is_terminal {
             run.ended_at = Some(now.clone());
         }
-        self.close_pool_waits(run_id, &now);
+        self.after_status_write(run_id, &now, settle)?;
+        Ok(RunStatusWrite::Applied)
+    }
+
+    /// What every applied run-status write does after the run row: close the run's open
+    /// `pool` waits at `now`, settle its waiting steps when `settle` (a cancel), and
+    /// recompute its ancestors' waits.
+    fn after_status_write(
+        &mut self,
+        run_id: &str,
+        now: &str,
+        settle: bool,
+    ) -> Result<(), EngineError> {
+        self.close_pool_waits(run_id, now);
         if settle {
             for step in self
                 .steps
@@ -346,11 +370,38 @@ impl InMemoryStore {
             {
                 step.status = WorkflowStepStatus::Failed;
                 step.step_error = Some(crate::constants::STEP_ERROR_CANCELLED.to_string());
-                step.ended_at = Some(now.clone());
+                step.ended_at = Some(now.to_string());
             }
         }
-        recompute_ancestor_waits(self, run_id)?;
-        Ok(RunStatusWrite::Applied)
+        recompute_ancestor_waits(self, run_id)
+    }
+
+    /// [`RunStore::cancel_ended_run`]: cancel a `failed` or `stopped` run no engine holds
+    /// at `now`. The caller holds the store lock.
+    fn cancel_ended_run(
+        &mut self,
+        run_id: &str,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EngineError> {
+        let run = self
+            .runs
+            .get_mut(run_id)
+            .ok_or_else(|| run_not_found(run_id))?;
+        let ended = matches!(
+            run.status,
+            WorkflowRunStatus::Failed | WorkflowRunStatus::Stopped
+        );
+        if !ended || lease_held(run, now) {
+            return Ok(false);
+        }
+        let now = now.to_rfc3339();
+        run.status = WorkflowRunStatus::Cancelled;
+        run.error = Some(error.to_string());
+        run.waiting_on = None;
+        run.ended_at = Some(now.clone());
+        self.after_status_write(run_id, &now, true)?;
+        Ok(true)
     }
 
     /// Close every open `pool` wait of `run_id` at `now`.
@@ -747,6 +798,20 @@ impl RunStore for InMemoryWorkflowPersistence {
         generation: i64,
     ) -> Result<bool, EngineError> {
         self.lock()?.reopen_run(run_id, token, generation, None)
+    }
+
+    fn cancel_ended_run(
+        &self,
+        run_id: &str,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EngineError> {
+        let cancelled = self.lock()?.cancel_ended_run(run_id, error, now)?;
+        if cancelled {
+            // The run ended: its item can move on.
+            wake::raise(self.wake.as_ref());
+        }
+        Ok(cancelled)
     }
 
     fn set_run_waiting(
@@ -1279,15 +1344,7 @@ impl LeaseStore for InMemoryWorkflowPersistence {
             return Ok(None);
         };
 
-        let can_claim = match &run.owner_token {
-            None => true,
-            Some(t) if t == token => true,
-            Some(_) => run.lease_until.as_deref().is_some_and(|until| {
-                chrono::DateTime::parse_from_rfc3339(until)
-                    .map(|exp| exp < now)
-                    .unwrap_or(false)
-            }),
-        };
+        let can_claim = run.owner_token.as_deref() == Some(token) || !lease_held(run, now);
 
         if !can_claim {
             return Ok(None);

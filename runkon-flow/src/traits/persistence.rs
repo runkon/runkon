@@ -741,7 +741,9 @@ pub(crate) fn check_list_args(
 /// [`clear_run_waiting`](Self::clear_run_waiting) are compare-and-set on the owner token
 /// and generation. `set_run_waiting` with the same wait and `clear_run_waiting` on a run
 /// that isn't waiting are idempotent. `started_at` and `ended_at` come from the caller's
-/// `now`, and run ids are crate-made ULIDs.
+/// `now`, and run ids are crate-made ULIDs. A `failed` or `stopped` run leaves its
+/// status only through [`reopen_ended_run`](Self::reopen_ended_run) (fenced) or
+/// [`cancel_ended_run`](Self::cancel_ended_run) (guarded by the lease being free).
 pub trait RunStore: Send + Sync {
     /// Create a `pending` run with a new ULID id and `started_at = now`.
     fn create_run(&self, new_run: NewRun, now: DateTime<Utc>) -> Result<WorkflowRun, EngineError>;
@@ -886,7 +888,8 @@ pub trait RunStore: Send + Sync {
     /// [`update_run_status_fenced`](Self::update_run_status_fenced) (missing run: error;
     /// fence mismatch: `LeaseLost`).
     ///
-    /// The only way out of a terminal status. Changes the run only when its status is
+    /// One of the two ways out of a terminal status, with
+    /// [`cancel_ended_run`](Self::cancel_ended_run). Changes the run only when its status is
     /// `failed` or `stopped` (a `completed` or `cancelled` run is final): it becomes
     /// `running` and `ended_at`, `error`, `result_summary` and `waiting_on` are cleared,
     /// and its ancestors' waits are recomputed. Returns whether the run was reopened.
@@ -1010,6 +1013,46 @@ pub trait RunStore: Send + Sync {
     ) -> Result<bool, EngineError> {
         let _ = now;
         self.reopen_ended_run(run_id, token, generation)
+    }
+
+    /// Cancel a `failed` or `stopped` run that no engine holds, for a host that planned
+    /// to resume it (runkon-ops `RunOps::cancel`): the other way out of a terminal status,
+    /// beside [`reopen_ended_run`](Self::reopen_ended_run), and into one that is final.
+    ///
+    /// One atomic write (lock or transaction). Not fenced by a token, since the caller holds
+    /// no lease, but guarded:
+    ///
+    /// - a missing run is an `EngineError::Persistence`;
+    /// - the write applies only while the run is `failed` or `stopped` and no engine holds
+    ///   its lease: its `owner_token` is unset, or its `lease_until` is before `now`, the
+    ///   rule [`acquire_lease`](LeaseStore::acquire_lease) takes a
+    ///   lease by. Otherwise nothing is written and the result is `Ok(false)`: a
+    ///   `completed` or `cancelled` run, one that hasn't ended, and one a resume holds.
+    ///
+    /// An applied write sets `status = cancelled`, `error = error` and `ended_at = now`,
+    /// keeps `result_summary`, and clears `waiting_on`. In the same write, as an applied
+    /// `Cancelled` of [`update_run_status`](Self::update_run_status) does, the run's
+    /// `waiting` step rows become `failed` with `step_error = "cancelled"`, a store that
+    /// [records waits](Self::records_waits) closes the run's open `pool` rows at `now`,
+    /// and the run's ancestors' waits are recomputed. A store with a wake counter raises
+    /// it, as for any run that ends. The owner token and generation are left as they are.
+    /// Returns `Ok(true)` when the run was cancelled.
+    ///
+    /// A resume after it is refused: the run is `cancelled`, so
+    /// [`reopen_ended_run`](Self::reopen_ended_run) leaves it alone.
+    ///
+    /// The default returns an `EngineError::Persistence`, so a store written before this
+    /// method compiles unchanged; both built-in stores implement it.
+    fn cancel_ended_run(
+        &self,
+        run_id: &str,
+        error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, EngineError> {
+        let _ = (error, now);
+        Err(EngineError::Persistence(format!(
+            "cancel_ended_run: this store can't cancel the ended run {run_id}"
+        )))
     }
 }
 
