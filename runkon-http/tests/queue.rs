@@ -287,7 +287,7 @@ async fn the_host_refuses_a_mark_by_its_note_and_its_time() {
     assert_eq!(reply.status, 409, "{}", reply.body);
     assert_eq!(reply.code(), "not_allowed");
     assert!(
-        reply.body["message"].as_str().unwrap().contains("200"),
+        reply.body["message"].as_str().unwrap().contains(&MAX_NOTE.to_string()),
         "{}",
         reply.body
     );
@@ -298,7 +298,7 @@ async fn the_host_refuses_a_mark_by_its_note_and_its_time() {
     assert_eq!(reply.status, 409, "{}", reply.body);
     assert_eq!(reply.code(), "not_allowed");
     assert!(
-        reply.body["message"].as_str().unwrap().contains("7 days"),
+        reply.body["message"].as_str().unwrap().contains(&format!("{MAX_MARK_DAYS} days")),
         "{}",
         reply.body
     );
