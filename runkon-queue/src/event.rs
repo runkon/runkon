@@ -12,6 +12,7 @@ use crate::park::{ParkReason, RetryOption};
 use crate::phase::PhaseName;
 use crate::remember::RememberedOutcome;
 use crate::runner_store::PauseAllow;
+use crate::send_back::SendBack;
 
 /// Something that happened in the queue, for the host to deliver
 /// ([`QueueHost::notify`](crate::QueueHost::notify)).
@@ -112,6 +113,22 @@ pub enum QueueEvent {
         reason: ParkReason,
         /// What a person may do, the recommended option first.
         options: Vec<RetryOption>,
+    },
+    /// An item was sent back to an earlier phase, where it waits with no run
+    /// ([`RunVerdict::SendBack`](crate::RunVerdict::SendBack),
+    /// [`QueueItem::send_back`](crate::QueueItem::send_back)). Not sent for a send-back
+    /// past its phase's limit, which parks the item ([`ItemParked`](Self::ItemParked)).
+    #[serde(rename = "queue.item_sent_back")]
+    ItemSentBack {
+        /// The item.
+        item: ItemId,
+        /// The phase it was in.
+        from: PhaseName,
+        /// The phase it waits in now.
+        to: PhaseName,
+        /// The record stored on the item, the last of its
+        /// [`send_backs`](crate::QueueItem::send_backs).
+        record: SendBack,
     },
     /// A person retried a parked item.
     #[serde(rename = "queue.item_retried")]
@@ -254,6 +271,7 @@ impl QueueEvent {
             Self::PhaseRechecked { .. } => "queue.phase_rechecked",
             Self::ItemGated { .. } => "queue.item_gated",
             Self::ItemParked { .. } => "queue.item_parked",
+            Self::ItemSentBack { .. } => "queue.item_sent_back",
             Self::ItemRetried { .. } => "queue.item_retried",
             Self::ItemDone { .. } => "queue.item_done",
             Self::ItemRemoved { .. } => "queue.item_removed",
@@ -283,6 +301,7 @@ impl QueueEvent {
             | Self::PhaseRechecked { item, .. }
             | Self::ItemGated { item, .. }
             | Self::ItemParked { item, .. }
+            | Self::ItemSentBack { item, .. }
             | Self::ItemRetried { item, .. }
             | Self::ItemDone { item, .. }
             | Self::ItemRemoved { item }
@@ -352,6 +371,19 @@ mod tests {
                 item,
                 reason: ParkReason::Held { note: "n".into() },
                 options: vec![RetryOption::RunPhaseAgain],
+            },
+            QueueEvent::ItemSentBack {
+                item,
+                from: PhaseName::new("finish"),
+                to: PhaseName::new("run"),
+                record: crate::send_back::SendBack::record(
+                    PhaseName::new("finish"),
+                    PhaseName::new("run"),
+                    Some("r".into()),
+                    crate::test_util::t0(),
+                    crate::send_back::SendBackReason::new("base_moved", "the base moved")
+                        .with_details(serde_json::json!({ "files": ["a.rs"] })),
+                ),
             },
             QueueEvent::ItemRetried {
                 item,

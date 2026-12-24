@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::QueueError;
 use crate::event::QueueEvent;
 use crate::item::{ItemRef, QueueItem};
-use crate::phase::{PhaseDef, Phases};
+use crate::phase::{PhaseDef, PhaseName, Phases};
+use crate::send_back::SendBackReason;
 use crate::wait::BlockerStatus;
 
 /// The lowest priority the runner gives a waiter from the host's
@@ -138,6 +139,28 @@ pub enum RunVerdict {
     /// with its claim and place, start no other run, count no attempt, and ask again at
     /// every poll while the run stays ended.
     Wait,
+    /// Send the item back to the earlier phase `phase`, where it waits with no run and is
+    /// never parked on the way. The item gets a [`SendBack`](crate::SendBack) record of
+    /// `reason`, with the phase it came from, this run and the time, on its
+    /// [`send_backs`](crate::QueueItem::send_backs), which the host hands to the phase's
+    /// next run. The item's place and claim are given back, no attempt is counted, the
+    /// earlier phase starts with fresh attempts, the item keeps its position, and the phases
+    /// that run again reuse no [remembered](PhaseDef::remembered()) result on this pass.
+    /// Nothing is stored for this run's ending. A [`QueueEvent::ItemSentBack`] reports it.
+    ///
+    /// `phase` must be one of the item's phases and come before the current one, and
+    /// `reason`'s kind and text must not be empty. Otherwise the item is parked as
+    /// [`ParkReason::Failed`](crate::ParkReason::Failed) with the error
+    /// ([`QueueError::InvalidSendBack`]'s text). Past the phase's
+    /// [`max_send_backs`](PhaseDef::max_send_backs) the item is parked for a person instead,
+    /// as [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason`'s kind
+    /// and text. See [`send_back`](crate::send_back).
+    SendBack {
+        /// The earlier phase the item goes back to.
+        phase: PhaseName,
+        /// Why, which the record keeps.
+        reason: SendBackReason,
+    },
 }
 
 impl RunVerdict {
@@ -163,6 +186,19 @@ impl RunVerdict {
         Self::Advance {
             note: None,
             remember: false,
+        }
+    }
+
+    /// A [`SendBack`](Self::SendBack) to `phase` of `kind` with `text`, no details, going on
+    /// from the work that is there. Build a [`SendBackReason`] for details or a fresh start.
+    pub fn send_back(
+        phase: impl Into<PhaseName>,
+        kind: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        Self::SendBack {
+            phase: phase.into(),
+            reason: SendBackReason::new(kind, text),
         }
     }
 }
@@ -361,6 +397,11 @@ pub trait QueueHost<P>: Send + Sync {
 
     /// The workflow and inputs `item` runs in `phase`, called just before the queue starts
     /// the phase's run, after [`prepare`](Self::prepare).
+    ///
+    /// When the item was [sent back](RunVerdict::SendBack) to this phase, its
+    /// [`send_backs`](QueueItem::send_backs) (or
+    /// [`send_backs_to(phase)`](QueueItem::send_backs_to)) say why; pass them to the run, so
+    /// it doesn't end the same way again.
     ///
     /// An error stops the start, as one from [`prepare`](Self::prepare) does. What `prepare`
     /// says about a slow call and a lost runner lease holds here too. The default runs the
@@ -578,6 +619,10 @@ pub trait QueueHost<P>: Send + Sync {
     /// the runner while it holds the item's claim and place, before the item records the
     /// run as started.
     ///
+    /// The item's [`send_backs`](QueueItem::send_backs) are every time it was
+    /// [sent back](RunVerdict::SendBack), oldest first; they stay on the item through a
+    /// failed start, a failed run that runs again, and a restart of the runner.
+    ///
     /// Create the run record only (`RunStore::create_run`, `pending`): no process yet. The
     /// runner records the run on the item, then calls [`start_run`](Self::start_run). So a
     /// crash between the two leaves a pending run that the runner starts again, never a
@@ -652,6 +697,9 @@ pub trait QueueHost<P>: Send + Sync {
     /// item, but nothing is stored, and the park isn't checked again when the fingerprint
     /// changes.
     ///
+    /// [`RunVerdict::SendBack`] sends the item back to an earlier phase, and stores
+    /// nothing for this ending.
+    ///
     /// An error is logged and counts as [`RunVerdict::Wait`]: the runner neither retries
     /// nor advances the item, and asks again at the next poll. The default returns
     /// [`RunVerdict::Default`].
@@ -673,8 +721,9 @@ pub trait QueueHost<P>: Send + Sync {
     /// item's `max_attempts`. A host whose phase has side effects may answer
     /// [`RunVerdict::Park`] or [`RunVerdict::Fail`] instead: both park the item at once,
     /// record no attempt, and never offer to resume the run. [`RunVerdict::Advance`] moves
-    /// the item on. Nothing is stored for a [remembered](PhaseDef::remembered()) phase, so
-    /// an advance's `note` and `remember` are ignored.
+    /// the item on, and [`RunVerdict::SendBack`] sends it back to an earlier phase. Nothing
+    /// is stored for a [remembered](PhaseDef::remembered()) phase, so an advance's `note`
+    /// and `remember` are ignored.
     ///
     /// On [`RunVerdict::Wait`] the item keeps its claim, and any place it holds, until the
     /// host answers otherwise: nothing times it out. The runner asks at every poll while
@@ -757,6 +806,9 @@ pub trait QueueHost<P>: Send + Sync {
     /// attempt, goes on to the next item in line, and tries this one again next poll. There
     /// is no backoff and no limit; a host that wants to wait answers [`StartGate::NotYet`]
     /// from [`may_start`](Self::may_start).
+    ///
+    /// As for [`launch`](Self::launch), the item's [`send_backs`](QueueItem::send_backs) say
+    /// why it runs this phase again, when it was sent back to it.
     fn prepare(
         &self,
         item: &QueueItem<P>,
@@ -928,6 +980,18 @@ mod tests {
         let json = serde_json::to_value(&noted).unwrap();
         assert_eq!(json["note"], "read the body");
         assert_eq!(serde_json::from_value::<RunVerdict>(json).unwrap(), noted);
+    }
+
+    #[test]
+    fn a_send_back_verdict_round_trips_through_json() {
+        let verdict = RunVerdict::send_back("prepare", "base_moved", "the base moved");
+        let json = serde_json::json!({
+            "verdict": "send_back",
+            "phase": "prepare",
+            "reason": { "kind": "base_moved", "text": "the base moved", "start": "continue" },
+        });
+        assert_eq!(serde_json::to_value(&verdict).unwrap(), json);
+        assert_eq!(serde_json::from_value::<RunVerdict>(json).unwrap(), verdict);
     }
 
     #[test]

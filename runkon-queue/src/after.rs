@@ -337,10 +337,22 @@ impl<P> QueueItem<P> {
         self.check_retry(&option)?;
         check_after(self.id, hold.item, hold.accept_done, lookup)?;
         if let Some(phase) = hold.phase {
-            check_after_phase(self.id, &self.phases, &self.retried_state(&option), &phase)?;
-            self.park = None;
-            self.attempts.clear();
-            let events = self.apply_retry(option, now)?;
+            // Apply the retry for real, so the phase check sees where it puts the item,
+            // and put back what it touched when the check or the retry refuses.
+            let saved = (self.park.take(), std::mem::take(&mut self.attempts));
+            let saved_phase = self.phase.clone();
+            let applied = self.apply_retry(option, now).and_then(|events| {
+                check_after_phase(self.id, &self.phases, &self.phase, &phase)?;
+                Ok(events)
+            });
+            let events = match applied {
+                Ok(events) => events,
+                Err(e) => {
+                    (self.park, self.attempts) = saved;
+                    self.phase = saved_phase;
+                    return Err(e);
+                }
+            };
             self.after = Some(After {
                 item: hold.item,
                 then: None,
@@ -351,6 +363,7 @@ impl<P> QueueItem<P> {
         }
         self.park = None;
         self.attempts.clear();
+        self.uncount_send_backs();
         if let PhaseState::InPhase { name, .. } = &self.phase {
             // The release applies the option once the phase's run is gone from here, so a
             // resume of that run takes its start fingerprint along.
@@ -371,27 +384,6 @@ impl<P> QueueItem<P> {
             since: now,
         });
         Ok(Vec::new())
-    }
-
-    /// Where the item would stand once `option` is applied, for the phase check: its
-    /// name and step only.
-    fn retried_state(&self, option: &RetryOption) -> PhaseState {
-        match option {
-            RetryOption::CloseAsDone => PhaseState::Done {
-                closed_by_person: true,
-                at: self.updated_at,
-            },
-            RetryOption::StartOver => match self.phases.first() {
-                Some(first) => PhaseState::in_phase(first.clone(), PhaseStep::Waiting),
-                None => PhaseState::Pending,
-            },
-            RetryOption::ResumeFrom { .. } | RetryOption::RunPhaseAgain => match &self.phase {
-                PhaseState::InPhase { name, .. } => {
-                    PhaseState::in_phase(name.clone(), PhaseStep::Waiting)
-                }
-                other => other.clone(),
-            },
-        }
     }
 
     /// Whether the item's `after` hold keeps back the phase it works in next: a hold with
