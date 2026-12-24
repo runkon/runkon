@@ -25,16 +25,10 @@ fn pools() -> Vec<PoolSpec> {
     vec![PoolSpec::new("agent", 1)]
 }
 
-/// One connection to the file at `path`, as a host opens it to share between stores.
+/// One connection to the file at `path`, as a host opens it to share between stores (WAL,
+/// foreign keys, a 5-second busy timeout), whose SQL the query plan check records.
 fn shared_connection(path: &Path) -> Arc<Mutex<Connection>> {
-    let conn = Connection::open(path).expect("open the database");
-    conn.pragma_update(None, "journal_mode", "WAL")
-        .expect("set journal_mode");
-    conn.pragma_update(None, "foreign_keys", true)
-        .expect("set foreign_keys");
-    conn.pragma_update(None, "busy_timeout", 5000)
-        .expect("set busy_timeout");
-    Arc::new(Mutex::new(conn))
+    runkon_test_support::sql::file_shared(path)
 }
 
 fn version_tables(conn: &Arc<Mutex<Connection>>) -> Vec<String> {

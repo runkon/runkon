@@ -26,8 +26,25 @@ paths = [
 ]
 run = ".conductor/tests/release-hooks.test.sh"
 
-# No [path_crates] or [path_tests]: no crate test reads a file outside its crate, so
-# neither has a path to map to a crate's tests.
+# The query plan check (#440), as CI's Test job runs it: the whole suite with its SQL
+# recorded, then check-query-plans with --full. Verify runs it when the check, runkon's
+# configuration of it, the recording helpers, the script or the SQL of the stores change.
+[[test_when]]
+paths = [
+  "runkon-sql-check/**",
+  "runkon-query-plans/**",
+  "runkon-test-support/src/sql.rs",
+  "scripts/check-query-plans.sh",
+  "runkon-flow/src/persistence_sqlite.rs",
+  "runkon-pool/src/sqlite.rs",
+  "runkon-queue/src/sqlite.rs",
+  "runkon-ops/src/**",
+]
+run = "scripts/check-query-plans.sh"
+
+# No [path_crates] or [path_tests]: the one crate test that reads files outside its crate is
+# runkon-query-plans' tests/check.rs, which scans the workspace's sources for the SQL that only
+# tests write, and its result doesn't depend on them.
 
 # The features each crate's tests need, as in CI's test job. runkon-flow's sqlite
 # feature gates the SQLite persistence backend and its tests (#128); runkon-pool's

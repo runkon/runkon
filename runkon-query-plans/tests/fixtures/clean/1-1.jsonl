@@ -1,0 +1,2 @@
+"SELECT status FROM workflow_runs WHERE id = ?"
+"SELECT step_name, status FROM workflow_run_steps WHERE workflow_run_id = ?1 ORDER BY position"

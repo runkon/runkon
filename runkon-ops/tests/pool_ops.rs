@@ -1,6 +1,6 @@
 //! Every pool operation and every refusal, with the same cases on each store.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
 use runkon_ops::{
@@ -25,8 +25,8 @@ fn open_in_memory(sizes: &[(&str, u32)]) -> Arc<dyn PoolStore> {
 
 /// A store on a SQLite database that was never migrated.
 fn unmigrated_sqlite(sizes: &[(&str, u32)]) -> SqlitePoolStore {
-    let conn = rusqlite::Connection::open_in_memory().expect("open in-memory database");
-    SqlitePoolStore::open_checked(Arc::new(Mutex::new(conn)), specs(sizes)).expect("open_checked")
+    let conn = runkon_test_support::sql::memory_shared();
+    SqlitePoolStore::open_checked(conn, specs(sizes)).expect("open_checked")
 }
 
 fn open_sqlite(sizes: &[(&str, u32)]) -> Arc<dyn PoolStore> {
@@ -43,9 +43,8 @@ fn open_in_memory_specs(specs: Vec<PoolSpec>) -> Arc<dyn PoolStore> {
 }
 
 fn open_sqlite_specs(specs: Vec<PoolSpec>) -> Arc<dyn PoolStore> {
-    let conn = rusqlite::Connection::open_in_memory().expect("open in-memory database");
-    let store =
-        SqlitePoolStore::open_checked(Arc::new(Mutex::new(conn)), specs).expect("open_checked");
+    let conn = runkon_test_support::sql::memory_shared();
+    let store = SqlitePoolStore::open_checked(conn, specs).expect("open_checked");
     store.migrate().expect("migrate");
     Arc::new(store)
 }

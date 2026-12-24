@@ -109,7 +109,25 @@ jobs:
       # runkon-ops/utoipa gates the OpenAPI schemas and their test (#368), as
       # runkon-queue/utoipa and runkon-pool/utoipa do for the queue's and the pool's (#371);
       # runkon-http/utoipa gates the API description and its test (#369).
+      #
+      # The tests record each distinct SQL statement they run to RUNKON_SQL_RECORD_DIR, for the
+      # query plan check below (docs/development.md, "Query plan check").
+      - run: mkdir -p "$RUNNER_TEMP/sql-records"
       - run: cargo test --locked --workspace --features runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa
+        env:
+          RUNKON_SQL_RECORD_DIR: ${{ runner.temp }}/sql-records
+      # The query plan check of every recorded statement (#440). The whole suite ran, so it is a
+      # full run: a stale exception fails it too. `cargo test` built the binary; run it
+      # directly, since `cargo run` would build its dependencies again with other features.
+      - name: Query plan check
+        run: target/debug/check-query-plans --records "$RUNNER_TEMP/sql-records" --full --report target/query-plans/report.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ !cancelled() }}
+        with:
+          name: query-plan-report
+          path: target/query-plans/report.txt
+          retention-days: 14
+          if-no-files-found: ignore
 
   # Packages every crate and builds each from its packaged sources, as the
   # Release workflow's publish does, so packaging breaks fail here instead of

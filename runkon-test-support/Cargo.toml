@@ -9,6 +9,10 @@ publish = false
 
 [dependencies]
 chrono = "0.4"
+# The query plan check's recorder, for the connections of `sql`. Path only: this crate is not
+# published, and the crates that use it take it as a dev-dependency.
+runkon-sql-check = { path = "../runkon-sql-check" }
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

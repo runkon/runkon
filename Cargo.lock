@@ -892,6 +892,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "regex-lite"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cab834c73d247e67f4fae452806d17d3c7501756d98c8808d7c9c7aa7d18f973"
+
+[[package]]
 name = "regex-syntax"
 version = "0.8.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1045,6 +1051,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "runkon-query-plans"
+version = "0.25.0-alpha"
+dependencies = [
+ "runkon-flow",
+ "runkon-pool",
+ "runkon-queue",
+ "runkon-sql-check",
+ "runkon-test-support",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "runkon-queue"
 version = "0.25.0-alpha"
 dependencies = [
@@ -1078,6 +1098,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "runkon-sql-check"
+version = "0.25.0-alpha"
+dependencies = [
+ "regex-lite",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
 name = "runkon-stats"
 version = "0.25.0-alpha"
 dependencies = [
@@ -1101,6 +1134,8 @@ dependencies = [
  "runkon-flow",
  "runkon-pool",
  "runkon-queue",
+ "runkon-sql-check",
+ "rusqlite",
  "serde_json",
  "ulid",
 ]
