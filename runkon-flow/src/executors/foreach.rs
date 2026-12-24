@@ -2222,8 +2222,9 @@ mod tests {
                                 .rev()
                                 .find_map(|s| s.structured_output.as_deref())
                             {
-                                Some(json) => serde_json::from_str(json)
-                                    .unwrap_or(serde_json::Value::Null),
+                                Some(json) => {
+                                    serde_json::from_str(json).unwrap_or(serde_json::Value::Null)
+                                }
                                 None => serde_json::Value::Null,
                             }
                         }
@@ -2307,7 +2308,11 @@ mod tests {
                 Some(FanOutItemStatus::Failed),
                 Some(vec![Some(r#"{"v":"f"}"#)]),
             ),
-            ("g-no-steps", Some(FanOutItemStatus::Completed), Some(vec![])),
+            (
+                "g-no-steps",
+                Some(FanOutItemStatus::Completed),
+                Some(vec![]),
+            ),
             ("h-pending", None, Some(vec![Some(r#"{"v":"h"}"#)])),
         ];
         for (item_id, status, outputs) in cases {
@@ -2368,8 +2373,7 @@ mod tests {
         let p: Arc<dyn WorkflowPersistence> = cp.clone();
         let step_id = foreach_step(&p);
         item(&p, &step_id, "a", Some(FanOutItemStatus::Skipped));
-        let got =
-            super::build_foreach_structured_output(&p, &step_id, &HashMap::new()).unwrap();
+        let got = super::build_foreach_structured_output(&p, &step_id, &HashMap::new()).unwrap();
         assert_eq!(cp.get_steps_calls() + cp.get_steps_many_calls(), 0);
         let val: serde_json::Value = serde_json::from_str(&got).unwrap();
         assert!(val["items"][0]["output"].is_null());
