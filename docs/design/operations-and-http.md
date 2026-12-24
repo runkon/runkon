@@ -142,7 +142,7 @@ The proposal is a `PoolId` worked out from the key: letters, digits and `:`, `.`
 | `move_items` | item ids, a `Placement` | the new order | `item_not_found`, `anchor_not_found`, `invalid_placement` |
 | `remove` | item ids; all or none | the removed items | `item_not_found`, `item_in_flight` (with its run), the host's |
 | `retry` | item id, a `RetryOption` or the recommended one | the item | `item_not_found`, `item_not_parked`, `option_not_offered` (with those that are) |
-| `set_after`, `release_after` | item id, the other item | the item | `item_not_found`, `item_not_parked`, `invalid_after` (a cycle, itself, a done item) |
+| `set_after`, `release_after` | item id, the other item, and for `set_after` the phase to hold and whether a done item is accepted | the item | `item_not_found`, `item_not_parked`, `invalid_after` (a cycle, itself, a done item without `accept_done`, a phase the item doesn't have, is in or is past) |
 | `mark_being_fixed`, `clear_being_fixed` | item id, by whom, until | the item | `item_not_found`, `item_not_parked` |
 | `set_base_conflict`, `clear_base_conflict` (the host's own, no route) | item id, the conflicting files | the item; whether there was a mark | `item_not_found`, `item_done`, `item_parked` (set only) |
 | `pause`, `resume` | reason, until, `PauseAllow` | the pause in force, or the one cleared | `invalid_pause` |

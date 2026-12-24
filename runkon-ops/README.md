@@ -53,7 +53,7 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 | `move_items(items, place, now)` | moves the items, as one block, to `place` | `anchor_not_found`, `invalid_placement` |
 | `remove(items, now)` | removes the items, all or none | `item_in_flight`, `changed_meanwhile` |
 | `retry(item, option, now)` | retries a parked item with one of its park's options, by default the first | `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
-| `set_after(item, other, option, now)` | holds the item until `other` is done; a parked item is retried with `option` then | `item_done`, `invalid_after`, `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
+| `set_after(item, request, now)` | holds the item until `request.other` is done; a parked item is retried with `request.option` then. With `request.phase`, the item runs its earlier phases and waits only before that one (a parked item is retried now and keeps a plain hold on it); with `request.accept_done`, an `other` already done is accepted and the hold released at the runner's next poll | `item_done`, `invalid_after`, `item_not_parked`, `option_not_offered`, `changed_meanwhile` |
 | `release_after(item, now)` | ends the item's `after` hold | `item_parked`, `item_done`, `no_after_hold`, `changed_meanwhile` |
 | `mark_being_fixed(item, request, by, now)` | marks a parked item as being fixed by `by`, until a time | `item_not_parked`, `invalid_until`, `changed_meanwhile` |
 | `clear_being_fixed(item, now)` | clears the mark, and says whether there was one | `item_not_parked`, `changed_meanwhile` |
