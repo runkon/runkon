@@ -531,7 +531,8 @@ pub fn execute_parallel(
         if paused.is_none() && pausable {
             if let Some(suspension) = crate::pause::pause_seen(state, &block_name) {
                 tracing::info!("parallel: paused; letting the running branches finish");
-                scope_token.cancel(CancellationReason::FailFast);
+                // The scope is not cancelled: every branch was spawned together, so one
+                // that has not begun yet still runs, and a due retry reads the pause itself.
                 paused = Some(suspension);
             }
         }
