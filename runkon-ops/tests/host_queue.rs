@@ -6,26 +6,20 @@
 
 use std::sync::{Arc, Mutex};
 
+#[macro_use]
+mod common;
+use common::{now, refusal, Ticket};
+
 use chrono::{DateTime, Duration, Utc};
-use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
-use runkon_ops::{
-    ItemText, OpError, OpsHost, PauseRequest, QueueAction, QueueOps, Refusal, RefusalCode,
-};
-use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore, SqlitePoolStore};
+use runkon_ops::{ItemText, OpsHost, PauseRequest, QueueAction, QueueOps, Refusal, RefusalCode};
+use runkon_pool::PoolSpec;
 use runkon_queue::{
-    InMemoryQueueStore, Pause, PauseAllow, PhaseDef, Phases, QueueItem, QueueStore, RunnerClaim,
-    RunnerInfo, RunnerLease, RunnerRecord, RunnerStore, RunnerStores, SqliteQueueStore,
+    Pause, PauseAllow, PhaseDef, Phases, QueueItem, RunnerClaim, RunnerInfo, RunnerLease,
+    RunnerRecord,
 };
-use runkon_test_support::FakeClock;
-use serde::{Deserialize, Serialize};
 
 // ---------------------------------------------------------------------------------------
 // The host
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct Ticket {
-    number: u32,
-}
 
 /// The longest pause the host allows.
 const MAX_PAUSE_HOURS: i64 = 24;
@@ -103,67 +97,22 @@ impl OpsHost<Ticket> for Host {
 // ---------------------------------------------------------------------------------------
 // The stores
 
-struct Setup {
-    queue: Arc<dyn QueueStore>,
-    runner: Arc<dyn RunnerStore>,
-    pools: Arc<dyn PoolStore>,
-    runs: Arc<InMemoryWorkflowPersistence>,
-    host: Host,
-    _dir: Option<tempfile::TempDir>,
-}
-
-type Open = fn() -> Setup;
-
-fn specs() -> Vec<PoolSpec> {
-    vec![PoolSpec::new("agent", 1)]
-}
+type Setup = common::Setup<Host>;
+type Open = common::Open<Host>;
 
 fn in_memory() -> Setup {
-    let queue = Arc::new(InMemoryQueueStore::new());
-    Setup {
-        queue: queue.clone(),
-        runner: queue,
-        pools: Arc::new(InMemoryPoolStore::new(specs()).expect("valid specs")),
-        runs: Arc::new(InMemoryWorkflowPersistence::new()),
-        host: Host::default(),
-        _dir: None,
-    }
+    Setup::in_memory(Host::default(), vec![PoolSpec::new("agent", 1)])
 }
 
 fn sqlite() -> Setup {
-    use runkon_pool::SchemaStore as _;
-    use runkon_queue::SchemaStore as _;
-
-    let dir = tempfile::tempdir().expect("a temporary directory");
-    // Each store on a connection as its `open` makes it, whose SQL the query plan check
-    // records.
-    let file = |name: &str| runkon_test_support::sql::file_shared(&dir.path().join(name));
-    let queue = SqliteQueueStore::open_checked(file("queue.db")).expect("open");
-    queue.migrate().expect("migrate");
-    let pools = SqlitePoolStore::open_checked(file("pools.db"), specs()).expect("open");
-    pools.migrate().expect("migrate");
-    let queue = Arc::new(queue);
-    Setup {
-        queue: queue.clone(),
-        runner: queue,
-        pools: Arc::new(pools),
-        runs: Arc::new(InMemoryWorkflowPersistence::new()),
-        host: Host::default(),
-        _dir: Some(dir),
-    }
+    Setup::sqlite(Host::default(), vec![PoolSpec::new("agent", 1)])
 }
 
 impl Setup {
     fn ops(&self) -> QueueOps<Ticket, Host> {
-        let stores = RunnerStores {
-            queue: Arc::clone(&self.queue),
-            runner: Arc::clone(&self.runner),
-            pools: Arc::clone(&self.pools),
-            runs: self.runs.clone(),
-        };
         let phases =
             Phases::new(vec![PhaseDef::new("run", "ticket-to-pr", "agent")]).expect("phases");
-        QueueOps::new(stores, phases, self.host.clone())
+        self.ops_with(phases)
     }
 
     /// A live runner.
@@ -187,37 +136,12 @@ impl Setup {
     }
 }
 
-fn now() -> DateTime<Utc> {
-    FakeClock::new().now()
-}
-
 fn request(reason: &str, until: Option<DateTime<Utc>>) -> PauseRequest {
     PauseRequest {
         reason: reason.into(),
         until,
         allow: PauseAllow::default(),
     }
-}
-
-/// The refusal of `result`, which must be one.
-#[track_caller]
-fn refusal<T: std::fmt::Debug>(result: Result<T, OpError>) -> Refusal {
-    match result {
-        Err(OpError::Refused(refusal)) => refusal,
-        other => panic!("expected a refusal, got {other:?}"),
-    }
-}
-
-/// Runs each case on every store.
-macro_rules! on_every_store {
-    ($($case:ident),* $(,)?) => {
-        mod in_memory {
-            $(#[test] fn $case() { super::$case(super::in_memory); })*
-        }
-        mod sqlite {
-            $(#[test] fn $case() { super::$case(super::sqlite); })*
-        }
-    };
 }
 
 on_every_store!(
