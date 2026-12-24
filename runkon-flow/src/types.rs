@@ -156,6 +156,9 @@ fn gate_option_values(json: &str, step: &WorkflowRunStep) -> Vec<String> {
 /// - `Person`: a person answers a gate (human gates and custom resolver gates).
 /// - `Automatic`: a resolver decides a gate on its own (`pr_approval`, `pr_checks`).
 /// - `Resource`: the run waits for a place in a resource pool.
+/// - `Paused`: a person paused the run tree ([`PauseRequest`]); it goes on only when
+///   resumed. The gate a paused run waited at keeps its waiting step row and can still be
+///   answered.
 ///
 /// A child run's wait also shows on every ancestor in the same store, so `run_id` names
 /// the run that is actually waiting. `since` is an RFC 3339 UTC timestamp.
@@ -180,6 +183,22 @@ pub enum WaitingOn {
         #[serde(default)]
         since: String,
     },
+    /// The run tree was paused at a step boundary, at a gate or while it waited for a
+    /// pool place.
+    Paused {
+        /// The run where the pause took effect: a descendant when a child run paused.
+        run_id: String,
+        /// Who asked for the pause.
+        by: String,
+        /// Why, when they said.
+        #[serde(default)]
+        reason: Option<String>,
+        /// The step the run paused before: it runs, or its gate waits again, on resume.
+        step: String,
+        /// When the pause took effect, as an RFC 3339 UTC timestamp.
+        #[serde(default)]
+        since: String,
+    },
 }
 
 impl WaitingOn {
@@ -196,7 +215,7 @@ impl WaitingOn {
     pub fn run_id(&self) -> &str {
         match self {
             Self::Person(w) | Self::Automatic(w) => &w.run_id,
-            Self::Resource { run_id, .. } => run_id,
+            Self::Resource { run_id, .. } | Self::Paused { run_id, .. } => run_id,
         }
     }
 
@@ -204,7 +223,7 @@ impl WaitingOn {
     pub fn since(&self) -> &str {
         match self {
             Self::Person(w) | Self::Automatic(w) => &w.since,
-            Self::Resource { since, .. } => since,
+            Self::Resource { since, .. } | Self::Paused { since, .. } => since,
         }
     }
 
@@ -212,11 +231,24 @@ impl WaitingOn {
         matches!(self, Self::Person(_))
     }
 
-    /// The wait an ancestor shows when several descendants wait: a `Person` wait over an
-    /// `Automatic` or `Resource` one, then the earliest `since`, then the lowest `run_id`.
+    /// Whether the run tree is paused.
+    pub fn is_paused(&self) -> bool {
+        matches!(self, Self::Paused { .. })
+    }
+
+    /// The wait an ancestor shows when several descendants wait: a `Paused` wait over any
+    /// other, then a `Person` wait over an `Automatic` or `Resource` one, then the earliest
+    /// `since`, then the lowest `run_id`.
     pub fn most_pressing<'a>(waits: impl IntoIterator<Item = &'a WaitingOn>) -> Option<&'a Self> {
+        fn rank(w: &WaitingOn) -> u8 {
+            match w {
+                WaitingOn::Paused { .. } => 0,
+                WaitingOn::Person(_) => 1,
+                _ => 2,
+            }
+        }
         waits.into_iter().min_by(|a, b| {
-            (!a.is_person(), a.since(), a.run_id()).cmp(&(!b.is_person(), b.since(), b.run_id()))
+            (rank(a), a.since(), a.run_id()).cmp(&(rank(b), b.since(), b.run_id()))
         })
     }
 
@@ -225,7 +257,9 @@ impl WaitingOn {
     pub(crate) fn fill_missing(&mut self, run_id: &str, since: &str) {
         let (id, at) = match self {
             Self::Person(w) | Self::Automatic(w) => (&mut w.run_id, &mut w.since),
-            Self::Resource { run_id, since, .. } => (run_id, since),
+            Self::Resource { run_id, since, .. } | Self::Paused { run_id, since, .. } => {
+                (run_id, since)
+            }
         };
         if id.is_empty() {
             *id = run_id.to_string();
@@ -381,6 +415,11 @@ pub struct WorkflowRun {
     pub workflow_title: Option<String>,
     pub total_duration_ms: Option<i64>,
     pub dismissed: bool,
+    /// The pause asked for this run's tree, on the root run only: there from the request
+    /// until the resume, or until the run ends. A request whose run is not `waiting` on
+    /// [`WaitingOn::Paused`] has not taken effect yet.
+    #[serde(default)]
+    pub pause: Option<PauseRequest>,
     #[serde(skip)]
     pub extensions: Extensions,
     #[serde(skip)]
@@ -389,6 +428,24 @@ pub struct WorkflowRun {
     pub lease_until: Option<String>,
     #[serde(skip)]
     pub generation: i64,
+}
+
+/// A pause asked for a run tree, stored on its root run
+/// ([`RunStore::request_pause`](crate::traits::persistence::RunStore::request_pause)).
+/// The engine reads it at each step boundary and pauses the tree there.
+///
+/// Its OpenAPI schema is named `RunPauseRequest`, apart from the queue's pause request.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "utoipa", schema(as = RunPauseRequest))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseRequest {
+    /// Who asked for the pause.
+    pub by: String,
+    /// Why, when they said.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// When it was asked, as an RFC 3339 UTC timestamp.
+    pub requested_at: String,
 }
 
 /// A run as [`RunStore::list_runs`](crate::traits::persistence::RunStore::list_runs)
@@ -421,6 +478,10 @@ pub struct RunSummary {
     pub workflow_title: Option<String>,
     pub total_duration_ms: Option<i64>,
     pub dismissed: bool,
+    /// The pause asked for this run's tree, on the root run only (see
+    /// [`WorkflowRun::pause`]).
+    #[serde(default)]
+    pub pause: Option<PauseRequest>,
     /// The run's own summed cost in US dollars, from its `workflow_step_usage` rows.
     /// Child runs are not included (see
     /// [`run_usage`](crate::traits::persistence::StepStore::run_usage)). `None` when the
@@ -479,6 +540,7 @@ impl From<&WorkflowRun> for RunSummary {
             workflow_title,
             total_duration_ms,
             dismissed,
+            pause,
             extensions,
             owner_token,
             lease_until,
@@ -503,6 +565,7 @@ impl From<&WorkflowRun> for RunSummary {
             workflow_title: workflow_title.clone(),
             total_duration_ms: *total_duration_ms,
             dismissed: *dismissed,
+            pause: pause.clone(),
             // A `WorkflowRun` holds no usage; `list_runs` fills these.
             cost_usd: None,
             input_tokens: None,
@@ -554,6 +617,7 @@ impl RunSummary {
             workflow_title: self.workflow_title,
             total_duration_ms: self.total_duration_ms,
             dismissed: self.dismissed,
+            pause: self.pause,
             extensions: self.extensions,
             owner_token: self.owner_token,
             lease_until: self.lease_until,
@@ -825,34 +889,88 @@ impl Default for WorkflowExecConfig {
     }
 }
 
-/// A run that suspended because the pool place its next step needs was not free.
+/// A run that suspended: the pool place its next step needs was not free, or its tree was
+/// paused ([`SuspensionKind`]).
 ///
-/// Suspending is not an ending: the run is `waiting` with
-/// [`WaitingOn::Resource`] (built from this value), its lease and pool places are
-/// released, and the host resumes it with `FlowEngine::resume` once the scheduler has
-/// granted the place. In a run tree, `run_id` is the run that actually waits, which is a
-/// descendant when a child run suspended and its ancestors suspended with it.
+/// Suspending is not an ending: the run is `waiting` with [`WaitingOn::Resource`] or
+/// [`WaitingOn::Paused`] (built from this value), its lease and pool places are released,
+/// and the host resumes it with `FlowEngine::resume`: for a pool, once the scheduler has
+/// granted the place; for a pause, once a person resumes it. In a run tree, `run_id` is the
+/// run that actually waits, which is a descendant when a child run suspended and its
+/// ancestors suspended with it.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunSuspension {
-    /// The run that waits for the pool.
+    /// The run that waits.
     pub run_id: String,
-    /// The pool it waits for.
-    #[cfg_attr(feature = "utoipa", schema(value_type = String))]
-    pub pool: PoolKey,
-    /// The step that needs the place.
+    /// What it waits for.
+    pub kind: SuspensionKind,
+    /// The step that waits: the one that needs the place, or the one the run paused before.
     pub step: String,
     /// When the wait began, as an RFC 3339 UTC timestamp.
     pub since: String,
 }
 
+/// Why a run suspended.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SuspensionKind {
+    /// It waits for a place in this pool.
+    Pool {
+        #[cfg_attr(feature = "utoipa", schema(value_type = String))]
+        pool: PoolKey,
+    },
+    /// Its tree was paused ([`PauseRequest`]).
+    Paused {
+        /// Who asked for the pause.
+        by: String,
+        /// Why, when they said.
+        #[serde(default)]
+        reason: Option<String>,
+    },
+}
+
+impl RunSuspension {
+    /// The pool the run waits for, when it suspended on one.
+    pub fn pool(&self) -> Option<&PoolKey> {
+        match &self.kind {
+            SuspensionKind::Pool { pool } => Some(pool),
+            SuspensionKind::Paused { .. } => None,
+        }
+    }
+
+    /// Whether the run suspended because its tree was paused.
+    pub fn is_paused(&self) -> bool {
+        matches!(self.kind, SuspensionKind::Paused { .. })
+    }
+}
+
+impl std::fmt::Display for SuspensionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pool { pool } => write!(f, "waiting for pool {pool}"),
+            Self::Paused { by, .. } => write!(f, "paused by {by}"),
+        }
+    }
+}
+
 impl From<&RunSuspension> for WaitingOn {
     fn from(s: &RunSuspension) -> Self {
-        Self::Resource {
-            run_id: s.run_id.clone(),
-            pool: s.pool.clone(),
-            step: s.step.clone(),
-            since: s.since.clone(),
+        match &s.kind {
+            SuspensionKind::Pool { pool } => Self::Resource {
+                run_id: s.run_id.clone(),
+                pool: pool.clone(),
+                step: s.step.clone(),
+                since: s.since.clone(),
+            },
+            SuspensionKind::Paused { by, reason } => Self::Paused {
+                run_id: s.run_id.clone(),
+                by: by.clone(),
+                reason: reason.clone(),
+                step: s.step.clone(),
+                since: s.since.clone(),
+            },
         }
     }
 }
@@ -866,8 +984,9 @@ pub struct WorkflowResult {
     pub all_succeeded: bool,
     pub total_duration_ms: i64,
     pub extensions: Extensions,
-    /// `Some` when the run did not end but suspended, waiting for a pool place. The run
-    /// is `waiting`; resume it with `FlowEngine::resume` once the place is granted.
+    /// `Some` when the run did not end but suspended, waiting for a pool place or paused.
+    /// The run is `waiting`; resume it with `FlowEngine::resume` once the place is granted
+    /// or a person resumes it.
     pub suspended: Option<RunSuspension>,
 }
 

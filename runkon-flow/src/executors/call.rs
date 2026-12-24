@@ -121,6 +121,11 @@ fn execute_call_inner(
     let mut place_given_back = false;
 
     for attempt in 0..max_attempts {
+        // A retry that is due is a step boundary for a pause: the failed attempt's row is
+        // kept, and the resumed run runs the step again.
+        if attempt > 0 {
+            crate::pause::check_pause(state, agent_label)?;
+        }
         // A retry starts new work: it asks for the place again, as at a step boundary.
         if place_given_back {
             crate::pools::enter_own_pool(state, agent_label, step_pool)?;

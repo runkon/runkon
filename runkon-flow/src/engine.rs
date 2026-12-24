@@ -66,6 +66,10 @@ pub struct ResumeContext {
     /// How many steps this resumed run has actually executed (claims that found no
     /// completed row).
     executed: usize,
+    /// Who had asked for the pause this resume ends, when the run was paused
+    /// ([`WaitingOn::Paused`](crate::types::WaitingOn::Paused)): the engine emits
+    /// `RunUnpaused` with it after `RunResumed`.
+    pub(crate) unpaused_by: Option<String>,
 }
 
 impl ResumeContext {
@@ -158,6 +162,7 @@ impl ResumeContext {
             occurrences,
             cursors: HashMap::new(),
             executed: 0,
+            unpaused_by: None,
         }
     }
 
@@ -998,13 +1003,17 @@ pub fn run_workflow_engine(
     workflow: &WorkflowDef,
 ) -> Result<WorkflowResult> {
     // Emit RunStarted or RunResumed (DB write for the run record already happened before this fn).
-    if state.resume_ctx.is_some() {
+    if let Some(ctx) = state.resume_ctx.as_ref() {
+        let unpaused_by = ctx.unpaused_by.clone();
         emit_event(
             state,
             EngineEvent::RunResumed {
                 workflow_name: workflow.name.clone(),
             },
         );
+        if let Some(by) = unpaused_by {
+            emit_event(state, EngineEvent::RunUnpaused { by });
+        }
     } else {
         emit_event(
             state,
@@ -1018,8 +1027,15 @@ pub fn run_workflow_engine(
     let mut body_error: Option<String> = None;
     let mut stop_cause: Option<RunStopCause> = None;
     let mut body_result = execute_nodes(state, &workflow.body, true);
-    // A run that must wait for a pool place suspends: no `always` block, no final status.
-    // A run already cancelling finishes cancelled instead.
+    // A run that must wait for a pool place while its tree has a pause request pauses
+    // instead, at the same step, and leaves the pool's line.
+    if let Err(EngineError::Suspended(ref suspension)) = body_result {
+        if let Some(paused) = crate::pause::pause_instead(state, suspension) {
+            body_result = Err(EngineError::Suspended(paused));
+        }
+    }
+    // A run that must wait for a pool place, or whose tree was paused, suspends: no
+    // `always` block, no final status. A run already cancelling finishes cancelled instead.
     if let Err(EngineError::Suspended(ref suspension)) = body_result {
         let cancelled = state.cancellation.is_cancelled()
             || state
@@ -1266,23 +1282,25 @@ fn with_never_suspend<R>(
     out
 }
 
-/// Leave a run that must wait for a pool place `waiting` on the resource, and build its
+/// Leave a run that must wait for a pool place `waiting` on the resource, or a paused run
+/// `waiting` on [`WaitingOn::Paused`](crate::types::WaitingOn::Paused), and build its
 /// suspended result. The engine (`FlowEngine::run_inner`) releases the run's places and
 /// lease after the lease-refresh thread has stopped.
 ///
 /// The run is reported suspended only once the wait is written. A failed write is an
 /// error; a write that changed no row is `Cancelled`, with `UserRequested` when the run
-/// was cancelled and `LeaseLost` otherwise.
+/// was cancelled and `LeaseLost` otherwise, so a cancel that races a pause wins.
 fn suspend_run(
     state: &mut ExecutionState,
     workflow: &WorkflowDef,
     suspension: crate::types::RunSuspension,
 ) -> Result<WorkflowResult> {
+    use crate::types::SuspensionKind;
     let wait = crate::types::WaitingOn::from(&suspension);
     let context = |e: EngineError| {
         EngineError::Persistence(format!(
-            "run {}: could not set it waiting on pool {} at step '{}': {e}",
-            state.workflow_run_id, suspension.pool, suspension.step
+            "run {}: could not set it waiting ({}) at step '{}': {e}",
+            state.workflow_run_id, suspension.kind, suspension.step
         ))
     };
     let (token, generation) = state.lease_fence().map_err(context)?;
@@ -1303,19 +1321,19 @@ fn suspend_run(
             _ => CancellationReason::LeaseLost,
         };
         tracing::warn!(
-            "Workflow '{}': run {} was not set waiting on pool {}: {reason:?}",
+            "Workflow '{}': run {} was not set waiting ({}): {reason:?}",
             workflow.name,
             state.workflow_run_id,
-            suspension.pool
+            suspension.kind
         );
         state.cancellation.cancel(reason.clone());
         return Err(EngineError::Cancelled(reason));
     }
     tracing::info!(
-        "Workflow '{}' suspended: run {} waits for pool {} at step '{}'",
+        "Workflow '{}' suspended: run {} is {} at step '{}'",
         workflow.name,
         suspension.run_id,
-        suspension.pool,
+        suspension.kind,
         suspension.step
     );
     emit_event(
@@ -1326,14 +1344,20 @@ fn suspend_run(
             total_duration_ms: state.total_duration_ms,
         },
     );
-    emit_event(
-        state,
-        EngineEvent::RunSuspended {
+    let event = match &suspension.kind {
+        SuspensionKind::Pool { pool } => EngineEvent::RunSuspended {
             run_id: suspension.run_id.clone(),
-            pool: suspension.pool.clone(),
+            pool: pool.clone(),
             step: suspension.step.clone(),
         },
-    );
+        SuspensionKind::Paused { by, reason } => EngineEvent::RunPaused {
+            run_id: suspension.run_id.clone(),
+            by: by.clone(),
+            reason: reason.clone(),
+            step: suspension.step.clone(),
+        },
+    };
+    emit_event(state, event);
     let mut extensions = Extensions::default();
     if let Some(metrics) = llm_run_metrics(state) {
         extensions.insert(metrics);
@@ -1425,9 +1449,31 @@ pub fn execute_nodes(
             return state.cancellation.error_if_cancelled();
         }
         state.check_cancellation_throttled()?;
+        // A pause asked for the run's tree takes effect here, before the node starts.
+        crate::pause::check_pause(state, &node_label(node))?;
         execute_single_node(state, node, 0)?;
     }
     Ok(())
+}
+
+/// The name a node is known by at a step boundary: its step name, or its kind for a
+/// control-flow node, which has none.
+pub(crate) fn node_label(node: &WorkflowNode) -> String {
+    match node {
+        WorkflowNode::Call(n) => n.agent.label().to_string(),
+        WorkflowNode::CallWorkflow(n) => n.workflow.clone(),
+        WorkflowNode::Gate(n) => n.name.clone(),
+        WorkflowNode::Script(n) => n.name.clone(),
+        WorkflowNode::Parallel(_) => "parallel".to_string(),
+        WorkflowNode::ForEach(n) => n.name.clone(),
+        WorkflowNode::If(_) => "if".to_string(),
+        WorkflowNode::Unless(_) => "unless".to_string(),
+        WorkflowNode::While(_) => "while".to_string(),
+        WorkflowNode::DoWhile(_) => "do".to_string(),
+        WorkflowNode::Do(_) => "do".to_string(),
+        WorkflowNode::Always(_) => "always".to_string(),
+        WorkflowNode::Stop(_) => "stop".to_string(),
+    }
 }
 
 /// Record a failed step result and optionally return a fail-fast error.

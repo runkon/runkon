@@ -1340,6 +1340,11 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
     let max_attempts = 1 + node.retries;
     let mut last_error = String::new();
     for attempt in 0..max_attempts {
+        // A retry that is due is a step boundary for a pause: the failed attempt's row is
+        // kept, and the resumed run runs the script again.
+        if attempt > 0 {
+            crate::pause::check_pause(state, &node.name)?;
+        }
         let step_id = super::begin_retry_attempt_with_script(
             state,
             &node.name,

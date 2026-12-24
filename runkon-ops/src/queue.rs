@@ -281,6 +281,7 @@ where
                 .as_ref()
                 .map_or(RunnerState::Stopped, |record| record.state_at(now)),
             pause: def.and_then(|def| reading.pause.clone().filter(|pause| pause.holds(def))),
+            run_paused: self.run_paused(item),
             ..WaitFacts::default()
         };
         if let (Some(record), Some(next)) = (live, next) {
@@ -301,6 +302,17 @@ where
             }
         }
         facts
+    }
+
+    /// The pause of `item`'s phase run, when that run is paused: one read of the run, only
+    /// for an item in a phase. A read that fails shows no pause.
+    fn run_paused(&self, item: &QueueItem<P>) -> Option<runkon_queue::RunPause> {
+        let run_id = item.phase_run()?;
+        let run = self.stores.runs.get_run(run_id).ok().flatten()?;
+        if run.status != runkon_flow::types::WorkflowRunStatus::Waiting {
+            return None;
+        }
+        run.waiting_on.as_ref().and_then(runkon_queue::RunPause::of)
     }
 
     /// `item`'s open blockers: other items in `reading` that aren't done, and what the host

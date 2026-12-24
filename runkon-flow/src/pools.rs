@@ -102,7 +102,8 @@ use crate::extensions::ToolCallListener;
 use crate::status::WorkflowRunStatus;
 use crate::traits::persistence::{walk_ancestors, WorkflowPersistence};
 use crate::types::{
-    GatePlace, NewRunWait, PoolKey, RunSuspension, RunWaitKind, WaitingOn, NO_AGENT_POOL,
+    GatePlace, NewRunWait, PauseRequest, PoolKey, RunSuspension, RunWaitKind, SuspensionKind,
+    WaitingOn, NO_AGENT_POOL,
 };
 
 /// The agent pool's key when the host doesn't name one.
@@ -779,10 +780,65 @@ fn suspension(state: &mut ExecutionState, pool: &PoolKey, step_name: &str) -> En
     );
     EngineError::Suspended(RunSuspension {
         run_id: state.workflow_run_id.clone(),
-        pool: pool.clone(),
+        kind: SuspensionKind::Pool { pool: pool.clone() },
         step: step_name.to_string(),
         since: chrono::Utc::now().to_rfc3339(),
     })
+}
+
+/// The suspension of a run whose tree was paused before `step_name`. As for a pool
+/// suspension, the run gives back the places granted to descendants it hasn't resumed yet:
+/// a paused run holds no place.
+pub(crate) fn pause_suspension(
+    state: &mut ExecutionState,
+    step_name: &str,
+    pause: &PauseRequest,
+) -> EngineError {
+    release_descendant_grant(state);
+    release_waiting_descendants(state);
+    tracing::info!(
+        "run {}: paused by {} before step '{step_name}'",
+        state.workflow_run_id,
+        pause.by
+    );
+    EngineError::Suspended(RunSuspension {
+        run_id: state.workflow_run_id.clone(),
+        kind: SuspensionKind::Paused {
+            by: pause.by.clone(),
+            reason: pause.reason.clone(),
+        },
+        step: step_name.to_string(),
+        since: chrono::Utc::now().to_rfc3339(),
+    })
+}
+
+/// Leave the line of the pool `suspension` waits for, when this run is the one that waits
+/// there: a paused run waits in no pool's line. Errors are logged: a waiter row left behind
+/// expires with its lease.
+pub(crate) fn leave_line(state: &ExecutionState, suspension: &RunSuspension) {
+    let (Some(config), Some(pool)) = (state.pools.config.as_ref(), suspension.pool()) else {
+        return;
+    };
+    if suspension.run_id != state.workflow_run_id {
+        return;
+    }
+    let mut holders = vec![Holder::run(
+        state.workflow_run_id.clone(),
+        suspension.step.clone(),
+    )];
+    if let Some(shared) = state.pools.gate.0.as_ref() {
+        if shared.gate.pool == *pool {
+            holders.push(shared.gate.holder.clone());
+        }
+    }
+    for holder in &holders {
+        if let Err(e) = config.store.cancel_wait(pool, holder) {
+            tracing::warn!(
+                "run {}: could not leave the waiters of pool {pool}: {e}",
+                state.workflow_run_id
+            );
+        }
+    }
 }
 
 /// Wait in-process for a place (an `always` step never suspends): call `try_acquire` again
@@ -1443,7 +1499,7 @@ mod tests {
         set_size(&store, "x", 0);
         let err = enter_step(&mut state, "b", StepPool::Declared(Some("x"))).expect_err("size 0");
         assert!(
-            matches!(&err, EngineError::Suspended(s) if s.pool.as_str() == "x" && s.step == "b"),
+            matches!(&err, EngineError::Suspended(s) if s.pool().map(PoolKey::as_str) == Some("x") && s.step == "b"),
             "{err:?}"
         );
         assert!(state.pools.current_place().is_none());
@@ -1646,7 +1702,7 @@ mod tests {
         let err = enter_step(&mut state, "b", StepPool::Declared(Some("x"))).expect_err("full");
         match err {
             EngineError::Suspended(s) => {
-                assert_eq!(s.pool.as_str(), "x");
+                assert_eq!(s.pool().map(PoolKey::as_str), Some("x"));
                 assert_eq!(s.step, "b");
                 assert_eq!(s.run_id, state.workflow_run_id);
             }

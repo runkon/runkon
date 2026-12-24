@@ -1,7 +1,7 @@
 //! The runs' operations, on every store: gate answers that name their run and step, a
 //! cancel in each state a run can be in (a failed run the host plans to resume, and the
 //! races with that resume, included), a resume through the queue or the host's hook, what
-//! needs a person,
+//! needs a person, a pause and its resume,
 //! paging, and no lease token in any result.
 
 use std::sync::{Arc, Mutex};
@@ -363,6 +363,12 @@ on_every_store!(
     get_has_the_steps_and_the_child_runs,
     no_result_has_the_lease_token,
     an_item_with_a_base_conflict_needs_no_person,
+    a_pause_of_a_tree_no_engine_holds_takes_effect_at_once,
+    a_pause_of_a_held_run_waits_for_its_engine_and_a_resume_takes_it_back,
+    a_pause_of_an_ended_or_cancelling_run_is_refused,
+    a_paused_run_outside_the_queue_resumes_through_the_hook,
+    a_cancel_ends_a_paused_run,
+    a_paused_queued_run_is_left_to_the_runner,
 );
 
 // ---------------------------------------------------------------------------------------
@@ -1944,4 +1950,157 @@ fn gate_json_that_cant_be_read_is_left_out() {
     set("gate_selections", "not json");
     let detail = ops.get(&run, now()).expect("get");
     assert_eq!(detail.steps.len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// Pausing a run tree (#447)
+
+/// Whether the stored `run` is paused: `waiting` on `WaitingOn::Paused`.
+fn is_paused(s: &Setup, run: &str) -> bool {
+    let run = s.runs.get_run(run).expect("get_run").expect("run");
+    run.status == WorkflowRunStatus::Waiting
+        && matches!(run.waiting_on, Some(WaitingOn::Paused { .. }))
+}
+
+fn a_pause_of_a_tree_no_engine_holds_takes_effect_at_once(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Waiting);
+    let gate = s.gate(&run);
+    let child = s.run_under(Some(&run));
+    s.set_status(&child, WorkflowRunStatus::Waiting);
+
+    // Asked of the child, the pause is the root's.
+    let paused = ops
+        .pause(&child, "ann", Some("upgrade the host"), now())
+        .expect("pause");
+    assert!(paused.in_effect);
+    assert!(!paused.already_requested);
+    assert_eq!(paused.run.id, run);
+    let request = paused.run.pause.clone().expect("the request");
+    assert_eq!(request.by, "ann");
+    assert_eq!(request.reason.as_deref(), Some("upgrade the host"));
+    assert!(is_paused(&s, &run));
+    assert!(is_paused(&s, &child));
+    let held = s.runs.get_run(&run).unwrap().unwrap();
+    assert!(held.owner_token.is_none(), "no lease is left behind");
+
+    // The gate is still open, and still listed for a person.
+    assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Waiting);
+    let tasks = ops.needs_person(now()).expect("needs_person").tasks;
+    assert!(
+        tasks
+            .iter()
+            .any(|t| t.gate.as_ref().is_some_and(|g| g.step_id == gate)),
+        "{tasks:?}"
+    );
+
+    // Asked again, the first request is kept.
+    let again = ops.pause(&run, "bob", None, now()).expect("pause");
+    assert!(again.already_requested);
+    assert_eq!(again.run.pause.expect("the request").by, "ann");
+}
+
+fn a_pause_of_a_held_run_waits_for_its_engine_and_a_resume_takes_it_back(open: Open) {
+    let s = open();
+    let (ops, resumes) = s.ops_resuming();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Running);
+    s.lease(&run, now(), 3600);
+
+    let paused = ops.pause(&run, "ann", None, now()).expect("pause");
+    assert!(!paused.in_effect, "the engine pauses at its next step");
+    assert!(paused.run.pause.is_some());
+    assert_eq!(s.status(&run), WorkflowRunStatus::Running);
+
+    let resumed = ops
+        .resume(&run, &ResumeRun::default(), now())
+        .expect("resume");
+    match resumed {
+        RunResumed::PauseTakenBack { run: view } => {
+            assert!(view.pause.is_none());
+            assert_eq!(view.status, WorkflowRunStatus::Running);
+        }
+        other => panic!("expected the pause taken back, got {other:?}"),
+    }
+    assert!(s.runs.get_run(&run).unwrap().unwrap().pause.is_none());
+    assert!(calls(&resumes).is_empty(), "the hook isn't called");
+}
+
+fn a_pause_of_an_ended_or_cancelling_run_is_refused(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let ended = s.run();
+    s.set_status(&ended, WorkflowRunStatus::Running);
+    s.set_status(&ended, WorkflowRunStatus::Completed);
+    let refused = refusal(ops.pause(&ended, "ann", None, now()));
+    assert_eq!(refused.code, RefusalCode::RunEnded);
+    assert_eq!(refused.status.as_deref(), Some("completed"));
+    assert!(s.runs.get_run(&ended).unwrap().unwrap().pause.is_none());
+
+    let cancelling = s.run();
+    s.set_status(&cancelling, WorkflowRunStatus::Running);
+    s.set_status(&cancelling, WorkflowRunStatus::Cancelling);
+    let refused = refusal(ops.pause(&cancelling, "ann", None, now()));
+    assert_eq!(refused.code, RefusalCode::RunCancelling);
+    assert!(s.runs.get_run(&cancelling).unwrap().unwrap().pause.is_none());
+}
+
+fn a_paused_run_outside_the_queue_resumes_through_the_hook(open: Open) {
+    let s = open();
+    let (ops, resumes) = s.ops_resuming();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Waiting);
+    assert!(ops.pause(&run, "ann", None, now()).expect("pause").in_effect);
+
+    let view = by_host(
+        ops.resume(&run, &ResumeRun::default(), now())
+            .expect("resume"),
+    );
+    assert_eq!(view.id, run);
+    let calls = calls(&resumes);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0.id, run);
+    // The engine ends the pause when it resumes the run.
+    assert!(is_paused(&s, &run));
+}
+
+fn a_cancel_ends_a_paused_run(open: Open) {
+    let s = open();
+    let ops = s.ops();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Waiting);
+    let gate = s.gate(&run);
+    assert!(ops.pause(&run, "ann", None, now()).expect("pause").in_effect);
+
+    let cancelled = ops.cancel(&run, "dropped", now()).expect("cancel");
+    assert_eq!(cancelled.run.status, WorkflowRunStatus::Cancelled);
+    assert!(cancelled.run.pause.is_none(), "an ending clears the request");
+    assert_eq!(s.step(&run, &gate).status, WorkflowStepStatus::Failed);
+    let refused = refusal(ops.pause(&run, "ann", None, now()));
+    assert_eq!(refused.code, RefusalCode::RunEnded);
+}
+
+fn a_paused_queued_run_is_left_to_the_runner(open: Open) {
+    let s = open();
+    let (ops, resumes) = s.ops_with_queue_resuming();
+    let run = s.run();
+    s.set_status(&run, WorkflowRunStatus::Waiting);
+    let item = s.item_running(1, &run);
+    assert!(ops.pause(&run, "ann", None, now()).expect("pause").in_effect);
+
+    match ops
+        .resume(&run, &ResumeRun::default(), now())
+        .expect("resume")
+    {
+        RunResumed::Unpaused { run: view, item: id } => {
+            assert_eq!(id, item.id.to_string());
+            assert!(view.pause.is_none(), "the request is cleared");
+        }
+        other => panic!("expected the runner to resume it, got {other:?}"),
+    }
+    // Still paused until the runner resumes it; the hook isn't called.
+    assert!(is_paused(&s, &run));
+    assert!(calls(&resumes).is_empty());
 }

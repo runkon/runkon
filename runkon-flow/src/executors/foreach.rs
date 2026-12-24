@@ -567,10 +567,10 @@ pub fn execute_foreach(
             // id, to be resumed after the run resumes. The first suspension is reported.
             if let ChildOutcome::Suspended(s) = outcome {
                 tracing::info!(
-                    "foreach '{}': item '{}' → suspended (pool {})",
+                    "foreach '{}': item '{}' → suspended ({})",
                     node.name,
                     item_ref,
-                    s.pool
+                    s.kind
                 );
                 if let Some(run_id) = child_run_id_by_item.get(&item_id) {
                     batch.push((
@@ -714,7 +714,19 @@ pub fn execute_foreach(
         }
 
         // 3. Resume children that had suspended, then dispatch new items while slots are
-        //    available and we're not halted or suspending.
+        //    available and we're not halted or suspending. A pause asked for the run's tree
+        //    starts no further child: the running ones pause themselves or finish, and the
+        //    step then suspends with the pause.
+        let has_work = !to_resume.is_empty() || (!halt && !ready.is_empty());
+        if suspension.is_none() && in_flight < max_slots && has_work {
+            if let Some(paused) = crate::pause::pause_seen(state, &node.name) {
+                tracing::info!(
+                    "foreach '{}': paused — starting no further item, {in_flight} in flight",
+                    node.name
+                );
+                suspension = Some(paused);
+            }
+        }
         while suspension.is_none() && in_flight < max_slots {
             let Some((item, child_run_id)) = to_resume.pop_front() else {
                 break;

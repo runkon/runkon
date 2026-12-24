@@ -625,6 +625,7 @@ fn assert_run_routes(ops: &Ops) {
             "runs.get",
             "runs.list",
             "runs.needs_person",
+            "runs.pause",
             "runs.resume"
         ]
     );

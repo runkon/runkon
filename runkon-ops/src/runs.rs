@@ -9,9 +9,11 @@ use chrono::{DateTime, Utc};
 use runkon_flow::dsl::GateKind;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::persistence::{
-    GateAnswer, RunFilter, RunStatusWrite, WorkflowPersistence, LIST_RUNS_LIMIT,
+    GateAnswer, PauseWrite, RunFilter, RunStatusWrite, WorkflowPersistence, LIST_RUNS_LIMIT,
 };
-use runkon_flow::types::{RunSummary, StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep};
+use runkon_flow::types::{
+    PauseRequest, RunSummary, StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep,
+};
 use runkon_pool::PoolStore;
 use runkon_queue::cancel::{
     is_held, is_summary_held, root_of, roots_of, RunEnder, UNENDED_STATUSES,
@@ -489,9 +491,110 @@ impl RunOps {
         })
     }
 
+    /// Pause the tree of `run` at its next step, for `by` (the person asking) with an
+    /// optional `reason`. The request goes on the root of the tree, and holds for every run
+    /// under it.
+    ///
+    /// - An engine that holds a run of the tree pauses it at its next step boundary, at its
+    ///   next poll of a waiting gate, or before a retry; a step that is running finishes.
+    /// - A tree no engine holds (suspended on a pool, waiting at a gate with no engine, or
+    ///   whose engine is gone) is paused at once: it leaves every pool's line and gives
+    ///   back its places ([`runkon_flow::pause::pause_now`]).
+    /// - A gate that waits keeps its waiting row: it is still listed and can be answered,
+    ///   and the answer is kept for the resume.
+    /// - A second request keeps the first, and says so.
+    ///
+    /// [`resume`](Self::resume) takes the request back, or continues the paused run.
+    ///
+    /// Refusals: `run_not_found`; `run_ended`, with the root's status; `run_cancelling` for a
+    /// root being cancelled.
+    pub fn pause(
+        &self,
+        run: &str,
+        by: &str,
+        reason: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<RunPaused, OpError> {
+        let stored = self.stored(run)?;
+        let root = self.root(&stored)?;
+        let about = |refusal: Refusal| -> OpError {
+            let refusal = refusal.about(IdKind::Run, run);
+            if root == run {
+                refusal.into()
+            } else {
+                refusal.about(IdKind::Run, root.as_str()).into()
+            }
+        };
+        let refuse = |status: &WorkflowRunStatus| -> OpError {
+            if *status == WorkflowRunStatus::Cancelling {
+                about(Refusal::new(
+                    RefusalCode::RunCancelling,
+                    format!("run {root} is being cancelled, so it can't be paused"),
+                ))
+            } else {
+                about(
+                    Refusal::new(
+                        RefusalCode::RunEnded,
+                        format!("run {root} has ended ({status})"),
+                    )
+                    .with_status(status.to_string()),
+                )
+            }
+        };
+        let root_run = if root == run {
+            stored
+        } else {
+            self.stored(&root)?
+        };
+        if root_run.status.is_terminal() || root_run.status == WorkflowRunStatus::Cancelling {
+            return Err(refuse(&root_run.status));
+        }
+        let request = PauseRequest {
+            by: by.to_string(),
+            reason: reason
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(String::from),
+            requested_at: now.to_rfc3339(),
+        };
+        let already_requested = match self
+            .runs
+            .request_pause(&root, &request)
+            .map_err(OpError::during(format!("pausing run {root}")))?
+        {
+            PauseWrite::Requested => false,
+            PauseWrite::AlreadyRequested(_) => true,
+            PauseWrite::Kept { status } => return Err(refuse(&status)),
+        };
+        if !is_held(&root_run, now) {
+            runkon_flow::pause::pause_now(
+                self.runs.as_ref(),
+                Some(self.pools.as_ref()),
+                &root,
+                now,
+            )
+            .map_err(OpError::during(format!("pausing run {root}")))?;
+        }
+        let after = self.stored(&root)?;
+        Ok(RunPaused {
+            in_effect: is_paused(&after),
+            already_requested,
+            run: self.view(&after, now),
+        })
+    }
+
     /// Resume `run`, from `request.step`, or from the step that stopped it when `None`. A
     /// run under another one resumes through the root of its tree; `step` is then a step of
     /// the root.
+    ///
+    /// - **The root has a pause request that hasn't taken effect yet:** the request is
+    ///   taken back and the run goes on as if it had never been asked
+    ///   ([`RunResumed::PauseTakenBack`]). Nothing else is called.
+    /// - **The root is paused and is the current run of an open queue item:** its request
+    ///   is cleared, and the runner resumes it from where it paused
+    ///   ([`RunResumed::Unpaused`]). A `host` or `step` value is refused.
+    /// - **Any other paused root** goes on through the host's hook, as below; its engine
+    ///   ends the pause as it resumes the run.
     ///
     /// - **The root is the current run of an open queue item:** a
     ///   [`retry`](QueueOps::retry) of the item with [`RetryOption::ResumeFrom`], when it is
@@ -521,6 +624,37 @@ impl RunOps {
         } else {
             self.stored(&root)?
         };
+        if root_run.pause.is_some() {
+            if !is_paused(&root_run) {
+                self.clear_pause(&root)?;
+                let after = self.stored(&root)?;
+                return Ok(RunResumed::PauseTakenBack {
+                    run: Box::new(self.view(&after, now)),
+                });
+            }
+            if let Some(queue) = &self.queue {
+                if let Some(item) = queue.open_item_of_run(&root)? {
+                    if request.host.is_some() || request.step.is_some() {
+                        return Err(Refusal::new(
+                            RefusalCode::InvalidRequest,
+                            format!(
+                                "paused run {root} is resumed by the queue's runner where it \
+                                 paused, which takes no host value or step"
+                            ),
+                        )
+                        .about(IdKind::Run, run)
+                        .about(IdKind::Item, item.id.to_string())
+                        .into());
+                    }
+                    self.clear_pause(&root)?;
+                    let after = self.stored(&root)?;
+                    return Ok(RunResumed::Unpaused {
+                        run: Box::new(self.view(&after, now)),
+                        item: item.id.to_string(),
+                    });
+                }
+            }
+        }
         if let Some(queue) = &self.queue {
             if let Some(item) = queue.open_item_of_run(&root)? {
                 return self.resume_queued(queue, &item, run, &root, request, now);
@@ -852,6 +986,9 @@ impl RunOps {
                 step_id: gate.step_id,
             });
         }
+        if tree.iter().any(|member| member.id == root && is_paused(member)) {
+            return Ok(NextWait::Paused);
+        }
         if tree.iter().any(|member| is_held(member, now)) {
             return Ok(NextWait::Engine);
         }
@@ -926,6 +1063,14 @@ impl RunOps {
             .runner()
             .map_err(OpError::during("reading the runner record"))?;
         Ok(record.is_some_and(|record| record.is_live(now)))
+    }
+
+    /// Take back the pause request of the root `root`.
+    fn clear_pause(&self, root: &str) -> Result<(), OpError> {
+        self.runs
+            .clear_pause_request(root)
+            .map(|_| ())
+            .map_err(OpError::during(format!("taking back the pause of run {root}")))
     }
 
     /// The run `run`, or `run_not_found`.
@@ -1034,6 +1179,13 @@ fn check_selections(
         }
     }
     Ok(())
+}
+
+/// Whether `run` is paused: `waiting` on [`WaitingOn::Paused`], its own pause or one under
+/// it.
+fn is_paused(run: &WorkflowRun) -> bool {
+    run.status == WorkflowRunStatus::Waiting
+        && run.waiting_on.as_ref().is_some_and(WaitingOn::is_paused)
 }
 
 fn not_queued(run: &str) -> OpError {
@@ -1170,6 +1322,16 @@ pub struct CancelRun {
     pub reason: String,
 }
 
+/// The body of a pause. Who pauses is the caller, not a field of the body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PauseRun {
+    /// Why, shown with the pause.
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
 /// The body of a resume.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -1267,8 +1429,13 @@ pub struct RunView {
     /// Why it failed, stopped or was cancelled.
     pub error: Option<String>,
     pub result_summary: Option<String>,
-    /// What it waits for, its own wait or that of a run under it.
+    /// What it waits for, its own wait or that of a run under it. A paused run waits on
+    /// [`WaitingOn::Paused`].
     pub waiting_on: Option<WaitingOn>,
+    /// The pause asked for its tree, on a root run, from the request until the resume. With
+    /// `waiting_on` not [`WaitingOn::Paused`], it hasn't taken effect yet.
+    #[serde(default)]
+    pub pause: Option<PauseRequest>,
     pub dry_run: bool,
     pub trigger: String,
     pub iteration: i64,
@@ -1294,6 +1461,7 @@ impl RunView {
             error: run.error.clone(),
             result_summary: run.result_summary.clone(),
             waiting_on: run.waiting_on.clone(),
+            pause: run.pause.clone(),
             dry_run: run.dry_run,
             trigger: run.trigger.clone(),
             iteration: run.iteration,
@@ -1588,6 +1756,20 @@ pub struct Cancelled {
     pub runner_live: bool,
 }
 
+/// What [`RunOps::pause`] did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[non_exhaustive]
+pub struct RunPaused {
+    /// The root of the run's tree as it is now, with its pause request.
+    pub run: RunView,
+    /// Whether the pause has taken effect: the root is `waiting` on [`WaitingOn::Paused`].
+    /// `false` while an engine still runs a step of the tree; it pauses at its next step.
+    pub in_effect: bool,
+    /// Whether a pause had been asked already. The first request is kept.
+    pub already_requested: bool,
+}
+
 /// What [`RunOps::answer_gate`] did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -1617,6 +1799,20 @@ pub enum RunResumed<D = serde_json::Value> {
         /// returned.
         run: Box<RunView>,
     },
+    /// The run's pause hadn't taken effect yet, so it was taken back: the run goes on.
+    PauseTakenBack {
+        /// The root of the run's tree, with no pause request.
+        run: Box<RunView>,
+    },
+    /// The paused run is a queue item's: its pause request was cleared, and the runner
+    /// resumes it from where it paused.
+    Unpaused {
+        /// The root of the run's tree, still `waiting` on its pause until the runner
+        /// resumes it.
+        run: Box<RunView>,
+        /// The item whose run it is.
+        item: String,
+    },
 }
 
 /// What a run waits for after a gate was answered.
@@ -1632,6 +1828,8 @@ pub enum NextWait {
         /// The gate's step.
         step_id: String,
     },
+    /// The run's tree is paused: it goes on once it is resumed.
+    Paused,
     /// An engine holds the run, so it goes on now.
     Engine,
     /// The run is queued and a runner is live, so the runner resumes it.

@@ -582,6 +582,8 @@ pub fn execute_call_workflow(
                 );
                 return Err(EngineError::Cancelled(reason));
             }
+            // A retry that is due is a step boundary for a pause.
+            crate::pause::check_pause(state, &wf_step_name)?;
         }
 
         // Insert step record as running (also emits StepRetrying when attempt > 0)

@@ -9,7 +9,9 @@ use runkon_pool::{Holder, Place, PoolKey, PoolStatus};
 use serde::de::DeserializeOwned;
 
 use super::start::{AfterFailure, FailedStart};
-use super::{item_of_root, live_phase, pool_err, with_causes, Next, PollReport, Runner, StartHold};
+use super::{
+    flow_err, item_of_root, live_phase, pool_err, with_causes, Next, PollReport, Runner, StartHold,
+};
 use crate::after::{after_status, find_after_target, AfterStatus};
 use crate::claim::{check_admission, Claim, ClaimEnd, ClaimOutcome, ClaimRefusal};
 use crate::error::QueueError;
@@ -708,6 +710,25 @@ where
             return Ok(Next::Continue);
         }
         let root = self.root_of(run_id)?;
+        // A tree a person asked to pause isn't resumed on a grant: it leaves the line and is
+        // paused now, and goes on when a person resumes it.
+        if self
+            .stores
+            .runs
+            .pause_request(&root)
+            .map_err(flow_err)?
+            .is_some()
+        {
+            self.leave_line(pool, holder)?;
+            runkon_flow::pause::pause_now(
+                self.stores.runs.as_ref(),
+                Some(self.stores.pools.as_ref()),
+                &root,
+                now,
+            )
+            .map_err(flow_err)?;
+            return Ok(Next::Continue);
+        }
         // A run started since `items` was read may have suspended already. Resumed as a run of
         // no item, it would go on without what its item says, such as its gate place.
         let item = match item_of_root(items, &root) {

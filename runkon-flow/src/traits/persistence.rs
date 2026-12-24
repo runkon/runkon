@@ -60,8 +60,8 @@ use crate::dsl::GateKind;
 use crate::engine_error::EngineError;
 use crate::status::{WorkflowRunStatus, WorkflowStepStatus};
 use crate::types::{
-    NewRunWait, RunSummary, RunWaitRow, StepProgress, StepUsage, StepUsageRow, UsageTotals,
-    WaitingOn, WorkflowRun, WorkflowRunStep,
+    NewRunWait, PauseRequest, RunSummary, RunWaitRow, StepProgress, StepUsage, StepUsageRow,
+    UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 
 pub use crate::traits::gate_approval_store::{
@@ -100,6 +100,40 @@ pub enum RunStatusWrite {
     /// The transition guard ([`WorkflowRunStatus::can_transition_to`]) refused the
     /// write; nothing changed and the run keeps `status`.
     Kept { status: WorkflowRunStatus },
+}
+
+/// Outcome of [`RunStore::request_pause`].
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PauseWrite {
+    /// The request was stored on the run.
+    Requested,
+    /// The run had a request already. It is kept, and nothing changed.
+    AlreadyRequested(PauseRequest),
+    /// The run has ended or is `cancelling`, so nothing was stored. `status` is the
+    /// run's.
+    Kept { status: WorkflowRunStatus },
+}
+
+/// The pause request of the root of `run_id`'s tree, read through `get_run`: the root
+/// is the last run reached through `parent_workflow_run_id` in this store. `None` for a
+/// missing run. The default of [`RunStore::pause_request`].
+fn pause_request_by_walk<S: RunStore + ?Sized>(
+    store: &S,
+    run_id: &str,
+) -> Result<Option<PauseRequest>, EngineError> {
+    let Some(run) = store.get_run(run_id)? else {
+        return Ok(None);
+    };
+    let mut pause = run.pause;
+    walk_ancestors(run_id, run.parent_workflow_run_id, |id| {
+        let Some(ancestor) = store.get_run(id)? else {
+            return Ok::<_, EngineError>(ControlFlow::Break(()));
+        };
+        pause = ancestor.pause;
+        Ok(ControlFlow::Continue(ancestor.parent_workflow_run_id))
+    })?;
+    Ok(pause)
 }
 
 /// The error for a write whose lease fence (owner token and generation) no longer holds.
@@ -735,6 +769,9 @@ pub(crate) fn check_list_args(
 ///
 /// **Contract** (see the [module's backend contract](self#backend-contract)): every
 /// method is atomic, including its ancestor-wait recompute.
+/// [`request_pause`](Self::request_pause) and
+/// [`clear_pause_request`](Self::clear_pause_request) are not fenced: a person writes them,
+/// not an engine.
 /// [`update_run_status_fenced`](Self::update_run_status_fenced),
 /// [`reopen_ended_run`](Self::reopen_ended_run),
 /// [`set_run_waiting`](Self::set_run_waiting) and
@@ -847,7 +884,8 @@ pub trait RunStore: Send + Sync {
     /// an `EngineError::Persistence`.
     ///
     /// An applied write always clears `waiting_on`, and sets `ended_at` to `now` when
-    /// `status` is terminal. When it applies `Cancelled`, the run's `waiting` step rows become
+    /// `status` is terminal; a terminal write also clears the run's pause request
+    /// ([`request_pause`](Self::request_pause)). When it applies `Cancelled`, the run's `waiting` step rows become
     /// `failed` with `step_error = "cancelled"` in the same write, so a cancelled run
     /// never leaves a gate waiting. An applied write also recomputes the run's ancestors'
     /// waits, as [`set_run_waiting`](Self::set_run_waiting) describes, in the same write.
@@ -996,6 +1034,41 @@ pub trait RunStore: Send + Sync {
     fn run_waits(&self, run_ids: &[String]) -> Result<Vec<RunWaitRow>, EngineError> {
         let _ = run_ids;
         Ok(Vec::new())
+    }
+
+    /// Ask for a pause of the run tree `run_id` is the root of: store `request` on the run
+    /// (`WorkflowRun::pause`). The caller passes the root; the engine reads the request
+    /// for every run of the tree ([`pause_request`](Self::pause_request)) and pauses the
+    /// tree at its next step boundary.
+    ///
+    /// Not fenced. The request is stored only when the run is `pending`, `running` or
+    /// `waiting` and has no request yet: a second request keeps the first and returns
+    /// [`PauseWrite::AlreadyRequested`] with it, and an ended or `cancelling` run returns
+    /// [`PauseWrite::Kept`] with its status. A missing run is an
+    /// `EngineError::Persistence`. The request stays until
+    /// [`clear_pause_request`](Self::clear_pause_request) or until the run ends (a terminal
+    /// status write clears it). A store with a wake counter raises it when the request is
+    /// stored, so a queue runner looks at the run.
+    fn request_pause(
+        &self,
+        run_id: &str,
+        request: &PauseRequest,
+    ) -> Result<PauseWrite, EngineError>;
+
+    /// Take back the pause request of `run_id` and return it, or `None` when the run has
+    /// none. Not fenced, and it changes nothing else: a paused run stays `waiting` on
+    /// [`WaitingOn::Paused`] until it is resumed. A missing run is an
+    /// `EngineError::Persistence`. A store with a wake counter raises it when a request was
+    /// cleared, so a queue runner resumes its paused item.
+    fn clear_pause_request(&self, run_id: &str) -> Result<Option<PauseRequest>, EngineError>;
+
+    /// The pause request that holds for `run_id`: its tree root's, the last run reached
+    /// through `parent_workflow_run_id` in this store. `None` for a missing run.
+    ///
+    /// The default walks the ancestors with [`get_run`](Self::get_run); the built-in
+    /// stores read it in one go.
+    fn pause_request(&self, run_id: &str) -> Result<Option<PauseRequest>, EngineError> {
+        pause_request_by_walk(self, run_id)
     }
 
     /// [`reopen_ended_run`](Self::reopen_ended_run) at `now`, for `FlowEngine::resume`.

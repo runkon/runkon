@@ -174,6 +174,13 @@ where
         if run.status.is_terminal() || run.status == WorkflowRunStatus::Cancelling {
             return Ok(Wants::Nothing);
         }
+        // A paused run uses no place and waits in no line: once it is resumed, its engine
+        // asks for the place again.
+        if run.status == WorkflowRunStatus::Waiting
+            && run.waiting_on.as_ref().is_some_and(WaitingOn::is_paused)
+        {
+            return Ok(Wants::Nothing);
+        }
         // A live engine goes on under a pause, so one that waits in-process keeps its turn.
         // The run has started, so what counts is whether the pause holds runs, not starts.
         if !is_held(run, now) && self.pause_holds_run(Some(item), now)? {

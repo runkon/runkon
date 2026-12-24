@@ -55,7 +55,9 @@
 /// and each listed run's own totals, `get_runs` for several ids, and run waits: rows opened, read back and closed
 /// once, a pool wait opened by `set_run_waiting` and closed by a status write (never on an
 /// ancestor), and the gap before a resume written by `reopen_ended_run_at` only when it
-/// reopens the run. With `newer_schema`, it checks that a
+/// reopens the run, and pause requests: stored once on the root and read from any run of
+/// its tree, refused on an ended or cancelling run, cleared by a terminal write, and a
+/// `Paused` wait shown first on the ancestors. With `newer_schema`, it checks that a
 /// newer schema is refused; with `dismiss`, that dismissed runs are left out by default
 /// and listed on request.
 #[macro_export]
@@ -72,14 +74,14 @@ macro_rules! flow_store_conformance {
 
             use ::runkon_flow::traits::persistence::prelude::*;
             use ::runkon_flow::traits::persistence::{
-                FanOutItemStatus, FanOutItemUpdate, GateStepInfo, NewRun, NewStep, RunFilter,
-                RunStatusWrite, ScriptSource, StepUpdate, LIST_RUNS_LIMIT,
+                FanOutItemStatus, FanOutItemUpdate, GateStepInfo, NewRun, NewStep, PauseWrite,
+                RunFilter, RunStatusWrite, ScriptSource, StepUpdate, LIST_RUNS_LIMIT,
             };
             use ::runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
             use ::runkon_flow::engine_error::EngineError;
             use ::runkon_flow::types::{
-                GateWait, NewRunWait, RunWaitKind, RunWaitRow, StepUsage, UsageTotals, WaitingOn,
-                WorkflowRun, WorkflowRunStep,
+                GateWait, NewRunWait, PauseRequest, RunWaitKind, RunWaitRow, StepUsage,
+                UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
             };
             use ::runkon_flow::CancellationReason;
             use $crate::FakeClock;
@@ -1786,6 +1788,150 @@ macro_rules! flow_store_conformance {
                     parent_row.input_tokens,
                     Some(15),
                     "a filter on several statuses carries the totals too"
+                );
+            }
+
+            fn pause_by(by: &str, at: Time) -> PauseRequest {
+                PauseRequest {
+                    by: by.to_string(),
+                    reason: Some(format!("{by} needs the machine")),
+                    requested_at: at.to_rfc3339(),
+                }
+            }
+
+            fn paused_wait(run_id: &str, since: Time) -> WaitingOn {
+                WaitingOn::Paused {
+                    run_id: run_id.to_string(),
+                    by: "ana".to_string(),
+                    reason: None,
+                    step: "next".to_string(),
+                    since: since.to_rfc3339(),
+                }
+            }
+
+            /// A pause request is stored on the run once: a second request keeps the first,
+            /// every run of the tree reads the root's, and clearing it returns it once.
+            #[test]
+            fn a_pause_request_is_stored_once_and_cleared() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (root, _) = running_run(p, None, "root", clock.now());
+                let (child, _) = running_run(p, Some(&root), "child", clock.now());
+                let (grandchild, _) = running_run(p, Some(&child), "grandchild", clock.now());
+                assert_eq!(p.pause_request(&grandchild).expect("pause_request"), None);
+
+                let first = pause_by("ana", clock.advance(1));
+                assert_eq!(p.request_pause(&root, &first).expect("request"), PauseWrite::Requested);
+                assert_eq!(run(p, &root).pause.as_ref(), Some(&first));
+                assert_eq!(run(p, &root).status, WorkflowRunStatus::Running, "the status is kept");
+                assert_eq!(
+                    p.request_pause(&root, &pause_by("ben", clock.advance(1))).expect("again"),
+                    PauseWrite::AlreadyRequested(first.clone()),
+                    "a second request keeps the first"
+                );
+                for id in [&root, &child, &grandchild] {
+                    assert_eq!(
+                        p.pause_request(id).expect("pause_request").as_ref(),
+                        Some(&first),
+                        "every run of the tree reads the root's request"
+                    );
+                }
+                assert_eq!(run(p, &child).pause, None, "the request is on the root only");
+                let listed = p.get_runs(std::slice::from_ref(&root)).expect("get_runs");
+                assert_eq!(listed[0].pause.as_ref(), Some(&first), "a summary carries it");
+
+                assert_eq!(p.clear_pause_request(&root).expect("clear"), Some(first));
+                assert_eq!(p.clear_pause_request(&root).expect("clear twice"), None);
+                assert_eq!(p.pause_request(&grandchild).expect("pause_request"), None);
+                assert_eq!(run(p, &root).status, WorkflowRunStatus::Running);
+
+                assert!(p.request_pause("missing", &pause_by("ana", clock.now())).is_err());
+                assert!(p.clear_pause_request("missing").is_err());
+                assert_eq!(p.pause_request("missing").expect("a missing run"), None);
+            }
+
+            /// An ended or cancelling run takes no request, and a terminal status write
+            /// clears one.
+            #[test]
+            fn a_pause_request_is_refused_on_an_ended_run_and_cleared_by_its_end() {
+                use WorkflowRunStatus::*;
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let done = ended_run(p, Completed, clock.now());
+                assert_eq!(
+                    p.request_pause(&done, &pause_by("ana", clock.now())).expect("request"),
+                    PauseWrite::Kept { status: Completed }
+                );
+                assert_eq!(run(p, &done).pause, None);
+
+                let (cancelling, _) = running_run(p, None, "tok", clock.now());
+                assert_eq!(
+                    p.update_run_status(&cancelling, Cancelling, None, None, clock.now())
+                        .expect("cancelling"),
+                    RunStatusWrite::Applied
+                );
+                assert_eq!(
+                    p.request_pause(&cancelling, &pause_by("ana", clock.now()))
+                        .expect("request"),
+                    PauseWrite::Kept { status: Cancelling }
+                );
+
+                let (ending, _) = running_run(p, None, "tok", clock.now());
+                let pending = new_run(p, None, clock.now());
+                assert_eq!(
+                    p.request_pause(&pending, &pause_by("ana", clock.now())).expect("pending"),
+                    PauseWrite::Requested,
+                    "a run not started yet takes a request"
+                );
+                assert_eq!(
+                    p.request_pause(&ending, &pause_by("ana", clock.now())).expect("request"),
+                    PauseWrite::Requested
+                );
+                assert_eq!(
+                    p.update_run_status(&ending, Cancelled, None, None, clock.advance(1))
+                        .expect("end"),
+                    RunStatusWrite::Applied
+                );
+                assert_eq!(run(p, &ending).pause, None, "a terminal write clears the request");
+            }
+
+            /// A `Paused` wait opens no wait row, and it shows on every ancestor ahead of an
+            /// older wait for a person.
+            #[test]
+            fn a_paused_wait_shows_on_ancestors_first() {
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (root, _) = running_run(p, None, "root", clock.now());
+                let (gated, gated_gen) = running_run(p, Some(&root), "gated", clock.now());
+                let (paused, paused_gen) = running_run(p, Some(&root), "paused", clock.now());
+
+                let person = person_wait(&gated, clock.advance(1));
+                assert!(p.set_run_waiting(&gated, "gated", gated_gen, &person).unwrap());
+                assert_eq!(run(p, &root).waiting_on.as_ref(), Some(&person));
+
+                let pause = paused_wait(&paused, clock.advance(5));
+                assert!(p.set_run_waiting(&paused, "paused", paused_gen, &pause).unwrap());
+                let got = run(p, &paused);
+                assert_eq!(got.status, WorkflowRunStatus::Waiting);
+                assert_eq!(got.waiting_on.as_ref(), Some(&pause));
+                assert!(waits_of(p, &paused).is_empty(), "a pause opens no wait row");
+                let up = run(p, &root);
+                assert_eq!(up.status, WorkflowRunStatus::Waiting);
+                assert_eq!(
+                    up.waiting_on.as_ref(),
+                    Some(&pause),
+                    "a pause shows ahead of an older wait for a person"
+                );
+                assert_eq!(run(p, &gated).waiting_on.as_ref(), Some(&person));
+
+                assert!(p.clear_run_waiting(&paused, "paused", paused_gen).unwrap());
+                assert_eq!(
+                    run(p, &root).waiting_on.as_ref(),
+                    Some(&person),
+                    "once the pause ends the gate shows again"
                 );
             }
 

@@ -7,13 +7,13 @@ use std::pin::Pin;
 use axum::response::Response;
 use axum::routing::MethodFilter;
 use runkon_ops::{
-    AnswerGate, CancelRun, ItemFilter, MarkBeingFixed, MoveItems, PauseRequest, PoolView,
-    RemoveItems, ResumeRun, RetryItem, RunQuery, SetAfter, SetCapacity,
+    AnswerGate, CancelRun, ItemFilter, MarkBeingFixed, MoveItems, PauseRequest, PauseRun,
+    PoolView, RemoveItems, ResumeRun, RetryItem, RunQuery, SetAfter, SetCapacity,
 };
 #[cfg(feature = "utoipa")]
 use runkon_ops::{
     Cancelled, CapacityReset, CapacitySet, Changes, GateAnswered, GateView, HoldsDropped, Moved,
-    Paused, RefusalCode, Resumed, RunDetail, RunPage, StopAsked, StopCancelled,
+    Paused, RefusalCode, Resumed, RunDetail, RunPage, RunPaused, StopAsked, StopCancelled,
 };
 use runkon_queue::Placement;
 use serde::{Deserialize, Serialize};
@@ -549,6 +549,25 @@ static ROUTES: &[Route] = &[
         },
     },
     Route {
+        operation: Operation::PauseRun,
+        method: Verb::Post,
+        path: "/runs/{run}/pause",
+        handler: pause_run,
+        requires: Requires::Runs,
+        #[cfg(feature = "utoipa")]
+        docs: Docs {
+            summary: "Pause a run's tree at its next step, as the caller",
+            request: Some(Body::Json(SchemaOf::of::<PauseRun>())),
+            success: Success::Json(SchemaOf::of::<RunPaused>()),
+            refusals: &[
+                RefusalCode::RunNotFound,
+                RefusalCode::RunEnded,
+                RefusalCode::RunCancelling,
+            ],
+            query: &[],
+        },
+    },
+    Route {
         operation: Operation::GetGate,
         method: Verb::Get,
         path: "/runs/{run}/gates/{step}",
@@ -857,6 +876,21 @@ fn resume_run(mut call: Call) -> Handling {
         let request: ResumeRun = call.json().await?;
         let run = call.run_id();
         call.run(move |ops, now| ops.runs()?.resume(&run, &request, now))
+            .await
+    })
+}
+
+fn pause_run(mut call: Call) -> Handling {
+    Box::pin(async move {
+        let PauseRun { reason } = call.json().await?;
+        let run = call.run_id();
+        // Who pauses is the caller the authorizer named, never a name in the body. Only
+        // `with_changes` mounts this route, and it always has an authorizer.
+        let Some(by) = call.actor() else {
+            tracing::error!("runkon-http: a pause came without an actor");
+            return Err(ApiError::new(ApiCode::Failed));
+        };
+        call.run(move |ops, now| ops.runs()?.pause(&run, &by, reason.as_deref(), now))
             .await
     })
 }

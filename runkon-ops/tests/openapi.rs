@@ -4,8 +4,9 @@ use runkon_ops::{
     Added, AnswerGate, BaseConflictCleared, BeingFixedCleared, CancelRun, Cancelled, CapacityReset,
     CapacitySet, Changes, ClaimView, GateAnswered, GateView, HolderView, HoldsDropped, IdKind,
     ItemChanged, ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved, NeedsPerson, NoAdd,
-    PauseRequest, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId,
-    RemoveItems, Removed, ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunResumed,
+    PauseRequest, PauseRun, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode,
+    RefusedId, RemoveItems, Removed, ResumeRun, Resumed, RetryItem, RunDetail, RunPage,
+    RunPaused, RunResumed,
     RunnerView, SetAfter, SetCapacity, StopAsked, StopCancelled, Topic,
 };
 use utoipa::openapi::schema::Schema;
@@ -50,6 +51,8 @@ use utoipa::{OpenApi, ToSchema};
     AnswerGate,
     CancelRun,
     ResumeRun,
+    PauseRun,
+    RunPaused,
 )))]
 struct Api;
 
@@ -118,6 +121,9 @@ fn every_view_request_result_and_refusal_has_a_schema() {
         "GateDecision",
         "CancelRun",
         "ResumeRun",
+        "PauseRun",
+        "RunPaused",
+        "RunPauseRequest",
     ] {
         assert!(schemas[name].is_object(), "{name} has no schema");
     }

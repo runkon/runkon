@@ -47,7 +47,7 @@ One row per workflow run, child runs included.
 | `inputs` | json | yes | | An object of string inputs. Written by hosts. |
 | `parent_workflow_run_id` | id | yes | | The parent workflow run of a child run, in the same store. Waits propagate to ancestors along it. |
 | `iteration` | integer | no | 0 | |
-| `blocked_on` | json | yes | | What a `waiting` run waits on: the serialized `WaitingOn` (`Person` or `Automatic` gate wait, or `Resource` pool wait, each with its `run_id` and `since`, and a gate wait with the `step_id` of the gate's step row). Empty unless the run is `waiting`. |
+| `blocked_on` | json | yes | | What a `waiting` run waits on: the serialized `WaitingOn` (`Person` or `Automatic` gate wait, `Resource` pool wait, or `Paused` for a paused tree, each with its `run_id` and `since`, and a gate wait with the `step_id` of the gate's step row). Empty unless the run is `waiting`. |
 | `total_duration_ms` | integer | yes | | Written by hosts. |
 | `error` | text | yes | | |
 | `dismissed` | boolean | no | false | Written by hosts. |
@@ -55,6 +55,9 @@ One row per workflow run, child runs included.
 | `owner_token` | text | yes | | The engine holding the run's lease. |
 | `lease_until` | timestamp | yes | | When the lease expires. Must be orderable against the backend's encoding of a caller's `now`, since `acquire_lease` compares the two. |
 | `generation` | integer | no | 0 | Bumped each time the lease changes owner. Fences step and run writes. |
+| `pause_requested_by` | text | yes | | Who asked for a pause of the run's tree (`RunStore::request_pause`), on the root run only. Set from the request until the resume (`clear_pause_request`) or until the run ends: a terminal status write clears all three pause columns. |
+| `pause_reason` | text | yes | | Why, when they said. |
+| `pause_requested_at` | timestamp | yes | | When the pause was asked. A run with a request whose `blocked_on` isn't a `Paused` wait hasn't paused yet. |
 
 Indexes:
 
@@ -205,7 +208,7 @@ A host that runs its own migrations on these tables (`from_shared_connection`) a
 
 ## The wake counter
 
-The workflow store raises the database's wake counter, `runkon_wake` (described in `storage/pool-tables.md`), in the same transaction as each write that can let something start, and only when the write changed a row: a terminal status written to a run (it ended), `set_run_waiting` (it suspended), and a recorded `approve_gate` or `reject_gate`. A host that owns these tables (`from_shared_connection`) or writes run state itself creates the table (`runkon_pool::create_wake_table`) and calls `runkon_pool::raise_wake` in the same transaction as those writes; without it, the queue runner learns of them at its next interval.
+The workflow store raises the database's wake counter, `runkon_wake` (described in `storage/pool-tables.md`), in the same transaction as each write that can let something start, and only when the write changed a row: a terminal status written to a run (it ended), `set_run_waiting` (it suspended or paused), a pause request stored or cleared (`request_pause`, `clear_pause_request`), and a recorded `approve_gate` or `reject_gate`. A host that owns these tables (`from_shared_connection`) or writes run state itself creates the table (`runkon_pool::create_wake_table`) and calls `runkon_pool::raise_wake` in the same transaction as those writes; without it, the queue runner learns of them at its next interval.
 
 ## `runkon_flow_schema_versions`
 
@@ -230,5 +233,6 @@ Versions so far:
 | 7 | Create `runkon_wake`, the wake counter, with its one row at 0, unless the pool or queue migration created it already. |
 | 8 | Create `workflow_step_usage` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
 | 9 | Create `workflow_run_waits` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
+| 10 | Add the nullable `workflow_runs.pause_requested_by`, `pause_reason` and `pause_requested_at` columns with `ALTER TABLE ADD COLUMN`. Only columns the table lacks are added; no existing column, constraint or row changes. A host that runs its own migrations on these tables adds the three columns itself (`TEXT NULL` each, as in `CANONICAL_SCHEMA_DDL`) before running this build: the SQLite store reads them with every run. |
 
 The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.

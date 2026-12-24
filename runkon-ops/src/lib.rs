@@ -357,7 +357,8 @@
 //!
 //! [`RunOps`] works on the workflow store and the pool store the engines use, from any
 //! process: [`list`](RunOps::list) a page of runs, [`get`](RunOps::get) one with its steps
-//! and child runs, [`cancel`](RunOps::cancel) and [`resume`](RunOps::resume) one, read a
+//! and child runs, [`cancel`](RunOps::cancel), [`pause`](RunOps::pause) and
+//! [`resume`](RunOps::resume) one, read a
 //! [`gate`](RunOps::gate) and [answer](RunOps::answer_gate) it, and list what
 //! [needs a person](RunOps::needs_person).
 //!
@@ -382,6 +383,11 @@
 //!   hook starts the engine and returns ([`RunResumed::Host`]). Without a hook such a run is
 //!   refused as `run_not_queued`; a held one as `run_held`, an ended one as `run_ended`, a
 //!   step it doesn't have as `step_not_found`.
+//! - **`pause` stores a request on the root of the run's tree.** An engine pauses at its
+//!   next step boundary, and a tree no engine holds is paused at once ([`RunPaused`]). The
+//!   run is then `waiting` on `WaitingOn::Paused`. `resume` takes back a request that
+//!   hasn't taken effect ([`RunResumed::PauseTakenBack`]), lets the runner resume a paused
+//!   queued run ([`RunResumed::Unpaused`]), and otherwise resumes through the hook.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -513,7 +519,8 @@ pub use queue_changes::{
 };
 pub use runs::{
     AnswerGate, CancelRun, Cancelled, FanOutView, GateAnswerView, GateAnswered, GateChoice,
-    GateDecision, GateView, NeedsPerson, NextWait, PersonTask, PlannedResume, ResolverGateAnswers,
-    ResumeRun, RunDetail, RunOps, RunPage, RunQuery, RunResumed, RunView, StepGate, StepView,
+    GateDecision, GateView, NeedsPerson, NextWait, PauseRun, PersonTask, PlannedResume,
+    ResolverGateAnswers, ResumeRun, RunDetail, RunOps, RunPage, RunPaused, RunQuery, RunResumed,
+    RunView, StepGate, StepView,
     DEFAULT_RUN_PAGE,
 };

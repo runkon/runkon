@@ -166,6 +166,7 @@ As built, every change's result also has `runner_live`, so a screen can say that
 | `get` | run id | `RunView` with its steps and child runs | `run_not_found` |
 | `cancel` | run id, reason | the status it has now | `run_not_found`, `run_ended`, `changed_meanwhile` |
 | `resume` | run id, step, host | `RunResumed`: the item that will resume it, or the run the host's hook resumed | `run_not_found`, `invalid_request`, `run_not_resumable`, `run_not_queued`, `run_ended`, `run_held`, `step_not_found` |
+| `pause` | run id, by, reason | `RunPaused`: the root, whether the pause is in effect, whether one was asked already | `run_not_found`, `run_ended`, `run_cancelling` |
 | `gate` | run id, step id | the gate: prompt, options, feedback so far | `gate_not_waiting` |
 | `answer_gate` | run id, step id, approve or reject, feedback, selections | recorded, and what the run waits for next | `step_id_missing`, `gate_not_waiting` (with its status), `gate_of_other_run`, `gate_not_for_person`, `unknown_selection` |
 | `needs_person` | none | open gates and parked items a person must act on, oldest first | none |
@@ -192,6 +193,8 @@ As built (#375): `list` also refuses `invalid_limit` (1 to 500, 50 by default); 
 As built (#404): `RunOps::resume` takes a `ResumeRun` and returns `RunResumed`, tagged `by`: `runner` with the `changed` queue item, or `host` with the root `run` as read after the hook returned. `ResumeRun` has an opaque `host` value, passed to the hook as it came; on the queue path it is refused as `invalid_request`, since the runner has nowhere to pass it. A `step` the root run doesn't have is refused as `step_not_found` (422), on the hook path only. Without a hook, a run outside the queue is still refused as `run_not_queued`. An error from the hook is returned as it is. There is no `force`: taking over a run whose lease still holds could put two engines on one run, so a host with a check of its own to skip passes that in `host`. `POST /runs/{run}/resume` takes the same body and gives the same answers.
 
 As built (#445): a host may let a person answer a gate a resolver decides, with `RunOps::with_person_answers(ResolverGateAnswers::All)` or `ResolverGateAnswers::only([...])` for the kinds it names. `answer_gate` then writes the answer through the same guarded write as a person's gate's, so whichever of the person's and the resolver's answers is stored first is kept and the other changes nothing; `gate_approved_by` names the person, and the engine, which reads a stored decision before it records its resolver's, goes on from it or fails the gate. Without the opt-in, or for a kind not named, the answer is still refused as `gate_not_for_person`. `needs_person` still doesn't list such a gate, and a `quality` gate, which never waits, is refused as `gate_not_waiting`. `POST /runs/{run}/gates/{step}` follows the `RunOps` it is given.
+
+As built (#447): `RunOps::pause(run, by, reason, now)` stores a pause request on the root of the run's tree (`RunStore::request_pause`) and returns `RunPaused { run, in_effect, already_requested }`. A second request keeps the first. A root no engine holds is paused at once (`runkon_flow::pause::pause_now`); one an engine holds pauses at its next step boundary, and `in_effect` is `false` until then. An ended root is refused as `run_ended`, a `cancelling` one as `run_cancelling`. `RunView::pause` is the request, so "asked, not in effect yet" (`waiting_on` isn't `Paused`) and "paused" can be told apart. `resume` of a root whose pause hasn't taken effect takes the request back (`RunResumed::PauseTakenBack`); of a paused root that is a queue item's run, it clears the request and the runner resumes the run (`RunResumed::Unpaused`, with the item); any other paused root resumes through the hook, and its engine ends the pause. `cancel` ends a paused run as any run no engine holds. A gate open under a paused run is still listed by `needs_person`. `answer_gate` says `NextWait::Paused` for an answer given while the run is paused. `POST /runs/{run}/pause` takes a `PauseRun { reason }` body; who pauses is the caller the authorizer named (`runs.pause`).
 
 ### Stats (later)
 
@@ -226,7 +229,7 @@ let app = Router::new().nest("/api", api).merge(my_routes);
 | `PUT /queue/pause`, `DELETE /queue/pause` | `pause`, `resume` |
 | `POST /queue/runner/stop`, `/cancel-stop`, `/drop-holds` | the runner's |
 | `GET /runs`, `GET /runs/{run}` | `runs.list`, `runs.get` |
-| `POST /runs/{run}/cancel`, `/resume` | `cancel`, `resume` |
+| `POST /runs/{run}/cancel`, `/resume`, `/pause` | `cancel`, `resume`, `pause` |
 | `GET` and `POST /runs/{run}/gates/{step}` | `gate`, `answer_gate` |
 | `GET /needs-person` | `needs_person` |
 | `GET /events` | live updates |

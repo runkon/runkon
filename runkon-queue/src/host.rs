@@ -317,6 +317,9 @@ pub enum ResumeReason {
         /// The step to resume from; `None` re-runs the step that stopped the run.
         step: Option<String>,
     },
+    /// A person resumed the paused run (`RunOps::resume`, which cleared its pause request);
+    /// it goes on from the step it paused before.
+    Unpaused,
 }
 
 /// How the runner resumes a run: what a host passes to the engine.
@@ -670,7 +673,8 @@ pub trait QueueHost<P>: Send + Sync {
     /// The runner calls it for a run that suspended on a full pool once it has granted the
     /// place ([`ResumeReason::Granted`]), for a run whose engine died
     /// ([`ResumeReason::Died`]), including runs started outside the queue, and for a
-    /// person's retry that resumes a run ([`ResumeReason::Retried`]). Right before each, it
+    /// person's retry that resumes a run ([`ResumeReason::Retried`]), and for a paused run a
+    /// person resumed ([`ResumeReason::Unpaused`]). Right before each, it
     /// checks that it still holds its own lease, and calls nothing when it doesn't.
     fn resume_run(&self, run_id: &str, resume: &RunResume) -> Result<(), QueueError>;
 
