@@ -525,14 +525,22 @@ mod tests {
         );
         it.phase_started("r", t0()).unwrap();
         it.phase_done(t0()).unwrap();
-        let held = Some(Wait::After {
+        let held = Wait::After {
             item: other,
             phase: Some("run".into()),
-        });
-        assert_eq!(wait_for(&it, &facts, t0()), held, "check is done");
+        };
+        assert_eq!(
+            wait_for(&it, &facts, t0()),
+            Some(held.clone()),
+            "check is done"
+        );
         it.advance(t0()).unwrap();
-        assert_eq!(wait_for(&it, &facts, t0()), held, "waiting in run");
-        let json = serde_json::to_value(held.unwrap()).unwrap();
+        assert_eq!(
+            wait_for(&it, &facts, t0()),
+            Some(held.clone()),
+            "waiting in run"
+        );
+        let json = serde_json::to_value(&held).unwrap();
         assert_eq!(json["wait"], "after");
         assert_eq!(json["phase"], "run");
     }
