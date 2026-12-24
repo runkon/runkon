@@ -2132,7 +2132,7 @@ mod tests {
                         generation: 0,
                         workflow_run_id: run_id.into(),
                         step_name: format!("step-{position}"),
-                        role: "assistant".into(),
+                        role: "actor".into(),
                         can_commit: false,
                         position,
                         iteration: 0,
