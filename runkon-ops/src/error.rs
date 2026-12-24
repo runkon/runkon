@@ -229,6 +229,10 @@ pub enum RefusalCode {
     /// A selection isn't among the gate's options, or selections came with a rejection or
     /// for a gate without options.
     UnknownSelection,
+    /// The item can't be sent back so: the reason has no kind or text, the phase isn't one
+    /// of the item's or doesn't come before the one it waits in, or the item isn't waiting
+    /// for a phase with no claim (the runner may be starting it).
+    InvalidSendBack,
 }
 
 impl RefusalCode {
@@ -270,6 +274,7 @@ impl RefusalCode {
             Self::GateNotForPerson => "gate_not_for_person",
             Self::StepIdMissing => "step_id_missing",
             Self::UnknownSelection => "unknown_selection",
+            Self::InvalidSendBack => "invalid_send_back",
         }
     }
 
@@ -311,7 +316,8 @@ impl RefusalCode {
             | Self::GateNotForPerson
             | Self::StepIdMissing
             | Self::StepNotFound
-            | Self::UnknownSelection => RefusalKind::Invalid,
+            | Self::UnknownSelection
+            | Self::InvalidSendBack => RefusalKind::Invalid,
         }
     }
 }
@@ -404,6 +410,7 @@ mod tests {
             RefusalCode::GateNotForPerson,
             RefusalCode::StepIdMissing,
             RefusalCode::UnknownSelection,
+            RefusalCode::InvalidSendBack,
         ] {
             assert_eq!(serde_json::to_value(code).unwrap(), code.as_str());
             assert_eq!(code.to_string(), code.as_str());
@@ -448,6 +455,7 @@ mod tests {
             (RefusalCode::GateNotForPerson, RefusalKind::Invalid),
             (RefusalCode::StepIdMissing, RefusalKind::Invalid),
             (RefusalCode::UnknownSelection, RefusalKind::Invalid),
+            (RefusalCode::InvalidSendBack, RefusalKind::Invalid),
         ] {
             assert_eq!(code.kind(), kind, "{code}");
         }

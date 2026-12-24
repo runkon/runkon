@@ -168,6 +168,9 @@
 //!   [`base_conflict`](ItemView::base_conflict) and the
 //!   [`BaseConflict`](runkon_queue::Wait::BaseConflict) wait, and
 //!   [`needs_person`](RunOps::needs_person) doesn't list it.
+//!   [`send_back`](QueueOps::send_back) sends an item that waits for its phase back to an
+//!   earlier one, as the host's own call too; every item's view shows its
+//!   [`send_backs`](ItemView::send_backs).
 //!
 //! ```
 //! use std::sync::Arc;
@@ -506,7 +509,7 @@ pub use queue::{ClaimView, ItemFilter, ItemView, QueueOps, QueueReads, QueueView
 pub use queue_changes::{
     Added, AddedItem, BaseConflictCleared, BeingFixedCleared, HoldsDropped, ItemChanged,
     MarkBeingFixed, MoveItems, Moved, PauseRequest, Paused, QueueChanges, RemoveItems, Removed,
-    Resumed, RetryItem, SetAfter, StopAsked, StopCancelled,
+    Resumed, RetryItem, SentBack, SetAfter, StopAsked, StopCancelled,
 };
 pub use runs::{
     AnswerGate, CancelRun, Cancelled, FanOutView, GateAnswerView, GateAnswered, GateChoice,

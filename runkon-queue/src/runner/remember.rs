@@ -57,7 +57,8 @@ where
     /// Ask the host whether `item` may start the phase `def`, then, for a remembered phase,
     /// whether a stored result still holds. A phase whose run a person resumes isn't
     /// fingerprinted: the run keeps the fingerprint its start saw. One a person's retry
-    /// forced is, but no result is reused. An error (the host's `fingerprint`, or the store's
+    /// forced is, but no result is reused, nor is one by a phase on the way back from a
+    /// send-back, which would skip the phase the item was sent back to. An error (the host's `fingerprint`, or the store's
     /// on reading the result) is logged and holds this item only.
     fn before_start(&self, item: &StoredItem, def: &PhaseDef, now: DateTime<Utc>) -> BeforeStart {
         if let Some(hold) = self.host_hold(item, def, now) {
@@ -77,7 +78,7 @@ where
             let Some(fingerprint) = current else {
                 return Ok(BeforeStart::Start(None));
             };
-            let stored = match memo.forced {
+            let stored = match memo.forced || item.in_send_back_pass(&def.name) {
                 true => None,
                 false => self
                     .stores

@@ -1,5 +1,5 @@
 //! The queue's routes: `GET /queue` and `GET /queue/{item}`, and the changes, an item's
-//! base conflict as they show it, and the resume of a queued run.
+//! base conflict and send-backs as they show them, and the resume of a queued run.
 
 mod common;
 
@@ -22,6 +22,7 @@ use runkon_pool::{InMemoryPoolStore, PoolSpec, PoolStore};
 use runkon_queue::{
     Fenced, InMemoryQueueStore, ItemId, NewItem, ParkReason, Pause, PhaseDef, PhaseName,
     PhaseState, PhaseStep, Phases, QueueItem, QueueStore, RunnerStore, RunnerStores,
+    SendBackReason,
 };
 use serde_json::{json, Value};
 
@@ -547,6 +548,64 @@ async fn read_only_has_no_changes_of_the_queue() {
     let reply = post(&router, "/queue/remove", json!({ "items": [OPEN_ITEM] })).await;
     assert_eq!(reply.status, 405);
     assert_eq!(open_ids(&router).await, [OPEN_ITEM]);
+}
+
+// ---------------------------------------------------------------------------------------
+// Send-backs
+
+/// The queue's item views show every time an item was sent back to an earlier phase,
+/// oldest first, with the host's reason.
+#[tokio::test]
+async fn an_item_sent_back_shows_its_records() {
+    let queue = Arc::new(InMemoryQueueStore::new());
+    let specs = vec![PoolSpec::new("agent", 1), PoolSpec::new("merge:*", 1)];
+    let pools: Arc<dyn PoolStore> = Arc::new(InMemoryPoolStore::new(specs).expect("valid specs"));
+    let runs: Arc<dyn WorkflowPersistence> = Arc::new(InMemoryWorkflowPersistence::new());
+    let stores = RunnerStores {
+        queue: queue.clone(),
+        runner: queue.clone(),
+        pools: Arc::clone(&pools),
+        runs: Arc::clone(&runs),
+    };
+    let now = Utc::now();
+    let plan = phases().plan(&[]).expect("a plan");
+    let id: ItemId = OPEN_ITEM.parse().expect("a valid id");
+    let new = NewItem::new(Ticket { number: 1 }, plan).with_id(id);
+    queue
+        .enqueue(new.encode().expect("encode"), now)
+        .expect("enqueue");
+    let queue_ops = QueueOps::new(stores.clone(), phases(), Tickets);
+    for kind in ["base_moved", "checks_failed"] {
+        let mut stored = queue.get(&id).expect("get").expect("stored");
+        stored.phase = PhaseState::in_phase("merge", PhaseStep::Waiting);
+        assert!(queue.update(&stored, now).expect("update").is_applied());
+        let reason = SendBackReason::new(kind, format!("the merge found: {kind}"))
+            .with_details(json!({ "files": ["src/cart.rs"] }));
+        queue_ops
+            .send_back(OPEN_ITEM, &PhaseName::new("run"), reason, now)
+            .expect("send_back");
+    }
+
+    let ops = Ops::from(PoolOps::new(Arc::clone(&pools))).with_queue(queue_ops);
+    let router = read_only(ops, HttpConfig::default());
+    let reply = send(&router, get(&format!("/queue/{OPEN_ITEM}"))).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let records = reply.body["send_backs"].as_array().expect("an array");
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0]["reason"]["kind"], "base_moved");
+    assert_eq!(records[1]["reason"]["kind"], "checks_failed");
+    assert_eq!(records[0]["from"], "merge");
+    assert_eq!(records[0]["to"], "run");
+    assert_eq!(
+        records[0]["reason"]["details"]["files"],
+        json!(["src/cart.rs"])
+    );
+    assert_eq!(reply.body["park"], json!(null));
+
+    let reply = send(&router, get("/queue")).await;
+    assert_eq!(reply.status, 200);
+    let item = &reply.body["items"][0];
+    assert_eq!(item["send_backs"], Value::Array(records.clone()));
 }
 
 // ---------------------------------------------------------------------------------------

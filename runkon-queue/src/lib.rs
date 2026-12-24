@@ -26,6 +26,12 @@
 //!   work conflicts, and the host's merge resolves it at the item's turn, with no person.
 //!   The host sets and clears it ([`QueueItem::set_base_conflict`]) and writes the item with
 //!   [`QueueStore::update`]; the item keeps its place and its turn.
+//! - **Sending back.** A phase's run may end with the item sent back to an earlier phase
+//!   ([`RunVerdict::SendBack`]), or the host sends back an item that waits
+//!   ([`QueueItem::send_back`]). The item waits in that phase with no run and is never
+//!   parked on the way; it keeps a [`SendBack`] record of why, which the host hands to the
+//!   phase's next run. [`PhaseDef::max_send_backs`] limits how often it goes back to a
+//!   phase.
 //! - **Remembered phases.** A phase marked [`PhaseDef::remembered`](PhaseDef::remembered())
 //!   has its completed run's ending stored by the host's [`subject`](QueueHost::subject)
 //!   and [`fingerprint`](QueueHost::fingerprint) ([`RememberedResult`]), and reused with no
@@ -127,6 +133,7 @@ pub mod remove;
 pub mod runner;
 pub mod runner_store;
 pub mod schema;
+pub mod send_back;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod state;
@@ -152,7 +159,7 @@ pub use host::{
 pub use item::{ItemId, ItemRef, NewItem, QueueItem, StoredItem, DEFAULT_MAX_ATTEMPTS};
 pub use memory::InMemoryQueueStore;
 pub use park::{recommended_options, BeingFixed, Park, ParkReason, RetryOption};
-pub use phase::{PhaseDef, PhaseName, Phases};
+pub use phase::{PhaseDef, PhaseName, Phases, DEFAULT_MAX_SEND_BACKS};
 pub use placement::Placement;
 pub use remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries};
 pub use remove::{ItemRevision, RemoveBlock, RemoveBlocked, RemoveOutcome};
@@ -166,6 +173,7 @@ pub use runner_store::{
     RunnerLease, RunnerRecord, RunnerStore, StartHold,
 };
 pub use schema::{SchemaStore, SchemaVersions, QUEUE_SCHEMA_VERSION};
+pub use send_back::{SendBack, SendBackReason, SendBackStart};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{SqliteQueueStore, QUEUE_SCHEMA_DDL};
 pub use state::{PhaseState, PhaseStep, ResumeFrom};
