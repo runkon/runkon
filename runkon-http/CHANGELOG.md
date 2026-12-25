@@ -1,5 +1,19 @@
 # Changelog — runkon-http
 
+## 0.26.0 — Breaking
+
+- **Added:** the item views of `GET /queue` and `GET /queue/{item}` (and every result with an item) show `send_backs`: every time the item was sent back to an earlier phase, oldest first, with the phases, the run, the time and the host's reason. The API description has the field. No route sends an item back; the host does with `QueueOps::send_back`.
+
+- **Added:** `POST /queue/{item}/after` takes two optional body fields: `phase`, to hold only that phase while the item runs its earlier ones, and `accept_done`, to accept an `other` that is already done (the hold is released at the runner's next poll). A body without them works as before.
+
+- **Added:** `POST /runs/{run}/gates/{step}` answers a gate a resolver decides, such as `pr_checks`, as the caller when the `RunOps` was built with `with_person_answers` for its kind. Otherwise it is still refused with 422 `gate_not_for_person`.
+
+- **Changed:** `POST /runs/{run}/cancel` also ends a `failed` or `stopped` run that the host's `RunOps::with_planned_resume` plans to resume, and may refuse `changed_meanwhile` (409) when a resume holds such a run without reopening it. Its description says both.
+
+- **Added:** `POST /runs/{run}/pause` pauses a run's tree at its next step (`RunOps::pause`, operation `runs.pause`), as the caller the authorizer named; the body is `{"reason": "…"}`, optional, and can't name who pauses. It returns a `RunPaused`, and refuses `run_not_found` (404), `run_ended` and `run_cancelling` (409). `POST /runs/{run}/resume` takes back a pause that hasn't taken effect, or continues a paused run. Mounted with the other changes (`with_changes`); `Operation::PauseRun` is new.
+
+- **Changed:** `PUT` and `DELETE /queue/pause`, `POST /queue/runner/stop`, `/queue/runner/cancel-stop` and `/queue/runner/drop-holds` may answer your `OpsHost::may_change_queue`'s refusal, and their API description lists `not_allowed` (409). A parked item's options in every answer are your `OpsHost::retry_options`', when it gives them. A host doesn't have to change.
+
 ## 0.25.0 — Breaking
 
 - **Added:** `POST /runs/{run}/resume` resumes a run outside the queue through the `RunOps` hook (`RunOps::with_resume`), with the refusals `run_held` (409), `step_not_found` (422), `run_ended` (409) and `run_not_resumable` (409) for a `cancelling` run. The body takes an optional `host` value, passed to the hook as it is.
