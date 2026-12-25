@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Utc};
@@ -58,6 +58,10 @@ pub struct InMemoryWorkflowPersistence {
     fail_get_run: AtomicBool,
     /// When `true`, `acquire_lease` returns a `Persistence` error.
     fail_acquire_lease: AtomicBool,
+    /// How many of the next `acquire_lease` calls return a `Persistence` error.
+    fail_next_acquire_leases: AtomicUsize,
+    /// How many `acquire_lease` calls an injected failure has ended.
+    failed_acquire_leases: AtomicUsize,
     /// Raised when a run ends or suspends and when a gate is answered.
     wake: Option<Arc<WakeCounter>>,
 }
@@ -78,6 +82,8 @@ impl InMemoryWorkflowPersistence {
             fail_get_steps: AtomicBool::new(false),
             fail_get_run: AtomicBool::new(false),
             fail_acquire_lease: AtomicBool::new(false),
+            fail_next_acquire_leases: AtomicUsize::new(0),
+            failed_acquire_leases: AtomicUsize::new(0),
             wake: None,
         }
     }
@@ -136,6 +142,22 @@ impl InMemoryWorkflowPersistence {
     pub fn set_fail_acquire_lease(&self, fail: bool) {
         self.fail_acquire_lease
             .store(fail, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Inject a failure into the next `n` calls to `acquire_lease`: each returns
+    /// `EngineError::Persistence`, and the calls after them work. Used to test a lease
+    /// renewal that fails for a while and then works.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn fail_next_acquire_leases(&self, n: usize) {
+        self.fail_next_acquire_leases.store(n, Ordering::SeqCst);
+    }
+
+    /// How many calls to `acquire_lease` an injected failure has ended, through
+    /// [`set_fail_acquire_lease`](Self::set_fail_acquire_lease) or
+    /// [`fail_next_acquire_leases`](Self::fail_next_acquire_leases).
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn failed_acquire_leases(&self) -> usize {
+        self.failed_acquire_leases.load(Ordering::SeqCst)
     }
 
     /// Test helper: insert a minimal `WorkflowRun` with the given `id` so that
@@ -222,8 +244,8 @@ impl InMemoryWorkflowPersistence {
     #[cfg(any(test, feature = "test-utils"))]
     pub fn expire_and_steal_lease(&self, run_id: &str, new_token: &str) {
         self.expire_lease(run_id);
-        self.acquire_lease(run_id, new_token, 3600, Utc::now())
-            .unwrap();
+        // Past the injected failures, so a test can steal a run while its renewals fail.
+        self.take_lease(run_id, new_token, 3600, Utc::now()).unwrap();
     }
 }
 
@@ -1381,19 +1403,15 @@ impl FanOutStore for InMemoryWorkflowPersistence {
     }
 }
 
-impl LeaseStore for InMemoryWorkflowPersistence {
-    fn acquire_lease(
+impl InMemoryWorkflowPersistence {
+    /// `acquire_lease` without the injected failures.
+    fn take_lease(
         &self,
         run_id: &str,
         token: &str,
         ttl_seconds: i64,
         now: DateTime<Utc>,
     ) -> Result<Option<i64>, EngineError> {
-        if self.fail_acquire_lease.load(Ordering::Relaxed) {
-            return Err(EngineError::Persistence(
-                "simulated acquire_lease failure".to_string(),
-            ));
-        }
         let lease_until = lease_expiry(run_id, ttl_seconds, now)?.to_rfc3339();
         let mut store = self.store.lock().map_err(|_| lock_err())?;
 
@@ -1416,6 +1434,28 @@ impl LeaseStore for InMemoryWorkflowPersistence {
         run.owner_token = Some(token.to_string());
         run.lease_until = Some(lease_until);
         Ok(Some(run.generation))
+    }
+}
+
+impl LeaseStore for InMemoryWorkflowPersistence {
+    fn acquire_lease(
+        &self,
+        run_id: &str,
+        token: &str,
+        ttl_seconds: i64,
+        now: DateTime<Utc>,
+    ) -> Result<Option<i64>, EngineError> {
+        let fail_next = self
+            .fail_next_acquire_leases
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if fail_next || self.fail_acquire_lease.load(Ordering::Relaxed) {
+            self.failed_acquire_leases.fetch_add(1, Ordering::SeqCst);
+            return Err(EngineError::Persistence(
+                "simulated acquire_lease failure".to_string(),
+            ));
+        }
+        self.take_lease(run_id, token, ttl_seconds, now)
     }
 
     fn release_lease(
