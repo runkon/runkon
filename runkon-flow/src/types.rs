@@ -793,8 +793,13 @@ pub struct WorkflowExecConfig {
     /// Defaults to empty (no sinks). Use `..WorkflowExecConfig::default()` spread
     /// syntax to leave this unset when you don't need events.
     pub event_sinks: Vec<Arc<dyn crate::events::EventSink>>,
-    /// Lease TTL passed to `acquire_lease`. Defaults to 30s (LEASE_TTL_SECONDS).
-    /// Override in tests to use a shorter TTL.
+    /// Lease TTL passed to `acquire_lease`, in seconds. Defaults to 120.
+    ///
+    /// The refresh thread renews the lease every `lease_refresh_interval`. A renewal that
+    /// fails with a store error is retried every second until the lease last renewed runs
+    /// out, and only then is the run cancelled with `LeaseLost`, so a store that stalls for
+    /// less than the TTL doesn't end a healthy run. The run of an engine that died can be
+    /// taken over only once its lease has run out. Override in tests to use a shorter TTL.
     pub lease_ttl_secs: i64,
     /// How often the background refresh thread renews the lease. Defaults to 10s.
     /// Override in tests to exercise refresh behaviour without long waits.
@@ -885,7 +890,7 @@ impl Default for WorkflowExecConfig {
             dry_run: false,
             shutdown: None,
             event_sinks: vec![],
-            lease_ttl_secs: 30,
+            lease_ttl_secs: 120,
             lease_refresh_interval: Duration::from_secs(10),
             pool_priority: 0,
             start_place: None,
@@ -1360,6 +1365,17 @@ pub struct RunWaitRow {
 mod tests {
     use super::WorkflowRun;
     use crate::traits::persistence::RunStore as _;
+
+    #[test]
+    fn the_default_lease_lasts_120_seconds_and_is_renewed_every_10() {
+        let config = super::WorkflowExecConfig::default();
+        assert_eq!(config.lease_ttl_secs, 120);
+        assert_eq!(
+            config.lease_refresh_interval,
+            std::time::Duration::from_secs(10)
+        );
+    }
+
     #[test]
     fn a_lease_is_read_in_both_formats_and_an_unreadable_one_is_unknown() {
         let t = WorkflowRun::parse_stored_time("2031-01-01T00:00:30+00:00").unwrap();

@@ -627,16 +627,18 @@ pub trait ChildWorkflowRunner: Send + Sync {
 /// `Ok(true)` when the lease was renewed (and, if `expected_generation` is given, still
 /// has that generation); `Ok(false)` when another engine holds it or the generation
 /// changed; `Err` when persistence failed, so ownership is unknown. Shared by the lease
-/// refresh thread and [`ExecutionState::verify_lease`].
+/// refresh thread and [`ExecutionState::verify_lease`]. A renewed lease lasts until
+/// `now + ttl_seconds`.
 pub(crate) fn lease_still_held(
     persistence: &dyn WorkflowPersistence,
     run_id: &str,
     token: &str,
     ttl_seconds: i64,
     expected_generation: Option<i64>,
+    now: chrono::DateTime<chrono::Utc>,
 ) -> Result<bool> {
     Ok(
-        match persistence.acquire_lease(run_id, token, ttl_seconds, chrono::Utc::now())? {
+        match persistence.acquire_lease(run_id, token, ttl_seconds, now)? {
             Some(gen) => expected_generation.is_none_or(|e| gen == e),
             None => false,
         },
@@ -703,6 +705,7 @@ impl ExecutionState {
             token,
             self.exec_config.lease_ttl_secs,
             Some(expected),
+            chrono::Utc::now(),
         )
         .map_err(|e| {
             EngineError::Persistence(format!(
@@ -2430,20 +2433,22 @@ mod tests {
     #[test]
     fn lease_still_held_true_for_own_lease_with_matching_generation() {
         let (p, id, generation) = leased_run();
-        assert!(lease_still_held(&p, &id, "tok", 60, Some(generation)).unwrap());
-        assert!(lease_still_held(&p, &id, "tok", 60, None).unwrap());
+        let now = chrono::Utc::now();
+        assert!(lease_still_held(&p, &id, "tok", 60, Some(generation), now).unwrap());
+        assert!(lease_still_held(&p, &id, "tok", 60, None, now).unwrap());
     }
 
     #[test]
     fn lease_still_held_false_when_generation_mismatches() {
         let (p, id, generation) = leased_run();
-        assert!(!lease_still_held(&p, &id, "tok", 60, Some(generation + 100)).unwrap());
+        let now = chrono::Utc::now();
+        assert!(!lease_still_held(&p, &id, "tok", 60, Some(generation + 100), now).unwrap());
     }
 
     #[test]
     fn lease_still_held_false_when_another_engine_holds_it() {
         let (p, id, _) = leased_run();
-        assert!(!lease_still_held(&p, &id, "other", 60, None).unwrap());
+        assert!(!lease_still_held(&p, &id, "other", 60, None, chrono::Utc::now()).unwrap());
     }
 
     #[test]
@@ -2451,7 +2456,7 @@ mod tests {
         let (p, id, _) = leased_run();
         p.set_fail_acquire_lease(true);
         assert!(matches!(
-            lease_still_held(&p, &id, "tok", 60, None),
+            lease_still_held(&p, &id, "tok", 60, None, chrono::Utc::now()),
             Err(EngineError::Persistence(_))
         ));
     }
