@@ -4682,7 +4682,10 @@ mod tests {
             took >= Duration::from_secs(1),
             "the run must not be cancelled before its lease has run out; took {took:?}"
         );
-        assert!(persistence.failed_acquire_leases() > 1, "renewals were retried");
+        assert!(
+            persistence.failed_acquire_leases() > 1,
+            "renewals were retried"
+        );
         assert_eq!(stopped.load(Ordering::SeqCst), 1, "{result:?}");
         assert!(
             matches!(
@@ -4780,7 +4783,9 @@ mod tests {
             thread::spawn(move || {
                 wait_until("the step starts", || started.load(Ordering::SeqCst));
                 persistence.fail_next_acquire_leases(3);
-                wait_until("3 renewals fail", || persistence.failed_acquire_leases() >= 3);
+                wait_until("3 renewals fail", || {
+                    persistence.failed_acquire_leases() >= 3
+                });
                 let lease_until = |p: &InMemoryWorkflowPersistence| {
                     p.get_run(&run_id).unwrap().unwrap().lease_until
                 };
@@ -4832,7 +4837,10 @@ mod tests {
 
         // Halfway through the lease: renewals have failed, and the run goes on.
         std::thread::sleep(Duration::from_millis(500));
-        assert!(persistence.failed_acquire_leases() > 1, "renewals are retried");
+        assert!(
+            persistence.failed_acquire_leases() > 1,
+            "renewals are retried"
+        );
         assert!(
             !cancellation.is_cancelled(),
             "the run must not be cancelled while its lease lasts"
@@ -4884,7 +4892,9 @@ mod tests {
         persistence.set_fail_acquire_lease(true);
         let refresh = std::thread::spawn(move || refresh_lease_loop(ctx));
 
-        wait_until("2 renewals fail", || persistence.failed_acquire_leases() >= 2);
+        wait_until("2 renewals fail", || {
+            persistence.failed_acquire_leases() >= 2
+        });
         assert!(!cancellation.is_cancelled());
         // Another engine takes the run over, and the store works again.
         persistence.expire_and_steal_lease(&run_id, "thief");
@@ -4920,7 +4930,9 @@ mod tests {
         let refresh = std::thread::spawn(move || refresh_lease_loop(ctx));
 
         // The first renewal fails; the thread now waits 30 s before the next try.
-        wait_until("a renewal fails", || persistence.failed_acquire_leases() >= 1);
+        wait_until("a renewal fails", || {
+            persistence.failed_acquire_leases() >= 1
+        });
         let stopped_at = std::time::Instant::now();
         stop_refresh_thread(&stop, Some(refresh.thread()));
         let end = refresh.join().unwrap();

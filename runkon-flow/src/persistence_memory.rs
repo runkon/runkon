@@ -245,7 +245,8 @@ impl InMemoryWorkflowPersistence {
     pub fn expire_and_steal_lease(&self, run_id: &str, new_token: &str) {
         self.expire_lease(run_id);
         // Past the injected failures, so a test can steal a run while its renewals fail.
-        self.take_lease(run_id, new_token, 3600, Utc::now()).unwrap();
+        self.take_lease(run_id, new_token, 3600, Utc::now())
+            .unwrap();
     }
 }
 
