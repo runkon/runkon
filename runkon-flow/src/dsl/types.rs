@@ -377,6 +377,12 @@ pub struct ScriptNode {
     /// is looked up in the fallback roots (`RunContext::fallback_roots`).
     pub run: String,
     /// Environment variable overrides (values support `{{variable}}` substitution).
+    ///
+    /// On Linux, a variable whose `NAME=value` string is over the kernel's limit for one
+    /// environment string (32 pages) is not set; the script gets `NAME_FILE` instead, the
+    /// absolute path of a private file holding the value, removed when the step ends.
+    /// This applies to every variable a script step gets, workflow inputs included. See
+    /// `docs/script-steps.md`, "The environment".
     #[serde(default)]
     pub env: HashMap<String, String>,
     /// Optional timeout in seconds. If the script does not complete within this

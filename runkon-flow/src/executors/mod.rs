@@ -5,6 +5,7 @@ pub mod foreach;
 pub mod gate;
 pub mod parallel;
 pub mod script;
+mod script_env;
 mod script_live;
 
 use std::collections::HashMap;
