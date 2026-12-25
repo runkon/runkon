@@ -1448,7 +1448,7 @@ impl LeaseStore for InMemoryWorkflowPersistence {
     ) -> Result<Option<i64>, EngineError> {
         let fail_next = self
             .fail_next_acquire_leases
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         if fail_next || self.fail_acquire_lease.load(Ordering::Relaxed) {
             self.failed_acquire_leases.fetch_add(1, Ordering::SeqCst);
