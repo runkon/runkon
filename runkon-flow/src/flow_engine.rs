@@ -4958,6 +4958,8 @@ mod tests {
                 .expect("valid specs"),
         );
         let mut state = make_bare_state("wf");
+        // A shorter lease than the default, so a renewal moves the place's end.
+        state.exec_config.lease_ttl_secs = 60;
         state
             .pools
             .set_config(Arc::new(PoolConfig::new(pool_store, DEFAULT_AGENT_POOL)));
