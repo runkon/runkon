@@ -53,12 +53,20 @@ struct ActiveRunEntry {
 // Lease refresh thread
 // ---------------------------------------------------------------------------
 
+/// How long the refresh thread waits before it tries a renewal that failed again, at most.
+/// It waits less when the lease runs out sooner or when the refresh interval is shorter.
+const LEASE_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
 struct RefreshContext {
     persistence: Arc<dyn WorkflowPersistence>,
     run_id: String,
     token: String,
     ttl_seconds: i64,
     refresh_interval: Duration,
+    /// How long to wait before trying a renewal that failed with a store error again.
+    retry_interval: Duration,
+    /// The `now` the lease was last taken or renewed with: it lasts `ttl_seconds` from then.
+    lease_renewed_at: chrono::DateTime<chrono::Utc>,
     stop: Arc<AtomicBool>,
     cancellation: CancellationToken,
     registry: Arc<ActionRegistry>,
@@ -67,25 +75,73 @@ struct RefreshContext {
     places: Option<crate::pools::PlaceRenewer>,
 }
 
-fn refresh_lease_loop(ctx: RefreshContext) {
+/// How the refresh thread ended. The thread drops it; the tests read it.
+#[derive(Debug)]
+#[cfg_attr(not(test), allow(dead_code))]
+enum RefreshEnd {
+    /// Asked to stop: the run ended.
+    Stopped,
+    /// Another engine holds the lease; the run was cancelled with `LeaseLost`.
+    Reclaimed,
+    /// Renewals failed with store errors until the lease ran out; the run was cancelled
+    /// with `LeaseLost`.
+    RanOut {
+        failing_for: Duration,
+        last_error: String,
+    },
+}
+
+/// What the refresh thread logs when the lease ran out while its renewals were failing.
+fn ran_out_message(run_id: &str, failing_for: Duration, last_error: &str) -> String {
+    format!(
+        "run {run_id}: lease renewals failed for {failing_for:?}, last error: {last_error}; \
+         the lease has run out, aborting"
+    )
+}
+
+/// Keep the run's lease: renew it every `refresh_interval` until asked to stop.
+///
+/// A renewal that finds another owner cancels the run with `LeaseLost` at once. One that
+/// fails with a store error is tried again every `retry_interval` until the lease last
+/// renewed runs out, and only then cancels the run with `LeaseLost`: nobody else can take
+/// the run before then, so a store that stalls for a while doesn't end a healthy run.
+fn refresh_lease_loop(ctx: RefreshContext) -> RefreshEnd {
+    let ttl = chrono::Duration::seconds(ctx.ttl_seconds);
+    let mut lease_until = ctx.lease_renewed_at + ttl;
+    // The `now` of the first renewal that failed since the last one that worked.
+    let mut failing_since: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut wait = ctx.refresh_interval;
     loop {
-        std::thread::park_timeout(ctx.refresh_interval);
-        if ctx.stop.load(Ordering::Relaxed) {
-            return;
+        // `stop_refresh_thread` unparks the thread, so a stop ends any wait at once. A
+        // spurious wakeup only makes the next try early.
+        std::thread::park_timeout(wait);
+        if ctx.stop.load(Ordering::SeqCst) {
+            return RefreshEnd::Stopped;
         }
+        let now = chrono::Utc::now();
         match lease_still_held(
             ctx.persistence.as_ref(),
             &ctx.run_id,
             &ctx.token,
             ctx.ttl_seconds,
             None,
+            now,
         ) {
             Ok(true) => {
+                lease_until = now + ttl;
+                if let Some(since) = failing_since.take() {
+                    tracing::info!(
+                        "run {}: lease renewed after failing for {:?}",
+                        ctx.run_id,
+                        (now - since).to_std().unwrap_or_default()
+                    );
+                }
                 // Renewed. The run's pool place is renewed with it, so a dead run's place
                 // expires with its lease and `reap_expired` frees it.
                 if let Some(places) = &ctx.places {
                     places.renew(&ctx.run_id);
                 }
+                wait = ctx.refresh_interval;
             }
             Ok(false) => {
                 tracing::warn!(
@@ -98,17 +154,35 @@ fn refresh_lease_loop(ctx: RefreshContext) {
                     &ctx.registry,
                     &ctx.exec_info,
                 );
-                return;
+                return RefreshEnd::Reclaimed;
             }
             Err(e) => {
-                tracing::warn!("run {}: lease refresh DB error: {e}, aborting", ctx.run_id);
-                abort_run(
-                    &ctx.cancellation,
-                    CancellationReason::LeaseLost,
-                    &ctx.registry,
-                    &ctx.exec_info,
+                let since = *failing_since.get_or_insert(now);
+                let left = (lease_until - chrono::Utc::now())
+                    .to_std()
+                    .unwrap_or_default();
+                if left.is_zero() {
+                    let failing_for = (now - since).to_std().unwrap_or_default();
+                    let last_error = e.to_string();
+                    tracing::warn!("{}", ran_out_message(&ctx.run_id, failing_for, &last_error));
+                    abort_run(
+                        &ctx.cancellation,
+                        CancellationReason::LeaseLost,
+                        &ctx.registry,
+                        &ctx.exec_info,
+                    );
+                    return RefreshEnd::RanOut {
+                        failing_for,
+                        last_error,
+                    };
+                }
+                // The last try lands when the lease runs out, not up to a retry after it.
+                wait = ctx.retry_interval.min(left);
+                tracing::warn!(
+                    "run {}: lease refresh DB error: {e}; retrying in {wait:?} \
+                     (the lease runs out in {left:?})",
+                    ctx.run_id
                 );
-                return;
             }
         }
     }
@@ -500,16 +574,18 @@ impl FlowEngine {
         let lease_ttl_secs = state.exec_config.lease_ttl_secs;
         let refresh_interval = state.exec_config.lease_refresh_interval;
 
-        // Acquire or re-claim lease (idempotent when token already set by resume()).
+        // Acquire or re-claim lease (idempotent when token already set by resume()). The
+        // refresh thread counts the lease's end from `lease_taken_at`, as the store does.
         let token = state
             .owner_token
             .get_or_insert_with(|| ulid::Ulid::new().to_string())
             .as_str();
+        let lease_taken_at = chrono::Utc::now();
         match state.persistence.acquire_lease(
             &state.workflow_run_id,
             token,
             lease_ttl_secs,
-            chrono::Utc::now(),
+            lease_taken_at,
         ) {
             Ok(Some(gen)) => {
                 state.lease_generation = Some(gen);
@@ -583,13 +659,17 @@ impl FlowEngine {
                     .expect("owner_token was just set by get_or_insert_with"),
                 ttl_seconds: lease_ttl_secs,
                 refresh_interval,
+                retry_interval: LEASE_RETRY_INTERVAL.min(refresh_interval),
+                lease_renewed_at: lease_taken_at,
                 stop: Arc::clone(&refresh_stop),
                 cancellation: state.cancellation.clone(),
                 registry: Arc::clone(&state.action_registry),
                 exec_info: Arc::clone(&state.current_execution_id),
                 places: state.pools.renewer(lease_ttl_secs),
             };
-            std::thread::spawn(move || refresh_lease_loop(ctx))
+            std::thread::spawn(move || {
+                refresh_lease_loop(ctx);
+            })
         };
         let refresh_thread = refresh_handle.thread().clone();
 
@@ -4538,13 +4618,15 @@ mod tests {
         );
     }
 
-    // AC: refresh_lease_loop Err path — DB error during refresh triggers LeaseLost abort.
+    // AC: refresh_lease_loop Err path — renewals that keep failing with a DB error abort
+    // with LeaseLost once the lease has run out.
     //
     // Setup: executor blocks until its cancel() is called; fail_acquire_lease is flipped
     // from a side thread once the executor is running so the initial acquire() in run()
-    // still succeeds. The first refresh tick then returns Err, calling abort_run
-    // which calls cancel(). The executor exits, and run() returns Err(Cancelled(LeaseLost)).
-    // The host's shutdown flag stays unset.
+    // still succeeds. Every refresh tick after it returns Err, and the thread retries until
+    // the 1 s lease it last renewed has run out. Only then does it call abort_run, which
+    // calls cancel(). The executor exits, and run() returns Err(Cancelled(LeaseLost)), at
+    // least the TTL after the lease was taken. The host's shutdown flag stays unset.
     #[test]
     fn refresh_db_error_causes_lease_lost_abort() {
         use crate::persistence_memory::InMemoryWorkflowPersistence;
@@ -4583,15 +4665,27 @@ mod tests {
         state.action_registry = Arc::new(ActionRegistry::new(m, None));
         state.workflow_run_id = run.id.clone();
         state.exec_config.shutdown = Some(Arc::clone(&shared_shutdown));
-        // Short refresh interval so the error is detected quickly.
+        // Short refresh interval so the error is detected quickly, and a 1 s lease so it
+        // runs out quickly.
         state.exec_config.lease_refresh_interval = Duration::from_millis(15);
+        state.exec_config.lease_ttl_secs = 1;
 
         let engine = FlowEngineBuilder::new().build().unwrap();
         let def = make_def("wf", vec![call_node("alpha")]);
 
+        let began = std::time::Instant::now();
         let result = engine.run(&def, &mut state);
+        let took = began.elapsed();
         watcher.join().unwrap();
 
+        assert!(
+            took >= Duration::from_secs(1),
+            "the run must not be cancelled before its lease has run out; took {took:?}"
+        );
+        assert!(
+            persistence.failed_acquire_leases() > 1,
+            "renewals were retried"
+        );
         assert_eq!(stopped.load(Ordering::SeqCst), 1, "{result:?}");
         assert!(
             matches!(
@@ -4601,6 +4695,301 @@ mod tests {
             "DB error in refresh should abort with LeaseLost; got {result:?}"
         );
         assert!(!shared_shutdown.load(Ordering::SeqCst));
+    }
+
+    // ── Retrying a lease renewal that failed with a store error ──
+
+    /// A run in `persistence` leased just now by "engine", and a context for refreshing that
+    /// lease, which lasts `ttl_seconds`. Returns the run's id too.
+    fn leased_refresh_ctx(
+        persistence: &Arc<crate::persistence_memory::InMemoryWorkflowPersistence>,
+        ttl_seconds: i64,
+        refresh_interval: Duration,
+        retry_interval: Duration,
+    ) -> (RefreshContext, String) {
+        use crate::traits::persistence::prelude::*;
+        let run_id = make_test_run(persistence).id;
+        let now = chrono::Utc::now();
+        persistence
+            .acquire_lease(&run_id, "engine", ttl_seconds, now)
+            .unwrap()
+            .expect("the run is free");
+        let ctx = RefreshContext {
+            persistence: Arc::clone(persistence) as Arc<dyn WorkflowPersistence>,
+            run_id: run_id.clone(),
+            token: "engine".into(),
+            ttl_seconds,
+            refresh_interval,
+            retry_interval,
+            lease_renewed_at: now,
+            stop: Arc::new(AtomicBool::new(false)),
+            cancellation: CancellationToken::new(),
+            registry: Arc::new(ActionRegistry::new(HashMap::new(), None)),
+            exec_info: Arc::default(),
+            places: None,
+        };
+        (ctx, run_id)
+    }
+
+    /// Wait up to 10 s for `done`.
+    fn wait_until(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_renewal_that_fails_a_few_times_and_then_works_lets_the_run_complete() {
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+        use crate::traits::persistence::prelude::*;
+        use std::thread;
+
+        struct Latched {
+            started: Arc<AtomicBool>,
+            proceed: Arc<AtomicBool>,
+        }
+        impl ActionExecutor for Latched {
+            fn name(&self) -> &str {
+                "alpha"
+            }
+            fn execute(
+                &self,
+                _ctx: &dyn RunContext,
+                _info: &StepInfo,
+                _: &ActionParams,
+            ) -> Result<ActionOutput, EngineError> {
+                self.started.store(true, Ordering::SeqCst);
+                while !self.proceed.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Ok(ActionOutput::default())
+            }
+        }
+
+        let persistence = Arc::new(InMemoryWorkflowPersistence::new());
+        let run = make_test_run(&persistence);
+        let started = Arc::new(AtomicBool::new(false));
+        let proceed = Arc::new(AtomicBool::new(false));
+
+        // Side thread: once the step runs, the next 3 renewals fail. Wait until they have,
+        // and until a renewal after them has worked, then let the step finish.
+        let side = {
+            let persistence = Arc::clone(&persistence);
+            let started = Arc::clone(&started);
+            let proceed = Arc::clone(&proceed);
+            let run_id = run.id.clone();
+            thread::spawn(move || {
+                wait_until("the step starts", || started.load(Ordering::SeqCst));
+                persistence.fail_next_acquire_leases(3);
+                wait_until("3 renewals fail", || {
+                    persistence.failed_acquire_leases() >= 3
+                });
+                let lease_until = |p: &InMemoryWorkflowPersistence| {
+                    p.get_run(&run_id).unwrap().unwrap().lease_until
+                };
+                let failed_at = lease_until(&persistence);
+                wait_until("a renewal works", || lease_until(&persistence) != failed_at);
+                proceed.store(true, Ordering::SeqCst);
+            })
+        };
+
+        let mut m = HashMap::new();
+        m.insert(
+            "alpha".to_string(),
+            Box::new(Latched {
+                started: Arc::clone(&started),
+                proceed: Arc::clone(&proceed),
+            }) as Box<dyn ActionExecutor>,
+        );
+        let mut state = make_bare_state("wf");
+        state.persistence = Arc::clone(&persistence) as Arc<dyn WorkflowPersistence>;
+        state.action_registry = Arc::new(ActionRegistry::new(m, None));
+        state.workflow_run_id = run.id.clone();
+        // The default lease; a short interval, which the retries take too.
+        state.exec_config.lease_refresh_interval = Duration::from_millis(15);
+
+        let engine = FlowEngineBuilder::new().build().unwrap();
+        let def = make_def("wf", vec![call_node("alpha")]);
+        let result = engine.run(&def, &mut state);
+        side.join().unwrap();
+
+        assert!(
+            matches!(&result, Ok(r) if r.all_succeeded),
+            "the run completes: {result:?}"
+        );
+        assert_eq!(state.cancellation.reason(), None, "the run isn't cancelled");
+        assert_eq!(persistence.failed_acquire_leases(), 3);
+    }
+
+    #[test]
+    fn renewals_that_keep_failing_cancel_the_run_once_the_lease_has_run_out() {
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+
+        let persistence = Arc::new(InMemoryWorkflowPersistence::new());
+        let fast = Duration::from_millis(15);
+        let (ctx, _) = leased_refresh_ctx(&persistence, 1, fast, fast);
+        let leased_at = std::time::Instant::now();
+        let cancellation = ctx.cancellation.clone();
+        persistence.set_fail_acquire_lease(true);
+        let refresh = std::thread::spawn(move || refresh_lease_loop(ctx));
+
+        // Halfway through the lease: renewals have failed, and the run goes on.
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(
+            persistence.failed_acquire_leases() > 1,
+            "renewals are retried"
+        );
+        assert!(
+            !cancellation.is_cancelled(),
+            "the run must not be cancelled while its lease lasts"
+        );
+
+        let end = refresh.join().unwrap();
+        assert!(
+            leased_at.elapsed() >= Duration::from_secs(1),
+            "cancelled only once the lease has run out"
+        );
+        assert!(matches!(
+            cancellation.reason(),
+            Some(CancellationReason::LeaseLost)
+        ));
+        let (failing_for, last_error) = match end {
+            RefreshEnd::RanOut {
+                failing_for,
+                last_error,
+            } => (failing_for, last_error),
+            other => panic!("the lease ran out: {other:?}"),
+        };
+        assert!(
+            failing_for >= Duration::from_millis(500),
+            "failing since the first renewal: {failing_for:?}"
+        );
+        assert!(
+            last_error.contains("simulated acquire_lease failure"),
+            "{last_error}"
+        );
+        let message = ran_out_message("run-1", failing_for, &last_error);
+        assert!(
+            message.contains(&format!("{failing_for:?}")),
+            "the message has the duration: {message}"
+        );
+        assert!(
+            message.contains("simulated acquire_lease failure"),
+            "the message has the last error: {message}"
+        );
+    }
+
+    #[test]
+    fn a_takeover_while_renewals_fail_cancels_the_run_at_the_first_renewal_that_works() {
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+
+        let persistence = Arc::new(InMemoryWorkflowPersistence::new());
+        let fast = Duration::from_millis(15);
+        let (ctx, run_id) = leased_refresh_ctx(&persistence, 60, fast, fast);
+        let cancellation = ctx.cancellation.clone();
+        persistence.set_fail_acquire_lease(true);
+        let refresh = std::thread::spawn(move || refresh_lease_loop(ctx));
+
+        wait_until("2 renewals fail", || {
+            persistence.failed_acquire_leases() >= 2
+        });
+        assert!(!cancellation.is_cancelled());
+        // Another engine takes the run over, and the store works again.
+        persistence.expire_and_steal_lease(&run_id, "thief");
+        let stolen_at = std::time::Instant::now();
+        persistence.set_fail_acquire_lease(false);
+
+        let end = refresh.join().unwrap();
+        assert!(matches!(end, RefreshEnd::Reclaimed), "{end:?}");
+        assert!(matches!(
+            cancellation.reason(),
+            Some(CancellationReason::LeaseLost)
+        ));
+        assert!(
+            stolen_at.elapsed() < Duration::from_secs(5),
+            "cancelled at once, not when the 60 s lease runs out"
+        );
+    }
+
+    #[test]
+    fn a_stop_during_the_wait_between_tries_ends_the_thread_at_once() {
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+
+        let persistence = Arc::new(InMemoryWorkflowPersistence::new());
+        let (ctx, _) = leased_refresh_ctx(
+            &persistence,
+            60,
+            Duration::from_millis(10),
+            Duration::from_secs(30),
+        );
+        let cancellation = ctx.cancellation.clone();
+        let stop = Arc::clone(&ctx.stop);
+        persistence.set_fail_acquire_lease(true);
+        let refresh = std::thread::spawn(move || refresh_lease_loop(ctx));
+
+        // The first renewal fails; the thread now waits 30 s before the next try.
+        wait_until("a renewal fails", || {
+            persistence.failed_acquire_leases() >= 1
+        });
+        let stopped_at = std::time::Instant::now();
+        stop_refresh_thread(&stop, Some(refresh.thread()));
+        let end = refresh.join().unwrap();
+
+        assert!(
+            stopped_at.elapsed() < Duration::from_secs(2),
+            "the stop doesn't wait for the next try: {:?}",
+            stopped_at.elapsed()
+        );
+        assert!(matches!(end, RefreshEnd::Stopped), "{end:?}");
+        assert_eq!(persistence.failed_acquire_leases(), 1, "no further try");
+        assert!(!cancellation.is_cancelled());
+    }
+
+    #[test]
+    fn a_renewal_that_works_after_failing_renews_the_pool_place() {
+        use crate::persistence_memory::InMemoryWorkflowPersistence;
+        use crate::pools::{enter_step, PoolConfig, StepPool, DEFAULT_AGENT_POOL};
+
+        // The run holds a place in the agent pool.
+        let pool_store: Arc<dyn runkon_pool::PoolStore> = Arc::new(
+            runkon_pool::InMemoryPoolStore::new(vec![runkon_pool::PoolSpec::new("agent", 1)])
+                .expect("valid specs"),
+        );
+        let mut state = make_bare_state("wf");
+        // A shorter lease than the default, so a renewal moves the place's end.
+        state.exec_config.lease_ttl_secs = 60;
+        state
+            .pools
+            .set_config(Arc::new(PoolConfig::new(pool_store, DEFAULT_AGENT_POOL)));
+        enter_step(&mut state, "a", StepPool::DeclaredOrAgent(None)).expect("granted");
+        let place_until = |state: &crate::engine::ExecutionState| {
+            state.pools.current_place().expect("a place").lease_until
+        };
+        let before = place_until(&state);
+
+        let persistence = Arc::new(InMemoryWorkflowPersistence::new());
+        let fast = Duration::from_millis(15);
+        let (mut ctx, _) = leased_refresh_ctx(&persistence, 60, fast, fast);
+        ctx.places = state.pools.renewer(60);
+        let stop = Arc::clone(&ctx.stop);
+        let cancellation = ctx.cancellation.clone();
+        // The first two renewals fail; the place can only be renewed by a retry that works.
+        persistence.fail_next_acquire_leases(2);
+        let refresh = std::thread::spawn(move || refresh_lease_loop(ctx));
+
+        wait_until("the place is renewed", || place_until(&state) > before);
+        stop_refresh_thread(&stop, Some(refresh.thread()));
+        let end = refresh.join().unwrap();
+
+        assert_eq!(
+            persistence.failed_acquire_leases(),
+            2,
+            "renewed after the failures"
+        );
+        assert!(matches!(end, RefreshEnd::Stopped), "{end:?}");
+        assert!(!cancellation.is_cancelled());
     }
 
     // AC: stale generation on step write — when another engine steals the lease mid-run,
