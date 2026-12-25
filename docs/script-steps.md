@@ -163,6 +163,55 @@ done < tests.txt
 Quote `doing` as JSON: a name with a `"` or `\` in it makes the line invalid, and it is
 then logged as ordinary output.
 
+### The environment
+
+A script gets the host's environment, then the variables of the host's env provider (such
+as `PATH` and `GH_TOKEN`), the workflow inputs as `FLOW_<INPUT>` (or the provider's
+prefix), `RUNKON_SCRIPT_EXTENSIONS` and the step's own `env`, each over the ones before.
+Inputs and `env` can't set the protected variables (`PATH`, `LD_PRELOAD`, `GH_TOKEN` and
+a few others).
+
+**A value too large for one variable arrives in a file.** Linux limits each single
+environment string, `NAME=value` and its terminating NUL, to 32 pages (131,072 bytes with
+4 KiB pages), whatever the total; a larger one would stop the script from starting with
+"Argument list too long". So on Linux, when `NAME=value` is over that limit:
+
+- `NAME` is not set, so a script can't mistake a cut or empty value for the real one.
+- `NAME_FILE` is set to the absolute path of a file that holds exactly the value's bytes,
+  with no newline added. The file is mode 0600, in a private directory (mode 0700) made
+  for the step in the system temp directory, outside the working directory, so
+  `git status` stays clean.
+- The file is the same for every attempt of the step (`retries`), and the directory is
+  removed when the step ends: passed, failed, timed out, cancelled or stopped. A process
+  the script leaves running in the background loses it then.
+
+This covers every variable the step sets: its `env`, the workflow inputs (`FLOW_BIG_FILE`
+for an input `big`) and the env provider's variables. A script reads either:
+
+```sh
+if [ -n "${BIG_FILE-}" ]; then value=$(cat "$BIG_FILE"); else value=$BIG; fi
+```
+
+`$(…)` strips trailing newlines; when they matter, read the file directly, for example
+with `cat "$BIG_FILE" | tool` or `tool < "$BIG_FILE"`.
+
+The step fails before the script starts, with an error naming the variables and never
+their values, when:
+
+- the step already sets `NAME_FILE` (from any of the sources above) for a `NAME` that is
+  too large; the engine doesn't overwrite it, and
+- a protected variable, such as a provider's `PATH`, is too large; it is never passed
+  through a file.
+
+These failures are about the step's configuration, so they aren't retried; `on_fail`
+applies. When the script still can't start because the whole environment is over the
+system's total limit, the attempt fails as before, and the error names the largest
+variables with their sizes in bytes, never their values.
+
+Values in the step's `run` line and agent prompts are not covered. On other systems, which
+only limit the total, every value is passed as `NAME`, as before; values under the limit
+are passed as before on Linux too.
+
 ### Outputs and stopping
 
 Nothing else changes. A script still passes markers and context to later steps with a

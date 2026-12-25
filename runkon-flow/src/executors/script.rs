@@ -507,7 +507,7 @@ pub(super) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
 
 /// Write `data` to `path` (truncating), creating it with mode 0o600 on unix.
 /// A pre-existing file is tightened to 0o600 as well.
-fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
@@ -860,7 +860,20 @@ fn run_script_once(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return ScriptAttempt::failed(format!("Script '{}' failed to execute: {e}", node.name));
+            #[cfg_attr(not(unix), allow(unused_mut))]
+            let mut err_msg = format!("Script '{}' failed to execute: {e}", node.name);
+            // The whole environment (or the arguments) is over the kernel's total limit:
+            // say which variables are largest, never their values.
+            #[cfg(unix)]
+            {
+                if e.raw_os_error() == Some(libc::E2BIG) {
+                    err_msg.push_str(&format!(
+                        "; the environment is too large to start the script. Largest variables: {}",
+                        super::script_env::largest_vars_summary(env_vars, 5)
+                    ));
+                }
+            }
+            return ScriptAttempt::failed(err_msg);
         }
     };
 
@@ -1332,6 +1345,31 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         let resolved = crate::prompt_builder::substitute_variables(v, &vars);
         env_vars.insert(k.clone(), resolved);
     }
+
+    // On Linux, a value too large for one environment string goes to a file, passed as
+    // `NAME_FILE`. The directory lives until this function returns, so every attempt
+    // sees the file and every outcome removes it. A configuration error is not retried.
+    let _env_files = match super::script_env::spill_oversized(
+        &node.name,
+        &mut env_vars,
+        super::script_env::single_string_limit(),
+        SENSITIVE_ENV_VARS,
+    ) {
+        Ok(files) => files,
+        Err(err_msg) => {
+            let step_id = super::insert_step_record(
+                state,
+                &node.name,
+                crate::constants::STEP_ROLE_SCRIPT,
+                pos,
+                iteration,
+                Some(0),
+            )?;
+            tracing::warn!("{}", err_msg);
+            mark_attempt_failed(state, &step_id, &node.name, &err_msg, 0, None)?;
+            return fail_step(state, node, err_msg, iteration, 1);
+        }
+    };
 
     let working_dir = state.run_ctx.working_dir_str();
 
@@ -3862,5 +3900,380 @@ mod tests {
         let node = make_node("check", "echo 'FLOW_STOP: stdout'; exit 1");
         let err = execute_script(&mut state, &node, 0).unwrap_err();
         assert!(matches!(err, EngineError::Workflow(_)), "got {err:?}");
+    }
+
+    // ---- Values too large for one environment string ----
+
+    /// A state whose working directory is its own, not the system temp directory that
+    /// holds the step's private directory for large values.
+    fn state_in(work: &Path) -> (Arc<InMemoryWorkflowPersistence>, String, ExecutionState) {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        state.run_ctx = Arc::new(NoopRunContext::default().with_working_dir(work.to_path_buf()))
+            as Arc<dyn crate::traits::run_context::RunContext>;
+        (persistence, run_id, state)
+    }
+
+    /// `n` bytes of lines, ending in a newline when `n` is a multiple of 10.
+    fn big_value(n: usize) -> String {
+        let mut v = "abcdefghi\n".repeat(n / 10 + 1);
+        v.truncate(n);
+        v
+    }
+
+    /// A script that reports what it saw of `var` in `$OUT`: `path` holds `${var}_FILE`
+    /// (written whole, so a reader never sees half of it), `copy` a copy of that file,
+    /// `unset` exists when `var` is unset, and `val` holds `var` when it is set.
+    fn report(var: &str) -> String {
+        format!(
+            r#"printf %s "${{{var}_FILE-}}" > "$OUT/path.tmp"; mv "$OUT/path.tmp" "$OUT/path"; if [ -n "${{{var}_FILE-}}" ]; then cp "${var}_FILE" "$OUT/copy"; fi; if [ -z "${{{var}+x}}" ]; then echo unset > "$OUT/unset"; else printf %s "${var}" > "$OUT/val"; fi"#
+        )
+    }
+
+    fn node_with_env(name: &str, run: &str, env: &[(&str, &str)]) -> ScriptNode {
+        let mut node = make_node(name, run);
+        node.env = env
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        node
+    }
+
+    fn out_str(out: &Path) -> String {
+        out.to_string_lossy().into_owned()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_300k_env_value_goes_to_a_file() {
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_p, run_id, mut state) = state_in(work.path());
+        let value = big_value(300_000);
+        assert!(value.ends_with('\n'));
+        let node = node_with_env(
+            "big",
+            &report("BIG"),
+            &[("BIG", &value), ("OUT", &out_str(out.path()))],
+        );
+        execute_script(&mut state, &node, 0).unwrap();
+        let steps = state.persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].status, WorkflowStepStatus::Completed);
+        assert!(out.path().join("unset").exists(), "BIG must be unset");
+        assert_eq!(
+            std::fs::read(out.path().join("copy")).unwrap(),
+            value.as_bytes()
+        );
+        let path = std::fs::read_to_string(out.path().join("path")).unwrap();
+        assert!(Path::new(&path).is_absolute(), "{path}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_longest_value_that_fits_is_passed_and_one_more_byte_spills() {
+        let limit = super::super::script_env::single_string_limit().unwrap();
+        let fits = "a".repeat(limit - "BIG".len() - 2);
+
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_p, _run_id, mut state) = state_in(work.path());
+        let node = node_with_env(
+            "fits",
+            &report("BIG"),
+            &[("BIG", &fits), ("OUT", &out_str(out.path()))],
+        );
+        execute_script(&mut state, &node, 0).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("val")).unwrap(),
+            fits
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("path")).unwrap(),
+            "",
+            "BIG_FILE must be unset"
+        );
+
+        let over = format!("{fits}a");
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_p, _run_id, mut state) = state_in(work.path());
+        let node = node_with_env(
+            "over",
+            &report("BIG"),
+            &[("BIG", &over), ("OUT", &out_str(out.path()))],
+        );
+        execute_script(&mut state, &node, 0).unwrap();
+        assert!(out.path().join("unset").exists(), "BIG must be unset");
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("copy")).unwrap(),
+            over
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_too_large_workflow_input_goes_to_flow_input_file() {
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_p, run_id, mut state) = state_in(work.path());
+        let value = big_value(300_000);
+        state.inputs.insert("big".to_string(), value.clone());
+        let node = node_with_env(
+            "input",
+            &report("FLOW_BIG"),
+            &[("OUT", &out_str(out.path()))],
+        );
+        execute_script(&mut state, &node, 0).unwrap();
+        let steps = state.persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].status, WorkflowStepStatus::Completed);
+        assert!(out.path().join("unset").exists(), "FLOW_BIG must be unset");
+        assert_eq!(
+            std::fs::read(out.path().join("copy")).unwrap(),
+            value.as_bytes()
+        );
+    }
+
+    /// Wait for the script to write the path of its file to `$OUT/path`.
+    #[cfg(target_os = "linux")]
+    fn wait_for_path(out: &Path) -> std::path::PathBuf {
+        let file = out.join("path");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(p) = std::fs::read_to_string(&file) {
+                if !p.is_empty() {
+                    return std::path::PathBuf::from(p);
+                }
+            }
+            assert!(Instant::now() < deadline, "the script never wrote its path");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// Run a step with a 300,000-byte `BIG` that ends as `outcome` (after `tail` runs),
+    /// and check that the file was outside the working directory and that the file and
+    /// its directory are gone once the step has ended. With `cancel`, the step is
+    /// cancelled through the token once it has written its path, after the modes are
+    /// checked while it runs. Returns the step's result.
+    #[cfg(target_os = "linux")]
+    fn spilled_file_is_removed_after(tail: &str, timeout: Option<u64>, cancel: bool) -> Result<()> {
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_p, _run_id, mut state) = state_in(work.path());
+        let run = format!(
+            r#"{}; stat -c '%a' "$BIG_FILE" "$(dirname "$BIG_FILE")" | tr '\n' ' ' > "$OUT/modes"; {tail}"#,
+            report("BIG")
+        );
+        let value = big_value(300_000);
+        let mut node = node_with_env(
+            "cleanup",
+            &run,
+            &[("BIG", &value), ("OUT", &out_str(out.path()))],
+        );
+        node.timeout = timeout.or(Some(60));
+        let checker = cancel.then(|| {
+            let token = state.cancellation.clone();
+            let out = out.path().to_path_buf();
+            std::thread::spawn(move || {
+                let file = wait_for_path(&out);
+                assert_eq!(mode_of(file.parent().unwrap()), 0o700);
+                assert_eq!(mode_of(&file), 0o600);
+                token.cancel(crate::cancellation_reason::CancellationReason::Timeout);
+            })
+        });
+        let result = execute_script(&mut state, &node, 0);
+        if let Some(checker) = checker {
+            checker.join().unwrap();
+        }
+
+        let file = wait_for_path(out.path());
+        let dir = file.parent().unwrap().to_path_buf();
+        let canonical_work = work.path().canonicalize().unwrap();
+        assert!(!file.starts_with(work.path()), "{}", file.display());
+        assert!(!file.starts_with(&canonical_work), "{}", file.display());
+        assert!(!file.exists(), "the file is removed: {}", file.display());
+        assert!(!dir.exists(), "its directory is removed: {}", dir.display());
+        // A cancel may come before the script has written its modes; they were checked
+        // from here while it ran.
+        if !cancel {
+            let modes = std::fs::read_to_string(out.path().join("modes")).unwrap();
+            assert_eq!(modes.trim(), "600 700");
+        }
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_file_is_private_outside_the_working_dir_and_removed_when_the_step_passes() {
+        spilled_file_is_removed_after("exit 0", None, false).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_file_is_removed_when_the_step_fails() {
+        assert!(spilled_file_is_removed_after("exit 1", None, false).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_file_is_removed_when_the_step_times_out() {
+        let started = Instant::now();
+        assert!(spilled_file_is_removed_after("sleep 5", Some(1), false).is_err());
+        assert!(started.elapsed() < Duration::from_secs(5), "it timed out");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_file_is_removed_when_the_step_is_cancelled() {
+        let result = spilled_file_is_removed_after("sleep 600", None, true);
+        assert!(
+            matches!(result, Err(EngineError::Cancelled(_))),
+            "expected a cancel, got {result:?}"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_retry_can_read_the_file_too() {
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (persistence, run_id, mut state) = state_in(work.path());
+        let value = big_value(300_000);
+        std::fs::write(out.path().join("expected"), &value).unwrap();
+        let run = r#"echo "$BIG_FILE" >> "$OUT/paths"; if [ -f "$OUT/once" ]; then cmp -s "$BIG_FILE" "$OUT/expected" || exit 3; echo ok; else touch "$OUT/once"; exit 1; fi"#;
+        let mut node = node_with_env(
+            "retry",
+            run,
+            &[("BIG", &value), ("OUT", &out_str(out.path()))],
+        );
+        node.retries = 1;
+        execute_script(&mut state, &node, 0).unwrap();
+        let steps = attempts(&persistence, &run_id);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+        assert_eq!(steps[1].status, WorkflowStepStatus::Completed);
+        let paths = std::fs::read_to_string(out.path().join("paths")).unwrap();
+        let paths: Vec<&str> = paths.lines().collect();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert_eq!(paths[0], paths[1], "both attempts see the same file");
+        assert!(!Path::new(paths[0]).exists(), "removed after the step");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_step_that_sets_name_file_fails_before_it_starts() {
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (persistence, run_id, mut state) = state_in(work.path());
+        let value = big_value(300_000);
+        let node = node_with_env(
+            "collide",
+            r#"touch "$OUT/marker""#,
+            &[
+                ("BIG", &value),
+                ("BIG_FILE", "mine"),
+                ("OUT", &out_str(out.path())),
+            ],
+        );
+        assert!(execute_script(&mut state, &node, 0).is_err());
+        let steps = attempts(&persistence, &run_id);
+        assert_eq!(steps.len(), 1, "not retried");
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+        let result = steps[0].result_text.as_deref().unwrap_or("");
+        assert!(result.contains("variable BIG "), "{result}");
+        assert!(result.contains("BIG_FILE"), "{result}");
+        assert!(
+            !result.contains("abcdefghi"),
+            "no value in the error: {result}"
+        );
+        assert!(!out.path().join("marker").exists(), "the script never ran");
+    }
+
+    /// A provider that sets a `PATH` too large for one environment string.
+    #[cfg(target_os = "linux")]
+    struct HugePathProvider;
+
+    #[cfg(target_os = "linux")]
+    impl crate::traits::script_env_provider::ScriptEnvProvider for HugePathProvider {
+        fn env(
+            &self,
+            _ctx: &dyn crate::traits::run_context::RunContext,
+            _as_identity: Option<&str>,
+        ) -> HashMap<String, String> {
+            HashMap::from([(
+                "PATH".to_string(),
+                format!("/bin:/usr/bin:{}", "p".repeat(200_000)),
+            )])
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_too_large_sensitive_var_fails_the_step() {
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (persistence, run_id, mut state) = state_in(work.path());
+        state.script_env_provider = Arc::new(HugePathProvider);
+        let node = node_with_env(
+            "sensitive",
+            r#"touch "$OUT/marker""#,
+            &[("OUT", &out_str(out.path()))],
+        );
+        assert!(execute_script(&mut state, &node, 0).is_err());
+        let steps = attempts(&persistence, &run_id);
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+        let result = steps[0].result_text.as_deref().unwrap_or("");
+        assert!(result.contains("variable PATH "), "{result}");
+        assert!(!result.contains("ppppp"), "no value in the error: {result}");
+        assert!(!out.path().join("marker").exists(), "the script never ran");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_environment_over_the_total_limit_names_the_largest_variable() {
+        let (work, _out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (persistence, run_id, mut state) = state_in(work.path());
+        let marker = |n: usize| {
+            let mut v = "TOTALMARKER".repeat(n / 11 + 1);
+            v.truncate(n);
+            v
+        };
+        let mut node = make_node("total", "echo ran");
+        // 80 × 120,000 bytes is over the kernel's total cap of at most 6 MB, while each
+        // string is under the limit for one.
+        for i in 0..80 {
+            node.env.insert(format!("RK_TOTAL_{i:02}"), marker(120_000));
+        }
+        node.env.insert("BIGGEST".to_string(), marker(130_000));
+        assert!(execute_script(&mut state, &node, 0).is_err());
+        let steps = attempts(&persistence, &run_id);
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+        let result = steps[0].result_text.as_deref().unwrap_or("");
+        assert!(result.contains("Argument list too long"), "{result}");
+        assert!(result.contains("BIGGEST (130000 bytes)"), "{result}");
+        assert!(!result.contains("TOTALMARKER"), "no value in the error");
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    #[test]
+    fn on_other_systems_a_large_value_is_passed_as_is() {
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_p, run_id, mut state) = state_in(work.path());
+        let value = big_value(300_000);
+        let node = node_with_env(
+            "big",
+            &report("BIG"),
+            &[("BIG", &value), ("OUT", &out_str(out.path()))],
+        );
+        execute_script(&mut state, &node, 0).unwrap();
+        let steps = state.persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].status, WorkflowStepStatus::Completed);
+        assert_eq!(
+            std::fs::read(out.path().join("val")).unwrap(),
+            value.as_bytes()
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.path().join("path")).unwrap(),
+            "",
+            "BIG_FILE must be unset"
+        );
     }
 }
