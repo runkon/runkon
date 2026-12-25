@@ -19,7 +19,10 @@ pub(super) fn single_string_limit() -> Option<usize> {
     {
         // SAFETY: sysconf has no preconditions; it only reads a system setting.
         let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        let page = usize::try_from(page).ok().filter(|p| *p > 0).unwrap_or(4096);
+        let page = usize::try_from(page)
+            .ok()
+            .filter(|p| *p > 0)
+            .unwrap_or(4096);
         Some(32 * page)
     }
     #[cfg(not(target_os = "linux"))]
@@ -135,7 +138,11 @@ pub(super) fn spill_oversized(
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).map_err(
-            |e| format!("Script '{step}': could not restrict the directory for large variables: {e}"),
+            |e| {
+                format!(
+                    "Script '{step}': could not restrict the directory for large variables: {e}"
+                )
+            },
         )?;
     }
     let dir_path: PathBuf =

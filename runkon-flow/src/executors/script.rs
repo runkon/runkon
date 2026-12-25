@@ -4065,7 +4065,11 @@ mod tests {
             report("BIG")
         );
         let value = big_value(300_000);
-        let mut node = node_with_env("cleanup", &run, &[("BIG", &value), ("OUT", &out_str(out.path()))]);
+        let mut node = node_with_env(
+            "cleanup",
+            &run,
+            &[("BIG", &value), ("OUT", &out_str(out.path()))],
+        );
         node.timeout = timeout.or(Some(60));
         let checker = cancel.then(|| {
             let token = state.cancellation.clone();
@@ -4136,7 +4140,11 @@ mod tests {
         let value = big_value(300_000);
         std::fs::write(out.path().join("expected"), &value).unwrap();
         let run = r#"echo "$BIG_FILE" >> "$OUT/paths"; if [ -f "$OUT/once" ]; then cmp -s "$BIG_FILE" "$OUT/expected" || exit 3; echo ok; else touch "$OUT/once"; exit 1; fi"#;
-        let mut node = node_with_env("retry", run, &[("BIG", &value), ("OUT", &out_str(out.path()))]);
+        let mut node = node_with_env(
+            "retry",
+            run,
+            &[("BIG", &value), ("OUT", &out_str(out.path()))],
+        );
         node.retries = 1;
         execute_script(&mut state, &node, 0).unwrap();
         let steps = attempts(&persistence, &run_id);
@@ -4172,7 +4180,10 @@ mod tests {
         let result = steps[0].result_text.as_deref().unwrap_or("");
         assert!(result.contains("variable BIG "), "{result}");
         assert!(result.contains("BIG_FILE"), "{result}");
-        assert!(!result.contains("abcdefghi"), "no value in the error: {result}");
+        assert!(
+            !result.contains("abcdefghi"),
+            "no value in the error: {result}"
+        );
         assert!(!out.path().join("marker").exists(), "the script never ran");
     }
 
@@ -4187,7 +4198,10 @@ mod tests {
             _ctx: &dyn crate::traits::run_context::RunContext,
             _as_identity: Option<&str>,
         ) -> HashMap<String, String> {
-            HashMap::from([("PATH".to_string(), format!("/bin:/usr/bin:{}", "p".repeat(200_000)))])
+            HashMap::from([(
+                "PATH".to_string(),
+                format!("/bin:/usr/bin:{}", "p".repeat(200_000)),
+            )])
         }
     }
 
