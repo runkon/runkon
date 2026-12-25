@@ -4061,7 +4061,7 @@ mod tests {
         let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (_p, _run_id, mut state) = state_in(work.path());
         let run = format!(
-            r#"{}; stat -c '%a %a' "$BIG_FILE" "$(dirname "$BIG_FILE")" | tr '\n' ' ' > "$OUT/modes"; {tail}"#,
+            r#"{}; stat -c '%a' "$BIG_FILE" "$(dirname "$BIG_FILE")" | tr '\n' ' ' > "$OUT/modes"; {tail}"#,
             report("BIG")
         );
         let value = big_value(300_000);
