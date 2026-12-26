@@ -28,6 +28,23 @@ The guarantees every backend gives (atomic methods, compare-and-set on owner tok
 
 "Null" below means the column may be empty. A default is the value a row has when the crate doesn't name the column on insert.
 
+## What a host may add
+
+A host that keeps these tables in its own database may keep things of its own in them, and runkon-flow's migrations keep them. This holds for `create_canonical_schema` and `SchemaStore::migrate` on the SQLite store, and is what a backend for another database promises its hosts:
+
+- A host may add columns (nullable, or with a default), indexes and triggers to these tables. It adds no `CHECK` on runkon-flow's columns, and doesn't change or drop them.
+- Host columns should start with a prefix of the host's own (`myhost_…`, say), so that a later runkon-flow column can't have the same name.
+- runkon-flow adds columns, tables and indexes, or rebuilds a table in place from its stored text (the SQLite store does this to widen an older `CHECK` of its own). A rebuild keeps the rows, the host's columns, indexes and triggers. runkon-flow never drops a column it doesn't know.
+- `migrate` runs outside a transaction, before the host's own later migrations of these tables.
+
+**A `CHECK` that would refuse a value runkon-flow writes is an error.** Before it writes anything, the SQLite store reads the stored `CREATE` text of `workflow_runs` and `workflow_run_steps`, widens runkon-flow's own older `CHECK` texts as versions 2 and 3 do, and compares the values each `CHECK` on `workflow_runs.status`, `workflow_run_steps.status` and `workflow_run_steps.role` allows with the values listed for that column below.
+
+- Accepted: a `CHECK` that allows more values than runkon-flow's, lists them in another order or with other whitespace, case or comments, and a column with no `CHECK`. A `CHECK` on a host column is the host's own and isn't compared.
+- Refused: a `CHECK` that lacks a value runkon-flow writes. The error, `EngineError::Persistence`, names the table, the column and the missing values.
+- Refused: a `CHECK` on one of these columns that isn't a plain `column IN ('a', 'b', …)` list (`length(role) > 0`, `status IN (…) OR status IS NULL`, `NOT IN`). The error gives the `CHECK`'s text.
+
+On an error nothing is written: no table, no column, and no version that wasn't recorded before. To fix it, widen the `CHECK` in the host's own migration to admit the values below (or drop it), then migrate again.
+
 ## `workflow_runs`
 
 One row per workflow run, child runs included.
@@ -234,5 +251,7 @@ Versions so far:
 | 8 | Create `workflow_step_usage` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
 | 9 | Create `workflow_run_waits` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
 | 10 | Add the nullable `workflow_runs.pause_requested_by`, `pause_reason` and `pause_requested_at` columns with `ALTER TABLE ADD COLUMN`. Only columns the table lacks are added; no existing column, constraint or row changes. A host that runs its own migrations on these tables adds the three columns itself (`TEXT NULL` each, as in `CANONICAL_SCHEMA_DDL`) before running this build: the SQLite store reads them with every run. |
+
+The `CHECK` comparison of "What a host may add" is not a version: it runs on every `migrate`, records nothing, and changes nothing in a database runkon-flow made.
 
 The store's schema version is the highest `version`. This build expects `runkon_flow::traits::schema::FLOW_SCHEMA_VERSION`. `SchemaStore::schema_version` reports both, with no stored version when the table is missing. Opening a store refuses a stored version newer than the build's, and never migrates. `SchemaStore::migrate` is explicit, run by the host at startup, and idempotent. A backend with no persisted schema (the in-memory store) reports the expected version as stored, and its `migrate` does nothing.

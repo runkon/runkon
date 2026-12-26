@@ -42,13 +42,28 @@ impl SchemaVersions {
 ///
 /// Not part of [`WorkflowPersistence`](crate::traits::persistence::WorkflowPersistence):
 /// a host that owns the workflow tables itself keeps using its own migrations.
+///
+/// # What a host may add
+///
+/// A host may keep columns (nullable, or with a default), indexes and triggers of its
+/// own in a backend's workflow tables, under the rules in
+/// `docs/storage/workflow-tables.md` ("What a host may add"). It adds no constraint on
+/// runkon-flow's columns, doesn't change or drop them, and starts its own columns with
+/// a prefix of its own. `migrate` only adds columns, tables and indexes, or rebuilds a
+/// table in place keeping what the host added, and never drops a column it doesn't
+/// know. It runs outside a transaction, before the host's own later migrations of those
+/// tables. A backend refuses, with `EngineError::Persistence` and without recording a
+/// version, a table whose constraints would refuse a value runkon-flow writes.
 pub trait SchemaStore: Send + Sync {
     /// The version this build expects and the version the store holds.
     fn schema_version(&self) -> Result<SchemaVersions, EngineError>;
 
     /// Bring the store's schema up to [`FLOW_SCHEMA_VERSION`]. Idempotent: running it on a
     /// current schema changes nothing. Returns `EngineError::Persistence`, and changes
-    /// nothing, when the stored schema is newer than this build's.
+    /// nothing, when the stored schema is newer than this build's, or when a table's
+    /// constraint would refuse a value runkon-flow writes (the SQLite store: a CHECK on
+    /// `workflow_runs.status`, `workflow_run_steps.status` or `workflow_run_steps.role`
+    /// that lacks one of runkon-flow's values or isn't a list of values).
     fn migrate(&self) -> Result<(), EngineError>;
 }
 
