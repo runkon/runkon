@@ -1,6 +1,6 @@
 # Pinned so a new Rust stable can't fail CI on code a PR didn't touch.
 # Bump in its own PR, fixing any new clippy lints that come with it.
 [toolchain]
-channel = "1.99.1"
+channel = "1.101.0"
 components = ["clippy", "rustfmt"]
 profile = "minimal"
