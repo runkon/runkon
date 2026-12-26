@@ -1313,7 +1313,11 @@ const LEGACY_CHECK_WIDENINGS: [(&str, &str, &str); 4] = [
     ("workflow_run_steps", LEGACY_ROLE_CHECK, ROLE_CHECK),
     ("workflow_run_steps", PRE_257_ROLE_CHECK, ROLE_CHECK),
     ("workflow_runs", LEGACY_RUN_STATUS_CHECK, RUN_STATUS_CHECK),
-    ("workflow_run_steps", LEGACY_STEP_STATUS_CHECK, STEP_STATUS_CHECK),
+    (
+        "workflow_run_steps",
+        LEGACY_STEP_STATUS_CHECK,
+        STEP_STATUS_CHECK,
+    ),
 ];
 
 /// Refuse a `workflow_runs` or `workflow_run_steps` table whose CHECK on one of
@@ -1326,10 +1330,7 @@ fn refuse_narrower_checks(conn: &Connection) -> Result<(), EngineError> {
         let Some(mut sql) = stored_table_sql(conn, table)? else {
             continue;
         };
-        for (_, old, new) in LEGACY_CHECK_WIDENINGS
-            .iter()
-            .filter(|(t, ..)| *t == table)
-        {
+        for (_, old, new) in LEGACY_CHECK_WIDENINGS.iter().filter(|(t, ..)| *t == table) {
             sql = sql.replacen(old, new, 1);
         }
         let checks = check_exprs(&sql).map_err(|reason| {
@@ -1372,11 +1373,7 @@ fn refuse_narrower_checks(conn: &Connection) -> Result<(), EngineError> {
 fn check_values(check: &str, column: &str) -> Result<Vec<String>, EngineError> {
     check_exprs(check)
         .ok()
-        .and_then(|checks| {
-            checks
-                .first()
-                .and_then(|c| as_value_list(&c.body, column))
-        })
+        .and_then(|checks| checks.first().and_then(|c| as_value_list(&c.body, column)))
         .ok_or_else(|| {
             EngineError::Persistence(format!(
                 "runkon-flow's own CHECK on {column} can't be read as a list of values: {check}"
@@ -1391,7 +1388,10 @@ enum SqlTokenKind {
     Str(String),
     /// An identifier or keyword, ASCII-lowercased as SQLite compares them. `bare` is
     /// false for one quoted with `"…"`, `` `…` `` or `[…]`.
-    Ident { name: String, bare: bool },
+    Ident {
+        name: String,
+        bare: bool,
+    },
     Open,
     Close,
     Comma,
@@ -4183,7 +4183,10 @@ mod tests {
     #[test]
     fn create_canonical_schema_refuses_a_narrower_host_status_check() {
         let host_check = "CHECK (status IN ('pending','running','completed','failed'))";
-        let conn = host_db(&[(RUN_STATUS_CHECK, host_check), (STEP_STATUS_CHECK, host_check)]);
+        let conn = host_db(&[
+            (RUN_STATUS_CHECK, host_check),
+            (STEP_STATUS_CHECK, host_check),
+        ]);
         let (runs, steps) = (runs_sql(&conn), steps_sql(&conn));
         let msg = persistence_message(create_canonical_schema(&conn).unwrap_err());
         assert!(msg.contains("workflow_runs.status"), "{msg}");
@@ -4398,7 +4401,11 @@ mod tests {
 
     #[test]
     fn a_table_without_checks_is_accepted() {
-        let conn = host_db(&[(ROLE_CHECK, ""), (RUN_STATUS_CHECK, ""), (STEP_STATUS_CHECK, "")]);
+        let conn = host_db(&[
+            (ROLE_CHECK, ""),
+            (RUN_STATUS_CHECK, ""),
+            (STEP_STATUS_CHECK, ""),
+        ]);
         // A host CHECK on a host column is the host's own and is not compared.
         conn.execute_batch(
             "ALTER TABLE workflow_runs ADD COLUMN host_status TEXT CHECK (host_status IN ('a'));",
@@ -4459,7 +4466,10 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(summary, "trigger-ran", "the trigger must survive the rebuild");
+        assert_eq!(
+            summary, "trigger-ran",
+            "the trigger must survive the rebuild"
+        );
     }
 
     #[test]
@@ -4484,7 +4494,16 @@ mod tests {
         );
         assert_eq!(
             own_values(STEP_STATUS_CHECK, "status"),
-            ["pending", "running", "completed", "failed", "skipped", "waiting", "timed_out", "stopped"]
+            [
+                "pending",
+                "running",
+                "completed",
+                "failed",
+                "skipped",
+                "waiting",
+                "timed_out",
+                "stopped"
+            ]
         );
     }
 
@@ -4503,7 +4522,10 @@ mod tests {
     #[test]
     fn check_parser_reads_doubled_quotes_in_values() {
         let checks = check_exprs("CHECK (status IN ('it''s', 'b'))").unwrap();
-        assert_eq!(as_value_list(&checks[0].body, "status").unwrap(), ["it's", "b"]);
+        assert_eq!(
+            as_value_list(&checks[0].body, "status").unwrap(),
+            ["it's", "b"]
+        );
     }
 
     #[test]
@@ -4525,7 +4547,10 @@ mod tests {
         .unwrap();
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].text, "CHECK (status IN ('a','b'))");
-        assert_eq!(as_value_list(&checks[0].body, "status").unwrap(), ["a", "b"]);
+        assert_eq!(
+            as_value_list(&checks[0].body, "status").unwrap(),
+            ["a", "b"]
+        );
     }
 
     #[test]
