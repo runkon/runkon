@@ -24,8 +24,9 @@ env:
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 90
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -39,7 +40,7 @@ jobs:
 
       - run: rustup toolchain install
 
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Pre-flight build & test
         run: cargo test --locked --workspace --features runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa
