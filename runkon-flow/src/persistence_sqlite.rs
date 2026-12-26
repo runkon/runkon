@@ -1117,13 +1117,7 @@ fn add_missing_columns(
 /// the roles the engine writes. Tables without the legacy CHECK are not touched (a
 /// narrower one was refused before this runs).
 fn migrate_v2_widen_step_role_check(conn: &Connection) -> Result<(), EngineError> {
-    widen_table_check(
-        conn,
-        "workflow_run_steps",
-        LEGACY_ROLE_CHECK,
-        ROLE_CHECK,
-        "the role CHECK (#169)",
-    )?;
+    widen_checks_of_version(conn, 2)?;
     record_version(conn, 2, V2_DESCRIPTION)
 }
 
@@ -1133,30 +1127,7 @@ fn migrate_v2_widen_step_role_check(conn: &Connection) -> Result<(), EngineError
 /// touched (a narrower one was refused before this runs). Each widening checks the stored SQL again, so a database already at v3
 /// is left as it is.
 fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> {
-    // (table, old CHECK text, new CHECK text, label)
-    let widenings = [
-        (
-            "workflow_runs",
-            LEGACY_RUN_STATUS_CHECK,
-            RUN_STATUS_CHECK,
-            "the status CHECK (#256)",
-        ),
-        (
-            "workflow_run_steps",
-            LEGACY_STEP_STATUS_CHECK,
-            STEP_STATUS_CHECK,
-            "the status CHECK (#256)",
-        ),
-        (
-            "workflow_run_steps",
-            PRE_257_ROLE_CHECK,
-            ROLE_CHECK,
-            "the role CHECK (#257)",
-        ),
-    ];
-    for (table, old_check, new_check, what) in widenings {
-        widen_table_check(conn, table, old_check, new_check, what)?;
-    }
+    widen_checks_of_version(conn, 3)?;
     record_version(conn, 3, V3_DESCRIPTION)
 }
 
@@ -1307,18 +1278,51 @@ const CHECKED_COLUMNS: [(&str, &str, &str); 3] = [
     ("workflow_run_steps", "status", STEP_STATUS_CHECK),
 ];
 
-/// The legacy CHECK texts that [`create_canonical_schema`] widens, as
-/// (table, legacy text, current text), in the order the migrations apply them.
-const LEGACY_CHECK_WIDENINGS: [(&str, &str, &str); 4] = [
-    ("workflow_run_steps", LEGACY_ROLE_CHECK, ROLE_CHECK),
-    ("workflow_run_steps", PRE_257_ROLE_CHECK, ROLE_CHECK),
-    ("workflow_runs", LEGACY_RUN_STATUS_CHECK, RUN_STATUS_CHECK),
+/// The legacy CHECK texts that the v2 and v3 migrations widen, as
+/// (schema version, table, legacy text, current text, label), in the order the
+/// migrations apply them. The single source: the migrations run the entries of their
+/// version, and [`refuse_narrower_checks`] applies all of them in memory.
+const LEGACY_CHECK_WIDENINGS: [(i64, &str, &str, &str, &str); 4] = [
     (
+        2,
+        "workflow_run_steps",
+        LEGACY_ROLE_CHECK,
+        ROLE_CHECK,
+        "the role CHECK (#169)",
+    ),
+    (
+        3,
+        "workflow_runs",
+        LEGACY_RUN_STATUS_CHECK,
+        RUN_STATUS_CHECK,
+        "the status CHECK (#256)",
+    ),
+    (
+        3,
         "workflow_run_steps",
         LEGACY_STEP_STATUS_CHECK,
         STEP_STATUS_CHECK,
+        "the status CHECK (#256)",
+    ),
+    (
+        3,
+        "workflow_run_steps",
+        PRE_257_ROLE_CHECK,
+        ROLE_CHECK,
+        "the role CHECK (#257)",
     ),
 ];
+
+/// Run the widenings of schema `version` from [`LEGACY_CHECK_WIDENINGS`].
+fn widen_checks_of_version(conn: &Connection, version: i64) -> Result<(), EngineError> {
+    for (_, table, old_check, new_check, what) in LEGACY_CHECK_WIDENINGS
+        .iter()
+        .filter(|(v, ..)| *v == version)
+    {
+        widen_table_check(conn, table, old_check, new_check, what)?;
+    }
+    Ok(())
+}
 
 /// Refuse a `workflow_runs` or `workflow_run_steps` table whose CHECK on one of
 /// [`CHECKED_COLUMNS`] would refuse a value runkon-flow writes, or can't be read as a
@@ -1330,7 +1334,10 @@ fn refuse_narrower_checks(conn: &Connection) -> Result<(), EngineError> {
         let Some(mut sql) = stored_table_sql(conn, table)? else {
             continue;
         };
-        for (_, old, new) in LEGACY_CHECK_WIDENINGS.iter().filter(|(t, ..)| *t == table) {
+        for (_, _, old, new, _) in LEGACY_CHECK_WIDENINGS
+            .iter()
+            .filter(|(_, t, ..)| *t == table)
+        {
             sql = sql.replacen(old, new, 1);
         }
         let checks = check_exprs(&sql).map_err(|reason| {
