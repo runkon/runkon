@@ -1313,6 +1313,7 @@ impl std::fmt::Display for RunWaitKind {
     }
 }
 
+#[allow(clippy::try_from_instead_of_from_str)] // public impl: replacing it would break callers
 impl TryFrom<&str> for RunWaitKind {
     type Error = String;
     fn try_from(s: &str) -> std::result::Result<Self, Self::Error> {
