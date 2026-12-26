@@ -567,9 +567,11 @@ macro_rules! step_status_check {
 /// the row a loop writes when it leaves on its cost ceiling (#257), and `agent` is
 /// the legacy column default. Hosts that mirror this DDL in their own
 /// migrations must widen an older CHECK themselves; [`create_canonical_schema`]
-/// does it for tables it finds in the pre-0.9 form. The DDL does not include
-/// `runkon_flow_schema_versions`, which [`create_canonical_schema`] creates in
-/// addition (see its docs); hosts that mirror this const don't get that table.
+/// does it for tables it finds with one of runkon's older CHECK texts, and refuses a
+/// table whose CHECK on one of these columns is narrower than this DDL's. The DDL
+/// does not include `runkon_flow_schema_versions`, which [`create_canonical_schema`]
+/// creates in addition (see its docs); hosts that mirror this const don't get that
+/// table.
 ///
 /// Exposed as a `pub const` for harnesses that prefer to mirror it in an
 /// explicit migration file rather than calling [`create_canonical_schema`] at
@@ -774,15 +776,44 @@ CREATE TABLE IF NOT EXISTS runkon_flow_schema_versions (
 /// conductor's own migrations 020/021).
 ///
 /// It also creates `runkon_flow_schema_versions`, and rebuilds
-/// `workflow_run_steps` in place when it finds the pre-0.9 role CHECK (keeping
-/// rows, host-added columns and indexes). That rebuild needs
-/// `PRAGMA foreign_keys` off, so it returns an error if called inside an open
-/// transaction. Tables with a different CHECK (conductor's) are left untouched.
+/// `workflow_runs` and `workflow_run_steps` in place when it finds one of runkon's
+/// older CHECK texts (keeping rows, host-added columns, indexes and triggers). That
+/// rebuild needs `PRAGMA foreign_keys` off, so it returns an error if called inside
+/// an open transaction.
+///
+/// # What a host may add
+///
+/// A host may keep its own things in these tables, and runkon-flow keeps them
+/// (`docs/storage/workflow-tables.md`, "What a host may add"):
+///
+/// - A host may add columns (nullable, or with a default), indexes and triggers. It
+///   adds no CHECK on runkon-flow's columns, and doesn't change or drop them.
+/// - Host columns should start with a prefix of the host's own, so that a later
+///   runkon-flow column can't have the same name.
+/// - runkon-flow adds columns, tables and indexes, or rebuilds a table in place from
+///   its stored text. It never drops a column it doesn't know.
+/// - This runs outside a transaction, before the host's own later migrations of
+///   these tables.
+///
+/// Before it writes anything, it compares the values that the table's CHECK on
+/// `workflow_runs.status`, `workflow_run_steps.status` and `workflow_run_steps.role`
+/// allows with the values this build's DDL allows, after widening runkon's older
+/// CHECK texts. More values, another order, other whitespace or no CHECK is
+/// accepted.
 ///
 /// This is what [`SchemaStore::migrate`] runs on a [`SqliteWorkflowPersistence`],
 /// after refusing a newer schema; hosts that let runkon-flow own the tables call
 /// `migrate` instead. Harnesses with a migration runner can either call this
 /// directly or mirror [`CANONICAL_SCHEMA_DDL`] in an explicit migration file.
+///
+/// # Errors
+///
+/// `EngineError::Persistence`, with nothing written and no version recorded, when a
+/// CHECK on `workflow_runs.status`, `workflow_run_steps.status` or
+/// `workflow_run_steps.role` would refuse a value runkon-flow writes (the error names
+/// the table, the column and the missing values), or can't be read as a list of
+/// values (the error gives its text). Also `EngineError::Persistence` when a table
+/// needs rebuilding inside an open transaction, or a statement fails.
 ///
 /// # Examples
 ///
@@ -797,6 +828,7 @@ CREATE TABLE IF NOT EXISTS runkon_flow_schema_versions (
 /// # }
 /// ```
 pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
+    refuse_narrower_checks(conn)?;
     conn.execute_batch(CANONICAL_SCHEMA_DDL).map_err(db_err)?;
     conn.execute_batch(SCHEMA_HISTORY_DDL).map_err(db_err)?;
     record_version(conn, 1, "canonical schema")?;
@@ -1082,48 +1114,20 @@ fn add_missing_columns(
 }
 
 /// v2: rebuild a legacy runkon-made `workflow_run_steps` so its role CHECK admits
-/// the roles the engine writes. Tables without the legacy CHECK are not touched.
+/// the roles the engine writes. Tables without the legacy CHECK are not touched (a
+/// narrower one was refused before this runs).
 fn migrate_v2_widen_step_role_check(conn: &Connection) -> Result<(), EngineError> {
-    widen_table_check(
-        conn,
-        "workflow_run_steps",
-        LEGACY_ROLE_CHECK,
-        ROLE_CHECK,
-        "the role CHECK (#169)",
-    )?;
+    widen_checks_of_version(conn, 2)?;
     record_version(conn, 2, V2_DESCRIPTION)
 }
 
 /// v3: rebuild runkon-made `workflow_runs` and `workflow_run_steps` so their status
 /// CHECKs admit `'stopped'` (#256), and so the steps role CHECK admits `'loop'` (#257).
 /// Tables without runkon's exact older CHECK text (a host's own schema) are not
-/// touched. Each widening checks the stored SQL again, so a database already at v3
+/// touched (a narrower one was refused before this runs). Each widening checks the stored SQL again, so a database already at v3
 /// is left as it is.
 fn migrate_v3_widen_status_checks(conn: &Connection) -> Result<(), EngineError> {
-    // (table, old CHECK text, new CHECK text, label)
-    let widenings = [
-        (
-            "workflow_runs",
-            LEGACY_RUN_STATUS_CHECK,
-            RUN_STATUS_CHECK,
-            "the status CHECK (#256)",
-        ),
-        (
-            "workflow_run_steps",
-            LEGACY_STEP_STATUS_CHECK,
-            STEP_STATUS_CHECK,
-            "the status CHECK (#256)",
-        ),
-        (
-            "workflow_run_steps",
-            PRE_257_ROLE_CHECK,
-            ROLE_CHECK,
-            "the role CHECK (#257)",
-        ),
-    ];
-    for (table, old_check, new_check, what) in widenings {
-        widen_table_check(conn, table, old_check, new_check, what)?;
-    }
+    widen_checks_of_version(conn, 3)?;
     record_version(conn, 3, V3_DESCRIPTION)
 }
 
@@ -1148,14 +1152,7 @@ fn widen_table_check(
     new_check: &str,
     what: &str,
 ) -> Result<(), EngineError> {
-    let stored: Option<String> = conn
-        .query_row(
-            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
-            [table],
-            |r| r.get(0),
-        )
-        .optional()
-        .map_err(db_err)?;
+    let stored = stored_table_sql(conn, table)?;
     let Some(stored) = stored.filter(|sql| sql.contains(old_check)) else {
         return Ok(());
     };
@@ -1256,6 +1253,352 @@ fn foreign_key_violations(conn: &Connection) -> Result<i64, EngineError> {
         r.get(0)
     })
     .map_err(db_err)
+}
+
+/// The stored `CREATE TABLE` text of `table`, or `None` when there is no such table.
+fn stored_table_sql(conn: &Connection, table: &str) -> Result<Option<String>, EngineError> {
+    conn.query_row(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+        [table],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(db_err)
+}
+
+// ---------------------------------------------------------------------------
+// The CHECKs a host's table carries on runkon's enum columns (#473)
+// ---------------------------------------------------------------------------
+
+/// The columns whose CHECK [`create_canonical_schema`] compares with this build's:
+/// (table, column, this build's CHECK on it).
+const CHECKED_COLUMNS: [(&str, &str, &str); 3] = [
+    ("workflow_runs", "status", RUN_STATUS_CHECK),
+    ("workflow_run_steps", "role", ROLE_CHECK),
+    ("workflow_run_steps", "status", STEP_STATUS_CHECK),
+];
+
+/// The legacy CHECK texts that the v2 and v3 migrations widen, as
+/// (schema version, table, legacy text, current text, label), in the order the
+/// migrations apply them. The single source: the migrations run the entries of their
+/// version, and [`refuse_narrower_checks`] applies all of them in memory.
+const LEGACY_CHECK_WIDENINGS: [(i64, &str, &str, &str, &str); 4] = [
+    (
+        2,
+        "workflow_run_steps",
+        LEGACY_ROLE_CHECK,
+        ROLE_CHECK,
+        "the role CHECK (#169)",
+    ),
+    (
+        3,
+        "workflow_runs",
+        LEGACY_RUN_STATUS_CHECK,
+        RUN_STATUS_CHECK,
+        "the status CHECK (#256)",
+    ),
+    (
+        3,
+        "workflow_run_steps",
+        LEGACY_STEP_STATUS_CHECK,
+        STEP_STATUS_CHECK,
+        "the status CHECK (#256)",
+    ),
+    (
+        3,
+        "workflow_run_steps",
+        PRE_257_ROLE_CHECK,
+        ROLE_CHECK,
+        "the role CHECK (#257)",
+    ),
+];
+
+/// Run the widenings of schema `version` from [`LEGACY_CHECK_WIDENINGS`].
+fn widen_checks_of_version(conn: &Connection, version: i64) -> Result<(), EngineError> {
+    for (_, table, old_check, new_check, what) in LEGACY_CHECK_WIDENINGS
+        .iter()
+        .filter(|(v, ..)| *v == version)
+    {
+        widen_table_check(conn, table, old_check, new_check, what)?;
+    }
+    Ok(())
+}
+
+/// Refuse a `workflow_runs` or `workflow_run_steps` table whose CHECK on one of
+/// [`CHECKED_COLUMNS`] would refuse a value runkon-flow writes, or can't be read as a
+/// list of values. It reads the stored `CREATE` text, widens the known legacy CHECKs in
+/// memory as the v2/v3 migrations will, and writes nothing. A missing table, or a
+/// column with no CHECK, is accepted.
+fn refuse_narrower_checks(conn: &Connection) -> Result<(), EngineError> {
+    for table in ["workflow_runs", "workflow_run_steps"] {
+        let Some(mut sql) = stored_table_sql(conn, table)? else {
+            continue;
+        };
+        for (_, _, old, new, _) in LEGACY_CHECK_WIDENINGS
+            .iter()
+            .filter(|(_, t, ..)| *t == table)
+        {
+            sql = sql.replacen(old, new, 1);
+        }
+        let checks = check_exprs(&sql).map_err(|reason| {
+            EngineError::Persistence(format!(
+                "runkon-flow can't read the CHECKs of {table}'s stored CREATE statement: {reason}"
+            ))
+        })?;
+        for (_, column, own_check) in CHECKED_COLUMNS.iter().filter(|(t, ..)| *t == table) {
+            let wanted = check_values(own_check, column)?;
+            for check in checks.iter().filter(|c| names_column(&c.body, column)) {
+                let Some(allowed) = as_value_list(&check.body, column) else {
+                    return Err(EngineError::Persistence(format!(
+                        "{table}.{column} has a CHECK runkon-flow can't read as a list of \
+                         values: {}; make it `{column} IN (...)` listing at least the values \
+                         runkon-flow writes, or drop it (docs/storage/workflow-tables.md, \
+                         \"What a host may add\")",
+                        check.text
+                    )));
+                };
+                let missing: Vec<String> = wanted
+                    .iter()
+                    .filter(|v| !allowed.contains(*v))
+                    .map(|v| format!("'{}'", v.replace('\'', "''")))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(EngineError::Persistence(format!(
+                        "{table}.{column} has a CHECK that refuses {}, which runkon-flow \
+                         writes; widen it to admit them (docs/storage/workflow-tables.md, \
+                         \"What a host may add\")",
+                        missing.join(", ")
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The values one of runkon-flow's own CHECK consts allows on `column`.
+fn check_values(check: &str, column: &str) -> Result<Vec<String>, EngineError> {
+    check_exprs(check)
+        .ok()
+        .and_then(|checks| checks.first().and_then(|c| as_value_list(&c.body, column)))
+        .ok_or_else(|| {
+            EngineError::Persistence(format!(
+                "runkon-flow's own CHECK on {column} can't be read as a list of values: {check}"
+            ))
+        })
+}
+
+/// A token of SQLite's SQL, as far as reading a CHECK needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlTokenKind {
+    /// A `'…'` string literal, with `''` read as one quote.
+    Str(String),
+    /// An identifier or keyword, ASCII-lowercased as SQLite compares them. `bare` is
+    /// false for one quoted with `"…"`, `` `…` `` or `[…]`.
+    Ident {
+        name: String,
+        bare: bool,
+    },
+    Open,
+    Close,
+    Comma,
+    /// Any other character, such as an operator.
+    Punct(char),
+}
+
+/// A token with its byte range in the SQL text.
+struct SqlToken {
+    kind: SqlTokenKind,
+    start: usize,
+    end: usize,
+}
+
+/// One `CHECK (…)` of a CREATE statement.
+#[derive(Debug)]
+struct CheckExpr {
+    /// The source text from `CHECK` to its closing parenthesis.
+    text: String,
+    /// The tokens inside the parentheses.
+    body: Vec<SqlTokenKind>,
+}
+
+type SqlChars<'a> = std::iter::Peekable<std::str::CharIndices<'a>>;
+
+/// Read up to the closing `quote`, a doubled one standing for itself.
+fn read_quoted(chars: &mut SqlChars<'_>, quote: char, start: usize) -> Result<String, String> {
+    let mut text = String::new();
+    while let Some((_, c)) = chars.next() {
+        if c != quote {
+            text.push(c);
+        } else if chars.next_if(|&(_, next)| next == quote).is_some() {
+            text.push(quote);
+        } else {
+            return Ok(text);
+        }
+    }
+    Err(format!("unterminated {quote} at byte {start}"))
+}
+
+fn is_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
+}
+
+/// Split SQL text into tokens, skipping whitespace and comments.
+fn lex_sql(sql: &str) -> Result<Vec<SqlToken>, String> {
+    let mut tokens = Vec::new();
+    let mut chars = sql.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
+        let kind = match c {
+            c if c.is_whitespace() => continue,
+            '-' if chars.next_if(|&(_, next)| next == '-').is_some() => {
+                for (_, c) in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            '/' if chars.next_if(|&(_, next)| next == '*').is_some() => {
+                let mut prev = '\0';
+                let mut closed = false;
+                for (_, c) in chars.by_ref() {
+                    if prev == '*' && c == '/' {
+                        closed = true;
+                        break;
+                    }
+                    prev = c;
+                }
+                if !closed {
+                    return Err(format!("unterminated comment at byte {start}"));
+                }
+                continue;
+            }
+            '\'' => SqlTokenKind::Str(read_quoted(&mut chars, '\'', start)?),
+            '"' | '`' => SqlTokenKind::Ident {
+                name: read_quoted(&mut chars, c, start)?.to_ascii_lowercase(),
+                bare: false,
+            },
+            '[' => {
+                let mut name = String::new();
+                let mut closed = false;
+                for (_, c) in chars.by_ref() {
+                    if c == ']' {
+                        closed = true;
+                        break;
+                    }
+                    name.push(c);
+                }
+                if !closed {
+                    return Err(format!("unterminated [ at byte {start}"));
+                }
+                SqlTokenKind::Ident {
+                    name: name.to_ascii_lowercase(),
+                    bare: false,
+                }
+            }
+            '(' => SqlTokenKind::Open,
+            ')' => SqlTokenKind::Close,
+            ',' => SqlTokenKind::Comma,
+            c if is_ident_char(c) => {
+                let mut name = String::from(c);
+                while let Some((_, c)) = chars.next_if(|&(_, next)| is_ident_char(next)) {
+                    name.push(c);
+                }
+                SqlTokenKind::Ident {
+                    name: name.to_ascii_lowercase(),
+                    bare: true,
+                }
+            }
+            c => SqlTokenKind::Punct(c),
+        };
+        let end = chars.peek().map_or(sql.len(), |&(i, _)| i);
+        tokens.push(SqlToken { kind, start, end });
+    }
+    Ok(tokens)
+}
+
+/// Every `CHECK (…)` in `sql`, column and table constraints alike.
+fn check_exprs(sql: &str) -> Result<Vec<CheckExpr>, String> {
+    let tokens = lex_sql(sql)?;
+    let mut checks = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let is_check = matches!(
+            &tokens[i].kind,
+            SqlTokenKind::Ident { name, bare: true } if name == "check"
+        ) && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(SqlTokenKind::Open));
+        if !is_check {
+            i += 1;
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut close = None;
+        for (j, token) in tokens.iter().enumerate().skip(i + 1) {
+            match token.kind {
+                SqlTokenKind::Open => depth += 1,
+                SqlTokenKind::Close => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            return Err(format!(
+                "unbalanced parentheses in {}",
+                &sql[tokens[i].start..]
+            ));
+        };
+        checks.push(CheckExpr {
+            text: sql[tokens[i].start..tokens[close].end].to_string(),
+            body: tokens[i + 2..close]
+                .iter()
+                .map(|t| t.kind.clone())
+                .collect(),
+        });
+        i = close + 1;
+    }
+    Ok(checks)
+}
+
+/// Whether a CHECK's tokens name `column` (a whole identifier, not part of one, and not
+/// inside a string).
+fn names_column(body: &[SqlTokenKind], column: &str) -> bool {
+    body.iter()
+        .any(|t| matches!(t, SqlTokenKind::Ident { name, .. } if name == column))
+}
+
+/// The values of a CHECK whose tokens are exactly `column IN ('a', …)`, or `None` for
+/// any other expression.
+fn as_value_list(body: &[SqlTokenKind], column: &str) -> Option<Vec<String>> {
+    let [SqlTokenKind::Ident { name, .. }, SqlTokenKind::Ident {
+        name: keyword,
+        bare: true,
+    }, SqlTokenKind::Open, rest @ ..] = body
+    else {
+        return None;
+    };
+    if name != column || keyword != "in" {
+        return None;
+    }
+    let (SqlTokenKind::Close, items) = rest.split_last()? else {
+        return None;
+    };
+    if items.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut values = Vec::new();
+    for (k, token) in items.iter().enumerate() {
+        match (k % 2, token) {
+            (0, SqlTokenKind::Str(value)) => values.push(value.clone()),
+            (1, SqlTokenKind::Comma) => {}
+            _ => return None,
+        }
+    }
+    Some(values)
 }
 
 // ---------------------------------------------------------------------------
@@ -3258,7 +3601,8 @@ impl SchemaStore for SqliteWorkflowPersistence {
 
     /// Refuse a newer schema, then run [`create_canonical_schema`], which is idempotent.
     /// Like `create_canonical_schema`, it must run outside an open transaction when a
-    /// table needs rebuilding.
+    /// table needs rebuilding, and it refuses, writing nothing, a table whose CHECK on
+    /// `status` or `role` would refuse a value runkon-flow writes.
     fn migrate(&self) -> Result<(), EngineError> {
         let conn = self.lock()?;
         refuse_newer_schema(&conn)?;
@@ -3340,9 +3684,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        create_canonical_schema, record_version, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL,
-        LEGACY_ROLE_CHECK, LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, PRE_257_ROLE_CHECK,
-        ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
+        as_value_list, check_exprs, check_values, create_canonical_schema, names_column,
+        record_version, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL, LEGACY_ROLE_CHECK,
+        LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, PRE_257_ROLE_CHECK, ROLE_CHECK,
+        RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
     };
     use crate::engine_error::EngineError;
     use crate::traits::persistence::prelude::*;
@@ -3840,18 +4185,416 @@ mod tests {
         assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
     }
 
+    /// A host's status CHECKs that list fewer values than runkon's are refused, and
+    /// nothing is written (#473).
     #[test]
-    fn create_canonical_schema_leaves_a_host_status_check_alone() {
+    fn create_canonical_schema_refuses_a_narrower_host_status_check() {
         let host_check = "CHECK (status IN ('pending','running','completed','failed'))";
-        let host_ddl = CANONICAL_SCHEMA_DDL
-            .replace(RUN_STATUS_CHECK, host_check)
-            .replace(STEP_STATUS_CHECK, host_check);
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.execute_batch(&host_ddl).unwrap();
+        let conn = host_db(&[
+            (RUN_STATUS_CHECK, host_check),
+            (STEP_STATUS_CHECK, host_check),
+        ]);
         let (runs, steps) = (runs_sql(&conn), steps_sql(&conn));
-        create_canonical_schema(&conn).unwrap();
+        let msg = persistence_message(create_canonical_schema(&conn).unwrap_err());
+        assert!(msg.contains("workflow_runs.status"), "{msg}");
+        assert!(msg.contains("'cancelled'"), "{msg}");
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
+        assert!(!has_history_table(&conn));
+    }
+
+    // --- The CHECKs of a host's tables (#473) ---
+
+    /// A database made from `CANONICAL_SCHEMA_DDL` with each `(from, to)` replaced, as a
+    /// host's own migrations might have made it.
+    fn host_db(replacements: &[(&str, &str)]) -> rusqlite::Connection {
+        let mut ddl = CANONICAL_SCHEMA_DDL.to_string();
+        for (from, to) in replacements {
+            assert!(ddl.contains(from), "the DDL has {from}");
+            ddl = ddl.replace(from, to);
+        }
+        let conn = runkon_test_support::sql::memory_conn();
+        conn.execute_batch(&ddl).unwrap();
+        conn
+    }
+
+    fn has_history_table(conn: &rusqlite::Connection) -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master \
+             WHERE type = 'table' AND name = 'runkon_flow_schema_versions')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn persistence_message(err: EngineError) -> String {
+        match err {
+            EngineError::Persistence(msg) => msg,
+            other => panic!("expected EngineError::Persistence, got {other:?}"),
+        }
+    }
+
+    /// The values runkon writes to one column, from this build's CHECK.
+    fn own_values(check: &str, column: &str) -> Vec<String> {
+        check_values(check, column).unwrap()
+    }
+
+    /// `CHECK (column IN ('a','b',…))` for `values`.
+    fn list_check(column: &str, values: &[String]) -> String {
+        let list: Vec<String> = values.iter().map(|v| format!("'{v}'")).collect();
+        format!("CHECK ({column} IN ({}))", list.join(","))
+    }
+
+    /// Asserts that `create_canonical_schema` refuses `conn` with a message naming
+    /// `table.column` and `missing`, leaves both tables' SQL as it was and creates no
+    /// history table.
+    fn assert_refused(conn: &rusqlite::Connection, table_column: &str, missing: &str) -> String {
+        let (runs, steps) = (runs_sql(conn), steps_sql(conn));
+        let msg = persistence_message(create_canonical_schema(conn).unwrap_err());
+        assert!(msg.contains(table_column), "{msg}");
+        assert!(msg.contains(missing), "{msg}");
+        assert_eq!(runs_sql(conn), runs, "nothing is written");
+        assert_eq!(steps_sql(conn), steps, "nothing is written");
+        assert!(!has_history_table(conn), "no version is recorded");
+        msg
+    }
+
+    /// Asserts that `create_canonical_schema` accepts `conn` without rebuilding either
+    /// table, records every version, and that every value runkon writes fits.
+    fn assert_accepted(conn: &rusqlite::Connection) {
+        let (runs, steps) = (runs_sql(conn), steps_sql(conn));
+        create_canonical_schema(conn).unwrap();
+        assert_eq!(runs_sql(conn), runs, "no rebuild");
+        assert_eq!(steps_sql(conn), steps, "no rebuild");
+        assert_eq!(history_versions(conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        for status in own_values(RUN_STATUS_CHECK, "status") {
+            conn.execute(
+                "INSERT INTO workflow_runs (id, workflow_name, status) VALUES (?1, 'wf', ?1)",
+                [&status],
+            )
+            .unwrap();
+        }
+        for role in own_values(ROLE_CHECK, "role") {
+            conn.execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, role) \
+                 VALUES ('role-' || ?1, 'pending', ?1)",
+                [&role],
+            )
+            .unwrap();
+        }
+        for status in own_values(STEP_STATUS_CHECK, "status") {
+            conn.execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, role, status) \
+                 VALUES ('status-' || ?1, 'pending', 'actor', ?1)",
+                [&status],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_role_check_without_one_role_is_refused() {
+        // Not 'loop': the list without it is PRE_257_ROLE_CHECK, which is widened.
+        let narrower = ROLE_CHECK.replace("'script',", "");
+        assert_ne!(narrower, ROLE_CHECK);
+        assert_ne!(narrower, PRE_257_ROLE_CHECK);
+        let conn = host_db(&[(ROLE_CHECK, narrower.as_str())]);
+        let msg = assert_refused(&conn, "workflow_run_steps.role", "'script'");
+        assert!(!msg.contains("'loop'"), "only the missing role: {msg}");
+    }
+
+    #[test]
+    fn a_run_status_check_without_one_status_is_refused() {
+        let narrower = RUN_STATUS_CHECK.replace("'needs_resume',", "");
+        assert_ne!(narrower, RUN_STATUS_CHECK);
+        let conn = host_db(&[(RUN_STATUS_CHECK, narrower.as_str())]);
+        let msg = assert_refused(&conn, "workflow_runs.status", "'needs_resume'");
+        assert!(!msg.contains("'pending'"), "only the missing status: {msg}");
+    }
+
+    #[test]
+    fn a_step_status_check_without_one_status_is_refused() {
+        let narrower = STEP_STATUS_CHECK.replace("'timed_out',", "");
+        assert_ne!(narrower, STEP_STATUS_CHECK);
+        let conn = host_db(&[(STEP_STATUS_CHECK, narrower.as_str())]);
+        let msg = assert_refused(&conn, "workflow_run_steps.status", "'timed_out'");
+        assert!(!msg.contains("'pending'"), "only the missing status: {msg}");
+    }
+
+    #[test]
+    fn a_narrower_check_records_no_new_version() {
+        let narrower = STEP_STATUS_CHECK.replace("'timed_out',", "");
+        let conn = host_db(&[(STEP_STATUS_CHECK, narrower.as_str())]);
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        for version in 1..=9 {
+            record_version(&conn, version, "an earlier build").unwrap();
+        }
+        let steps = steps_sql(&conn);
+        let msg = persistence_message(create_canonical_schema(&conn).unwrap_err());
+        assert!(msg.contains("workflow_run_steps.status"), "{msg}");
+        assert!(msg.contains("'timed_out'"), "{msg}");
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+        assert_eq!(steps_sql(&conn), steps);
+    }
+
+    #[test]
+    fn migrate_refuses_a_narrower_check() {
+        let narrower = RUN_STATUS_CHECK.replace("'needs_resume',", "");
+        let conn = shared(host_db(&[(RUN_STATUS_CHECK, narrower.as_str())]));
+        let runs = runs_sql(&conn.lock().unwrap());
+        let p = SqliteWorkflowPersistence::from_shared_connection(conn.clone());
+        let msg = persistence_message(p.migrate().unwrap_err());
+        assert!(msg.contains("workflow_runs.status"), "{msg}");
+        assert!(msg.contains("'needs_resume'"), "{msg}");
+        let c = conn.lock().unwrap();
+        assert_eq!(runs_sql(&c), runs);
+        assert!(!has_history_table(&c));
+    }
+
+    #[test]
+    fn a_wider_check_is_accepted() {
+        let role = ROLE_CHECK.replace("'loop'", "'loop','host_only'");
+        let run_status = RUN_STATUS_CHECK.replace("'stopped'", "'stopped','host_only'");
+        let step_status = STEP_STATUS_CHECK.replace("'stopped'", "'host_only','stopped'");
+        let conn = host_db(&[
+            (ROLE_CHECK, role.as_str()),
+            (RUN_STATUS_CHECK, run_status.as_str()),
+            (STEP_STATUS_CHECK, step_status.as_str()),
+        ]);
+        assert_accepted(&conn);
+    }
+
+    #[test]
+    fn a_check_in_another_order_is_accepted() {
+        let reversed = |check: &str, column: &str| {
+            let mut values = own_values(check, column);
+            values.reverse();
+            list_check(column, &values)
+        };
+        let role = reversed(ROLE_CHECK, "role");
+        let run_status = reversed(RUN_STATUS_CHECK, "status");
+        let step_status = reversed(STEP_STATUS_CHECK, "status");
+        let conn = host_db(&[
+            (ROLE_CHECK, role.as_str()),
+            (RUN_STATUS_CHECK, run_status.as_str()),
+            (STEP_STATUS_CHECK, step_status.as_str()),
+        ]);
+        assert_accepted(&conn);
+    }
+
+    #[test]
+    fn a_check_with_other_whitespace_is_accepted() {
+        let spaced = |check: &str, column: &str| {
+            let list: Vec<String> = own_values(check, column)
+                .iter()
+                .map(|v| format!("'{v}'"))
+                .collect();
+            format!(
+                "check(\n  {column}   in(/* runkon's */ {} \n) )",
+                list.join(" ,\n\t")
+            )
+        };
+        let role = spaced(ROLE_CHECK, "role");
+        let run_status = spaced(RUN_STATUS_CHECK, "status");
+        let step_status = spaced(STEP_STATUS_CHECK, "status");
+        let conn = host_db(&[
+            (ROLE_CHECK, role.as_str()),
+            (RUN_STATUS_CHECK, run_status.as_str()),
+            (STEP_STATUS_CHECK, step_status.as_str()),
+        ]);
+        assert_accepted(&conn);
+    }
+
+    #[test]
+    fn a_table_without_checks_is_accepted() {
+        let conn = host_db(&[
+            (ROLE_CHECK, ""),
+            (RUN_STATUS_CHECK, ""),
+            (STEP_STATUS_CHECK, ""),
+        ]);
+        // A host CHECK on a host column is the host's own and is not compared.
+        conn.execute_batch(
+            "ALTER TABLE workflow_runs ADD COLUMN host_status TEXT CHECK (host_status IN ('a'));",
+        )
+        .unwrap();
+        assert_accepted(&conn);
+    }
+
+    #[test]
+    fn a_role_check_that_is_not_a_list_is_refused() {
+        let conn = host_db(&[(ROLE_CHECK, "CHECK (length(role) > 0)")]);
+        assert_refused(&conn, "workflow_run_steps.role", "CHECK (length(role) > 0)");
+    }
+
+    /// The rebuild of `workflow_runs` (#256) keeps a host's column, index and trigger,
+    /// as the one of `workflow_run_steps` does.
+    #[test]
+    fn rebuild_of_workflow_runs_keeps_host_columns_index_and_trigger() {
+        let conn = pre_256_db();
+        conn.execute_batch(
+            "CREATE INDEX host_runs_worktree ON workflow_runs(worktree_id);
+             CREATE TRIGGER host_runs_mark AFTER INSERT ON workflow_runs
+             BEGIN UPDATE workflow_runs SET result_summary = 'trigger-ran' WHERE id = NEW.id; END;",
+        )
+        .unwrap();
+        assert!(runs_sql(&conn).contains(LEGACY_RUN_STATUS_CHECK));
+
+        create_canonical_schema(&conn).unwrap();
+
+        assert!(runs_sql(&conn).contains(RUN_STATUS_CHECK));
+        let wt: String = conn
+            .query_row(
+                "SELECT worktree_id FROM workflow_runs WHERE id = 'r1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(wt, "wt-1");
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master \
+                 WHERE type = 'index' AND name = 'host_runs_worktree' AND tbl_name = 'workflow_runs'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(index, 1, "the host's index must survive the rebuild");
+        conn.execute(
+            "INSERT INTO workflow_runs (id, workflow_name, status, worktree_id) \
+             VALUES ('r2', 'wf', 'stopped', 'wt-2')",
+            [],
+        )
+        .unwrap();
+        let summary: String = conn
+            .query_row(
+                "SELECT result_summary FROM workflow_runs WHERE id = 'r2'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            summary, "trigger-ran",
+            "the trigger must survive the rebuild"
+        );
+    }
+
+    #[test]
+    fn runkon_checks_parse_to_their_values() {
+        assert_eq!(
+            own_values(ROLE_CHECK, "role"),
+            ["actor", "reviewer", "gate", "workflow", "script", "foreach", "agent", "loop"]
+        );
+        assert_eq!(
+            own_values(RUN_STATUS_CHECK, "status"),
+            [
+                "pending",
+                "running",
+                "completed",
+                "failed",
+                "cancelled",
+                "waiting",
+                "needs_resume",
+                "cancelling",
+                "stopped"
+            ]
+        );
+        assert_eq!(
+            own_values(STEP_STATUS_CHECK, "status"),
+            [
+                "pending",
+                "running",
+                "completed",
+                "failed",
+                "skipped",
+                "waiting",
+                "timed_out",
+                "stopped"
+            ]
+        );
+    }
+
+    #[test]
+    fn check_parser_reads_quoted_identifiers_any_case() {
+        let checks = check_exprs(
+            "CREATE TABLE t (\"Status\" TEXT CHECK ([status] IN ('a')), \
+             `role` TEXT ChEcK (`ROLE` in ('b')))",
+        )
+        .unwrap();
+        assert_eq!(checks.len(), 2);
+        assert_eq!(as_value_list(&checks[0].body, "status").unwrap(), ["a"]);
+        assert_eq!(as_value_list(&checks[1].body, "role").unwrap(), ["b"]);
+    }
+
+    #[test]
+    fn check_parser_reads_doubled_quotes_in_values() {
+        let checks = check_exprs("CHECK (status IN ('it''s', 'b'))").unwrap();
+        assert_eq!(
+            as_value_list(&checks[0].body, "status").unwrap(),
+            ["it's", "b"]
+        );
+    }
+
+    #[test]
+    fn check_parser_skips_comments() {
+        let checks = check_exprs(
+            "CREATE TABLE t (status TEXT -- CHECK (status IN ('x'))\n\
+             /* CHECK (status IN ('y')) */ CHECK (status IN ('a')))",
+        )
+        .unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(as_value_list(&checks[0].body, "status").unwrap(), ["a"]);
+    }
+
+    #[test]
+    fn check_parser_reads_a_named_table_constraint() {
+        let checks = check_exprs(
+            "CREATE TABLE t (status TEXT, CONSTRAINT status_ok CHECK (status IN ('a','b')))",
+        )
+        .unwrap();
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].text, "CHECK (status IN ('a','b'))");
+        assert_eq!(
+            as_value_list(&checks[0].body, "status").unwrap(),
+            ["a", "b"]
+        );
+    }
+
+    #[test]
+    fn check_parser_matches_whole_identifiers_outside_strings() {
+        let checks = check_exprs(
+            "CREATE TABLE t (worktree_status TEXT CHECK (worktree_status IN ('a')), \
+             note TEXT CHECK (note <> 'status'))",
+        )
+        .unwrap();
+        assert_eq!(checks.len(), 2);
+        assert!(!names_column(&checks[0].body, "status"));
+        assert!(!names_column(&checks[1].body, "status"));
+    }
+
+    #[test]
+    fn check_parser_reads_only_a_plain_value_list() {
+        for sql in [
+            "CHECK (status IN ('a') OR status IS NULL)",
+            "CHECK (status NOT IN ('a'))",
+            "CHECK (status IN ())",
+            "CHECK (status IN ('a',))",
+            "CHECK (status IN ('a' 'b'))",
+            "CHECK (status IN (1, 2))",
+            "CHECK (length(status) > 0)",
+        ] {
+            let checks = check_exprs(sql).unwrap();
+            assert!(names_column(&checks[0].body, "status"), "{sql}");
+            assert_eq!(as_value_list(&checks[0].body, "status"), None, "{sql}");
+        }
+    }
+
+    #[test]
+    fn check_parser_keeps_the_check_text_and_refuses_unbalanced_parens() {
+        let checks = check_exprs("x CHECK ( length(role) > 0 ) y").unwrap();
+        assert_eq!(checks[0].text, "CHECK ( length(role) > 0 )");
+        assert!(check_exprs("CHECK (status IN ('a')").is_err());
+        assert!(check_exprs("CHECK (status IN ('a))").is_err());
     }
 
     #[test]
