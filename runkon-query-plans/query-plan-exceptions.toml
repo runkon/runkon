@@ -93,16 +93,6 @@ statement = """
 SELECT item_id, reason, options, since, being_fixed FROM runkon_queue_parks WHERE item_id IN (SELECT id FROM runkon_queue_items WHERE phase_state <> ?)"""
 
 [[exception]]
-reason = """runkon-queue: the open holds are the rows of the hold log with no end; the log keeps ended rows, but the open ones are few, and no index covers ended_at. The scan stays until #462 adds one."""
-statement = """
-SELECT pool FROM runkon_queue_hold_log WHERE ended_at IS NULL"""
-
-[[exception]]
-reason = """runkon-queue: the open holds are the rows of the hold log with no end; the log keeps ended rows, but the open ones are few, and no index covers ended_at. The scan stays until #462 adds one."""
-statement = """
-UPDATE runkon_queue_hold_log SET ended_at = ? WHERE ended_at IS NULL"""
-
-[[exception]]
 reason = """runkon-flow's run list, which runkon-ops lists runs with: the newest page of the root runs of a status and name, by id. It reads from the newest run and stops at the limit."""
 statement = """
 WITH page AS MATERIALIZED (SELECT id, workflow_name, parent_run_id, status, dry_run, trigger, started_at, ended_at, result_summary, inputs, parent_workflow_run_id, iteration, blocked_on, total_duration_ms, error, dismissed, workflow_title, owner_token, lease_until, generation, pause_requested_by, pause_reason, pause_requested_at, definition_snapshot IS NOT NULL AS has_definition_snapshot FROM workflow_runs WHERE dismissed = ? AND status = ? AND workflow_name = ? AND parent_workflow_run_id IS NULL ORDER BY id DESC LIMIT ?) SELECT page.*, u.cost_usd AS usage_cost_usd, u.input_tokens AS usage_input_tokens, u.output_tokens AS usage_output_tokens, u.cache_read_tokens AS usage_cache_read_tokens, u.cache_write_tokens AS usage_cache_write_tokens FROM page LEFT JOIN (SELECT run_id, SUM (cost_usd) AS cost_usd, SUM (input_tokens) AS input_tokens, SUM (output_tokens) AS output_tokens, SUM (cache_read_tokens) AS cache_read_tokens, SUM (cache_write_tokens) AS cache_write_tokens FROM workflow_step_usage WHERE run_id IN (SELECT id FROM page) GROUP BY run_id) AS u ON u.run_id = page.id ORDER BY page.id DESC"""

@@ -23,7 +23,8 @@ use crate::error::QueueError;
 /// - 11: the hold log: when the runner held each pool, as its heartbeats stored the holds.
 /// - 12: a column for the phase an `after` hold keeps back.
 /// - 13: the items' send-backs to an earlier phase, with the host's reasons.
-pub const QUEUE_SCHEMA_VERSION: i64 = 13;
+/// - 14: an index on the open holds of the hold log.
+pub const QUEUE_SCHEMA_VERSION: i64 = 14;
 
 /// The schema version a build expects and the one a store holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

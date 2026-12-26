@@ -219,13 +219,15 @@ CREATE TABLE IF NOT EXISTS runkon_queue_hold_log (
 );
 CREATE INDEX IF NOT EXISTS idx_runkon_queue_hold_log_pool_since
     ON runkon_queue_hold_log (pool, since);
+CREATE INDEX IF NOT EXISTS idx_runkon_queue_hold_log_open
+    ON runkon_queue_hold_log (ended_at, pool) WHERE ended_at IS NULL;
 ";
 
 /// The migrations [`SchemaStore::migrate`] records, by version. Every table in
 /// [`QUEUE_SCHEMA_DDL`] is created `IF NOT EXISTS`, so running it on an older database
 /// adds only the tables and indexes of the later versions. Columns a later version added to
 /// a table are in [`ADDED_COLUMNS`], and are added first: an index may need one.
-const MIGRATIONS: [(i64, &str); 13] = [
+const MIGRATIONS: [(i64, &str); 14] = [
     (1, "queue tables"),
     (2, "runner tables"),
     (3, "runner pause"),
@@ -242,6 +244,7 @@ const MIGRATIONS: [(i64, &str); 13] = [
     (11, "hold log"),
     (12, "after hold phase"),
     (13, "send-backs"),
+    (14, "open holds index"),
 ];
 
 /// The columns added to a table after the version that created it: the version that added
@@ -2470,8 +2473,8 @@ impl SchemaStore for SqliteQueueStore {
     /// runner tables), 3 (the runner pause), 4 (the remembered results), 5 (the gate
     /// deaths), 6 (the columns for started runs under a pause, a delivered stop and dropped
     /// holds), 7 (the items' unique key), 8 (the runner's start holds), 9 (the wake counter,
-    /// `runkon_wake`), 10 (the items' base conflicts), 11 (the hold log), 12 (the phase an `after` hold keeps back) and 13 (the items'
-    /// send-backs), in one transaction.
+    /// `runkon_wake`), 10 (the items' base conflicts), 11 (the hold log), 12 (the phase an `after` hold keeps back), 13 (the items'
+    /// send-backs) and 14 (the index on the open holds of the hold log), in one transaction.
     /// Upgrades a database of any earlier version and keeps its rows. Idempotent.
     fn migrate(&self) -> Result<(), QueueError> {
         let op = "migrate";
@@ -2556,6 +2559,21 @@ mod tests {
     /// The index version 7 added.
     const UNIQUE_KEY_INDEX: &str = "idx_runkon_queue_items_unique_key";
 
+    /// The index version 14 added, on the hold log's open entries.
+    const OPEN_HOLDS_INDEX: &str = "idx_runkon_queue_hold_log_open";
+
+    /// Whether the database has the index `name`.
+    fn has_index(conn: &Arc<Mutex<Connection>>, name: &str) -> bool {
+        conn.lock()
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
+                [name],
+                |r| r.get(0),
+            )
+            .unwrap()
+    }
+
     /// Turn a current database back into one a build of schema `version` left.
     fn roll_back(conn: &Arc<Mutex<Connection>>, store: &SqliteQueueStore, version: i64) {
         let mut expected = CURRENT_TABLES;
@@ -2570,6 +2588,11 @@ mod tests {
         }
         {
             let conn = conn.lock().unwrap();
+            if version < 14 {
+                // Gone already with its table below version 11.
+                conn.execute_batch(&format!("DROP INDEX IF EXISTS {OPEN_HOLDS_INDEX}"))
+                    .unwrap();
+            }
             if version < 9 {
                 // Not a `runkon_queue_` table, so `expected` doesn't count it.
                 conn.execute_batch("DROP TABLE runkon_wake").unwrap();
@@ -2616,7 +2639,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Every table and the unique key's index are there, with the columns of a fresh
+    /// Every table, the unique key's index and the open holds' index are there, with the columns of a fresh
     /// database, and every version is recorded, once each.
     fn assert_current(conn: &Arc<Mutex<Connection>>, store: &SqliteQueueStore) {
         assert_eq!(table_count(conn), CURRENT_TABLES);
@@ -2627,16 +2650,8 @@ mod tests {
             assert!(found.iter().any(|(name, ..)| name == column), "{found:?}");
             assert_eq!(found, columns(&fresh, table), "{table}");
         }
-        let has_index: bool = conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1)",
-                [UNIQUE_KEY_INDEX],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(has_index);
+        assert!(has_index(conn, UNIQUE_KEY_INDEX));
+        assert!(has_index(conn, OPEN_HOLDS_INDEX));
         assert_eq!(count(conn, "runkon_wake"), 1, "the wake counter's one row");
         let all: Vec<i64> = (1..=QUEUE_SCHEMA_VERSION).collect();
         assert_eq!(version_rows(conn), all);
@@ -3127,6 +3142,85 @@ mod tests {
         assert_eq!(sent.send_backs.len(), 1);
         assert_eq!(store.get(&item.id).unwrap(), Some(sent));
         assert_eq!(count(&conn, "runkon_queue_send_backs"), 1);
+    }
+
+    /// Every row of the hold log: id, pool, reason, since and end, by id.
+    #[allow(clippy::type_complexity)]
+    fn hold_log_rows(
+        conn: &Arc<Mutex<Connection>>,
+    ) -> Vec<(String, String, String, String, Option<String>)> {
+        query_all(
+            &conn.lock().unwrap(),
+            "test",
+            "read the hold log",
+            "SELECT id, pool, reason, since, ended_at FROM runkon_queue_hold_log ORDER BY id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap()
+    }
+
+    /// What the last release leaves (schema 13): every table, but no index on the hold
+    /// log's open entries. Its ended and open entries are kept, and the index is added.
+    #[test]
+    fn migrate_upgrades_a_version_13_database_and_keeps_its_hold_log() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let lease = acquired(&store);
+        // Ends one `agents` entry, leaves `reviews` open, and opens a second `agents` one.
+        beat(
+            &store,
+            &lease,
+            &[pool_hold("agents"), pool_hold("reviews")],
+            &[],
+        );
+        beat(&store, &lease, &[pool_hold("reviews")], &[]);
+        beat(
+            &store,
+            &lease,
+            &[pool_hold("agents"), pool_hold("reviews")],
+            &[],
+        );
+        let before = hold_log_rows(&conn);
+        assert_eq!(before.len(), 3, "{before:?}");
+        assert_eq!(
+            before.iter().filter(|r| r.4.is_some()).count(),
+            1,
+            "{before:?}"
+        );
+        assert_eq!(
+            before.iter().filter(|r| r.4.is_none()).count(),
+            2,
+            "{before:?}"
+        );
+        roll_back(&conn, &store, 13);
+        assert_eq!(table_count(&conn), CURRENT_TABLES);
+        assert!(!has_index(&conn, OPEN_HOLDS_INDEX));
+
+        store.migrate().unwrap();
+        assert_current(&conn, &store);
+        assert!(has_index(&conn, OPEN_HOLDS_INDEX));
+        let partial: bool = conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT partial FROM pragma_index_list('runkon_queue_hold_log') WHERE name = ?1",
+                [OPEN_HOLDS_INDEX],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(partial, "the index covers only the open entries");
+        assert_eq!(hold_log_rows(&conn), before);
+
+        // The store finds the open entries through the index and ends them.
+        beat(&store, &lease, &[], &[]);
+        let window = (t0() - Duration::days(1), t0() + Duration::days(1));
+        for pool in ["agents", "reviews"] {
+            let log = store
+                .hold_log(&PoolKey::new(pool), window.0, window.1)
+                .unwrap();
+            assert!(log.iter().all(|e| e.ended_at.is_some()), "{pool}: {log:?}");
+        }
     }
 
     #[test]
