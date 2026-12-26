@@ -1,6 +1,6 @@
 # The conductor pipeline base this repo runs on (devinrosen/conductor-ai pipeline/).
 # Workflows, scripts, agents, prompts and schemas not in this directory come from it.
-base = "0.46.0"
+base = "0.46.1"
 
 # The most an agent may do with this repo's queue items, in any watch mode. It is read from the
 # registered checkout, so a PR can't widen its own policy. The values are the built-in `night` mode's;
@@ -12,3 +12,10 @@ retry = true
 fix_attempts = 1
 fix_hours = 1
 cost_cap_usd = 20
+
+# The tag a release of runkon gets. runkon tags each crate, and the queue counts a release as
+# shipped once this tag is on main (default `v{version}`). `{version}` keeps the suffix, so
+# 0.27.0-alpha is `runkon-flow-v0.27.0-alpha`, the tag release-publish.sh uses. Needs base 0.46.1
+# (devinrosen/conductor-ai#4476).
+[release]
+tag = "runkon-flow-v{version}"
