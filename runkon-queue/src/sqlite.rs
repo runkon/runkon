@@ -3168,13 +3168,31 @@ mod tests {
         let store = migrated(&conn);
         let lease = acquired(&store);
         // Ends one `agents` entry, leaves `reviews` open, and opens a second `agents` one.
-        beat(&store, &lease, &[pool_hold("agents"), pool_hold("reviews")], &[]);
+        beat(
+            &store,
+            &lease,
+            &[pool_hold("agents"), pool_hold("reviews")],
+            &[],
+        );
         beat(&store, &lease, &[pool_hold("reviews")], &[]);
-        beat(&store, &lease, &[pool_hold("agents"), pool_hold("reviews")], &[]);
+        beat(
+            &store,
+            &lease,
+            &[pool_hold("agents"), pool_hold("reviews")],
+            &[],
+        );
         let before = hold_log_rows(&conn);
         assert_eq!(before.len(), 3, "{before:?}");
-        assert_eq!(before.iter().filter(|r| r.4.is_some()).count(), 1, "{before:?}");
-        assert_eq!(before.iter().filter(|r| r.4.is_none()).count(), 2, "{before:?}");
+        assert_eq!(
+            before.iter().filter(|r| r.4.is_some()).count(),
+            1,
+            "{before:?}"
+        );
+        assert_eq!(
+            before.iter().filter(|r| r.4.is_none()).count(),
+            2,
+            "{before:?}"
+        );
         roll_back(&conn, &store, 13);
         assert_eq!(table_count(&conn), CURRENT_TABLES);
         assert!(!has_index(&conn, OPEN_HOLDS_INDEX));
