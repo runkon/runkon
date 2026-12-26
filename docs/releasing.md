@@ -6,11 +6,10 @@ four hook workflows in `.conductor/workflows/` (#410). It checks the release is 
 makes the version commit, opens the release PR, and waits at a gate for a person's approval.
 After the approval it merges the PR and publishes the release.
 
-> **Not yet end to end.** Pipeline base 0.40.1, which runkon pins, accepts only `release/X.Y`
-> and `release/X.Y.Z` branch names, so a `release` run in runkon, dry or real, stops at its
-> first step (`check-release-ready`). The base fix is devinrosen/conductor-ai#4294, in
-> conductor-ai 0.42.0. Until runkon pins a base with it, release by hand (see
-> [By hand](#by-hand)).
+> **conductor version.** runkon pins pipeline base 0.46.1, so every machine that runs runkon
+> workflows needs conductor 0.46.1 or later: an older one refuses runkon's `pipeline.toml`,
+> which sets `[release] tag`. The queue counts a release as shipped once that tag,
+> `runkon-flow-v<version>`, is on `main`, and reads the setting from the registered checkout.
 
 ## Making a release
 
