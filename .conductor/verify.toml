@@ -42,9 +42,28 @@ paths = [
 ]
 run = "scripts/check-query-plans.sh"
 
-# No [path_crates] or [path_tests]: the one crate test that reads files outside its crate is
-# runkon-query-plans' tests/check.rs, which scans the workspace's sources for the SQL that only
-# tests write, and its result doesn't depend on them.
+# A new Rust version changes how every crate lints and builds, so a change to rust-toolchain.toml
+# alone runs Clippy and the tests of every crate (#479; #484 passed verify while CI's Clippy failed).
+# No [path_tests]: the one crate test that reads files outside its crate is runkon-query-plans'
+# tests/check.rs, which scans the workspace's sources for the SQL that only tests write, and its
+# result doesn't depend on them.
+[path_crates]
+"rust-toolchain.toml" = [
+  "runkon-anthropic",
+  "runkon-flow",
+  "runkon-flow-executors",
+  "runkon-google",
+  "runkon-http",
+  "runkon-notify",
+  "runkon-ops",
+  "runkon-pool",
+  "runkon-query-plans",
+  "runkon-queue",
+  "runkon-runtimes",
+  "runkon-sql-check",
+  "runkon-stats",
+  "runkon-test-support",
+]
 
 # The features each crate's tests need, as in CI's test job. runkon-flow's sqlite
 # feature gates the SQLite persistence backend and its tests (#128); runkon-pool's
