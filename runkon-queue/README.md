@@ -33,7 +33,7 @@ The crate depends on `runkon-flow` (for gate waits) and `runkon-pool` (for pool 
 
 ```toml
 [dependencies]
-runkon-queue = "0.26.0-alpha"
+runkon-queue = "0.27.0-alpha"
 ```
 
 Optional features:
