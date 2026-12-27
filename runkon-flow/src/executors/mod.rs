@@ -93,6 +93,7 @@ pub(super) fn record_step_cancelled(
             structured_output,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         },
     )
 }
@@ -265,6 +266,7 @@ pub(super) fn attempt_cancelled_update(
         structured_output: None,
         step_error: Some(crate::constants::STEP_ERROR_CANCELLED.to_string()),
         output_file,
+        failure_cause: None,
     }
 }
 
@@ -375,6 +377,7 @@ pub(super) fn set_step_status(
             structured_output: None,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         },
         chrono::Utc::now(),
     )
@@ -591,6 +594,7 @@ pub(super) fn insert_step_with_status(
             structured_output: None,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         },
         chrono::Utc::now(),
     )?;

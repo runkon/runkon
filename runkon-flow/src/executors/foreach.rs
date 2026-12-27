@@ -929,6 +929,7 @@ pub fn execute_foreach(
                 structured_output: structured_output.clone(),
                 step_error: None,
                 output_file: None,
+                failure_cause: None,
             },
         )?;
 
@@ -963,6 +964,7 @@ pub fn execute_foreach(
                 structured_output,
                 step_error: Some(error_msg.clone()),
                 output_file: None,
+                failure_cause: None,
             },
         )?;
 
@@ -1497,6 +1499,7 @@ mod tests {
                             )),
                             step_error: None,
                             output_file: None,
+                            failure_cause: None,
                         },
                         chrono::Utc::now(),
                     )
@@ -1699,6 +1702,7 @@ mod tests {
                                 structured_output: Some(r#"{"result":"ok"}"#.into()),
                                 step_error: None,
                                 output_file: None,
+                                failure_cause: None,
                             },
                             chrono::Utc::now(),
                         )
@@ -2171,6 +2175,7 @@ mod tests {
                     structured_output: structured_output.map(str::to_string),
                     step_error: None,
                     output_file: None,
+                    failure_cause: None,
                 },
                 chrono::Utc::now(),
             )

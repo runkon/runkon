@@ -737,6 +737,55 @@ pub struct WorkflowRunStep {
     /// The layer `script_file` was found in: `worktree`, `repo` or `fallback:<i>` (the
     /// index of the fallback root). Set together with `script_file`.
     pub script_layer: Option<String>,
+    /// Why this attempt failed, when the failure has a cause of its own, such as an agent
+    /// stopped at its turn limit ([`StepFailureCause::TurnLimit`]). `None` for any other
+    /// failure and for a row that didn't fail. Written with the failed status; a row
+    /// reopened on resume starts without one, and the rows of earlier attempts keep theirs.
+    pub failure_cause: Option<StepFailureCause>,
+}
+
+/// Why a step attempt failed, when the failure has a cause of its own.
+///
+/// Stored as JSON on the failed step row ([`WorkflowRunStep::failure_cause`]), for example
+/// `{"kind":"turn_limit","turns":40,"limit":40}`, and carried on the run's failure
+/// ([`RunFailureCause::cause`](crate::extensions::RunFailureCause::cause)). New causes may
+/// be added, so match with a wildcard arm.
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum StepFailureCause {
+    /// The agent was stopped at its turn limit (the call's `max_turns`).
+    ///
+    /// The engine retries such a stop once in a row at most: when the next attempt of the
+    /// step stops at the limit too, the step fails with this cause whatever retries are
+    /// left. An attempt that fails for another reason in between starts the count again.
+    TurnLimit {
+        /// The whole turns the runtime counted before it stopped the agent.
+        turns: u32,
+        /// The turn limit in effect. Equal to `turns` with today's runtimes; kept apart
+        /// so the cause keeps its shape if a runtime counts differently.
+        limit: u32,
+    },
+}
+
+impl StepFailureCause {
+    /// Whether this is a stop at the agent's turn limit.
+    pub fn is_turn_limit(&self) -> bool {
+        matches!(self, StepFailureCause::TurnLimit { .. })
+    }
+
+    /// The JSON text stored in the `failure_cause` column.
+    pub fn to_json(&self) -> String {
+        // Serializing a plain tagged enum of integers can't fail.
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Reads the stored JSON text. Text that doesn't parse, or a cause this build
+    /// doesn't know, reads as `None`.
+    pub fn from_json(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
 }
 
 /// How far a running script step is, as it reported with a line such as
@@ -1366,6 +1415,30 @@ pub struct RunWaitRow {
 mod tests {
     use super::WorkflowRun;
     use crate::traits::persistence::RunStore as _;
+
+    #[test]
+    fn a_turn_limit_cause_round_trips_through_its_stored_json() {
+        let cause = super::StepFailureCause::TurnLimit {
+            turns: 40,
+            limit: 40,
+        };
+        let json = cause.to_json();
+        assert_eq!(json, r#"{"kind":"turn_limit","turns":40,"limit":40}"#);
+        assert_eq!(super::StepFailureCause::from_json(&json), Some(cause));
+    }
+
+    #[test]
+    fn a_stored_cause_that_does_not_parse_reads_as_none() {
+        assert_eq!(super::StepFailureCause::from_json("not json"), None);
+        assert_eq!(
+            super::StepFailureCause::from_json(r#"{"kind":"unknown_cause"}"#),
+            None
+        );
+        assert_eq!(
+            super::StepFailureCause::from_json(r#"{"kind":"turn_limit","turns":3}"#),
+            None
+        );
+    }
 
     #[test]
     fn the_default_lease_lasts_120_seconds_and_is_renewed_every_10() {

@@ -163,6 +163,7 @@ fn approve_seeded_row(
             structured_output: None,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         },
         chrono::Utc::now(),
     )
@@ -353,6 +354,7 @@ fn seed_dry_run_gate_row(p: &InMemoryWorkflowPersistence, run_id: &str, name: &s
             structured_output: None,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         },
         chrono::Utc::now(),
     )

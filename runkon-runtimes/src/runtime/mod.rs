@@ -122,6 +122,19 @@ pub enum PollError {
     Cancelled,
     /// Poll failed with an explanatory message.
     Failed(String),
+    /// The agent was stopped at its turn limit (`RuntimeOptions::max_turns`).
+    ///
+    /// `turns` is the whole turns the runtime counted before it stopped the agent, and
+    /// `limit` is the `max_turns` in effect. With the JSONL drain they are currently
+    /// equal; they are kept apart so the shape holds if a runtime counts differently.
+    /// The `Display` text is `turn_cap_reached: {turns} turns`, the text a turn-limit
+    /// stop has always had.
+    TurnCapReached {
+        /// Whole turns counted before the stop.
+        turns: u32,
+        /// The turn limit in effect.
+        limit: u32,
+    },
 }
 
 impl std::fmt::Display for PollError {
@@ -130,6 +143,7 @@ impl std::fmt::Display for PollError {
             Self::NoResult => write!(f, "agent exited without result"),
             Self::Cancelled => write!(f, "executor shutdown requested"),
             Self::Failed(msg) => write!(f, "{msg}"),
+            Self::TurnCapReached { turns, .. } => write!(f, "turn_cap_reached: {turns} turns"),
         }
     }
 }
@@ -153,6 +167,10 @@ pub struct RuntimeOptions {
     /// `TurnCapReached(n)` at the first line of turn n+1. What a turn is, the runtime's
     /// parser decides: for Claude one model message (one `message.id`, however many
     /// stream lines it takes), for Gemini one tool call. `None` disables the turn cap.
+    ///
+    /// A runtime that stops the agent at the limit returns
+    /// [`PollError::TurnCapReached`] from `poll`, with the turns counted and this limit,
+    /// so the caller can tell the stop from any other failure.
     pub max_turns: Option<u32>,
 }
 
@@ -357,6 +375,15 @@ mod tests {
     fn test_extract_missing_returns_none() {
         let v = json!({"a": 1});
         assert!(extract_json_path(&v, "b").is_none());
+    }
+
+    #[test]
+    fn turn_cap_reached_keeps_the_turn_cap_text() {
+        let err = PollError::TurnCapReached {
+            turns: 40,
+            limit: 40,
+        };
+        assert_eq!(err.to_string(), "turn_cap_reached: 40 turns");
     }
 
     // ── resolve_runtime tests ────────────────────────────────────────────────

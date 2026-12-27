@@ -1,6 +1,6 @@
 use crate::cancellation_reason::CancellationReason;
 use crate::extensions::RunStopCause;
-use crate::types::RunSuspension;
+use crate::types::{RunSuspension, StepFailureCause};
 use thiserror::Error;
 
 pub type Result<T, E = EngineError> = std::result::Result<T, E>;
@@ -26,6 +26,21 @@ pub enum EngineError {
     Persistence(String),
     #[error("workflow error: {0}")]
     Workflow(String),
+    /// A step attempt failed, and the failure has a cause of its own, such as an agent
+    /// stopped at its turn limit. The engine treats it as an ordinary failure, like
+    /// [`EngineError::Workflow`]: it is retried (see the retry rule on
+    /// [`StepFailureCause::TurnLimit`]), runs `on_fail`, and fails the run. Its text is
+    /// `message` alone, and the cause is stored on the failed step row
+    /// ([`WorkflowRunStep::failure_cause`](crate::types::WorkflowRunStep::failure_cause))
+    /// and the run's failure.
+    #[error("{message}")]
+    StepFailed {
+        /// The failure's text, as a step shows it (for a turn limit,
+        /// `turn_cap_reached: N turns`).
+        message: String,
+        /// Why the attempt failed.
+        cause: StepFailureCause,
+    },
     #[error("workflow not found: {0}")]
     WorkflowNotFound(String),
     #[error("workflow run already owned by another engine: {0}")]

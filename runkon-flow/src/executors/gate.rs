@@ -247,6 +247,7 @@ fn update_gate_step(
             structured_output: None,
             step_error,
             output_file: None,
+            failure_cause: None,
         },
     )
 }
@@ -1954,6 +1955,7 @@ mod tests {
                 structured_output: None,
                 step_error: None,
                 output_file: None,
+                failure_cause: None,
             },
             began,
         )

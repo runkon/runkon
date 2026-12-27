@@ -806,6 +806,7 @@ pub fn bare_step_update(
         structured_output: None,
         step_error: step_error.map(str::to_string),
         output_file: None,
+        failure_cause: None,
     }
 }
 
@@ -1048,6 +1049,7 @@ pub(crate) mod run_status_contract {
             structured_output: None,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         }
     }
 
@@ -2027,6 +2029,7 @@ pub(crate) mod step_progress_contract {
             structured_output: None,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         }
     }
 

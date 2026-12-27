@@ -41,6 +41,11 @@ pub struct ClaudeActionParams {
     /// The host-enforced turn cap. A turn is one agent message as the runtime counts it
     /// (one `message.id`, however many stream lines it takes), not a stream line. With
     /// `Some(n)` the agent is given n whole turns.
+    ///
+    /// An executor that stops the agent at the limit should fail the attempt with
+    /// [`EngineError::StepFailed`](crate::engine_error::EngineError::StepFailed) and
+    /// [`StepFailureCause::TurnLimit`](crate::types::StepFailureCause::TurnLimit), so the
+    /// engine retries such a stop once in a row at most (see `CallNode::retries`).
     pub max_turns: Option<u32>,
 }
 
@@ -70,6 +75,12 @@ pub struct LlmRunMetrics {
 pub struct RunFailureCause {
     pub step_name: Option<String>,
     pub error: String,
+    /// The structured cause of the failed step, when it has one, such as an agent stopped
+    /// at its turn limit. Copied from the failed step row's
+    /// [`failure_cause`](crate::types::WorkflowRunStep::failure_cause), so a cause read back
+    /// from the store after an engine restart has it too. `None` for a run-level error and
+    /// a failure with no cause of its own.
+    pub cause: Option<crate::types::StepFailureCause>,
 }
 
 /// Why a workflow run was cancelled, inserted into `WorkflowResult.extensions` by the
@@ -241,6 +252,7 @@ mod tests {
         ext.insert(RunFailureCause {
             step_name: Some("submit-review".into()),
             error: "exited 1".into(),
+            cause: None,
         });
         let v = ext.get::<RunFailureCause>().expect("should find cause");
         assert_eq!(v.step_name.as_deref(), Some("submit-review"));

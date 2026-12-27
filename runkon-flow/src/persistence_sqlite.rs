@@ -46,8 +46,8 @@ use crate::traits::persistence::{
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
     extract_workflow_title, GateWait, NewRunWait, PauseRequest, RunSummary, RunWaitKind,
-    RunWaitRow, StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn, WorkflowRun,
-    WorkflowRunStep,
+    RunWaitRow, StepFailureCause, StepProgress, StepUsage, StepUsageRow, UsageTotals,
+    WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 
 /// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
@@ -225,6 +225,7 @@ static SQL_UPDATE_TERMINAL: std::sync::LazyLock<String> = std::sync::LazyLock::n
          markers_out = :markers_out, \
          retry_count = COALESCE(:retry_count, retry_count), \
          structured_output = :structured_output, step_error = :step_error, \
+         failure_cause = :failure_cause, \
          output_file = COALESCE(:output_file, output_file) \
          WHERE id = :id \
          AND {GENERATION_FENCE_SQL} \
@@ -467,7 +468,25 @@ fn row_to_step(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRunStep> {
         last_output_at: row.get("last_output_at")?,
         script_file: row.get("script_file")?,
         script_layer: row.get("script_layer")?,
+        failure_cause: read_failure_cause(row)?,
     })
+}
+
+/// A step row's stored `failure_cause`. A value that doesn't parse, or a cause this build
+/// doesn't know, is logged and reads as none, like `progress`.
+fn read_failure_cause(row: &rusqlite::Row) -> rusqlite::Result<Option<StepFailureCause>> {
+    let json: Option<String> = row.get("failure_cause")?;
+    let Some(json) = json else {
+        return Ok(None);
+    };
+    match StepFailureCause::from_json(&json) {
+        Some(cause) => Ok(Some(cause)),
+        None => {
+            let id: String = row.get("id")?;
+            tracing::warn!("Unreadable failure_cause JSON in step {id}: {json}");
+            Ok(None)
+        }
+    }
 }
 
 /// A step row's stored `progress`. A value that doesn't parse is logged and reads as none:
@@ -651,7 +670,8 @@ CREATE TABLE IF NOT EXISTS workflow_run_steps (
     progress          TEXT,
     last_output_at    TEXT,
     script_file       TEXT,
-    script_layer      TEXT
+    script_layer      TEXT,
+    failure_cause     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS workflow_run_step_fan_out_items (
@@ -840,7 +860,8 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
     migrate_v7_add_wake_counter(conn)?;
     migrate_v8_add_step_usage_table(conn)?;
     migrate_v9_add_run_waits_table(conn)?;
-    migrate_v10_add_run_pause_columns(conn)
+    migrate_v10_add_run_pause_columns(conn)?;
+    migrate_v11_add_step_failure_cause_column(conn)
 }
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
@@ -947,6 +968,19 @@ const V10_RUN_COLUMNS: [(&str, &str); 3] = [
 fn migrate_v10_add_run_pause_columns(conn: &Connection) -> Result<(), EngineError> {
     add_missing_columns(conn, "workflow_runs", &V10_RUN_COLUMNS)?;
     record_version(conn, 10, V10_DESCRIPTION)
+}
+
+const V11_DESCRIPTION: &str =
+    "add workflow_run_steps.failure_cause, why a step attempt failed (#493)";
+
+/// The nullable column v11 adds to `workflow_run_steps`, with its type.
+const V11_STEP_COLUMNS: [(&str, &str); 1] = [("failure_cause", "TEXT")];
+
+/// v11: add `workflow_run_steps.failure_cause` (#493), the JSON of a failed attempt's
+/// [`StepFailureCause`], only when the table lacks it, as v6 does.
+fn migrate_v11_add_step_failure_cause_column(conn: &Connection) -> Result<(), EngineError> {
+    add_missing_step_columns(conn, &V11_STEP_COLUMNS)?;
+    record_version(conn, 11, V11_DESCRIPTION)
 }
 
 /// Whether `conn` has the table `name`.
@@ -1781,7 +1815,8 @@ impl SqliteWorkflowPersistence {
                      context_out = NULL, \
                      markers_out = NULL, \
                      structured_output = NULL, \
-                     step_error  = NULL \
+                     step_error  = NULL, \
+                     failure_cause = NULL \
                  WHERE id IN ({in_placeholders}) \
                  AND status NOT IN ({TERMINAL_STATUSES_SQL})"
             );
@@ -2942,7 +2977,8 @@ impl StepStore for SqliteWorkflowPersistence {
         let affected = if update.status.is_starting() {
             tx.execute(
                 "UPDATE workflow_run_steps SET status = :status, child_run_id = :child_run_id, \
-                 started_at = :started_at, progress = NULL, last_output_at = NULL WHERE id = :id \
+                 started_at = :started_at, progress = NULL, last_output_at = NULL, \
+                 failure_cause = NULL WHERE id = :id \
                  AND (SELECT generation FROM workflow_runs \
                       WHERE id = workflow_run_steps.workflow_run_id) = :generation",
                 named_params![
@@ -2955,6 +2991,7 @@ impl StepStore for SqliteWorkflowPersistence {
             )
             .map_err(db_err)?
         } else if update.status.is_terminal() {
+            let failure_cause = update.failure_cause.as_ref().map(StepFailureCause::to_json);
             let n = tx
                 .execute(
                     &SQL_UPDATE_TERMINAL,
@@ -2968,6 +3005,7 @@ impl StepStore for SqliteWorkflowPersistence {
                         ":retry_count": update.retry_count,
                         ":structured_output": update.structured_output,
                         ":step_error": update.step_error,
+                        ":failure_cause": failure_cause,
                         ":output_file": update.output_file,
                         ":id": step_id,
                         ":generation": update.generation,
@@ -3846,7 +3884,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(violations, 0);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]
@@ -3856,7 +3894,7 @@ mod tests {
         let sql = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
         assert_eq!(steps_sql(&conn), sql);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     /// `legacy_db()` plus a host-added column and a trigger. `ALTER TABLE ADD COLUMN`
@@ -3942,7 +3980,7 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1, "foreign_keys must be restored after the rebuild");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]
@@ -4026,7 +4064,7 @@ mod tests {
                  VALUES ('s', 'r', 'script', 'stopped');",
         )
         .unwrap();
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     #[test]
@@ -4090,7 +4128,7 @@ mod tests {
                 [],
             )
             .is_err());
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     /// A v2-era database (runkon's DDL before #256 and #257: no `'stopped'`, no
@@ -4126,7 +4164,7 @@ mod tests {
             [],
         )
         .expect("a migrated table must admit role 'loop'");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     /// A database already at the current v3 is not rebuilt again.
@@ -4159,7 +4197,7 @@ mod tests {
 
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         let applied_again: String = conn
             .query_row(
                 "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
@@ -4182,7 +4220,7 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     /// A host's status CHECKs that list fewer values than runkon's are refused, and
@@ -4267,7 +4305,7 @@ mod tests {
         create_canonical_schema(conn).unwrap();
         assert_eq!(runs_sql(conn), runs, "no rebuild");
         assert_eq!(steps_sql(conn), steps, "no rebuild");
-        assert_eq!(history_versions(conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         for status in own_values(RUN_STATUS_CHECK, "status") {
             conn.execute(
                 "INSERT INTO workflow_runs (id, workflow_name, status) VALUES (?1, 'wf', ?1)",
@@ -4931,6 +4969,7 @@ mod tests {
                 structured_output: None,
                 step_error: None,
                 output_file: None,
+                failure_cause: None,
             },
             chrono::Utc::now(),
         )
@@ -5158,6 +5197,7 @@ mod tests {
                 structured_output: None,
                 step_error: None,
                 output_file: None,
+                failure_cause: None,
             },
             chrono::Utc::now(),
         );
@@ -5193,6 +5233,7 @@ mod tests {
                 structured_output: None,
                 step_error: None,
                 output_file: None,
+                failure_cause: None,
             },
             chrono::Utc::now(),
         );
@@ -5257,6 +5298,7 @@ mod tests {
                 structured_output: None,
                 step_error: None,
                 output_file: None,
+                failure_cause: None,
             },
             chrono::Utc::now(),
         )
@@ -5288,6 +5330,7 @@ mod tests {
                 structured_output: None,
                 step_error: Some("cancelled".to_string()),
                 output_file: None,
+                failure_cause: None,
             },
             chrono::Utc::now(),
         );
@@ -5353,6 +5396,7 @@ mod tests {
             structured_output: Some(so.to_string()),
             step_error: None,
             output_file: None,
+            failure_cause: None,
         }
     }
 
@@ -5447,6 +5491,7 @@ mod tests {
             structured_output: None,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         }
     }
 
@@ -5684,6 +5729,7 @@ mod tests {
                 structured_output: None,
                 step_error: None,
                 output_file: None,
+                failure_cause: None,
             },
             chrono::Utc::now(),
         );
@@ -6382,6 +6428,7 @@ mod tests {
             structured_output: None,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         };
         p.update_step(&step, step_update(WorkflowStepStatus::Running), now)
             .unwrap();
@@ -6765,7 +6812,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"progress".to_string()));
             assert!(columns.contains(&"last_output_at".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -6777,7 +6824,7 @@ mod tests {
         let c = conn.lock().unwrap();
         assert_eq!(step_columns(&c), columns);
         assert_eq!(steps_sql(&c), sql);
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     /// A host table that already has the columns (its own migration added them) isn't
@@ -6795,7 +6842,7 @@ mod tests {
         let before = (steps_sql(&conn), step_columns(&conn));
         create_canonical_schema(&conn).unwrap();
         assert_eq!((steps_sql(&conn), step_columns(&conn)), before);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     /// A v4 database without the `list_runs` indexes: migrating creates them, keeps the
@@ -6850,7 +6897,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("r1".to_string(), "wt1".to_string()));
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     /// The canonical DDL as v5 left it: without the columns v6 adds.
@@ -6888,7 +6935,7 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"script_file".to_string()));
             assert!(columns.contains(&"script_layer".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -6901,7 +6948,7 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(step_columns(&c), columns);
             assert_eq!(steps_sql(&c), sql);
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         }
 
         let id = p
@@ -6948,6 +6995,113 @@ mod tests {
             steps[0].last_output_at.as_deref(),
             Some("2026-01-01T00:00:00+00:00")
         );
+    }
+
+    /// A stored failure cause that doesn't parse reads as none instead of failing.
+    #[test]
+    fn unreadable_stored_failure_cause_reads_as_none() {
+        let (p, run_id) = make_run_db();
+        p.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 failure_cause) VALUES ('s1', ?1, 'x', 'actor', 'failed', '{not json')",
+                [&run_id],
+            )
+            .unwrap();
+        let steps = p.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].failure_cause, None);
+    }
+
+    /// The canonical DDL as v10 left it: `workflow_run_steps` without `failure_cause`.
+    fn v10_ddl() -> String {
+        let v11_column = ",\n    failure_cause     TEXT\n);";
+        assert!(
+            CANONICAL_SCHEMA_DDL.contains(v11_column),
+            "the DDL has the v11 column"
+        );
+        CANONICAL_SCHEMA_DDL.replacen(v11_column, "\n);", 1)
+    }
+
+    /// A v10 database with a step row (the last release's schema): migrating adds the
+    /// nullable `failure_cause` column without rebuilding the table, keeps the row with no
+    /// cause, and records v11; a second migrate changes nothing. A failed update with a
+    /// cause then reads back with it.
+    #[test]
+    fn migrate_from_v10_adds_the_failure_cause_column() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&v10_ddl()).unwrap();
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        runkon_pool::create_wake_table(&conn).unwrap();
+        for v in 1..=10 {
+            record_version(&conn, v, "earlier").unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status) \
+                 VALUES ('r1', 'wf', '', 'running');
+             INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 step_error) VALUES ('s1', 'r1', 'old', 'actor', 'failed', 'boom');",
+        )
+        .unwrap();
+        assert!(!step_columns(&conn).contains(&"failure_cause".to_string()));
+        let steps_sql_before = steps_sql(&conn);
+        assert!(steps_sql_before.contains("CHECK"));
+
+        let conn = shared(conn);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        assert_eq!(p.schema_version().unwrap().stored, Some(10));
+        p.migrate().unwrap();
+        let (columns, sql) = {
+            let c = conn.lock().unwrap();
+            let columns = step_columns(&c);
+            assert!(columns.contains(&"failure_cause".to_string()));
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            (columns, steps_sql(&c))
+        };
+        let steps = p.get_steps("r1").unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].step_error.as_deref(), Some("boom"));
+        assert_eq!(steps[0].failure_cause, None);
+
+        p.migrate().unwrap();
+        {
+            let c = conn.lock().unwrap();
+            assert_eq!(step_columns(&c), columns);
+            assert_eq!(steps_sql(&c), sql);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        }
+
+        let id = p
+            .insert_step(
+                crate::traits::persistence::NewStep {
+                    generation: 0,
+                    workflow_run_id: "r1".to_string(),
+                    step_name: "implement".to_string(),
+                    role: "actor".to_string(),
+                    can_commit: true,
+                    position: 1,
+                    iteration: 0,
+                    retry_count: Some(0),
+                    gate: None,
+                    script: None,
+                },
+                chrono::Utc::now(),
+            )
+            .unwrap();
+        let cause = crate::types::StepFailureCause::TurnLimit {
+            turns: 40,
+            limit: 40,
+        };
+        p.update_step(
+            &id,
+            crate::traits::persistence::StepUpdate::failed(0, "turn_cap_reached: 40 turns", 0)
+                .with_failure_cause(Some(cause.clone())),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let steps = p.get_steps("r1").unwrap();
+        let row = steps.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(row.failure_cause, Some(cause));
     }
 
     fn wake_count(p: &SqliteWorkflowPersistence) -> u64 {
@@ -7317,7 +7471,7 @@ mod tests {
             let tables = table_names(&c);
             assert!(tables.contains(&"workflow_step_usage".to_string()));
             assert!(has_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
             tables
         };
         assert!(p.get_run("r1").unwrap().is_some());
@@ -7328,7 +7482,7 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(table_names(&c), tables);
             assert!(has_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         }
 
         p.record_step_usage("r1", "s1", 0, &usage(5, Some(0.5)), chrono::Utc::now())
@@ -7480,7 +7634,7 @@ mod tests {
             let tables = table_names(&c);
             assert!(tables.contains(&"workflow_run_waits".to_string()));
             assert!(has_waits_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
             tables
         };
         assert!(p.get_run("r1").unwrap().is_some());
@@ -7492,7 +7646,7 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(table_names(&c), tables);
             assert!(has_waits_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
         }
     }
 
@@ -7563,7 +7717,7 @@ mod tests {
                     "{column}: {columns:?}"
                 );
             }
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
             columns
         };
         let run = p.get_run("r1").unwrap().expect("the run is kept");
@@ -7585,7 +7739,7 @@ mod tests {
         p.migrate().unwrap();
         let c = conn.lock().unwrap();
         assert_eq!(run_columns(&c), columns);
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     }
 
     /// A host-owned `workflow_runs` that already has the pause columns is left as it is.

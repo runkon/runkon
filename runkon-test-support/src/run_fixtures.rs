@@ -114,6 +114,7 @@ macro_rules! run_fixtures {
                     structured_output: None,
                     step_error: None,
                     output_file: None,
+                    failure_cause: None,
                 }
             }
 

@@ -45,6 +45,10 @@ struct Occurrence {
     /// How many attempts of the occurrence failed (its failed rows), kept only when it
     /// did not complete. A run resumed from a pause continues the retries from it.
     failed_attempts: u32,
+    /// The cause of the latest failed row, whether or not it has a `child_run_id`, kept
+    /// only when the occurrence did not complete. A run resumed from a pause continues the
+    /// turn-limit count from it.
+    last_failure_cause: Option<crate::types::StepFailureCause>,
 }
 
 impl Occurrence {
@@ -118,6 +122,11 @@ impl ResumeContext {
                             .into_values()
                             .map(|rows| {
                                 let last_failed = latest_failed_attempt(&rows);
+                                let last_failure_cause = rows
+                                    .iter()
+                                    .filter(|r| r.status == WorkflowStepStatus::Failed)
+                                    .max_by(|a, b| attempt_recency(a).cmp(&attempt_recency(b)))
+                                    .and_then(|r| r.failure_cause.clone());
                                 let failed_rows =
                                     rows.iter()
                                         .filter(|r| r.status == WorkflowStepStatus::Failed)
@@ -158,6 +167,11 @@ impl ResumeContext {
                                     last_failed,
                                     waiting,
                                     failed_attempts: if completed_some { 0 } else { failed_rows },
+                                    last_failure_cause: if completed_some {
+                                        None
+                                    } else {
+                                        last_failure_cause
+                                    },
                                 }
                             })
                             .collect();
@@ -253,6 +267,20 @@ impl ResumeContext {
             .map_or(0, |o| o.failed_attempts)
     }
 
+    /// The cause of the latest failed attempt of the next unclaimed occurrence before a
+    /// pause, when this resume ends one: the turn-limit count goes on from it. `None`
+    /// otherwise, so a resume of a failed run starts the count again. Doesn't claim.
+    pub(crate) fn paused_last_failure_cause(
+        &self,
+        name: &str,
+        iteration: u32,
+    ) -> Option<&crate::types::StepFailureCause> {
+        if self.unpaused_by.is_none() {
+            return None;
+        }
+        self.next_slot(name, iteration)?.last_failure_cause.as_ref()
+    }
+
     /// The waiting row of the next unclaimed occurrence (one that did not complete), without
     /// claiming it. A resumed gate, `call workflow` or `foreach` reuses this row instead of
     /// inserting another. For a gate rejected while no engine ran, it is the rejected row.
@@ -322,6 +350,21 @@ fn latest_failed_attempt(rows: &[WorkflowRunStep]) -> Option<PriorStepAttempt> {
                 step_error: r.result_text.clone(),
             })
         })
+}
+
+/// Peek the cause of the latest attempt of the next unclaimed occurrence of `step_key`
+/// that failed before the pause this resume ends. Call before the skip check, because
+/// claiming advances the cursor.
+pub(crate) fn peek_paused_last_failure_cause(
+    state: &ExecutionState,
+    step_key: &str,
+    iteration: u32,
+) -> Option<crate::types::StepFailureCause> {
+    state
+        .resume_ctx
+        .as_ref()?
+        .paused_last_failure_cause(step_key, iteration)
+        .cloned()
 }
 
 /// Peek the failed earlier attempt of the next unclaimed occurrence of `step_key`.
@@ -1266,6 +1309,7 @@ pub fn run_workflow_engine(
                     body_error.clone().map(|error| RunFailureCause {
                         step_name: None,
                         error,
+                        cause: None,
                     })
                 });
             tracing::warn!("Workflow '{}' finished with failures", workflow.name);
@@ -2072,6 +2116,7 @@ fn failure_cause_from_steps(steps: Vec<crate::types::WorkflowRunStep>) -> Option
             RunFailureCause {
                 step_name: Some(s.step_name),
                 error,
+                cause: s.failure_cause,
             }
         })
 }
@@ -3019,6 +3064,38 @@ mod tests {
     }
 
     #[test]
+    fn find_run_failure_cause_copies_the_failed_rows_cause() {
+        use crate::traits::persistence::StepUpdate;
+        let p = crate::persistence_memory::InMemoryWorkflowPersistence::new();
+        p.seed_run("r");
+        let cause = crate::types::StepFailureCause::TurnLimit {
+            turns: 40,
+            limit: 40,
+        };
+        seed_step_with(
+            &p,
+            "r",
+            "implement",
+            0,
+            0,
+            StepUpdate::failed(0, "turn_cap_reached: 40 turns", 0)
+                .with_failure_cause(Some(cause.clone())),
+        );
+        let c = find_run_failure_cause(&p, "r").unwrap();
+        assert_eq!(c.step_name.as_deref(), Some("implement"));
+        assert_eq!(c.error, "turn_cap_reached: 40 turns");
+        assert_eq!(c.cause, Some(cause));
+    }
+
+    #[test]
+    fn find_run_failure_cause_has_no_cause_for_a_failure_without_one() {
+        let p = crate::persistence_memory::InMemoryWorkflowPersistence::new();
+        p.seed_run("r");
+        seed_step(&p, "r", "boom", 0, 0, Some("exited 1"));
+        assert_eq!(find_run_failure_cause(&p, "r").unwrap().cause, None);
+    }
+
+    #[test]
     fn find_run_failure_cause_reports_single_failed_step() {
         let p = crate::persistence_memory::InMemoryWorkflowPersistence::new();
         p.seed_run("r");
@@ -3265,11 +3342,13 @@ mod tests {
         let c = RunFailureCause {
             step_name: Some("s".into()),
             error: "e".into(),
+            cause: None,
         };
         assert_eq!(child_failure_message("base", Some(&c)), "base: s: e");
         let c = RunFailureCause {
             step_name: None,
             error: "e".into(),
+            cause: None,
         };
         assert_eq!(child_failure_message("base", Some(&c)), "base: e");
     }
@@ -3279,6 +3358,7 @@ mod tests {
         let exact = RunFailureCause {
             step_name: None,
             error: "x".repeat(MAX_CHILD_FAILURE_CAUSE_CHARS),
+            cause: None,
         };
         let m = child_failure_message("b", Some(&exact));
         assert!(!m.ends_with('…'));
@@ -3289,6 +3369,7 @@ mod tests {
                 "x".repeat(MAX_CHILD_FAILURE_CAUSE_CHARS - 1),
                 "yyy"
             ),
+            cause: None,
         };
         let m = child_failure_message("b", Some(&long));
         assert!(m.ends_with('…'));

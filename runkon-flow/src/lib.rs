@@ -63,3 +63,4 @@ pub use traits::script_env_provider::{
 pub use traits::workflow_resolver::WorkflowResolver;
 pub use workflow_resolver_directory::DirectoryWorkflowResolver;
 pub use workflow_resolver_memory::InMemoryWorkflowResolver;
+pub use types::StepFailureCause;

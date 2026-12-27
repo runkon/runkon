@@ -8,6 +8,7 @@ use crate::engine_error::{EngineError, Result};
 use crate::status::WorkflowStepStatus;
 use crate::traits::action_executor::ActionOutput;
 use crate::traits::persistence::StepUpdate;
+use crate::types::StepFailureCause;
 
 use super::{build_action_params, record_dispatch_success};
 
@@ -18,6 +19,8 @@ enum AttemptOutcome {
     Failed {
         message: String,
         child_run_id: Option<String>,
+        /// The failure's structured cause, from [`EngineError::StepFailed`].
+        cause: Option<StepFailureCause>,
     },
     Cancelled(CancellationReason),
 }
@@ -65,6 +68,8 @@ fn execute_call_inner(
     let prior_attempt = crate::engine::peek_prior_failed_attempt(state, &step_key_check, iteration);
     let failed_before_pause =
         crate::engine::peek_paused_failed_attempts(state, &step_key_check, iteration);
+    let cause_before_pause =
+        crate::engine::peek_paused_last_failure_cause(state, &step_key_check, iteration);
     if super::skip_if_already_completed(state, &step_key_check, iteration, &step_key_check) {
         return Ok(());
     }
@@ -125,6 +130,15 @@ fn execute_call_inner(
     // A run resumed from a pause that came when a retry was due goes on with the retries
     // it had left, with the attempts that failed counted.
     let first_attempt = failed_before_pause.min(max_attempts - 1);
+    // The previous attempt was stopped at the agent's turn limit. A second such stop in a
+    // row fails the step whatever retries are left; any other failure resets it. A resume
+    // after such a pause continues the count; a resume of a failed run starts it again.
+    let mut prev_turn_limit = first_attempt > 0
+        && cause_before_pause
+            .as_ref()
+            .is_some_and(StepFailureCause::is_turn_limit);
+    // The attempts this engine made or found already failed, for the failure text.
+    let mut attempts_made = max_attempts;
     for attempt in first_attempt..max_attempts {
         // A retry that is due is a step boundary for a pause: the failed attempt's row is
         // kept, and the resumed run runs the step again.
@@ -358,6 +372,7 @@ fn execute_call_inner(
                             node.timeout.as_deref().unwrap_or("?"),
                         )),
                         output_file: None,
+                        failure_cause: None,
                     },
                 )?;
                 return Err(EngineError::Cancelled(CancellationReason::Timeout));
@@ -398,13 +413,20 @@ fn execute_call_inner(
                 Some(warning) => AttemptOutcome::Failed {
                     message: warning,
                     child_run_id: output.child_run_id,
+                    cause: None,
                 },
                 None => AttemptOutcome::Completed(output),
             },
             Err(EngineError::Cancelled(reason)) => AttemptOutcome::Cancelled(reason),
+            Err(EngineError::StepFailed { message, cause }) => AttemptOutcome::Failed {
+                message,
+                child_run_id: None,
+                cause: Some(cause),
+            },
             Err(e) => AttemptOutcome::Failed {
                 message: e.to_string(),
                 child_run_id: None,
+                cause: None,
             },
         };
 
@@ -430,6 +452,7 @@ fn execute_call_inner(
             AttemptOutcome::Failed {
                 message,
                 child_run_id,
+                cause,
             } => {
                 tracing::warn!(
                     "Step '{}' (attempt {}/{}): {message}",
@@ -449,9 +472,21 @@ fn execute_call_inner(
                         message.clone(),
                         attempt,
                         child_run_id,
-                    ),
+                    )
+                    .with_failure_cause(cause.clone()),
                 )?;
                 last_error = message;
+                let turn_limit = cause.as_ref().is_some_and(StepFailureCause::is_turn_limit);
+                if turn_limit && prev_turn_limit {
+                    tracing::warn!(
+                        "Step '{agent_label}' stopped at its turn limit twice in a row; \
+                         failing it with {} retries left unused",
+                        max_attempts - attempt - 1,
+                    );
+                    attempts_made = attempt + 1;
+                    break;
+                }
+                prev_turn_limit = turn_limit;
             }
             AttemptOutcome::Cancelled(reason) => {
                 // An executor that cancelled itself (e.g. on engine shutdown) for a reason
@@ -472,15 +507,17 @@ fn execute_call_inner(
         }
     }
 
+    // The retries actually made: fewer than `node.retries` when a second turn-limit stop
+    // in a row ended the loop early.
     handle_on_fail(
         state,
         step_key,
         agent_label,
         &node.on_fail,
         last_error,
-        node.retries,
+        attempts_made - 1,
         iteration,
-        max_attempts,
+        attempts_made,
     )
 }
 

@@ -153,6 +153,7 @@ macro_rules! flow_store_conformance {
                     structured_output: None,
                     step_error: None,
                     output_file: None,
+                    failure_cause: None,
                 }
             }
 
@@ -955,6 +956,53 @@ macro_rules! flow_store_conformance {
                 let without = row(&without);
                 assert_eq!(without.script_file, None);
                 assert_eq!(without.script_layer, None);
+            }
+
+            /// A failed update with a cause reads back with it; reopening the row to
+            /// `running` clears it, and a failure without a cause stores none.
+            #[test]
+            fn failure_cause_is_stored_with_a_failure_and_cleared_on_reopen() {
+                use ::runkon_flow::types::StepFailureCause;
+                let store = $make_store;
+                let p: &dyn WorkflowPersistence = &store;
+                let clock = FakeClock::new();
+                let (id, gen) = running_run(p, None, "tok", clock.now());
+                let step = p
+                    .insert_step(new_step(&id, gen, true), clock.now())
+                    .expect("insert step");
+                let cause = StepFailureCause::TurnLimit {
+                    turns: 40,
+                    limit: 40,
+                };
+                let cause_of = |p: &dyn WorkflowPersistence| {
+                    p.get_steps(&id)
+                        .expect("get_steps")
+                        .into_iter()
+                        .find(|s| s.id == step)
+                        .expect("step row")
+                        .failure_cause
+                };
+
+                p.update_step(
+                    &step,
+                    StepUpdate::failed(gen, "turn_cap_reached: 40 turns", 0)
+                        .with_failure_cause(Some(cause.clone())),
+                    clock.now(),
+                )
+                .expect("failed update");
+                assert_eq!(cause_of(p), Some(cause));
+
+                p.update_step(
+                    &step,
+                    status_only(gen, WorkflowStepStatus::Running),
+                    clock.now(),
+                )
+                .expect("reopen to running");
+                assert_eq!(cause_of(p), None, "a reopened row starts without a cause");
+
+                p.update_step(&step, StepUpdate::failed(gen, "boom", 1), clock.now())
+                    .expect("failed update without a cause");
+                assert_eq!(cause_of(p), None);
             }
 
             /// `migrate` is idempotent, and a migrated store holds this build's version.

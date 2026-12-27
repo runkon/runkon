@@ -2938,6 +2938,7 @@ mod tests {
                     structured_output: None,
                     step_error: None,
                     output_file: None,
+                    failure_cause: None,
                 },
                 chrono::Utc::now(),
             )
@@ -3054,6 +3055,7 @@ mod tests {
                     structured_output: None,
                     step_error: None,
                     output_file: None,
+                    failure_cause: None,
                 },
                 chrono::Utc::now(),
             )
@@ -3257,6 +3259,7 @@ mod tests {
                         structured_output: None,
                         step_error: None,
                         output_file: None,
+                        failure_cause: None,
                     },
                     chrono::Utc::now(),
                 )
@@ -3389,6 +3392,7 @@ mod tests {
                     structured_output: None,
                     step_error: None,
                     output_file: None,
+                    failure_cause: None,
                 },
                 chrono::Utc::now(),
             )
@@ -3486,6 +3490,7 @@ mod tests {
                     structured_output: None,
                     step_error: None,
                     output_file: None,
+                    failure_cause: None,
                 },
                 chrono::Utc::now(),
             )
@@ -3525,6 +3530,7 @@ mod tests {
                             structured_output: None,
                             step_error: None,
                             output_file: None,
+                            failure_cause: None,
                         },
                         chrono::Utc::now(),
                     )

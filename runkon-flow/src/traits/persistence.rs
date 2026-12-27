@@ -476,12 +476,25 @@ pub struct StepUpdate {
     /// (#183). Persisted on terminal updates with COALESCE semantics: `None`
     /// keeps the value already stored.
     pub output_file: Option<String>,
+    /// Why the attempt failed, when the failure has a cause of its own (see
+    /// [`StepFailureCause`](crate::types::StepFailureCause)). Written as it is, like
+    /// `step_error`: an update with `None` clears a stored cause.
+    pub failure_cause: Option<crate::types::StepFailureCause>,
 }
 
 impl StepUpdate {
     /// Set the `output_file` recorded with this update.
     pub fn with_output_file(mut self, output_file: Option<String>) -> Self {
         self.output_file = output_file;
+        self
+    }
+
+    /// Set the `failure_cause` recorded with this update.
+    pub fn with_failure_cause(
+        mut self,
+        failure_cause: Option<crate::types::StepFailureCause>,
+    ) -> Self {
+        self.failure_cause = failure_cause;
         self
     }
 
@@ -506,6 +519,7 @@ impl StepUpdate {
             structured_output,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         }
     }
 
@@ -566,6 +580,7 @@ impl StepUpdate {
             structured_output: None,
             step_error: Some(message),
             output_file: None,
+            failure_cause: None,
         }
     }
 }

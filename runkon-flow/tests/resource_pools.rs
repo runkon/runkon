@@ -2328,6 +2328,7 @@ impl Harness {
             structured_output: None,
             step_error: None,
             output_file: None,
+            failure_cause: None,
         };
         p.update_step(&row, update, now).expect("update_step");
         assert!(p

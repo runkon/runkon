@@ -91,6 +91,9 @@ pub struct GeminiRuntimeOptions {
     /// Note: Gemini emits internal strategic tools (`update_topic`,
     /// `invoke_agent`, etc.) that count toward this limit. Set a higher
     /// bound than the number of expected external tool calls per session.
+    ///
+    /// At the limit `poll` returns `PollError::TurnCapReached { turns, limit }`, whose
+    /// text is `turn_cap_reached: N turns`.
     pub max_turns: Option<u32>,
     /// Builds the subprocess argv for each spawn. Use [`default_argv_builder`]
     /// for the standard Gemini CLI invocation; swap in a custom builder to
@@ -492,14 +495,18 @@ fn poll_unix(
             Err(PollError::Failed(msg))
         }
         DrainOutcome::TurnCapReached(count) => {
-            let msg = format!("turn_cap_reached: {} turns", count);
+            let err = PollError::TurnCapReached {
+                turns: count,
+                limit: max_turns.unwrap_or(count),
+            };
+            let msg = err.to_string();
             tracing::warn!("GeminiRuntime: {msg} for run {run_id}");
             if let Err(e) = tracker.mark_failed_if_running(run_id, &msg) {
                 tracing::warn!(
                     "GeminiRuntime: failed to persist turn-cap failure for {run_id}: {e}"
                 );
             }
-            Err(PollError::Failed(msg))
+            Err(err)
         }
     }
 }
@@ -1010,6 +1017,48 @@ mod tests {
             matches!(result, Err(PollError::NoResult)),
             "expected NoResult on timeout, got: {result:?}"
         );
+    }
+
+    /// A stop at the turn limit gives the structured cause, with the turns counted and the
+    /// limit, and keeps the `turn_cap_reached` text.
+    #[cfg(unix)]
+    #[test]
+    fn poll_returns_turn_cap_reached() {
+        use std::io::Write as _;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let runtime = make_runtime(None, Some(3));
+        let mut script = tempfile::NamedTempFile::new().expect("tempfile");
+        // Four tool calls with max_turns = 3: the drain stops at the 4th call.
+        for n in 0..4 {
+            writeln!(
+                script,
+                r#"echo '{{"type":"tool_use","tool_name":"read_file","tool_id":"read_file_{n}","parameters":{{}},"timestamp":"2024-01-01T00:00:00Z"}}'"#
+            )
+            .unwrap();
+        }
+        let child = std::process::Command::new("sh")
+            .arg(script.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("sh must be available");
+        let handle =
+            runkon_runtimes::headless::HeadlessHandle::from_child(child).expect("HeadlessHandle");
+        *runtime.handle.lock().unwrap() = Some(handle);
+        *runtime.tracker.lock().unwrap() = Some(Arc::new(NoopTracker));
+        *runtime.event_sink.lock().unwrap() = Some(Arc::new(NoopEventSink));
+        *runtime.runtime_name.lock().unwrap() = Some("gemini".to_string());
+
+        let result = runtime.poll("turn-cap-run", None, Duration::from_secs(30));
+        let err = result.expect_err("a stop at the turn limit is an error");
+        assert!(
+            matches!(err, PollError::TurnCapReached { turns: 3, limit: 3 }),
+            "expected TurnCapReached {{ turns: 3, limit: 3 }}, got: {err:?}"
+        );
+        assert_eq!(err.to_string(), "turn_cap_reached: 3 turns");
     }
 
     /// Verify --resume <id> appears in spawned argv.

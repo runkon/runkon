@@ -417,6 +417,7 @@ impl Fx {
                         structured_output: None,
                         step_error: None,
                         output_file: None,
+                        failure_cause: None,
                     },
                     self.at(end),
                 )

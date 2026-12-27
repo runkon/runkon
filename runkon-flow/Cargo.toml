@@ -151,3 +151,7 @@ required-features = ["test-utils"]
 [[test]]
 name = "step_usage"
 required-features = ["test-utils"]
+
+[[test]]
+name = "turn_limit_retry"
+required-features = ["test-utils"]

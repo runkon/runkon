@@ -250,6 +250,7 @@ fn approval_then_resume_runs_next_step_once() {
                 structured_output: None,
                 step_error: None,
                 output_file: None,
+                failure_cause: None,
             },
             chrono::Utc::now(),
         )
@@ -455,6 +456,7 @@ fn seed_expired_gate(
                 structured_output: None,
                 step_error: None,
                 output_file: None,
+                failure_cause: None,
             },
             began,
         )
