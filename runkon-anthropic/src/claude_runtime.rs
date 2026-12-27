@@ -298,6 +298,14 @@ fn top_level_blocks(value: &serde_json::Value) -> &[serde_json::Value] {
         .unwrap_or(&[])
 }
 
+/// The signal for a new turn: with its usage as an event when the line has one.
+fn turn_signal(usage: Option<Usage>) -> ParseSignal {
+    match usage {
+        Some(u) => ParseSignal::TurnWithEvent(u.into_event()),
+        None => ParseSignal::TurnTick,
+    }
+}
+
 impl LineEventParser for ClaudeLineEventParser {
     fn classify(&mut self, value: &serde_json::Value) -> ParseSignal {
         match value.get("type").and_then(|v| v.as_str()).unwrap_or("") {
@@ -329,10 +337,7 @@ impl LineEventParser for ClaudeLineEventParser {
                     .and_then(|v| v.as_str());
                 let Some(id) = message_id else {
                     // No ID to tell the lines of a message apart: the line is a turn.
-                    return match usage {
-                        Some(u) => ParseSignal::TurnWithEvent(u.into_event()),
-                        None => ParseSignal::TurnTick,
-                    };
+                    return turn_signal(usage);
                 };
                 match self.messages.get_mut(id) {
                     // A later line of a message already counted: send only the growth.
@@ -352,10 +357,7 @@ impl LineEventParser for ClaudeLineEventParser {
                     None => {
                         self.messages
                             .insert(id.to_string(), usage.unwrap_or_default());
-                        match usage {
-                            Some(u) => ParseSignal::TurnWithEvent(u.into_event()),
-                            None => ParseSignal::TurnTick,
-                        }
+                        turn_signal(usage)
                     }
                 }
             }
@@ -674,16 +676,7 @@ mod tests {
 
     // ── ClaudeLineEventParser event-shape tests (ported from headless.rs) ──
 
-    #[derive(Default, Clone)]
-    struct RecordingSink {
-        events: std::sync::Arc<std::sync::Mutex<Vec<RuntimeEvent>>>,
-    }
-
-    impl runkon_runtimes::tracker::RuntimeEventSink for RecordingSink {
-        fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
-            self.events.lock().unwrap().push(event);
-        }
-    }
+    use runkon_runtimes::test_support::{drain_with_cap, RecordingSink};
 
     fn run_drain(lines: &[&str]) -> (runkon_runtimes::headless::DrainOutcome, RecordingSink) {
         let input = lines.join("\n");
@@ -802,23 +795,7 @@ mod tests {
         lines: &[String],
         max_turns: Option<u32>,
     ) -> (runkon_runtimes::headless::DrainOutcome, RecordingSink) {
-        let input = lines.join("\n");
-        let log_file = std::env::temp_dir().join(format!(
-            "test-drain-cap-{:?}.log",
-            std::thread::current().id()
-        ));
-        let sink = RecordingSink::default();
-        let outcome = drain_stream_json(
-            std::io::Cursor::new(input.into_bytes()),
-            "run-cap",
-            &log_file,
-            &sink,
-            None,
-            max_turns,
-            ClaudeLineEventParser::new(),
-        );
-        let _ = std::fs::remove_file(&log_file);
-        (outcome, sink)
+        drain_with_cap(lines, max_turns, ClaudeLineEventParser::new())
     }
 
     /// The number of turns one parser counts over `lines`.

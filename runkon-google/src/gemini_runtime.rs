@@ -529,7 +529,7 @@ mod tests {
     use runkon_runtimes::headless::drain_stream_json;
     use runkon_runtimes::run::{RunHandle, RunStatus};
     use runkon_runtimes::test_support::FixedRowTracker;
-    use runkon_runtimes::tracker::{NoopEventSink, NoopTracker, RuntimeEventSink};
+    use runkon_runtimes::tracker::{NoopEventSink, NoopTracker};
 
     /// Body of the Gemini stub script: records argv to `args_file` and emits a success result.
     #[cfg(unix)]
@@ -546,16 +546,7 @@ mod tests {
 
     // ── event sink helper ─────────────────────────────────────────────────────
 
-    #[derive(Default, Clone)]
-    struct RecordingSink {
-        events: std::sync::Arc<Mutex<Vec<RuntimeEvent>>>,
-    }
-
-    impl RuntimeEventSink for RecordingSink {
-        fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
-            self.events.lock().unwrap().push(event);
-        }
-    }
+    use runkon_runtimes::test_support::{drain_with_cap, RecordingSink};
 
     fn run_drain(lines: &[&str]) -> (runkon_runtimes::headless::DrainOutcome, RecordingSink) {
         let input = lines.join("\n");
@@ -791,23 +782,7 @@ mod tests {
         lines: &[String],
         max_turns: Option<u32>,
     ) -> runkon_runtimes::headless::DrainOutcome {
-        let input = lines.join("\n");
-        let log_file = std::env::temp_dir().join(format!(
-            "test-gemini-drain-cap-{:?}.log",
-            std::thread::current().id()
-        ));
-        let sink = RecordingSink::default();
-        let outcome = drain_stream_json(
-            std::io::Cursor::new(input.into_bytes()),
-            "run-cap",
-            &log_file,
-            &sink,
-            None,
-            max_turns,
-            GeminiLineEventParser::default(),
-        );
-        let _ = std::fs::remove_file(&log_file);
-        outcome
+        drain_with_cap(lines, max_turns, GeminiLineEventParser::default()).0
     }
 
     /// A stream with many streamed assistant `message` lines around `tool_calls` tool

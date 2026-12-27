@@ -844,22 +844,7 @@ mod tests {
             r#"{"type":"assistant","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#,
             r#"{"type":"assistant","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#,
         ];
-        let input = lines.join("\n");
-        let log_file = std::env::temp_dir().join(format!(
-            "test-drain-turncap-{:?}.log",
-            std::thread::current().id()
-        ));
-        let sink = RecordingSink::default();
-        let outcome = super::drain_stream_json(
-            std::io::Cursor::new(input.into_bytes()),
-            "cap-run",
-            &log_file,
-            &sink,
-            None,
-            Some(3),
-            TestParser,
-        );
-        let _ = std::fs::remove_file(&log_file);
+        let (outcome, _) = crate::test_support::drain_with_cap(&lines, Some(3), TestParser);
         assert_eq!(
             outcome,
             super::DrainOutcome::TurnCapReached(3),
@@ -876,22 +861,7 @@ mod tests {
             r#"{"type":"assistant"}"#,
             r#"{"type":"result","result":"done"}"#,
         ];
-        let input = lines.join("\n");
-        let log_file = std::env::temp_dir().join(format!(
-            "test-drain-exact-cap-{:?}.log",
-            std::thread::current().id()
-        ));
-        let sink = RecordingSink::default();
-        let outcome = super::drain_stream_json(
-            std::io::Cursor::new(input.into_bytes()),
-            "exact-cap-run",
-            &log_file,
-            &sink,
-            None,
-            Some(3),
-            TestParser,
-        );
-        let _ = std::fs::remove_file(&log_file);
+        let (outcome, _) = crate::test_support::drain_with_cap(&lines, Some(3), TestParser);
         assert_eq!(
             outcome,
             super::DrainOutcome::Completed,
