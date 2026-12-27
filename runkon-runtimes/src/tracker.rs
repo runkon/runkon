@@ -40,8 +40,15 @@ pub enum RuntimeEvent {
         session_id: Option<String>,
     },
 
-    /// Incremental token usage from a single agent message
-    /// (Claude: `assistant` event, fires per chunk).
+    /// Token usage, as an increment: add the events of a run up to get its usage, each
+    /// message's usage counted once.
+    ///
+    /// The Claude runtime sends one event on the first line of each `assistant` message
+    /// with that message's usage, and another on a later line of the same message only
+    /// when its usage grew, carrying the growth. A message whose lines repeat the same
+    /// usage, the usual case, sends exactly one event. There is no longer one event per
+    /// stream line; a host that keeps only the latest event sees, in the usual case, the
+    /// latest message's usage.
     Tokens {
         input: i64,
         output: i64,

@@ -149,8 +149,10 @@ pub struct RuntimeOptions {
     /// If `Some(t)`, the JSONL drain loop returns `StalledOut` when no output
     /// is received for longer than `t`. `None` disables stall detection.
     pub stall_threshold: Option<std::time::Duration>,
-    /// If `Some(n)`, the JSONL drain loop returns `TurnCapReached(n)` after
-    /// counting `n` turn-tick events. `None` disables the turn cap.
+    /// If `Some(n)`, the agent is given n whole turns: the JSONL drain loop returns
+    /// `TurnCapReached(n)` at the first line of turn n+1. What a turn is, the runtime's
+    /// parser decides: for Claude one model message (one `message.id`, however many
+    /// stream lines it takes), for Gemini one tool call. `None` disables the turn cap.
     pub max_turns: Option<u32>,
 }
 

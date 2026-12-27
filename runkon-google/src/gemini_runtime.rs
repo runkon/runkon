@@ -83,8 +83,10 @@ pub struct GeminiRuntimeOptions {
     /// If `Some(t)`, `drain_stream_json` returns `StalledOut` after no output
     /// for longer than `t`. `None` disables stall detection.
     pub stall_threshold: Option<Duration>,
-    /// If `Some(n)`, `drain_stream_json` returns `TurnCapReached(n)` after
-    /// counting `n` `tool_use` events. `None` disables the cap.
+    /// If `Some(n)`, the agent is given n whole turns, and `drain_stream_json`
+    /// returns `TurnCapReached(n)` at the `tool_use` line of call n+1. A turn is one
+    /// tool call (one `tool_use` line); the streamed `message` lines don't count.
+    /// `None` disables the cap.
     ///
     /// Note: Gemini emits internal strategic tools (`update_topic`,
     /// `invoke_agent`, etc.) that count toward this limit. Set a higher
@@ -223,7 +225,9 @@ impl AgentRuntime for GeminiRuntime {
 /// Event types (from `--output-format stream-json`):
 /// - `init`        → `Emit(Init)`
 /// - `message`     → `Ignore` (assistant content is accumulated into `result_text`)
-/// - `tool_use`    → `TurnTick` (one invocation = one turn for cap purposes)
+/// - `tool_use`    → `TurnTick` (one tool call = one turn for cap purposes; Gemini
+///   writes one line per call, so with `max_turns = Some(n)` the agent gets n whole
+///   tool calls, and the streamed `message` lines don't count)
 /// - `tool_result` → `Ignore` (debug-only)
 /// - `error`       → `Ignore` (non-fatal; warn-logged)
 /// - `result`      → `Terminal { Completed | Failed }`
@@ -525,7 +529,7 @@ mod tests {
     use runkon_runtimes::headless::drain_stream_json;
     use runkon_runtimes::run::{RunHandle, RunStatus};
     use runkon_runtimes::test_support::FixedRowTracker;
-    use runkon_runtimes::tracker::{NoopEventSink, NoopTracker, RuntimeEventSink};
+    use runkon_runtimes::tracker::{NoopEventSink, NoopTracker};
 
     /// Body of the Gemini stub script: records argv to `args_file` and emits a success result.
     #[cfg(unix)]
@@ -542,16 +546,7 @@ mod tests {
 
     // ── event sink helper ─────────────────────────────────────────────────────
 
-    #[derive(Default, Clone)]
-    struct RecordingSink {
-        events: std::sync::Arc<Mutex<Vec<RuntimeEvent>>>,
-    }
-
-    impl RuntimeEventSink for RecordingSink {
-        fn on_event(&self, _run_id: &str, event: RuntimeEvent) {
-            self.events.lock().unwrap().push(event);
-        }
-    }
+    use runkon_runtimes::test_support::{drain_with_cap, RecordingSink};
 
     fn run_drain(lines: &[&str]) -> (runkon_runtimes::headless::DrainOutcome, RecordingSink) {
         let input = lines.join("\n");
@@ -780,6 +775,59 @@ mod tests {
             completed,
             Some(Some(2)),
             "num_turns must reflect tool_calls from result.stats"
+        );
+    }
+
+    fn run_drain_with_cap(
+        lines: &[String],
+        max_turns: Option<u32>,
+    ) -> runkon_runtimes::headless::DrainOutcome {
+        drain_with_cap(lines, max_turns, GeminiLineEventParser::default()).0
+    }
+
+    /// A stream with many streamed assistant `message` lines around `tool_calls` tool
+    /// calls, each a `tool_use` / `tool_result` pair, then a `result`.
+    fn stream_with_tool_calls(tool_calls: usize) -> Vec<String> {
+        let ts = r#""timestamp":"2024-01-01T00:00:00Z""#;
+        let mut lines = vec![format!(
+            r#"{{"type":"init","session_id":"s","model":"gemini-2.5-flash",{ts}}}"#
+        )];
+        for n in 0..tool_calls {
+            for part in ["Looking ", "at ", "the ", "files."] {
+                lines.push(format!(
+                    r#"{{"type":"message","role":"assistant","content":"{part}","delta":true,{ts}}}"#
+                ));
+            }
+            lines.push(format!(
+                r#"{{"type":"tool_use","tool_name":"read_file","tool_id":"read_file_{n}","parameters":{{}},{ts}}}"#
+            ));
+            lines.push(format!(
+                r#"{{"type":"tool_result","tool_id":"read_file_{n}","status":"success","output":"data",{ts}}}"#
+            ));
+        }
+        lines.push(format!(
+            r#"{{"type":"message","role":"assistant","content":"done","delta":true,{ts}}}"#
+        ));
+        lines.push(format!(
+            r#"{{"type":"result","status":"success","session_id":"s","stats":{{"input_tokens":10,"output_tokens":5,"cached":0,"input":10,"total_tokens":15,"duration_ms":100,"tool_calls":{tool_calls}}},{ts}}}"#
+        ));
+        lines
+    }
+
+    #[test]
+    fn turn_count_is_tool_calls_not_message_lines() {
+        // 3 tool calls among 13 streamed message lines, max_turns = 3: the agent gets all 3.
+        let outcome = run_drain_with_cap(&stream_with_tool_calls(3), Some(3));
+        assert_eq!(outcome, runkon_runtimes::headless::DrainOutcome::Completed);
+    }
+
+    #[test]
+    fn tool_call_past_the_cap_stops_the_run() {
+        // 4 tool calls, max_turns = 3: stopped at the 4th call, after 3 whole calls.
+        let outcome = run_drain_with_cap(&stream_with_tool_calls(4), Some(3));
+        assert_eq!(
+            outcome,
+            runkon_runtimes::headless::DrainOutcome::TurnCapReached(3)
         );
     }
 
