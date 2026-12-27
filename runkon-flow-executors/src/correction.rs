@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use runkon_flow::constants::metadata_keys;
 use runkon_flow::output_schema::OutputSchema;
-use runkon_runtimes::{AgentRuntime, PollError, RunHandle, RunStatus, RuntimeRequest};
+use runkon_runtimes::{AgentRuntime, RunHandle, RunStatus, RuntimeRequest};
 
 use crate::agent_loader::generate_prompt_instructions;
 use crate::error::AgentError;
@@ -65,20 +65,21 @@ pub fn record_recovery(metadata: &mut HashMap<String, String>, recovered_from: O
     }
 }
 
+/// Spawn `request` and poll it. A stop at the turn limit comes back as
+/// [`AgentError::TurnLimit`], so its cause survives; every other failure is
+/// [`AgentError::Other`] with its text.
 fn spawn_and_poll(
     runtime: &dyn AgentRuntime,
     request: &RuntimeRequest,
     shutdown: Option<&Arc<AtomicBool>>,
     step_timeout: Duration,
-) -> Result<RunHandle, String> {
+) -> Result<RunHandle, AgentError> {
     runtime
         .spawn_validated(request)
-        .map_err(|e| format!("failed to spawn agent: {e}"))?;
-    match runtime.poll(&request.run_id, shutdown, step_timeout) {
-        Ok(run) => Ok(run),
-        Err(PollError::Cancelled) => Err("executor shutdown requested".to_string()),
-        Err(e) => Err(e.to_string()),
-    }
+        .map_err(|e| AgentError::Other(format!("failed to spawn agent: {e}")))?;
+    runtime
+        .poll(&request.run_id, shutdown, step_timeout)
+        .map_err(AgentError::from)
 }
 
 fn add_opt<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T> {
@@ -360,8 +361,13 @@ fn correct_from(
                 };
                 request.prompt = output_correction_prompt(&original.to_string(), schema);
                 request.resume_session_id = Some(session_id);
+                // A correction run stopped at the turn limit fails with that cause, like
+                // the first run; any other failure names the original error.
                 let next =
                     spawn_and_poll(runtime, request, shutdown, step_timeout).map_err(|ce| {
+                        if ce.failure_cause().is_some() {
+                            return ce;
+                        }
                         AgentError::Other(format!(
                             "output correction failed: {ce}; original error: {original}"
                         ))
@@ -388,6 +394,7 @@ mod tests {
     use crate::test_support::scripted_handle;
     use runkon_flow::output_schema::{ArrayItems, FieldDef, FieldType};
     use runkon_runtimes::runtime::private::Seal;
+    use runkon_runtimes::PollError;
     use std::sync::Mutex;
 
     #[test]
@@ -718,6 +725,34 @@ mod tests {
         let err = err.to_string();
         assert!(err.contains("boom"), "{err}");
         assert!(err.contains("Missing required field: 'id'"), "{err}");
+    }
+
+    #[test]
+    fn a_run_stopped_at_its_turn_limit_fails_with_the_turn_limit() {
+        let rt = ScriptedRuntime::new(vec![Err(PollError::TurnCapReached {
+            turns: 40,
+            limit: 40,
+        })]);
+        let err = run(&rt, None).unwrap_err();
+        assert_eq!(
+            err,
+            AgentError::TurnLimit {
+                turns: 40,
+                limit: 40
+            }
+        );
+        assert_eq!(err.to_string(), "turn_cap_reached: 40 turns");
+    }
+
+    #[test]
+    fn a_correction_run_stopped_at_its_turn_limit_fails_with_the_turn_limit() {
+        let rt = ScriptedRuntime::new(vec![
+            Ok(handle(BAD, Some("s"), 0.1, 1)),
+            Err(PollError::TurnCapReached { turns: 3, limit: 3 }),
+        ]);
+        let s = schema();
+        let err = run(&rt, Some(&s)).unwrap_err();
+        assert_eq!(err, AgentError::TurnLimit { turns: 3, limit: 3 });
     }
 
     #[test]

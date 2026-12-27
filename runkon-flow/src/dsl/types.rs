@@ -462,6 +462,17 @@ impl std::fmt::Display for AgentRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallNode {
     pub agent: AgentRef,
+    /// How many times a failed attempt is run again (0 = no retries), so the step has
+    /// `1 + retries` attempts. When they are used up, `on_fail` applies.
+    ///
+    /// A stop at the agent's turn limit ([`max_turns`](Self::max_turns)) is retried once
+    /// in a row at most: when the attempt after such a stop stops at the limit too, the
+    /// step fails with [`StepFailureCause::TurnLimit`](crate::types::StepFailureCause::TurnLimit)
+    /// whatever retries are left. An attempt that fails for another reason in between
+    /// starts the count again, so with `retries = 2` stop, other failure, stop uses all
+    /// three attempts. With `retries = 0` the first stop fails the step. `on_fail` applies
+    /// to that failure as to any other. A run resumed from a pause that came when a retry
+    /// was due continues the count; a failed run that is resumed starts it again.
     #[serde(default)]
     pub retries: u32,
     pub on_fail: Option<OnFail>,
@@ -487,6 +498,12 @@ pub struct CallNode {
     /// however many stream lines it takes, and for Gemini one tool call. It is not a
     /// line of the agent's output. With `Some(n)` the agent is given n whole turns and is
     /// stopped when it starts turn n+1.
+    ///
+    /// A stop at the limit fails the attempt with a cause of its own,
+    /// [`StepFailureCause::TurnLimit`](crate::types::StepFailureCause::TurnLimit) with the
+    /// turns counted and the limit, stored on the failed step row and on the run's failure;
+    /// the error text stays `turn_cap_reached: N turns`. The step retries such a stop once
+    /// in a row at most (see [`retries`](Self::retries)).
     #[serde(default)]
     pub max_turns: Option<u32>,
     /// Fail the step when the agent ends without a parseable `<<<FLOW_OUTPUT>>>`
@@ -697,6 +714,11 @@ pub struct ParallelNode {
     #[serde(default)]
     pub call_if: HashMap<String, (String, String)>,
     /// Per-call retry counts keyed by index (as string) in `calls`. 0 = no retries.
+    ///
+    /// As with [`CallNode::retries`], a call stopped at its agent's turn limit twice in a
+    /// row fails whatever retries are left, and its failed row has
+    /// [`StepFailureCause::TurnLimit`](crate::types::StepFailureCause::TurnLimit). Any other
+    /// failure in between starts the count again, and `0` fails on the first stop.
     #[serde(default)]
     pub call_retries: HashMap<String, u32>,
     /// Per-call `require_output` overrides keyed by index (as string) in `calls`.

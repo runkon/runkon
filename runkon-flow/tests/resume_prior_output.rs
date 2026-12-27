@@ -99,16 +99,9 @@ fn seed(
     p.update_step(
         &id,
         StepUpdate {
-            generation: 0,
-            status,
             child_run_id: child.map(String::from),
             result_text: Some("structured output validation: bad".to_string()),
-            context_out: None,
-            markers_out: None,
-            retry_count: None,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
+            ..StepUpdate::new(0, status)
         },
         chrono::Utc::now(),
     )

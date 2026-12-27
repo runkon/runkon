@@ -1064,6 +1064,7 @@ impl StepStore for InMemoryWorkflowPersistence {
             last_output_at: None,
             script_file,
             script_layer,
+            failure_cause: None,
         };
         // Check the generation and insert under one lock so a takeover cannot slip between.
         let mut store = self.lock()?;
@@ -1119,6 +1120,8 @@ impl StepStore for InMemoryWorkflowPersistence {
             // A resumed step starts without the progress of its earlier attempt.
             step.progress = None;
             step.last_output_at = None;
+            // ...and without the cause of its earlier failure, like SQLite.
+            step.failure_cause = None;
         } else if is_terminal {
             step.ended_at = Some(now);
             step.result_text = update.result_text;
@@ -1129,6 +1132,7 @@ impl StepStore for InMemoryWorkflowPersistence {
             }
             step.structured_output = update.structured_output;
             step.step_error = update.step_error;
+            step.failure_cause = update.failure_cause;
             // Keep an earlier value when the update has none, like SQLite's COALESCE.
             if update.output_file.is_some() {
                 step.output_file = update.output_file;
@@ -1716,16 +1720,8 @@ mod tests {
         p.update_step(
             &step_id,
             StepUpdate {
-                generation: 0,
-                status: WorkflowStepStatus::Completed,
-                child_run_id: None,
                 result_text: Some("done".to_string()),
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
+                ..StepUpdate::new(0, WorkflowStepStatus::Completed)
             },
             chrono::Utc::now(),
         )
@@ -1872,18 +1868,7 @@ mod tests {
         // Supply stale generation=0; DB has generation=1.
         let result = p.update_step(
             &step_id,
-            StepUpdate {
-                generation: 0,
-                status: WorkflowStepStatus::Completed,
-                child_run_id: None,
-                result_text: None,
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-            },
+            StepUpdate::new(0, WorkflowStepStatus::Completed),
             chrono::Utc::now(),
         );
         assert!(
@@ -1897,18 +1882,7 @@ mod tests {
         // Correct generation passes.
         p.update_step(
             &step_id,
-            StepUpdate {
-                generation: 1,
-                status: WorkflowStepStatus::Completed,
-                child_run_id: None,
-                result_text: None,
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-            },
+            StepUpdate::new(1, WorkflowStepStatus::Completed),
             chrono::Utc::now(),
         )
         .unwrap();

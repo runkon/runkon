@@ -2927,18 +2927,7 @@ mod tests {
         persistence
             .update_step(
                 &step_id,
-                StepUpdate {
-                    generation: 0,
-                    status: WorkflowStepStatus::Completed,
-                    child_run_id: None,
-                    result_text: None,
-                    context_out: None,
-                    markers_out: None,
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: None,
-                    output_file: None,
-                },
+                StepUpdate::new(0, WorkflowStepStatus::Completed),
                 chrono::Utc::now(),
             )
             .unwrap();
@@ -3044,16 +3033,9 @@ mod tests {
             .update_step(
                 &step_id,
                 StepUpdate {
-                    generation: 0,
-                    status,
                     child_run_id,
-                    result_text: None,
-                    context_out: None,
                     markers_out: Some(markers.to_string()),
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: None,
-                    output_file: None,
+                    ..StepUpdate::new(0, status)
                 },
                 chrono::Utc::now(),
             )
@@ -3247,16 +3229,10 @@ mod tests {
                 .update_step(
                     &step_id,
                     StepUpdate {
-                        generation: 0,
-                        status: WorkflowStepStatus::Completed,
                         child_run_id,
-                        result_text: None,
                         context_out: Some(context.to_string()),
                         markers_out: Some(markers.to_string()),
-                        retry_count: None,
-                        structured_output: None,
-                        step_error: None,
-                        output_file: None,
+                        ..StepUpdate::new(0, WorkflowStepStatus::Completed)
                     },
                     chrono::Utc::now(),
                 )
@@ -3378,18 +3354,7 @@ mod tests {
         persistence
             .update_step(
                 &step_id,
-                StepUpdate {
-                    generation: 0,
-                    status: WorkflowStepStatus::Completed,
-                    child_run_id: None,
-                    result_text: None,
-                    context_out: None,
-                    markers_out: None,
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: None,
-                    output_file: None,
-                },
+                StepUpdate::new(0, WorkflowStepStatus::Completed),
                 chrono::Utc::now(),
             )
             .unwrap();
@@ -3476,16 +3441,8 @@ mod tests {
             .update_step(
                 &cond_id,
                 StepUpdate {
-                    generation: 0,
-                    status: WorkflowStepStatus::Completed,
-                    child_run_id: None,
-                    result_text: None,
-                    context_out: None,
                     markers_out: Some(r#"["continue"]"#.to_string()),
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: None,
-                    output_file: None,
+                    ..StepUpdate::new(0, WorkflowStepStatus::Completed)
                 },
                 chrono::Utc::now(),
             )
@@ -3514,18 +3471,7 @@ mod tests {
                 persistence
                     .update_step(
                         &sid,
-                        StepUpdate {
-                            generation: 0,
-                            status: WorkflowStepStatus::Completed,
-                            child_run_id: None,
-                            result_text: None,
-                            context_out: None,
-                            markers_out: None,
-                            retry_count: None,
-                            structured_output: None,
-                            step_error: None,
-                            output_file: None,
-                        },
+                        StepUpdate::new(0, WorkflowStepStatus::Completed),
                         chrono::Utc::now(),
                     )
                     .unwrap();

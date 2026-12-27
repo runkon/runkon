@@ -919,16 +919,11 @@ pub fn execute_foreach(
                 name: &step_key,
             },
             StepUpdate {
-                generation,
-                status: WorkflowStepStatus::Completed,
-                child_run_id: None,
                 result_text: Some(context.clone()),
                 context_out: Some(context.clone()),
-                markers_out: None,
                 retry_count: Some(0),
                 structured_output: structured_output.clone(),
-                step_error: None,
-                output_file: None,
+                ..StepUpdate::new(generation, WorkflowStepStatus::Completed)
             },
         )?;
 
@@ -953,16 +948,12 @@ pub fn execute_foreach(
                 name: &step_key,
             },
             StepUpdate {
-                generation,
-                status: WorkflowStepStatus::Failed,
-                child_run_id: None,
                 result_text: Some(error_msg.clone()),
                 context_out: Some(context),
-                markers_out: None,
                 retry_count: Some(0),
                 structured_output,
                 step_error: Some(error_msg.clone()),
-                output_file: None,
+                ..StepUpdate::new(generation, WorkflowStepStatus::Failed)
             },
         )?;
 
@@ -1485,18 +1476,11 @@ mod tests {
                     .update_step(
                         &step_id,
                         StepUpdate {
-                            generation: 0,
-                            status: WorkflowStepStatus::Completed,
-                            child_run_id: None,
-                            result_text: None,
-                            context_out: None,
-                            markers_out: None,
                             retry_count: Some(0),
                             structured_output: Some(format!(
                                 r#"{{"value":"output-for-{item_id}"}}"#
                             )),
-                            step_error: None,
-                            output_file: None,
+                            ..StepUpdate::new(0, WorkflowStepStatus::Completed)
                         },
                         chrono::Utc::now(),
                     )
@@ -1689,16 +1673,9 @@ mod tests {
                         .update_step(
                             &step_id,
                             StepUpdate {
-                                generation: 0,
-                                status: WorkflowStepStatus::Completed,
-                                child_run_id: None,
-                                result_text: None,
-                                context_out: None,
-                                markers_out: None,
                                 retry_count: Some(0),
                                 structured_output: Some(r#"{"result":"ok"}"#.into()),
-                                step_error: None,
-                                output_file: None,
+                                ..StepUpdate::new(0, WorkflowStepStatus::Completed)
                             },
                             chrono::Utc::now(),
                         )
@@ -2161,16 +2138,9 @@ mod tests {
             p.update_step(
                 &step_id,
                 StepUpdate {
-                    generation: 0,
-                    status: WorkflowStepStatus::Completed,
-                    child_run_id: None,
-                    result_text: None,
-                    context_out: None,
-                    markers_out: None,
                     retry_count: Some(0),
                     structured_output: structured_output.map(str::to_string),
-                    step_error: None,
-                    output_file: None,
+                    ..StepUpdate::new(0, WorkflowStepStatus::Completed)
                 },
                 chrono::Utc::now(),
             )

@@ -61,5 +61,6 @@ pub use traits::script_env_provider::{
     validate_input_env_prefix, NoOpScriptEnvProvider, ScriptEnvProvider, DEFAULT_INPUT_ENV_PREFIX,
 };
 pub use traits::workflow_resolver::WorkflowResolver;
+pub use types::StepFailureCause;
 pub use workflow_resolver_directory::DirectoryWorkflowResolver;
 pub use workflow_resolver_memory::InMemoryWorkflowResolver;

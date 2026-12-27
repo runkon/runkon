@@ -141,6 +141,7 @@ One row per step attempt of a run.
 | `last_output_at` | timestamp | yes | | When a script step last printed anything, RFC 3339. Written and cleared with `progress`. Added in schema version 4. |
 | `script_file` | text | yes | | The file a script step's attempt ran: the canonical path of a file found through the lookup, or the worktree path of a `run` found in the worktree as written. `NULL` for other steps and for a shell command. Written at insert from `NewStep::script`. Added in schema version 6. |
 | `script_layer` | text | yes | | The layer `script_file` was found in: `worktree`, `repo` or `fallback:<i>` (the index of the fallback root). Written with `script_file`. Added in schema version 6. |
+| `failure_cause` | json | yes | | Why a failed attempt failed, when the failure has a cause of its own (`StepFailureCause`), such as `{"kind":"turn_limit","turns":40,"limit":40}` for an agent stopped at its turn limit. Written as it is by a terminal update (`StepUpdate::failure_cause`, so an update without one clears it); cleared by an update to `running` or `waiting` and by `bulk_recover_steps`. A value that doesn't parse, or a cause the build doesn't know, reads as none. Added in schema version 11. |
 
 `set_step_progress` writes `output_file`, `progress` and `last_output_at` together, replacing all three (a `NULL` clears a column), fenced by the run's generation, and only on a row whose `status` is `running`; on any other row it writes nothing and succeeds. See [`../script-steps.md`](../script-steps.md).
 
@@ -251,6 +252,7 @@ Versions so far:
 | 8 | Create `workflow_step_usage` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
 | 9 | Create `workflow_run_waits` and its `run_id` index (`IF NOT EXISTS`); no existing table, column or row changes. A host that runs its own migrations adds them itself from `CANONICAL_SCHEMA_DDL`. |
 | 10 | Add the nullable `workflow_runs.pause_requested_by`, `pause_reason` and `pause_requested_at` columns with `ALTER TABLE ADD COLUMN`. Only columns the table lacks are added; no existing column, constraint or row changes. A host that runs its own migrations on these tables adds the three columns itself (`TEXT NULL` each, as in `CANONICAL_SCHEMA_DDL`) before running this build: the SQLite store reads them with every run. |
+| 11 | Add the nullable `workflow_run_steps.failure_cause` column with `ALTER TABLE ADD COLUMN`, only when the table lacks it; no existing column, constraint or row changes. A host that runs its own migrations on these tables adds it itself (`failure_cause TEXT NULL`, as in `CANONICAL_SCHEMA_DDL`) before running this build: the SQLite store reads it with every step. |
 
 The `CHECK` comparison of "What a host may add" is not a version: it runs on every `migrate`, records nothing, and changes nothing in a database runkon-flow made.
 

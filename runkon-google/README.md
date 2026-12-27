@@ -55,6 +55,8 @@ let runtime = GeminiRuntime::new(GeminiRuntimeOptions {
 });
 ```
 
+When the agent reaches `max_turns`, `poll` returns `PollError::TurnCapReached { turns, limit }` (text `turn_cap_reached: N turns`), so a host can tell a stop at the turn limit from any other failure.
+
 For a runnable parser demo that feeds a stubbed JSONL stream through `GeminiLineEventParser` without spawning a real process, see [`examples/gemini_stream_json.rs`](examples/gemini_stream_json.rs):
 
 ```bash

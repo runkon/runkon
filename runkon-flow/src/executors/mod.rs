@@ -12,6 +12,48 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::engine_error::EngineError;
+use crate::types::StepFailureCause;
+
+/// The rule that a step stopped at its agent's turn limit is retried once in a row: a
+/// second such stop fails the step whatever retries are left, and any other failure starts
+/// the count again. One owner for the `call` and `parallel` retry loops.
+#[derive(Debug, Default)]
+pub(super) struct TurnLimitStreak {
+    prev_turn_limit: bool,
+}
+
+impl TurnLimitStreak {
+    /// A streak whose previous attempt was, or wasn't, stopped at the turn limit.
+    pub(super) fn new(prev_turn_limit: bool) -> Self {
+        Self { prev_turn_limit }
+    }
+
+    /// Record the cause of the attempt that just failed. Returns `true` when this is the
+    /// second turn-limit stop in a row, so the step must fail now; otherwise `false`.
+    pub(super) fn observe(
+        &mut self,
+        label: &str,
+        cause: Option<&StepFailureCause>,
+        retries_left: u32,
+    ) -> bool {
+        let turn_limit = cause.is_some_and(StepFailureCause::is_turn_limit);
+        if turn_limit && self.prev_turn_limit {
+            tracing::warn!(
+                "Step '{label}' stopped at its turn limit twice in a row; \
+                 failing it with {retries_left} retries left unused",
+            );
+            return true;
+        }
+        self.prev_turn_limit = turn_limit;
+        false
+    }
+
+    /// An attempt ended in some way other than a failure with a cause: the count starts
+    /// again.
+    pub(super) fn reset(&mut self) {
+        self.prev_turn_limit = false;
+    }
+}
 
 #[inline]
 #[track_caller]
@@ -83,16 +125,15 @@ pub(super) fn record_step_cancelled(
         state,
         step,
         crate::traits::persistence::StepUpdate {
-            generation,
-            status: crate::status::WorkflowStepStatus::Failed,
             child_run_id,
             result_text: Some(result_text),
             context_out,
-            markers_out: None,
             retry_count: Some(retry_count as i64),
             structured_output,
-            step_error: None,
-            output_file: None,
+            ..crate::traits::persistence::StepUpdate::new(
+                generation,
+                crate::status::WorkflowStepStatus::Failed,
+            )
         },
     )
 }
@@ -255,16 +296,15 @@ pub(super) fn attempt_cancelled_update(
     output_file: Option<String>,
 ) -> crate::traits::persistence::StepUpdate {
     crate::traits::persistence::StepUpdate {
-        generation,
-        status: crate::status::WorkflowStepStatus::Failed,
         child_run_id,
         result_text: Some(result_text),
-        context_out: None,
-        markers_out: None,
         retry_count: Some(retry_count as i64),
-        structured_output: None,
         step_error: Some(crate::constants::STEP_ERROR_CANCELLED.to_string()),
         output_file,
+        ..crate::traits::persistence::StepUpdate::new(
+            generation,
+            crate::status::WorkflowStepStatus::Failed,
+        )
     }
 }
 
@@ -365,16 +405,8 @@ pub(super) fn set_step_status(
     state.persistence.update_step(
         step_id,
         crate::traits::persistence::StepUpdate {
-            generation: state.expect_lease_generation(),
-            status,
             child_run_id,
-            result_text: None,
-            context_out: None,
-            markers_out: None,
-            retry_count: None,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
+            ..crate::traits::persistence::StepUpdate::new(state.expect_lease_generation(), status)
         },
         chrono::Utc::now(),
     )
@@ -581,16 +613,9 @@ pub(super) fn insert_step_with_status(
     state.persistence.update_step(
         &step_id,
         StepUpdate {
-            generation,
-            status: status.clone(),
-            child_run_id: None,
             result_text,
-            context_out: None,
-            markers_out: None,
             retry_count,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
+            ..StepUpdate::new(generation, status.clone())
         },
         chrono::Utc::now(),
     )?;
@@ -1428,5 +1453,36 @@ mod tests {
     fn build_action_params_no_claude_action_params_when_max_turns_none() {
         let params = make_test_params(None);
         assert!(params.extensions.get::<ClaudeActionParams>().is_none());
+    }
+
+    #[test]
+    fn turn_limit_streak_stops_on_the_second_stop_in_a_row() {
+        let stop = StepFailureCause::TurnLimit { turns: 3, limit: 3 };
+        let mut streak = TurnLimitStreak::default();
+        assert!(!streak.observe("s", Some(&stop), 2));
+        assert!(streak.observe("s", Some(&stop), 1));
+    }
+
+    #[test]
+    fn turn_limit_streak_starts_again_after_another_failure_or_a_reset() {
+        let stop = StepFailureCause::TurnLimit { turns: 3, limit: 3 };
+        let mut streak = TurnLimitStreak::default();
+        assert!(!streak.observe("s", Some(&stop), 2));
+        assert!(!streak.observe("s", None, 1));
+        assert!(!streak.observe("s", Some(&stop), 0));
+        streak.reset();
+        assert!(!streak.observe("s", Some(&stop), 0));
+        assert!(TurnLimitStreak::new(true).observe("s", Some(&stop), 0));
+    }
+
+    #[test]
+    fn an_engine_error_gives_its_failure_cause_only_for_step_failed() {
+        let cause = StepFailureCause::TurnLimit { turns: 2, limit: 2 };
+        let failed = EngineError::StepFailed {
+            message: "m".into(),
+            cause: cause.clone(),
+        };
+        assert_eq!(failed.failure_cause(), Some(&cause));
+        assert_eq!(EngineError::Workflow("m".into()).failure_cause(), None);
     }
 }
