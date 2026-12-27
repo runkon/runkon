@@ -3153,7 +3153,8 @@ mod tests {
         assert!(sql.is_empty(), "{sql:#?}");
 
         let pool = PoolKey::new("agents");
-        let window = (t0(), t0() + Duration::days(1));
+        // The entry opens and closes at `t0`, so the window starts before it.
+        let window = (t0() - Duration::days(1), t0() + Duration::days(1));
         let (log, sql) = traced(&conn, || {
             beat(&store, &lease, &[pool_hold("agents")], &[]);
             beat(&store, &lease, &[], &[]);
