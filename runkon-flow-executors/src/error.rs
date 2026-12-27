@@ -242,7 +242,10 @@ mod tests {
     fn a_turn_limit_becomes_a_step_failure_with_its_cause() {
         let err = EngineError::from(AgentError::TurnLimit { turns: 5, limit: 5 });
         match err {
-            EngineError::StepFailed { ref message, ref cause } => {
+            EngineError::StepFailed {
+                ref message,
+                ref cause,
+            } => {
                 assert_eq!(message, "turn_cap_reached: 5 turns");
                 assert_eq!(cause, &StepFailureCause::TurnLimit { turns: 5, limit: 5 });
             }

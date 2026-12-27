@@ -46,8 +46,8 @@ use crate::traits::persistence::{
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
     extract_workflow_title, GateWait, NewRunWait, PauseRequest, RunSummary, RunWaitKind,
-    RunWaitRow, StepFailureCause, StepProgress, StepUsage, StepUsageRow, UsageTotals,
-    WaitingOn, WorkflowRun, WorkflowRunStep,
+    RunWaitRow, StepFailureCause, StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn,
+    WorkflowRun, WorkflowRunStep,
 };
 
 /// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
@@ -3884,7 +3884,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(violations, 0);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     #[test]
@@ -3894,7 +3897,10 @@ mod tests {
         let sql = steps_sql(&conn);
         create_canonical_schema(&conn).unwrap();
         assert_eq!(steps_sql(&conn), sql);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     /// `legacy_db()` plus a host-added column and a trigger. `ALTER TABLE ADD COLUMN`
@@ -3980,7 +3986,10 @@ mod tests {
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fk, 1, "foreign_keys must be restored after the rebuild");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     #[test]
@@ -4064,7 +4073,10 @@ mod tests {
                  VALUES ('s', 'r', 'script', 'stopped');",
         )
         .unwrap();
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     #[test]
@@ -4128,7 +4140,10 @@ mod tests {
                 [],
             )
             .is_err());
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     /// A v2-era database (runkon's DDL before #256 and #257: no `'stopped'`, no
@@ -4164,7 +4179,10 @@ mod tests {
             [],
         )
         .expect("a migrated table must admit role 'loop'");
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     /// A database already at the current v3 is not rebuilt again.
@@ -4197,7 +4215,10 @@ mod tests {
 
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
         let applied_again: String = conn
             .query_row(
                 "SELECT applied_at FROM runkon_flow_schema_versions WHERE version = 3",
@@ -4220,7 +4241,10 @@ mod tests {
         create_canonical_schema(&conn).unwrap();
         assert_eq!(runs_sql(&conn), runs);
         assert_eq!(steps_sql(&conn), steps);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     /// A host's status CHECKs that list fewer values than runkon's are refused, and
@@ -4305,7 +4329,10 @@ mod tests {
         create_canonical_schema(conn).unwrap();
         assert_eq!(runs_sql(conn), runs, "no rebuild");
         assert_eq!(steps_sql(conn), steps, "no rebuild");
-        assert_eq!(history_versions(conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
         for status in own_values(RUN_STATUS_CHECK, "status") {
             conn.execute(
                 "INSERT INTO workflow_runs (id, workflow_name, status) VALUES (?1, 'wf', ?1)",
@@ -6812,7 +6839,10 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"progress".to_string()));
             assert!(columns.contains(&"last_output_at".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -6824,7 +6854,10 @@ mod tests {
         let c = conn.lock().unwrap();
         assert_eq!(step_columns(&c), columns);
         assert_eq!(steps_sql(&c), sql);
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&c),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     /// A host table that already has the columns (its own migration added them) isn't
@@ -6842,7 +6875,10 @@ mod tests {
         let before = (steps_sql(&conn), step_columns(&conn));
         create_canonical_schema(&conn).unwrap();
         assert_eq!((steps_sql(&conn), step_columns(&conn)), before);
-        assert_eq!(history_versions(&conn), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&conn),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     /// A v4 database without the `list_runs` indexes: migrating creates them, keeps the
@@ -6897,7 +6933,10 @@ mod tests {
             })
             .unwrap();
         assert_eq!(row, ("r1".to_string(), "wt1".to_string()));
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&c),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     /// The canonical DDL as v5 left it: without the columns v6 adds.
@@ -6935,7 +6974,10 @@ mod tests {
             let columns = step_columns(&c);
             assert!(columns.contains(&"script_file".to_string()));
             assert!(columns.contains(&"script_layer".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -6948,7 +6990,10 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(step_columns(&c), columns);
             assert_eq!(steps_sql(&c), sql);
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
         }
 
         let id = p
@@ -7055,7 +7100,10 @@ mod tests {
             let c = conn.lock().unwrap();
             let columns = step_columns(&c);
             assert!(columns.contains(&"failure_cause".to_string()));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
             (columns, steps_sql(&c))
         };
         let steps = p.get_steps("r1").unwrap();
@@ -7068,7 +7116,10 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(step_columns(&c), columns);
             assert_eq!(steps_sql(&c), sql);
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
         }
 
         let id = p
@@ -7471,7 +7522,10 @@ mod tests {
             let tables = table_names(&c);
             assert!(tables.contains(&"workflow_step_usage".to_string()));
             assert!(has_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
             tables
         };
         assert!(p.get_run("r1").unwrap().is_some());
@@ -7482,7 +7536,10 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(table_names(&c), tables);
             assert!(has_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
         }
 
         p.record_step_usage("r1", "s1", 0, &usage(5, Some(0.5)), chrono::Utc::now())
@@ -7634,7 +7691,10 @@ mod tests {
             let tables = table_names(&c);
             assert!(tables.contains(&"workflow_run_waits".to_string()));
             assert!(has_waits_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
             tables
         };
         assert!(p.get_run("r1").unwrap().is_some());
@@ -7646,7 +7706,10 @@ mod tests {
             let c = conn.lock().unwrap();
             assert_eq!(table_names(&c), tables);
             assert!(has_waits_index(&c));
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
         }
     }
 
@@ -7717,7 +7780,10 @@ mod tests {
                     "{column}: {columns:?}"
                 );
             }
-            assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+            assert_eq!(
+                history_versions(&c),
+                vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            );
             columns
         };
         let run = p.get_run("r1").unwrap().expect("the run is kept");
@@ -7739,7 +7805,10 @@ mod tests {
         p.migrate().unwrap();
         let c = conn.lock().unwrap();
         assert_eq!(run_columns(&c), columns);
-        assert_eq!(history_versions(&c), vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        assert_eq!(
+            history_versions(&c),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+        );
     }
 
     /// A host-owned `workflow_runs` that already has the pause columns is left as it is.

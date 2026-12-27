@@ -417,7 +417,10 @@ fn with_two_retries_stop_other_failure_stop_uses_all_three_attempts(b: Backend) 
     let rows = h.agent_rows(&run_id);
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[0].failure_cause, Some(turn_limit()));
-    assert_eq!(rows[1].failure_cause, None, "the other failure has no cause");
+    assert_eq!(
+        rows[1].failure_cause, None,
+        "the other failure has no cause"
+    );
     assert!(rows[1]
         .step_error
         .as_deref()
@@ -439,7 +442,8 @@ fn with_no_retries_the_first_stop_fails_the_step(b: Backend) {
 
 fn other_failures_are_retried_as_before(b: Backend) {
     let h = Harness::new(Arc::clone(&b.p));
-    h.agent.set(&[Attempt::Other, Attempt::Other, Attempt::Other]);
+    h.agent
+        .set(&[Attempt::Other, Attempt::Other, Attempt::Other]);
     let (run_id, result) = h.start(&def_with(agent_call(2, None)));
 
     assert_eq!(h.agent.dispatches(), 3, "every retry is used");
@@ -475,7 +479,10 @@ fn an_on_fail_agent_runs_after_a_turn_limit_failure(b: Backend) {
     assert_eq!(h.agent.dispatches(), 2);
     let seen = h.fallback.inputs.lock().unwrap().clone();
     assert_eq!(seen.len(), 1, "the on_fail agent ran once");
-    assert_eq!(seen[0].get("failed_step").map(String::as_str), Some("agent"));
+    assert_eq!(
+        seen[0].get("failed_step").map(String::as_str),
+        Some("agent")
+    );
     assert_eq!(
         seen[0].get("failure_reason").map(String::as_str),
         Some(STOP_TEXT)
@@ -496,9 +503,7 @@ fn the_cause_survives_a_restart_of_the_engine_and_a_resume(b: Backend) {
     let h = Harness::new((b.reopen)());
     let rows = h.agent_rows(&run_id);
     assert_eq!(rows.len(), 2);
-    assert!(rows
-        .iter()
-        .all(|r| r.failure_cause == Some(turn_limit())));
+    assert!(rows.iter().all(|r| r.failure_cause == Some(turn_limit())));
     let stored = find_run_failure_cause(h.p.as_ref(), &run_id).expect("a stored cause");
     assert_eq!(stored.step_name.as_deref(), Some("agent"));
     assert_eq!(stored.error, STOP_TEXT);
@@ -547,7 +552,10 @@ fn a_pause_when_a_retry_is_due_keeps_the_turn_limit_count(b: Backend) {
     // would complete the step.
     h.agent.set(&[Attempt::Stop, Attempt::Stop, Attempt::Ok]);
     let mut state = h.state(&run_id, &def.name);
-    let paused = h.engine.run(&def, &mut state).expect("run returns a result");
+    let paused = h
+        .engine
+        .run(&def, &mut state)
+        .expect("run returns a result");
     assert!(
         paused.suspended.as_ref().is_some_and(|s| s.is_paused()),
         "{:?}",
@@ -556,13 +564,15 @@ fn a_pause_when_a_retry_is_due_keeps_the_turn_limit_count(b: Backend) {
     assert_eq!(h.agent.dispatches(), 1);
 
     let resumed = h.resume(&def, &run_id);
-    assert_eq!(h.agent.dispatches(), 2, "the second stop in a row fails the step");
+    assert_eq!(
+        h.agent.dispatches(),
+        2,
+        "the second stop in a row fails the step"
+    );
     assert_failed_with_turn_limit(&h, &run_id, &resumed);
     let rows = h.agent_rows(&run_id);
     assert_eq!(rows.len(), 2);
-    assert!(rows
-        .iter()
-        .all(|r| r.failure_cause == Some(turn_limit())));
+    assert!(rows.iter().all(|r| r.failure_cause == Some(turn_limit())));
 }
 
 fn a_parallel_call_stopped_twice_in_a_row_fails_with_the_cause(b: Backend) {
