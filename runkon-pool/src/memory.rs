@@ -169,6 +169,23 @@ impl InMemoryPoolStore {
     }
 }
 
+/// What `status` returns, read from `state` under the caller's lock.
+fn statuses_of(state: &State, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError> {
+    let pools = &state.pools;
+    let stored = pools
+        .iter()
+        .filter(|(_, s)| !s.is_empty())
+        .map(|(key, _)| key.clone());
+    state.capacities.statuses(now, stored, |key| {
+        Ok(pools.get(key).map_or_else(Default::default, |state| {
+            (
+                state.places.values().cloned().collect(),
+                state.waiters_in_order(),
+            )
+        }))
+    })
+}
+
 /// The current place matching `place`'s pool, holder, token and generation.
 fn current_place<'a>(
     pools: &'a mut BTreeMap<PoolKey, PoolState>,
@@ -466,23 +483,20 @@ impl PoolStore for InMemoryPoolStore {
 
     fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError> {
         let guard = self.lock()?;
-        let pools = &guard.pools;
-        let stored = pools
-            .iter()
-            .filter(|(_, s)| !s.is_empty())
-            .map(|(key, _)| key.clone());
-        guard.capacities.statuses(now, stored, |key| {
-            Ok(pools.get(key).map_or_else(Default::default, |state| {
-                (
-                    state.places.values().cloned().collect(),
-                    state.waiters_in_order(),
-                )
-            }))
-        })
+        statuses_of(&guard, now)
     }
 
     fn sizes(&self, now: DateTime<Utc>) -> Result<Vec<PoolSize>, PoolError> {
         Ok(self.lock()?.capacities.sizes(now))
+    }
+
+    /// Both under one lock, so they see the same state.
+    fn status_and_sizes(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<PoolStatus>, Vec<PoolSize>), PoolError> {
+        let guard = self.lock()?;
+        Ok((statuses_of(&guard, now)?, guard.capacities.sizes(now)))
     }
 
     fn set_capacity(

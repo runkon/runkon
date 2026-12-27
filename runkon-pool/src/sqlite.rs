@@ -4,7 +4,12 @@
 //! the count and the insert in `acquire` are atomic across connections and processes, not
 //! only across the threads sharing this store's connection.
 //!
-//! `status`, `sizes` and `grantable` only read, so each runs in one deferred transaction: it sees one
+//! [`SqlitePoolStore`] looks for tables and columns only until it has seen the current schema
+//! version (at open, in its own `migrate` or at a later call), and from then on runs none of
+//! those lookups.
+//!
+//! `status`, `sizes`, `status_and_sizes` and `grantable` only read, so each runs in one deferred
+//! transaction: it sees one
 //! committed state and never takes the write lock. In WAL mode they don't wait for a writer,
 //! nor a writer for them. [`SqlitePoolStore::open`] sets WAL mode; a host that passes its own
 //! connection to [`SqlitePoolStore::open_checked`] sets it itself, and without it a read can
@@ -20,6 +25,7 @@
 //! `docs/storage/pool-tables.md`.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
@@ -207,9 +213,10 @@ fn has_waiter_lease(conn: &Connection, op: &str) -> Result<bool, PoolError> {
 fn refuse_process_before_migration(
     conn: &Connection,
     op: &str,
+    schema: Schema,
     holder: &Holder,
 ) -> Result<bool, PoolError> {
-    let has_lease = has_waiter_lease(conn, op)?;
+    let has_lease = schema.waiter_lease(conn, op)?;
     if holder.is_process() && !has_lease {
         return Err(PoolError::backend(format!(
             "SQLite pool store: {op}: the pool schema is older than version 6, which \
@@ -260,18 +267,63 @@ pub fn raise_wake(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// [`raise_wake`] for this store's writes, with its error.
-fn raise_wake_in(conn: &Connection, op: &str) -> Result<(), PoolError> {
-    raise_wake(conn).map_err(db_err(op, "raise the wake counter"))
+/// [`raise_wake`] for this store's writes, with its error. On a current schema the
+/// counter's table is known to exist, so it is raised without looking for it.
+fn raise_wake_in(conn: &Connection, op: &str, schema: Schema) -> Result<(), PoolError> {
+    let raised = if schema.current {
+        conn.execute("UPDATE runkon_wake SET count = count + 1 WHERE id = 1", [])
+            .map(|_| ())
+    } else {
+        raise_wake(conn)
+    };
+    raised.map_err(db_err(op, "raise the wake counter"))
 }
 
 /// The wake counter of a SQLite database, read in a deferred transaction, so a read never
 /// takes the write lock. A database with no counter (not yet migrated) reads as 0.
 ///
+/// It looks for the counter's table until it finds it, and not after: the table is never
+/// dropped.
+///
 /// Open it with [`open`](Self::open), on a connection of its own: the reads, a few each
 /// second, then never wait for the mutex an engine's writes hold.
 pub struct SqliteWakeSignal {
     conn: Arc<Mutex<Connection>>,
+    /// Set once a read has found `runkon_wake`.
+    has_table: SchemaFlag,
+}
+
+/// A fact about a database's schema that a store has seen and that migrations never undo
+/// (a table exists, the version is current), so it looks it up until it finds it and not
+/// after. Only a store that reads the version for a caller, which sets it to what it reads,
+/// ever clears it.
+#[derive(Debug, Default)]
+pub struct SchemaFlag(AtomicBool);
+
+impl SchemaFlag {
+    /// A flag that starts as `seen`.
+    pub fn new(seen: bool) -> Self {
+        Self(AtomicBool::new(seen))
+    }
+
+    /// Whether the store has seen the fact.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Set the flag to `seen`.
+    pub fn set(&self, seen: bool) {
+        self.0.store(seen, Ordering::Relaxed);
+    }
+
+    /// Note what a lookup just found: set the flag when `found`, and leave it as it is
+    /// otherwise. Returns `found`.
+    pub fn note(&self, found: bool) -> bool {
+        if found {
+            self.set(true);
+        }
+        found
+    }
 }
 
 impl std::fmt::Debug for SqliteWakeSignal {
@@ -295,6 +347,7 @@ impl SqliteWakeSignal {
             .map_err(db_err(&op, "set busy_timeout"))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            has_table: SchemaFlag::default(),
         })
     }
 
@@ -302,9 +355,21 @@ impl SqliteWakeSignal {
     /// host shares between its stores. The reads then wait for that connection's mutex.
     /// It reads the counter once, so a connection that can't read fails here.
     pub fn open_checked(conn: Arc<Mutex<Connection>>) -> Result<Self, PoolError> {
-        let signal = Self { conn };
+        let signal = Self {
+            conn,
+            has_table: SchemaFlag::default(),
+        };
         signal.read("open_checked the wake signal")?;
         Ok(signal)
+    }
+
+    /// Whether the database has the counter's table, looked up only until it is found.
+    fn has_table(&self, conn: &Connection, op: &str) -> Result<bool, PoolError> {
+        if self.has_table.is_set() {
+            return Ok(true);
+        }
+        let found = has_wake_table(conn).map_err(db_err(op, "look for the table"))?;
+        Ok(self.has_table.note(found))
     }
 
     fn read(&self, op: &str) -> Result<u64, PoolError> {
@@ -313,7 +378,7 @@ impl SqliteWakeSignal {
             .lock()
             .map_err(|_| PoolError::backend("SqliteWakeSignal: mutex poisoned"))?;
         let tx = deferred(&conn, op)?;
-        let count: Option<i64> = if has_wake_table(&tx).map_err(db_err(op, "look for the table"))? {
+        let count: Option<i64> = if self.has_table(&tx, op)? {
             tx.query_row("SELECT count FROM runkon_wake WHERE id = 1", [], |r| {
                 r.get(0)
             })
@@ -466,8 +531,9 @@ fn place_of(
 type ByPool = BTreeMap<PoolKey, (Vec<Place>, Vec<Waiter>)>;
 
 /// Every pool with places or waiters: its places ordered by holder, and its waiters in
-/// grant order. Two queries, however many pools there are.
-fn places_and_waiters(conn: &Connection, op: &str) -> Result<ByPool, PoolError> {
+/// grant order. Two queries, however many pools there are. `has_lease` says whether the
+/// waiters have `lease_until`.
+fn places_and_waiters(conn: &Connection, op: &str, has_lease: bool) -> Result<ByPool, PoolError> {
     let places = query_all(
         conn,
         op,
@@ -485,7 +551,7 @@ fn places_and_waiters(conn: &Connection, op: &str) -> Result<ByPool, PoolError> 
         let (places, _) = by_pool.entry(place.pool.clone()).or_default();
         places.push(place);
     }
-    for (pool, waiters) in waiters_by_pool(conn, op, "", [])? {
+    for (pool, waiters) in waiters_by_pool(conn, op, has_lease, "", [])? {
         by_pool.entry(pool).or_default().1 = waiters;
     }
     Ok(by_pool)
@@ -651,7 +717,7 @@ fn grant_or_join(
     lease_until: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<Place>, PoolError> {
-    let waiters = waiters_in(tx, op, pool)?;
+    let waiters = waiters_in(tx, op, has_lease, pool)?;
     let free = capacity.saturating_sub(place_count(tx, op, pool)?);
     let waiter_lease = spec::waiter_lease(holder, lease_until);
     if spec::must_wait(holder, priority, now, waiter_lease, &waiters, free).is_none() {
@@ -662,19 +728,16 @@ fn grant_or_join(
 }
 
 /// The waiters that `filter` (a `WHERE` clause, or nothing for all of them) selects, by
-/// pool, each pool's in grant order. One query, besides the look for the lease column: on
-/// a database not yet migrated to version 6 no waiter has a lease.
+/// pool, each pool's in grant order. One query. `has_lease` says whether the waiters have
+/// `lease_until`: on a database not yet migrated to version 6 no waiter has a lease.
 fn waiters_by_pool(
     conn: &Connection,
     op: &str,
+    has_lease: bool,
     filter: &str,
     params: impl Params,
 ) -> Result<BTreeMap<PoolKey, Vec<Waiter>>, PoolError> {
-    let lease = if has_waiter_lease(conn, op)? {
-        "lease_until"
-    } else {
-        "NULL"
-    };
+    let lease = if has_lease { "lease_until" } else { "NULL" };
     let rows = query_all(
         conn,
         op,
@@ -701,9 +764,15 @@ fn waiters_by_pool(
     Ok(by_pool)
 }
 
-/// `pool`'s waiters, in grant order.
-fn waiters_in(conn: &Connection, op: &str, pool: &PoolKey) -> Result<Vec<Waiter>, PoolError> {
-    let mut by_pool = waiters_by_pool(conn, op, "WHERE pool = ?1", params![pool.as_str()])?;
+/// `pool`'s waiters, in grant order; `has_lease` as for [`waiters_by_pool`].
+fn waiters_in(
+    conn: &Connection,
+    op: &str,
+    has_lease: bool,
+    pool: &PoolKey,
+) -> Result<Vec<Waiter>, PoolError> {
+    let filter = "WHERE pool = ?1";
+    let mut by_pool = waiters_by_pool(conn, op, has_lease, filter, params![pool.as_str()])?;
     Ok(by_pool.remove(pool).unwrap_or_default())
 }
 
@@ -736,13 +805,14 @@ fn schema_versions(conn: &Connection, op: &str) -> Result<SchemaVersions, PoolEr
     })
 }
 
-/// Refuse a database whose pool schema is newer than this build's.
-fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), PoolError> {
+/// Refuse a database whose pool schema is newer than this build's, returning the versions
+/// it read.
+fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<SchemaVersions, PoolError> {
     let versions = schema_versions(conn, op)?;
     if versions.is_newer() {
         return Err(newer_schema_error(versions));
     }
-    Ok(())
+    Ok(versions)
 }
 
 /// Whether the database has the capacity table (it was migrated to version 2 or later).
@@ -808,12 +878,17 @@ fn add_override_until(conn: &Connection, op: &str) -> Result<(), PoolError> {
 /// and never touches an override except to clear the one of a key it records as unlimited.
 /// On a database not yet migrated to version 5 it records the defaults only, so every pool
 /// stays limited there until `migrate` runs.
-fn record_defaults(conn: &Connection, op: &str, specs: &[PoolSpec]) -> Result<(), PoolError> {
+fn record_defaults(
+    conn: &Connection,
+    op: &str,
+    schema: Schema,
+    specs: &[PoolSpec],
+) -> Result<(), PoolError> {
     // Two statement forms, kept apart on purpose. The older one is for a database not yet
     // migrated to version 5: it has no `unlimited`, `external` or `override_until` columns,
     // so it can only record the defaults. The version 5 form also records those flags and
     // clears the override of a key recorded as unlimited.
-    let with_unlimited = has_unlimited_columns(conn, op)?;
+    let with_unlimited = schema.unlimited(conn, op)?;
     let sql = if with_unlimited {
         "INSERT INTO runkon_pool_specs \
          (key, default_capacity, override_capacity, override_until, unlimited, external) \
@@ -849,16 +924,21 @@ fn record_defaults(conn: &Connection, op: &str, specs: &[PoolSpec]) -> Result<()
 /// transaction. On a database not yet migrated it changes nothing, so opening never
 /// creates a table. With no specs there is nothing to record, so it doesn't take the
 /// write lock.
-fn record_open_defaults(conn: &Connection, op: &str, specs: &[PoolSpec]) -> Result<(), PoolError> {
+fn record_open_defaults(
+    conn: &Connection,
+    op: &str,
+    schema: Schema,
+    specs: &[PoolSpec],
+) -> Result<(), PoolError> {
     if specs.is_empty() {
         return Ok(());
     }
     // The table is never dropped, so once it exists it stays.
-    if !has_specs_table(conn, op)? {
+    if !schema.specs_table(conn, op)? {
         return Ok(());
     }
     let tx = immediate(conn, op)?;
-    record_defaults(&tx, op, specs)?;
+    record_defaults(&tx, op, schema, specs)?;
     tx.commit().map_err(db_err(op, "commit"))
 }
 
@@ -894,20 +974,25 @@ fn override_from(
 /// Every stored capacity row. On a version 2 database not yet migrated, which can't store a
 /// time limit, no override has one, and on one not yet migrated to version 5 every row is
 /// limited.
-fn stored_capacities(conn: &Connection, op: &str) -> Result<Capacities, PoolError> {
-    read_capacities(conn, op, false)
+fn stored_capacities(conn: &Connection, op: &str, schema: Schema) -> Result<Capacities, PoolError> {
+    read_capacities(conn, op, schema, false)
 }
 
 /// Every stored capacity row, as [`stored_capacities`] reads them. With `lenient`, a time
 /// limit that can't be read counts as none instead of failing, so `set_capacity` can still
 /// check whether a pool is unlimited, and then write a good one over it.
-fn read_capacities(conn: &Connection, op: &str, lenient: bool) -> Result<Capacities, PoolError> {
-    let until = if has_override_until(conn, op)? {
+fn read_capacities(
+    conn: &Connection,
+    op: &str,
+    schema: Schema,
+    lenient: bool,
+) -> Result<Capacities, PoolError> {
+    let until = if schema.override_until(conn, op)? {
         "override_until"
     } else {
         "NULL"
     };
-    let kinds = if has_unlimited_columns(conn, op)? {
+    let kinds = if schema.unlimited(conn, op)? {
         "unlimited, external"
     } else {
         "0, 0"
@@ -951,6 +1036,19 @@ fn read_capacities(conn: &Connection, op: &str, lenient: bool) -> Result<Capacit
     Ok(Capacities::from_rows(rows))
 }
 
+/// What `status` returns, from the capacities in force and the pools `by_pool` read in
+/// the same transaction.
+fn statuses_from(
+    capacities: &Capacities,
+    now: DateTime<Utc>,
+    mut by_pool: ByPool,
+) -> Result<Vec<PoolStatus>, PoolError> {
+    let stored: Vec<PoolKey> = by_pool.keys().cloned().collect();
+    capacities.statuses(now, stored, |key| {
+        Ok(by_pool.remove(key).unwrap_or_default())
+    })
+}
+
 /// Start a `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock up front so a
 /// read-then-write in one method can't interleave with another connection's.
 fn immediate<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, PoolError> {
@@ -964,6 +1062,41 @@ fn immediate<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, Pool
 fn deferred<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, PoolError> {
     Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
         .map_err(db_err(op, "begin transaction"))
+}
+
+/// What one call knows of the schema before it reads or writes. On a database at
+/// [`POOL_SCHEMA_VERSION`] (`current`) every table and column is there, so no fact needs
+/// SQL. On an older one each fact is looked up as the call needs it, as before.
+#[derive(Debug, Clone, Copy)]
+struct Schema {
+    current: bool,
+}
+
+impl Schema {
+    /// A database at [`POOL_SCHEMA_VERSION`]: every table and column exists.
+    const CURRENT: Self = Self { current: true };
+    /// A database at an older version, or one never migrated: each fact is looked up.
+    const PROBE: Self = Self { current: false };
+
+    /// Whether the database has `runkon_pool_specs` ([`has_specs_table`]).
+    fn specs_table(self, conn: &Connection, op: &str) -> Result<bool, PoolError> {
+        Ok(self.current || has_specs_table(conn, op)?)
+    }
+
+    /// Whether the specs have `override_until` ([`has_override_until`]).
+    fn override_until(self, conn: &Connection, op: &str) -> Result<bool, PoolError> {
+        Ok(self.current || has_override_until(conn, op)?)
+    }
+
+    /// Whether the specs have `unlimited` and `external` ([`has_unlimited_columns`]).
+    fn unlimited(self, conn: &Connection, op: &str) -> Result<bool, PoolError> {
+        Ok(self.current || has_unlimited_columns(conn, op)?)
+    }
+
+    /// Whether the waiters have `lease_until` ([`has_waiter_lease`]).
+    fn waiter_lease(self, conn: &Connection, op: &str) -> Result<bool, PoolError> {
+        Ok(self.current || has_waiter_lease(conn, op)?)
+    }
 }
 
 /// A [`PoolStore`] on SQLite.
@@ -987,6 +1120,15 @@ fn deferred<'c>(conn: &'c Connection, op: &str) -> Result<Transaction<'c>, PoolE
 /// [`Holder::Process`] fails with [`PoolError::Backend`] until `migrate` runs; runs and
 /// queue items work as before.
 ///
+/// The store works its schema out once. The check at open, a later version read and the
+/// store's own [`SchemaStore::migrate`] note when the database is at
+/// [`POOL_SCHEMA_VERSION`], and from then on no call looks for a table or column. Until
+/// then each call reads the version first, in its own transaction, and looks up only what
+/// an older version may lack, so a database another process or store migrates is noticed
+/// at this store's next call. A newer build migrating the database past this one later
+/// isn't noticed, as before: migrations only add tables and columns, so this build's SQL
+/// still runs.
+///
 /// ```rust,no_run
 /// use runkon_pool::{PoolSpec, SchemaStore, SqlitePoolStore};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1004,6 +1146,10 @@ pub struct SqlitePoolStore {
     specs: Vec<PoolSpec>,
     /// The same specs as capacities, used when the database has no capacity table yet.
     defaults: Capacities,
+    /// Set once a version read has found [`POOL_SCHEMA_VERSION`]. Migrations never drop a
+    /// table or column, so only [`SchemaStore::schema_version`], which sets it to what it
+    /// reads, ever clears it.
+    schema_current: SchemaFlag,
 }
 
 impl std::fmt::Debug for SqlitePoolStore {
@@ -1078,24 +1224,71 @@ impl SqlitePoolStore {
             conn: connect()?,
             specs,
             defaults,
+            schema_current: SchemaFlag::default(),
         })
     }
 
-    /// What every open does: refuse a newer schema, then record the specs as defaults.
+    /// What every open does: refuse a newer schema, then record the specs as defaults. The
+    /// versions it reads also say whether the schema is current, so the first call doesn't
+    /// read them again.
     fn checked(self, op: &str) -> Result<Self, PoolError> {
         {
             let conn = self.lock()?;
-            refuse_newer_schema(&conn, op)?;
-            record_open_defaults(&conn, op, &self.specs)?;
+            let versions = refuse_newer_schema(&conn, op)?;
+            let schema = self.note_versions(versions);
+            record_open_defaults(&conn, op, schema, &self.specs)?;
         }
         Ok(self)
     }
 
+    /// Note `versions`, just read: set the flag when they are current, and return what the
+    /// caller may assume of the schema.
+    fn note_versions(&self, versions: SchemaVersions) -> Schema {
+        if self.schema_current.note(versions.is_current()) {
+            Schema::CURRENT
+        } else {
+            Schema::PROBE
+        }
+    }
+
+    /// What this call may assume of the schema, worked out inside its transaction: no SQL
+    /// once the store has seen the current version, and otherwise a read of the version,
+    /// which notices a migration made since the last call.
+    fn schema(&self, conn: &Connection, op: &str) -> Result<Schema, PoolError> {
+        if self.schema_current.is_set() {
+            return Ok(Schema::CURRENT);
+        }
+        Ok(self.note_versions(schema_versions(conn, op)?))
+    }
+
+    /// One deferred transaction that reads the places, the waiters and the capacities once,
+    /// and gives the statuses and the sizes from that one reading.
+    fn read_status(
+        &self,
+        op: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<PoolStatus>, Vec<PoolSize>), PoolError> {
+        let conn = self.lock()?;
+        let tx = deferred(&conn, op)?;
+        let schema = self.schema(&tx, op)?;
+        let by_pool = places_and_waiters(&tx, op, schema.waiter_lease(&tx, op)?)?;
+        let capacities = self.capacities(&tx, op, schema)?;
+        let statuses = statuses_from(&capacities, now, by_pool)?;
+        let sizes = capacities.sizes(now);
+        tx.commit().map_err(db_err(op, "commit"))?;
+        Ok((statuses, sizes))
+    }
+
     /// The capacities in force, read inside the caller's transaction: the stored rows, or
     /// the specs given at open when the database has no capacity table yet.
-    fn capacities(&self, conn: &Connection, op: &str) -> Result<Capacities, PoolError> {
-        if has_specs_table(conn, op)? {
-            stored_capacities(conn, op)
+    fn capacities(
+        &self,
+        conn: &Connection,
+        op: &str,
+        schema: Schema,
+    ) -> Result<Capacities, PoolError> {
+        if schema.specs_table(conn, op)? {
+            stored_capacities(conn, op, schema)
         } else {
             Ok(self.defaults.clone())
         }
@@ -1107,10 +1300,11 @@ impl SqlitePoolStore {
         &self,
         conn: &Connection,
         op: &str,
+        schema: Schema,
         pool: &PoolKey,
         now: DateTime<Utc>,
     ) -> Result<(Capacities, u32), PoolError> {
-        let capacities = self.capacities(conn, op)?;
+        let capacities = self.capacities(conn, op, schema)?;
         let capacity = capacities.capacity_for(pool, now)?;
         Ok((capacities, capacity))
     }
@@ -1137,9 +1331,10 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("acquire in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        let schema = self.schema(&tx, &op)?;
         // An unknown pool returns here, and dropping the transaction rolls it back.
-        let (capacities, capacity) = self.capacity_of(&tx, &op, pool, now)?;
-        let has_lease = refuse_process_before_migration(&tx, &op, holder)?;
+        let (capacities, capacity) = self.capacity_of(&tx, &op, schema, pool, now)?;
+        let has_lease = refuse_process_before_migration(&tx, &op, schema, holder)?;
 
         if let Some(place) = place_of(&tx, &op, pool, holder)? {
             tx.commit().map_err(db_err(&op, "commit"))?;
@@ -1175,8 +1370,9 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("reacquire in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        let (capacities, capacity) = self.capacity_of(&tx, &op, pool, now)?;
-        let has_lease = refuse_process_before_migration(&tx, &op, holder)?;
+        let schema = self.schema(&tx, &op)?;
+        let (capacities, capacity) = self.capacity_of(&tx, &op, schema, pool, now)?;
+        let has_lease = refuse_process_before_migration(&tx, &op, schema, holder)?;
 
         if let Some(held) = place_of(&tx, &op, pool, holder)? {
             if spec::keeps_place(place_count(&tx, &op, pool)?, capacity) {
@@ -1231,9 +1427,10 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("reinstate in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        let schema = self.schema(&tx, &op)?;
         // Only whether the pool is known: its size doesn't matter here.
-        let (capacities, _) = self.capacity_of(&tx, &op, pool, now)?;
-        refuse_process_before_migration(&tx, &op, holder).map(|_| ())?;
+        let (capacities, _) = self.capacity_of(&tx, &op, schema, pool, now)?;
+        refuse_process_before_migration(&tx, &op, schema, holder).map(|_| ())?;
         let place = match place_of(&tx, &op, pool, holder)? {
             Some(held) => {
                 tx.execute(
@@ -1269,6 +1466,7 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("renew in pool {}", place.pool);
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        let schema = self.schema(&tx, &op)?;
         let changed = tx
             .execute(
                 "UPDATE runkon_pool_places SET lease_until = ?1 \
@@ -1292,7 +1490,7 @@ impl PoolStore for SqlitePoolStore {
                 "{op}: a renewed place vanished inside its transaction"
             ))
         })?;
-        let updated = self.capacities(&tx, &op)?.mark(updated, now);
+        let updated = self.capacities(&tx, &op, schema)?.mark(updated, now);
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(Fenced::Applied(updated))
     }
@@ -1316,7 +1514,7 @@ impl PoolStore for SqlitePoolStore {
             )
             .map_err(db_err(&op, "delete the place"))?;
         if changed > 0 {
-            raise_wake_in(&tx, &op)?;
+            raise_wake_in(&tx, &op, self.schema(&tx, &op)?)?;
         }
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(if changed == 0 {
@@ -1339,8 +1537,9 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("join in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        self.capacity_of(&tx, &op, pool, now)?;
-        let has_lease = refuse_process_before_migration(&tx, &op, holder)?;
+        let schema = self.schema(&tx, &op)?;
+        self.capacity_of(&tx, &op, schema, pool, now)?;
+        let has_lease = refuse_process_before_migration(&tx, &op, schema, holder)?;
         if place_of(&tx, &op, pool, holder)?.is_some() {
             tx.commit().map_err(db_err(&op, "commit"))?;
             return Ok(false);
@@ -1370,8 +1569,9 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("renew_wait in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        self.capacity_of(&tx, &op, pool, now)?;
-        refuse_process_before_migration(&tx, &op, holder).map(|_| ())?;
+        let schema = self.schema(&tx, &op)?;
+        self.capacity_of(&tx, &op, schema, pool, now)?;
+        refuse_process_before_migration(&tx, &op, schema, holder).map(|_| ())?;
         let renewed = set_waiter_lease(&tx, &op, pool, holder, Some(sqlite_time(until)))?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(renewed)
@@ -1388,7 +1588,8 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("transfer in pool {}", place.pool);
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        refuse_process_before_migration(&tx, &op, to).map(|_| ())?;
+        let schema = self.schema(&tx, &op)?;
+        refuse_process_before_migration(&tx, &op, schema, to).map(|_| ())?;
         let current = place_of(&tx, &op, &place.pool, &place.holder)?;
         if !current.is_some_and(|c| c.token == place.token && c.generation == place.generation) {
             tx.commit().map_err(db_err(&op, "commit"))?;
@@ -1410,7 +1611,7 @@ impl PoolStore for SqlitePoolStore {
             granted_at: spec::truncate(now),
             external: false,
         };
-        let moved = self.capacities(&tx, &op)?.mark(moved, now);
+        let moved = self.capacities(&tx, &op, schema)?.mark(moved, now);
         remove_waiter(&tx, &op, &place.pool, to)?;
         // Re-key the row in place, so the pool's count of places never changes and the
         // (pool, holder_kind, holder_id) key stays unique: `to` holds no place here.
@@ -1470,7 +1671,8 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("set_priority in pool {pool}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
-        self.capacity_of(&tx, &op, pool, now)?;
+        let schema = self.schema(&tx, &op)?;
+        self.capacity_of(&tx, &op, schema, pool, now)?;
         let changed = tx
             .execute(
                 "UPDATE runkon_pool_waiters SET priority = ?4 \
@@ -1486,9 +1688,10 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("grantable in pool {pool}");
         let conn = self.lock()?;
         let tx = deferred(&conn, &op)?;
-        let (_, capacity) = self.capacity_of(&tx, &op, pool, now)?;
+        let schema = self.schema(&tx, &op)?;
+        let (_, capacity) = self.capacity_of(&tx, &op, schema, pool, now)?;
         let free = capacity.saturating_sub(place_count(&tx, &op, pool)?) as usize;
-        let waiters = waiters_in(&tx, &op, pool)?;
+        let waiters = waiters_in(&tx, &op, schema.waiter_lease(&tx, &op)?, pool)?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(waiters.into_iter().take(free).map(|w| w.holder).collect())
     }
@@ -1499,6 +1702,7 @@ impl PoolStore for SqlitePoolStore {
         let op = "reap_expired";
         let conn = self.lock()?;
         let tx = immediate(&conn, op)?;
+        let schema = self.schema(&tx, op)?;
         let rows = query_all(
             &tx,
             op,
@@ -1510,7 +1714,7 @@ impl PoolStore for SqlitePoolStore {
             params![now],
             read_place_row,
         )?;
-        let capacities = self.capacities(&tx, op)?;
+        let capacities = self.capacities(&tx, op, schema)?;
         let reaped = rows
             .into_iter()
             .map(|row| Ok(capacities.mark(place_from(row)?, now_at)))
@@ -1522,7 +1726,7 @@ impl PoolStore for SqlitePoolStore {
             )
             .map_err(db_err(op, "delete expired places"))?;
         // A process waiter whose lease ran out leaves the line; one with no lease never does.
-        let waiters_deleted = if has_waiter_lease(&tx, op)? {
+        let waiters_deleted = if schema.waiter_lease(&tx, op)? {
             tx.execute(
                 "DELETE FROM runkon_pool_waiters \
                  WHERE lease_until IS NOT NULL AND lease_until < ?1",
@@ -1533,31 +1737,33 @@ impl PoolStore for SqlitePoolStore {
             0
         };
         if deleted > 0 || waiters_deleted > 0 {
-            raise_wake_in(&tx, op)?;
+            raise_wake_in(&tx, op, schema)?;
         }
         tx.commit().map_err(db_err(op, "commit"))?;
         Ok(reaped)
     }
 
     fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError> {
-        let op = "status";
-        let conn = self.lock()?;
-        let tx = deferred(&conn, op)?;
-        let mut by_pool = places_and_waiters(&tx, op)?;
-        let stored: Vec<PoolKey> = by_pool.keys().cloned().collect();
-        let load = |key: &PoolKey| Ok(by_pool.remove(key).unwrap_or_default());
-        let out = self.capacities(&tx, op)?.statuses(now, stored, load)?;
-        tx.commit().map_err(db_err(op, "commit"))?;
-        Ok(out)
+        Ok(self.read_status("status", now)?.0)
     }
 
     fn sizes(&self, now: DateTime<Utc>) -> Result<Vec<PoolSize>, PoolError> {
         let op = "sizes";
         let conn = self.lock()?;
         let tx = deferred(&conn, op)?;
-        let sizes = self.capacities(&tx, op)?.sizes(now);
+        let schema = self.schema(&tx, op)?;
+        let sizes = self.capacities(&tx, op, schema)?.sizes(now);
         tx.commit().map_err(db_err(op, "commit"))?;
         Ok(sizes)
+    }
+
+    /// One deferred transaction that reads the places, the waiters and the capacities once,
+    /// and gives both answers from that one reading.
+    fn status_and_sizes(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<PoolStatus>, Vec<PoolSize>), PoolError> {
+        self.read_status("status_and_sizes", now)
     }
 
     fn set_capacity(
@@ -1572,8 +1778,9 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("set_capacity of {key}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        let schema = self.schema(&tx, &op)?;
         // Refuses an unlimited pool, before anything is written, on a copy of the rows.
-        read_capacities(&tx, &op, true)?.set_override(key, capacity, until, now)?;
+        read_capacities(&tx, &op, schema, true)?.set_override(key, capacity, until, now)?;
         tx.execute(
             "INSERT INTO runkon_pool_specs \
              (key, default_capacity, override_capacity, override_until) \
@@ -1584,7 +1791,7 @@ impl PoolStore for SqlitePoolStore {
         )
         .map_err(db_err(&op, "write the override"))?;
         // Any new size may let a waiter in, or costs one idle poll when it is smaller.
-        raise_wake_in(&tx, &op)?;
+        raise_wake_in(&tx, &op, schema)?;
         tx.commit().map_err(db_err(&op, "commit"))
     }
 
@@ -1593,9 +1800,10 @@ impl PoolStore for SqlitePoolStore {
         let op = format!("reset_capacity of {key}");
         let conn = self.lock()?;
         let tx = immediate(&conn, &op)?;
+        let schema = self.schema(&tx, &op)?;
         // An override past its time limit is removed too, but there was none in force. An
         // unlimited pool is refused here, before anything is written.
-        let had = stored_capacities(&tx, &op)?.clear_override(key, now)?;
+        let had = stored_capacities(&tx, &op, schema)?.clear_override(key, now)?;
         // A row with no default is deleted rather than updated: the table's CHECK
         // refuses a row with neither value.
         tx.execute(
@@ -1611,7 +1819,7 @@ impl PoolStore for SqlitePoolStore {
         )
         .map_err(db_err(&op, "clear the override"))?;
         if had {
-            raise_wake_in(&tx, &op)?;
+            raise_wake_in(&tx, &op, schema)?;
         }
         tx.commit().map_err(db_err(&op, "commit"))?;
         Ok(had)
@@ -1621,7 +1829,11 @@ impl PoolStore for SqlitePoolStore {
 impl SchemaStore for SqlitePoolStore {
     fn schema_version(&self) -> Result<SchemaVersions, PoolError> {
         let conn = self.lock()?;
-        schema_versions(&conn, "schema_version")
+        let versions = schema_versions(&conn, "schema_version")?;
+        // What it finds, either way: a database whose version went back (a test rolling
+        // one back by hand) is looked up again from the next call.
+        self.schema_current.set(versions.is_current());
+        Ok(versions)
     }
 
     /// Refuse a newer schema, then create the tables (the wake counter's `runkon_wake`
@@ -1652,8 +1864,11 @@ impl SchemaStore for SqlitePoolStore {
             )
             .map_err(db_err(op, "record the schema version"))?;
         }
-        record_defaults(&tx, op, &self.specs)?;
-        tx.commit().map_err(db_err(op, "commit"))
+        // Every table and column now exists.
+        record_defaults(&tx, op, Schema::CURRENT, &self.specs)?;
+        tx.commit().map_err(db_err(op, "commit"))?;
+        self.schema_current.set(true);
+        Ok(())
     }
 }
 
@@ -2413,14 +2628,17 @@ mod tests {
     fn a_stored_capacity_out_of_range_is_a_backend_error() {
         let conn = shared();
         let store = held_and_waited(&conn);
-        // The CHECK keeps a capacity in range; drop it to simulate a foreign writer.
+        // The CHECK keeps a capacity in range; drop it to simulate a foreign writer. The
+        // columns stay those of the current version, which the store has seen.
         conn.lock()
             .unwrap()
             .execute_batch(
                 "DROP TABLE runkon_pool_specs; \
                  CREATE TABLE runkon_pool_specs (key TEXT PRIMARY KEY, \
-                 default_capacity INTEGER, override_capacity INTEGER); \
-                 INSERT INTO runkon_pool_specs VALUES ('agent', -1, NULL);",
+                 default_capacity INTEGER, override_capacity INTEGER, override_until TEXT, \
+                 unlimited INTEGER NOT NULL DEFAULT 0, external INTEGER NOT NULL DEFAULT 0); \
+                 INSERT INTO runkon_pool_specs (key, default_capacity, override_capacity) \
+                 VALUES ('agent', -1, NULL);",
             )
             .unwrap();
         let msg = message(store.grantable(&PoolKey::new("agent"), t0()));
@@ -2628,8 +2846,6 @@ mod tests {
 
     #[test]
     fn status_sees_a_concurrent_move_whole_or_not_at_all() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
         let dir = tempfile::tempdir().unwrap();
         let path = wal_database(&dir);
         let store = SqlitePoolStore::open(&path, vec![]).unwrap();
@@ -2767,6 +2983,221 @@ mod tests {
             assert_eq!((s.places.len(), s.waiters.len()), (1, 1), "{}", s.pool);
         }
         STATEMENTS.get()
+    }
+
+    use runkon_test_support::sql::traced;
+
+    /// The statements that look at the schema rather than the rows: a look for a table or
+    /// a column, or a read of the schema version.
+    fn schema_lookups(sql: &[String]) -> Vec<&str> {
+        sql.iter()
+            .map(String::as_str)
+            .filter(|s| {
+                s.contains("sqlite_master")
+                    || s.contains("table_info")
+                    || s.contains("runkon_pool_schema_versions")
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_second_call_on_an_opened_store_looks_up_no_table_or_column() {
+        let conn = shared();
+        let store = held_and_waited(&conn);
+        store.status(t0()).unwrap();
+        let agent = PoolKey::new("agent");
+        let (_, sql) = traced(&conn, || {
+            store.status(t0()).unwrap();
+            store.sizes(t0()).unwrap();
+            store.status_and_sizes(t0()).unwrap();
+            store.grantable(&agent, t0()).unwrap();
+            assert!(acquire(&store, "c").unwrap().is_none());
+            assert!(store
+                .join(&agent, &process(), 0, Some(Duration::seconds(30)), t0())
+                .unwrap());
+            store.reap_expired(t0()).unwrap();
+            let held = acquire(&store, "a").unwrap().expect("a holds the place");
+            assert_eq!(store.release(&held).unwrap(), Fenced::Applied(()));
+        });
+        assert!(sql.len() > 10, "the statements are traced: {sql:#?}");
+        assert_eq!(schema_lookups(&sql), Vec::<&str>::new(), "{sql:#?}");
+        assert_eq!(
+            wake_counts(&conn),
+            vec![1],
+            "the release raised the counter"
+        );
+    }
+
+    #[test]
+    fn the_first_read_after_opening_a_migrated_database_looks_up_nothing() {
+        let conn = shared();
+        held_and_waited(&conn);
+        let store = SqlitePoolStore::open_checked(Arc::clone(&conn), vec![]).unwrap();
+        let (status, sql) = traced(&conn, || store.status(t0()).unwrap());
+        assert_eq!(status[0].waiters.len(), 1);
+        assert_eq!(schema_lookups(&sql), Vec::<&str>::new(), "{sql:#?}");
+    }
+
+    #[test]
+    fn status_and_sizes_runs_one_transaction_that_reads_the_capacities_once() {
+        let conn = shared();
+        let store = held_and_waited(&conn);
+        let ((status, sizes), sql) = traced(&conn, || store.status_and_sizes(t0()).unwrap());
+        assert_eq!(status, store.status(t0()).unwrap());
+        assert_eq!(sizes, store.sizes(t0()).unwrap());
+        let specs = sql.iter().filter(|s| s.contains("runkon_pool_specs"));
+        assert_eq!(specs.count(), 1, "{sql:#?}");
+        let begins = sql.iter().filter(|s| s.starts_with("BEGIN"));
+        assert_eq!(begins.count(), 1, "{sql:#?}");
+        assert_eq!(
+            sql.len(),
+            5,
+            "begin, places, waiters, specs, commit: {sql:#?}"
+        );
+    }
+
+    #[test]
+    fn an_unmigrated_version_5_database_reads_as_before() {
+        let conn = version_5_database();
+        let store = SqlitePoolStore::open_checked(Arc::clone(&conn), vec![]).unwrap();
+        let ((status, sizes), sql) = traced(&conn, || store.status_and_sizes(t0()).unwrap());
+        // No `lease_until` to look at: the store still looks for it.
+        assert!(
+            sql.iter()
+                .any(|s| s.contains("pragma_table_info('runkon_pool_waiters')")),
+            "{sql:#?}"
+        );
+        assert_eq!(status, store.status(t0()).unwrap());
+        assert_eq!(sizes, store.sizes(t0()).unwrap());
+        let pools: Vec<_> = status
+            .iter()
+            .map(|s| (s.pool.as_str(), s.capacity, s.places.len()))
+            .collect();
+        assert_eq!(pools, [("agent", Some(1), 1), ("check", Some(2), 1)]);
+        let waiters: Vec<_> = status
+            .iter()
+            .flat_map(|s| &s.waiters)
+            .map(|w| (w.holder.clone(), w.lease_until))
+            .collect();
+        assert_eq!(
+            waiters,
+            [
+                (Holder::run("b", "step"), None),
+                (Holder::queue_item("q2", "merge"), None),
+            ]
+        );
+        let keys: Vec<_> = sizes
+            .iter()
+            .map(|s| (s.key.as_str(), s.capacity, s.unlimited))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("agent", Some(1), false),
+                ("check", Some(2), false),
+                ("lane:*", Some(4), false),
+            ]
+        );
+        let msg = message(store.join(
+            &PoolKey::new("agent"),
+            &process(),
+            0,
+            Some(Duration::seconds(30)),
+            t0(),
+        ));
+        assert!(msg.contains("run SchemaStore::migrate first"), "{msg}");
+    }
+
+    #[test]
+    fn an_unmigrated_version_1_database_is_sized_by_the_open_specs_as_before() {
+        let conn = shared();
+        conn.lock().unwrap().execute_batch(V1_DDL).unwrap();
+        let store = SqlitePoolStore::open_checked(
+            Arc::clone(&conn),
+            vec![PoolSpec::new("agent", 1), PoolSpec::new("merge:*", 2)],
+        )
+        .unwrap();
+        assert!(acquire(&store, "a").unwrap().is_some());
+        assert!(acquire(&store, "b").unwrap().is_none());
+        let ((status, sizes), sql) = traced(&conn, || store.status_and_sizes(t0()).unwrap());
+        // No `runkon_pool_specs`: the store still looks for it, and reads no row of it.
+        assert!(
+            sql.iter().any(|s| s.contains("name = 'runkon_pool_specs'")),
+            "{sql:#?}"
+        );
+        assert!(
+            !sql.iter().any(|s| s.contains("FROM runkon_pool_specs")),
+            "{sql:#?}"
+        );
+        assert_eq!(status, store.status(t0()).unwrap());
+        assert_eq!(sizes, store.sizes(t0()).unwrap());
+        assert_eq!(status.len(), 1, "{status:?}");
+        assert_eq!(
+            (status[0].capacity, status[0].default_capacity),
+            (Some(1), Some(1))
+        );
+        assert_eq!(status[0].waiters[0].holder, Holder::run("b", "step"));
+        let keys: Vec<_> = sizes.iter().map(|s| (s.key.as_str(), s.capacity)).collect();
+        assert_eq!(keys, [("agent", Some(1)), ("merge:*", Some(2))]);
+        let msg = message(store.set_capacity(&PoolKey::new("agent"), 3, None, t0()));
+        assert!(msg.contains("set_capacity of agent: "), "{msg}");
+    }
+
+    #[test]
+    fn a_store_notices_a_migration_another_store_made() {
+        let conn = version_5_database();
+        let first = SqlitePoolStore::open_checked(Arc::clone(&conn), vec![]).unwrap();
+        let agent = PoolKey::new("agent");
+        let lease = Duration::seconds(30);
+        let msg = message(first.join(&agent, &process(), 0, Some(lease), t0()));
+        assert!(msg.contains("older than version 6"), "{msg}");
+
+        let second = first
+            .reopen(vec![PoolSpec::new("net:*", 0).unlimited()])
+            .unwrap();
+        second.migrate().unwrap();
+
+        // The first store sees version 6 at its next call, without opening again.
+        assert!(first
+            .join(&agent, &process(), 0, Some(lease), t0())
+            .unwrap());
+        let status = first.status(t0()).unwrap();
+        let waiter = status[0]
+            .waiters
+            .iter()
+            .find(|w| w.holder == process())
+            .expect("the process waits");
+        assert_eq!(waiter.lease_until, Some(t0() + lease));
+        let net = first
+            .sizes(t0())
+            .unwrap()
+            .into_iter()
+            .find(|s| s.key.as_str() == "net:*")
+            .expect("the second store's spec");
+        assert!(net.unlimited, "{net:?}");
+        let (_, sql) = traced(&conn, || first.status(t0()).unwrap());
+        assert_eq!(schema_lookups(&sql), Vec::<&str>::new(), "{sql:#?}");
+    }
+
+    #[test]
+    fn a_wake_signal_stops_looking_for_its_table_once_found() {
+        use crate::wake::WakeSignal;
+        let conn = shared();
+        let signal = SqliteWakeSignal::open_checked(Arc::clone(&conn)).unwrap();
+        let (count, sql) = traced(&conn, || signal.wake_count().unwrap());
+        assert_eq!(count, 0, "no counter yet");
+        assert!(
+            sql.iter().any(|s| s.contains("sqlite_master")),
+            "it looks while the table is missing: {sql:#?}"
+        );
+
+        let store = held_and_waited(&conn);
+        assert_eq!(signal.wake_count().unwrap(), 0);
+        let held = acquire(&store, "a").unwrap().expect("a holds the place");
+        assert_eq!(store.release(&held).unwrap(), Fenced::Applied(()));
+        let (count, sql) = traced(&conn, || signal.wake_count().unwrap());
+        assert_eq!(count, 1);
+        assert_eq!(schema_lookups(&sql), Vec::<&str>::new(), "{sql:#?}");
     }
 
     #[test]
