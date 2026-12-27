@@ -5091,7 +5091,8 @@ mod tests {
                 progress TEXT,
                 last_output_at TEXT,
                 script_file TEXT,
-                script_layer TEXT
+                script_layer TEXT,
+                failure_cause TEXT
             );
             INSERT INTO workflow_runs (id, generation) VALUES ('run-1', 1);
             INSERT INTO workflow_run_steps (id, workflow_run_id, status) VALUES ('step-1', 'run-1', 'running');",
