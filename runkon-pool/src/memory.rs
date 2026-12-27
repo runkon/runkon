@@ -482,7 +482,8 @@ impl PoolStore for InMemoryPoolStore {
     }
 
     fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError> {
-        statuses_of(&self.lock()?, now)
+        let guard = self.lock()?;
+        statuses_of(&guard, now)
     }
 
     fn sizes(&self, now: DateTime<Utc>) -> Result<Vec<PoolSize>, PoolError> {
