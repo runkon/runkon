@@ -12,7 +12,7 @@ use runkon_runtimes::headless::{
 use runkon_runtimes::permission::PermissionMode;
 use runkon_runtimes::process_utils;
 use runkon_runtimes::run::RunHandle;
-use runkon_runtimes::runtime::{AgentRuntime, PollError, RuntimeRequest};
+use runkon_runtimes::runtime::{fail_turn_cap, AgentRuntime, PollError, RuntimeRequest};
 use runkon_runtimes::tracker::{RunEventSink, RunTracker, RuntimeEvent};
 
 /// Per-spawn data passed to the injected argv builder.
@@ -615,20 +615,13 @@ fn poll_unix(
             }
             Err(PollError::Failed(msg))
         }
-        DrainOutcome::TurnCapReached(count) => {
-            let err = PollError::TurnCapReached {
-                turns: count,
-                limit: max_turns.unwrap_or(count),
-            };
-            let msg = err.to_string();
-            tracing::warn!("ClaudeRuntime: {msg} for run {run_id}");
-            if let Err(e) = tracker.mark_failed_if_running(run_id, &msg) {
-                tracing::warn!(
-                    "ClaudeRuntime: failed to persist turn-cap failure for {run_id}: {e}"
-                );
-            }
-            Err(err)
-        }
+        DrainOutcome::TurnCapReached(count) => Err(fail_turn_cap(
+            tracker.as_ref(),
+            run_id,
+            "ClaudeRuntime",
+            count,
+            max_turns,
+        )),
     }
 }
 

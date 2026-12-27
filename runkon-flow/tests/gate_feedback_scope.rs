@@ -152,19 +152,7 @@ fn approve_seeded_row(
 ) {
     p.update_step(
         id,
-        StepUpdate {
-            generation: 0,
-            status: WorkflowStepStatus::Waiting,
-            child_run_id: None,
-            result_text: None,
-            context_out: None,
-            markers_out: None,
-            retry_count: None,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
-            failure_cause: None,
-        },
+        StepUpdate::new(0, WorkflowStepStatus::Waiting),
         chrono::Utc::now(),
     )
     .unwrap();
@@ -344,17 +332,8 @@ fn seed_dry_run_gate_row(p: &InMemoryWorkflowPersistence, run_id: &str, name: &s
     p.update_step(
         &id,
         StepUpdate {
-            generation: 0,
-            status: WorkflowStepStatus::Completed,
-            child_run_id: None,
             result_text: Some("dry-run: auto-approved".to_string()),
-            context_out: None,
-            markers_out: None,
-            retry_count: None,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
-            failure_cause: None,
+            ..StepUpdate::new(0, WorkflowStepStatus::Completed)
         },
         chrono::Utc::now(),
     )

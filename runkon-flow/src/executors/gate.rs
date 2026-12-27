@@ -237,17 +237,10 @@ fn update_gate_step(
         state,
         step,
         StepUpdate {
-            generation: state.expect_lease_generation(),
-            status,
-            child_run_id: None,
             result_text: Some(result_text.to_string()),
-            context_out: None,
             markers_out,
-            retry_count: None,
-            structured_output: None,
             step_error,
-            output_file: None,
-            failure_cause: None,
+            ..StepUpdate::new(state.expect_lease_generation(), status)
         },
     )
 }
@@ -1944,19 +1937,7 @@ mod tests {
             .unwrap();
         cp.update_step(
             &id,
-            StepUpdate {
-                generation,
-                status: WorkflowStepStatus::Waiting,
-                child_run_id: None,
-                result_text: None,
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-                failure_cause: None,
-            },
+            StepUpdate::new(generation, WorkflowStepStatus::Waiting),
             began,
         )
         .unwrap();

@@ -1720,17 +1720,8 @@ mod tests {
         p.update_step(
             &step_id,
             StepUpdate {
-                generation: 0,
-                status: WorkflowStepStatus::Completed,
-                child_run_id: None,
                 result_text: Some("done".to_string()),
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-                failure_cause: None,
+                ..StepUpdate::new(0, WorkflowStepStatus::Completed)
             },
             chrono::Utc::now(),
         )
@@ -1877,19 +1868,7 @@ mod tests {
         // Supply stale generation=0; DB has generation=1.
         let result = p.update_step(
             &step_id,
-            StepUpdate {
-                generation: 0,
-                status: WorkflowStepStatus::Completed,
-                child_run_id: None,
-                result_text: None,
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-                failure_cause: None,
-            },
+            StepUpdate::new(0, WorkflowStepStatus::Completed),
             chrono::Utc::now(),
         );
         assert!(
@@ -1903,19 +1882,7 @@ mod tests {
         // Correct generation passes.
         p.update_step(
             &step_id,
-            StepUpdate {
-                generation: 1,
-                status: WorkflowStepStatus::Completed,
-                child_run_id: None,
-                result_text: None,
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-                failure_cause: None,
-            },
+            StepUpdate::new(1, WorkflowStepStatus::Completed),
             chrono::Utc::now(),
         )
         .unwrap();

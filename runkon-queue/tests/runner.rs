@@ -7180,19 +7180,7 @@ impl World {
                 now,
             )
             .expect("insert_step");
-        let waiting = StepUpdate {
-            generation: engine.generation,
-            status: WorkflowStepStatus::Waiting,
-            child_run_id: None,
-            result_text: None,
-            context_out: None,
-            markers_out: None,
-            retry_count: None,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
-            failure_cause: None,
-        };
+        let waiting = StepUpdate::new(engine.generation, WorkflowStepStatus::Waiting);
         self.runs
             .update_step(&step, waiting, now)
             .expect("update_step");

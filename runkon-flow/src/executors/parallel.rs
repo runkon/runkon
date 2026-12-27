@@ -108,10 +108,7 @@ fn save_branch_result(
                     StepUpdate::failed_with_child(generation, m.warning, pr.attempt, m.child_run_id)
                 }
                 None => StepUpdate::failed(generation, e.to_string(), pr.attempt)
-                    .with_failure_cause(match &e {
-                        EngineError::StepFailed { cause, .. } => Some(cause.clone()),
-                        _ => None,
-                    }),
+                    .with_failure_cause(e.failure_cause().cloned()),
             };
             super::finish_step(
                 state,
@@ -401,7 +398,7 @@ pub fn execute_parallel(
                 Err(EngineError::Workflow("no attempts made".into()));
             // The previous attempt was stopped at the agent's turn limit: a second such
             // stop in a row ends the branch whatever retries are left, as in a `call`.
-            let mut prev_turn_limit = false;
+            let mut turn_limit_streak = super::TurnLimitStreak::default();
 
             for attempt in 0..max_attempts {
                 if scope.is_cancelled() {
@@ -486,7 +483,7 @@ pub fn execute_parallel(
                         last_error = m.warning.clone();
                         result = Err(EngineError::Workflow(m.warning.clone()));
                         missing_output = Some(m);
-                        prev_turn_limit = false;
+                        turn_limit_streak.reset();
                         continue;
                     }
                 }
@@ -496,20 +493,13 @@ pub fn execute_parallel(
                     Err(EngineError::Cancelled(_)) => break,
                     Err(e) => {
                         last_error = e.to_string();
-                        let turn_limit = matches!(
-                            e,
-                            EngineError::StepFailed { cause, .. } if cause.is_turn_limit()
-                        );
-                        if turn_limit && prev_turn_limit {
-                            tracing::warn!(
-                                "parallel: '{}' stopped at its turn limit twice in a row; \
-                                 failing it with {} retries left unused",
-                                params.name,
-                                max_attempts - attempt - 1,
-                            );
+                        if turn_limit_streak.observe(
+                            &params.name,
+                            e.failure_cause(),
+                            max_attempts - attempt - 1,
+                        ) {
                             break;
                         }
-                        prev_turn_limit = turn_limit;
                     }
                 }
             }

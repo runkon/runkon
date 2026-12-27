@@ -142,19 +142,7 @@ macro_rules! flow_store_conformance {
             }
 
             fn status_only(generation: i64, status: WorkflowStepStatus) -> StepUpdate {
-                StepUpdate {
-                    generation,
-                    status,
-                    child_run_id: None,
-                    result_text: None,
-                    context_out: None,
-                    markers_out: None,
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: None,
-                    output_file: None,
-                    failure_cause: None,
-                }
+                StepUpdate::new(generation, status)
             }
 
             /// A gate step moved to `waiting` at `now`; returns its id.

@@ -103,19 +103,7 @@ macro_rules! run_fixtures {
 
             /// A write of a step's status and nothing else.
             pub fn status_only(generation: i64, status: WorkflowStepStatus) -> StepUpdate {
-                StepUpdate {
-                    generation,
-                    status,
-                    child_run_id: None,
-                    result_text: None,
-                    context_out: None,
-                    markers_out: None,
-                    retry_count: None,
-                    structured_output: None,
-                    step_error: None,
-                    output_file: None,
-                    failure_cause: None,
-                }
+                StepUpdate::new(generation, status)
             }
 
             /// Put the step `id` of `run` in `status`.

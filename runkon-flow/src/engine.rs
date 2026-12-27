@@ -42,13 +42,30 @@ struct Occurrence {
     /// `foreach`, reuses it. It is also the `failed` row of a gate whose rejection no
     /// engine has acted on yet (see [`is_unhandled_rejection`]).
     waiting: Option<WorkflowRunStep>,
-    /// How many attempts of the occurrence failed (its failed rows), kept only when it
-    /// did not complete. A run resumed from a pause continues the retries from it.
-    failed_attempts: u32,
-    /// The cause of the latest failed row, whether or not it has a `child_run_id`, kept
-    /// only when the occurrence did not complete. A run resumed from a pause continues the
-    /// turn-limit count from it.
-    last_failure_cause: Option<crate::types::StepFailureCause>,
+    /// The occurrence's failed rows, kept only when it did not complete. A run resumed
+    /// from a pause continues the retries and the turn-limit count from them.
+    failed: FailedAttempts,
+}
+
+/// What the failed rows of an occurrence say, for a run resumed from a pause.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct FailedAttempts {
+    /// How many attempts failed (the failed rows).
+    pub(crate) count: u32,
+    /// The cause of the latest failed row, whether or not it has a `child_run_id`.
+    pub(crate) last_cause: Option<crate::types::StepFailureCause>,
+}
+
+impl FailedAttempts {
+    fn of(rows: &[WorkflowRunStep]) -> Self {
+        Self {
+            count: rows
+                .iter()
+                .filter(|r| r.status == WorkflowStepStatus::Failed)
+                .count() as u32,
+            last_cause: latest_failed(rows, |_| true).and_then(|r| r.failure_cause.clone()),
+        }
+    }
 }
 
 impl Occurrence {
@@ -122,15 +139,7 @@ impl ResumeContext {
                             .into_values()
                             .map(|rows| {
                                 let last_failed = latest_failed_attempt(&rows);
-                                let last_failure_cause = rows
-                                    .iter()
-                                    .filter(|r| r.status == WorkflowStepStatus::Failed)
-                                    .max_by(|a, b| attempt_recency(a).cmp(&attempt_recency(b)))
-                                    .and_then(|r| r.failure_cause.clone());
-                                let failed_rows =
-                                    rows.iter()
-                                        .filter(|r| r.status == WorkflowStepStatus::Failed)
-                                        .count() as u32;
+                                let failed = FailedAttempts::of(&rows);
                                 let waiting = rows
                                     .iter()
                                     .filter(|r| {
@@ -166,11 +175,10 @@ impl ResumeContext {
                                     completed,
                                     last_failed,
                                     waiting,
-                                    failed_attempts: if completed_some { 0 } else { failed_rows },
-                                    last_failure_cause: if completed_some {
-                                        None
+                                    failed: if completed_some {
+                                        FailedAttempts::default()
                                     } else {
-                                        last_failure_cause
+                                        failed
                                     },
                                 }
                             })
@@ -257,26 +265,16 @@ impl ResumeContext {
         self.next_slot(name, iteration)?.last_failed.as_ref()
     }
 
-    /// How many attempts of the next unclaimed occurrence failed before a pause, when this
-    /// resume ends one: its retries go on from there. `0` otherwise. Doesn't claim.
-    pub(crate) fn paused_failed_attempts(&self, name: &str, iteration: u32) -> u32 {
+    /// The failed attempts of the next unclaimed occurrence before a pause, when this
+    /// resume ends one: its retries and its turn-limit count go on from there. Empty
+    /// otherwise, so a resume of a failed run starts both again. Doesn't claim.
+    pub(crate) fn paused_failed(&self, name: &str, iteration: u32) -> FailedAttempts {
         if self.unpaused_by.is_none() {
-            return 0;
+            return FailedAttempts::default();
         }
         self.next_slot(name, iteration)
-            .map_or(0, |o| o.failed_attempts)
-    }
-
-    /// The cause of the latest failed attempt of the next unclaimed occurrence before a
-    /// pause, when this resume ends one: the turn-limit count goes on from it. `None`
-    /// otherwise, so a resume of a failed run starts the count again. Doesn't claim.
-    pub(crate) fn paused_last_failure_cause(
-        &self,
-        name: &str,
-        iteration: u32,
-    ) -> Option<&crate::types::StepFailureCause> {
-        self.unpaused_by.as_ref()?;
-        self.next_slot(name, iteration)?.last_failure_cause.as_ref()
+            .map(|o| o.failed.clone())
+            .unwrap_or_default()
     }
 
     /// The waiting row of the next unclaimed occurrence (one that did not complete), without
@@ -336,46 +334,39 @@ impl ResumeContext {
     }
 }
 
-/// The latest (by `started_at`, `id`) failed row with a `child_run_id`, as a
-/// [`PriorStepAttempt`].
-fn latest_failed_attempt(rows: &[WorkflowRunStep]) -> Option<PriorStepAttempt> {
+/// The latest failed row (by [`attempt_recency`]) that `keep` accepts.
+fn latest_failed(
+    rows: &[WorkflowRunStep],
+    keep: impl Fn(&WorkflowRunStep) -> bool,
+) -> Option<&WorkflowRunStep> {
     rows.iter()
-        .filter(|r| r.status == WorkflowStepStatus::Failed && r.child_run_id.is_some())
-        .max_by(|a, b| (&a.started_at, &a.id).cmp(&(&b.started_at, &b.id)))
-        .and_then(|r| {
-            Some(PriorStepAttempt {
-                child_run_id: r.child_run_id.clone()?,
-                step_error: r.result_text.clone(),
-            })
+        .filter(|r| r.status == WorkflowStepStatus::Failed && keep(r))
+        .max_by(|a, b| attempt_recency(a).cmp(&attempt_recency(b)))
+}
+
+/// The latest failed row with a `child_run_id`, as a [`PriorStepAttempt`].
+fn latest_failed_attempt(rows: &[WorkflowRunStep]) -> Option<PriorStepAttempt> {
+    latest_failed(rows, |r| r.child_run_id.is_some()).and_then(|r| {
+        Some(PriorStepAttempt {
+            child_run_id: r.child_run_id.clone()?,
+            step_error: r.result_text.clone(),
         })
+    })
 }
 
-/// Peek the cause of the latest attempt of the next unclaimed occurrence of `step_key`
-/// that failed before the pause this resume ends. Call before the skip check, because
-/// claiming advances the cursor.
-pub(crate) fn peek_paused_last_failure_cause(
+/// Peek the failed attempts of the next unclaimed occurrence of `step_key` before the
+/// pause this resume ends. Call before the skip check, because claiming advances the
+/// cursor.
+pub(crate) fn peek_paused_failed(
     state: &ExecutionState,
     step_key: &str,
     iteration: u32,
-) -> Option<crate::types::StepFailureCause> {
-    state
-        .resume_ctx
-        .as_ref()?
-        .paused_last_failure_cause(step_key, iteration)
-        .cloned()
-}
-
-/// Peek the failed earlier attempt of the next unclaimed occurrence of `step_key`.
-/// Call before the skip check, because claiming advances the cursor.
-pub(crate) fn peek_paused_failed_attempts(
-    state: &ExecutionState,
-    step_key: &str,
-    iteration: u32,
-) -> u32 {
+) -> FailedAttempts {
     state
         .resume_ctx
         .as_ref()
-        .map_or(0, |c| c.paused_failed_attempts(step_key, iteration))
+        .map(|c| c.paused_failed(step_key, iteration))
+        .unwrap_or_default()
 }
 
 /// Peek the failed earlier attempt of the next unclaimed occurrence of `step_key`.

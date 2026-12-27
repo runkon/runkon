@@ -483,6 +483,25 @@ pub struct StepUpdate {
 }
 
 impl StepUpdate {
+    /// An update to `status` that sets nothing else: every optional field is `None`. Build
+    /// a literal from it with struct update syntax, so a new field doesn't touch every
+    /// call site.
+    pub fn new(generation: i64, status: WorkflowStepStatus) -> Self {
+        Self {
+            generation,
+            status,
+            child_run_id: None,
+            result_text: None,
+            context_out: None,
+            markers_out: None,
+            retry_count: None,
+            structured_output: None,
+            step_error: None,
+            output_file: None,
+            failure_cause: None,
+        }
+    }
+
     /// Set the `output_file` recorded with this update.
     pub fn with_output_file(mut self, output_file: Option<String>) -> Self {
         self.output_file = output_file;
@@ -509,17 +528,13 @@ impl StepUpdate {
         structured_output: Option<String>,
     ) -> Self {
         Self {
-            generation,
-            status: WorkflowStepStatus::Completed,
             child_run_id,
             result_text,
             context_out,
             markers_out,
             retry_count: Some(attempt as i64),
             structured_output,
-            step_error: None,
-            output_file: None,
-            failure_cause: None,
+            ..Self::new(generation, WorkflowStepStatus::Completed)
         }
     }
 
@@ -570,17 +585,11 @@ impl StepUpdate {
         child_run_id: Option<String>,
     ) -> Self {
         Self {
-            generation,
-            status,
             child_run_id,
             result_text: Some(message.clone()),
-            context_out: None,
-            markers_out: None,
             retry_count: Some(attempt as i64),
-            structured_output: None,
             step_error: Some(message),
-            output_file: None,
-            failure_cause: None,
+            ..Self::new(generation, status)
         }
     }
 }

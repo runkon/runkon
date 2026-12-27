@@ -407,17 +407,9 @@ impl Fx {
                 p.update_step(
                     &step_id,
                     StepUpdate {
-                        generation,
-                        status: s.status.clone(),
                         child_run_id: s.child.clone(),
-                        result_text: None,
-                        context_out: None,
-                        markers_out: None,
                         retry_count: Some(s.attempt),
-                        structured_output: None,
-                        step_error: None,
-                        output_file: None,
-                        failure_cause: None,
+                        ..StepUpdate::new(generation, s.status.clone())
                     },
                     self.at(end),
                 )

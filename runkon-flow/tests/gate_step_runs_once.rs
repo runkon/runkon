@@ -239,19 +239,7 @@ fn approval_then_resume_runs_next_step_once() {
     persistence
         .update_step(
             &gate_id,
-            StepUpdate {
-                generation: 0,
-                status: WorkflowStepStatus::Waiting,
-                child_run_id: None,
-                result_text: None,
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-                failure_cause: None,
-            },
+            StepUpdate::new(0, WorkflowStepStatus::Waiting),
             chrono::Utc::now(),
         )
         .unwrap();
@@ -445,19 +433,7 @@ fn seed_expired_gate(
     persistence
         .update_step(
             &gate_id,
-            StepUpdate {
-                generation,
-                status: WorkflowStepStatus::Waiting,
-                child_run_id: None,
-                result_text: None,
-                context_out: None,
-                markers_out: None,
-                retry_count: None,
-                structured_output: None,
-                step_error: None,
-                output_file: None,
-                failure_cause: None,
-            },
+            StepUpdate::new(generation, WorkflowStepStatus::Waiting),
             began,
         )
         .unwrap();

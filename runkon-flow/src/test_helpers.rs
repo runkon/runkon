@@ -796,17 +796,10 @@ pub fn bare_step_update(
     result_text: Option<&str>,
 ) -> crate::traits::persistence::StepUpdate {
     crate::traits::persistence::StepUpdate {
-        generation: 0,
-        status,
-        child_run_id: None,
         result_text: result_text.map(str::to_string),
-        context_out: None,
-        markers_out: None,
         retry_count: Some(0),
-        structured_output: None,
         step_error: step_error.map(str::to_string),
-        output_file: None,
-        failure_cause: None,
+        ..crate::traits::persistence::StepUpdate::new(0, status)
     }
 }
 
@@ -1038,19 +1031,7 @@ pub(crate) mod run_status_contract {
     }
 
     pub(crate) fn status_only(generation: i64, status: WorkflowStepStatus) -> StepUpdate {
-        StepUpdate {
-            generation,
-            status,
-            child_run_id: None,
-            result_text: None,
-            context_out: None,
-            markers_out: None,
-            retry_count: None,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
-            failure_cause: None,
-        }
+        StepUpdate::new(generation, status)
     }
 
     /// Insert a gate step row at `generation` and move it to `waiting`.
@@ -2018,19 +1999,7 @@ pub(crate) mod step_progress_contract {
     }
 
     fn status_update(gen: i64, status: WorkflowStepStatus) -> StepUpdate {
-        StepUpdate {
-            generation: gen,
-            status,
-            child_run_id: None,
-            result_text: None,
-            context_out: None,
-            markers_out: None,
-            retry_count: None,
-            structured_output: None,
-            step_error: None,
-            output_file: None,
-            failure_cause: None,
-        }
+        StepUpdate::new(gen, status)
     }
 
     fn stored_time(row: &WorkflowRunStep) -> Option<chrono::DateTime<chrono::Utc>> {

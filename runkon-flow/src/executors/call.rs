@@ -66,10 +66,7 @@ fn execute_call_inner(
     let step_key_check = node.agent.step_key();
     // Peek before the skip check: claiming advances the resume cursor.
     let prior_attempt = crate::engine::peek_prior_failed_attempt(state, &step_key_check, iteration);
-    let failed_before_pause =
-        crate::engine::peek_paused_failed_attempts(state, &step_key_check, iteration);
-    let cause_before_pause =
-        crate::engine::peek_paused_last_failure_cause(state, &step_key_check, iteration);
+    let failed_before_pause = crate::engine::peek_paused_failed(state, &step_key_check, iteration);
     if super::skip_if_already_completed(state, &step_key_check, iteration, &step_key_check) {
         return Ok(());
     }
@@ -129,14 +126,17 @@ fn execute_call_inner(
 
     // A run resumed from a pause that came when a retry was due goes on with the retries
     // it had left, with the attempts that failed counted.
-    let first_attempt = failed_before_pause.min(max_attempts - 1);
+    let first_attempt = failed_before_pause.count.min(max_attempts - 1);
     // The previous attempt was stopped at the agent's turn limit. A second such stop in a
     // row fails the step whatever retries are left; any other failure resets it. A resume
     // after such a pause continues the count; a resume of a failed run starts it again.
-    let mut prev_turn_limit = first_attempt > 0
-        && cause_before_pause
-            .as_ref()
-            .is_some_and(StepFailureCause::is_turn_limit);
+    let mut turn_limit_streak = super::TurnLimitStreak::new(
+        first_attempt > 0
+            && failed_before_pause
+                .last_cause
+                .as_ref()
+                .is_some_and(StepFailureCause::is_turn_limit),
+    );
     // The attempts this engine made or found already failed, for the failure text.
     let mut attempts_made = max_attempts;
     for attempt in first_attempt..max_attempts {
@@ -355,24 +355,17 @@ fn execute_call_inner(
                         name: agent_label,
                     },
                     StepUpdate {
-                        generation,
-                        status: WorkflowStepStatus::TimedOut,
-                        child_run_id: None,
                         result_text: Some(format!(
                             "timed out after {}",
                             node.timeout.as_deref().unwrap_or("?")
                         )),
-                        context_out: None,
-                        markers_out: None,
                         retry_count: Some(attempt as i64),
-                        structured_output: None,
                         step_error: Some(format!(
                             "step '{}' timed out after {}",
                             agent_label,
                             node.timeout.as_deref().unwrap_or("?"),
                         )),
-                        output_file: None,
-                        failure_cause: None,
+                        ..StepUpdate::new(generation, WorkflowStepStatus::TimedOut)
                     },
                 )?;
                 return Err(EngineError::Cancelled(CancellationReason::Timeout));
@@ -476,17 +469,14 @@ fn execute_call_inner(
                     .with_failure_cause(cause.clone()),
                 )?;
                 last_error = message;
-                let turn_limit = cause.as_ref().is_some_and(StepFailureCause::is_turn_limit);
-                if turn_limit && prev_turn_limit {
-                    tracing::warn!(
-                        "Step '{agent_label}' stopped at its turn limit twice in a row; \
-                         failing it with {} retries left unused",
-                        max_attempts - attempt - 1,
-                    );
+                if turn_limit_streak.observe(
+                    agent_label,
+                    cause.as_ref(),
+                    max_attempts - attempt - 1,
+                ) {
                     attempts_made = attempt + 1;
                     break;
                 }
-                prev_turn_limit = turn_limit;
             }
             AttemptOutcome::Cancelled(reason) => {
                 // An executor that cancelled itself (e.g. on engine shutdown) for a reason

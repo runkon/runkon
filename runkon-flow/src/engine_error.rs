@@ -46,3 +46,14 @@ pub enum EngineError {
     #[error("workflow run already owned by another engine: {0}")]
     AlreadyOwned(String),
 }
+
+impl EngineError {
+    /// The structured cause of a step failure, when the error carries one
+    /// ([`EngineError::StepFailed`]); `None` for every other error.
+    pub fn failure_cause(&self) -> Option<&StepFailureCause> {
+        match self {
+            EngineError::StepFailed { cause, .. } => Some(cause),
+            _ => None,
+        }
+    }
+}
