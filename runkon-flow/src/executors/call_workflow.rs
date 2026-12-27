@@ -26,6 +26,7 @@ fn resolve_cause(
         Ok(Some(run)) => run.error.map(|error| RunFailureCause {
             step_name: None,
             error,
+            cause: None,
         }),
         Ok(None) => None,
         Err(e) => {

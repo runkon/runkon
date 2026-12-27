@@ -122,6 +122,49 @@ pub enum PollError {
     Cancelled,
     /// Poll failed with an explanatory message.
     Failed(String),
+    /// The agent was stopped at its turn limit (`RuntimeOptions::max_turns`).
+    ///
+    /// `turns` is the whole turns the runtime counted before it stopped the agent, and
+    /// `limit` is the `max_turns` in effect. With the JSONL drain they are currently
+    /// equal; they are kept apart so the shape holds if a runtime counts differently.
+    /// The `Display` text is `turn_cap_reached: {turns} turns`, the text a turn-limit
+    /// stop has always had.
+    TurnCapReached {
+        /// Whole turns counted before the stop.
+        turns: u32,
+        /// The turn limit in effect.
+        limit: u32,
+    },
+}
+
+impl PollError {
+    /// A stop at the turn limit: `turns` whole turns were counted, and `max_turns` is the
+    /// limit in effect (`turns` stands in when none was set, which a cap can't be without).
+    pub fn turn_cap(turns: u32, max_turns: Option<u32>) -> Self {
+        Self::TurnCapReached {
+            turns,
+            limit: max_turns.unwrap_or(turns),
+        }
+    }
+}
+
+/// What a runtime does when its drain loop stops the agent at the turn limit: log the stop
+/// under `label`, mark the run failed with the error's text if it is still running, and
+/// return the [`PollError::TurnCapReached`] for `poll` to give back.
+pub fn fail_turn_cap(
+    tracker: &dyn RunTracker,
+    run_id: &str,
+    label: &str,
+    turns: u32,
+    max_turns: Option<u32>,
+) -> PollError {
+    let err = PollError::turn_cap(turns, max_turns);
+    let msg = err.to_string();
+    tracing::warn!("{label}: {msg} for run {run_id}");
+    if let Err(e) = tracker.mark_failed_if_running(run_id, &msg) {
+        tracing::warn!("{label}: failed to persist turn-cap failure for {run_id}: {e}");
+    }
+    err
 }
 
 impl std::fmt::Display for PollError {
@@ -130,6 +173,7 @@ impl std::fmt::Display for PollError {
             Self::NoResult => write!(f, "agent exited without result"),
             Self::Cancelled => write!(f, "executor shutdown requested"),
             Self::Failed(msg) => write!(f, "{msg}"),
+            Self::TurnCapReached { turns, .. } => write!(f, "turn_cap_reached: {turns} turns"),
         }
     }
 }
@@ -153,6 +197,10 @@ pub struct RuntimeOptions {
     /// `TurnCapReached(n)` at the first line of turn n+1. What a turn is, the runtime's
     /// parser decides: for Claude one model message (one `message.id`, however many
     /// stream lines it takes), for Gemini one tool call. `None` disables the turn cap.
+    ///
+    /// A runtime that stops the agent at the limit returns
+    /// [`PollError::TurnCapReached`] from `poll`, with the turns counted and this limit,
+    /// so the caller can tell the stop from any other failure.
     pub max_turns: Option<u32>,
 }
 
@@ -357,6 +405,67 @@ mod tests {
     fn test_extract_missing_returns_none() {
         let v = json!({"a": 1});
         assert!(extract_json_path(&v, "b").is_none());
+    }
+
+    #[test]
+    fn turn_cap_takes_the_limit_or_the_count_when_there_is_none() {
+        assert!(matches!(
+            PollError::turn_cap(7, Some(5)),
+            PollError::TurnCapReached { turns: 7, limit: 5 }
+        ));
+        assert!(matches!(
+            PollError::turn_cap(7, None),
+            PollError::TurnCapReached { turns: 7, limit: 7 }
+        ));
+    }
+
+    #[test]
+    fn fail_turn_cap_marks_the_run_failed_with_the_turn_cap_text() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct FailedRuns(Mutex<Vec<(String, String)>>);
+        impl RunTracker for FailedRuns {
+            fn record_pid(&self, _: &str, _: u32) -> Result<()> {
+                Ok(())
+            }
+            fn record_runtime(&self, _: &str, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn mark_cancelled(&self, _: &str) -> Result<()> {
+                Ok(())
+            }
+            fn mark_failed_if_running(&self, run_id: &str, reason: &str) -> Result<()> {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((run_id.to_string(), reason.to_string()));
+                Ok(())
+            }
+            fn get_run(&self, _: &str) -> Result<Option<RunHandle>> {
+                Ok(None)
+            }
+        }
+
+        let tracker = FailedRuns::default();
+        let err = fail_turn_cap(&tracker, "run-1", "TestRuntime", 5, Some(4));
+        assert!(matches!(
+            err,
+            PollError::TurnCapReached { turns: 5, limit: 4 }
+        ));
+        assert_eq!(
+            *tracker.0.lock().unwrap(),
+            vec![("run-1".to_string(), "turn_cap_reached: 5 turns".to_string())]
+        );
+    }
+
+    #[test]
+    fn turn_cap_reached_keeps_the_turn_cap_text() {
+        let err = PollError::TurnCapReached {
+            turns: 40,
+            limit: 40,
+        };
+        assert_eq!(err.to_string(), "turn_cap_reached: 40 turns");
     }
 
     // ── resolve_runtime tests ────────────────────────────────────────────────

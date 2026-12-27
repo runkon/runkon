@@ -107,7 +107,8 @@ fn save_branch_result(
                 Some(m) => {
                     StepUpdate::failed_with_child(generation, m.warning, pr.attempt, m.child_run_id)
                 }
-                None => StepUpdate::failed(generation, e.to_string(), pr.attempt),
+                None => StepUpdate::failed(generation, e.to_string(), pr.attempt)
+                    .with_failure_cause(e.failure_cause().cloned()),
             };
             super::finish_step(
                 state,
@@ -395,6 +396,9 @@ pub fn execute_parallel(
             let mut cancelled_text: Option<String> = None;
             let mut result: std::result::Result<ActionOutput, EngineError> =
                 Err(EngineError::Workflow("no attempts made".into()));
+            // The previous attempt was stopped at the agent's turn limit: a second such
+            // stop in a row ends the branch whatever retries are left, as in a `call`.
+            let mut turn_limit_streak = super::TurnLimitStreak::default();
 
             for attempt in 0..max_attempts {
                 if scope.is_cancelled() {
@@ -479,6 +483,7 @@ pub fn execute_parallel(
                         last_error = m.warning.clone();
                         result = Err(EngineError::Workflow(m.warning.clone()));
                         missing_output = Some(m);
+                        turn_limit_streak.reset();
                         continue;
                     }
                 }
@@ -488,6 +493,13 @@ pub fn execute_parallel(
                     Err(EngineError::Cancelled(_)) => break,
                     Err(e) => {
                         last_error = e.to_string();
+                        if turn_limit_streak.observe(
+                            &params.name,
+                            e.failure_cause(),
+                            max_attempts - attempt - 1,
+                        ) {
+                            break;
+                        }
                     }
                 }
             }

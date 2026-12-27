@@ -12,7 +12,7 @@ use runkon_runtimes::headless::{
 use runkon_runtimes::permission::PermissionMode;
 use runkon_runtimes::process_utils;
 use runkon_runtimes::run::RunHandle;
-use runkon_runtimes::runtime::{AgentRuntime, PollError, RuntimeRequest};
+use runkon_runtimes::runtime::{fail_turn_cap, AgentRuntime, PollError, RuntimeRequest};
 use runkon_runtimes::tracker::{RunEventSink, RunTracker, RuntimeEvent};
 
 /// Per-spawn data passed to the injected argv builder.
@@ -63,6 +63,9 @@ pub struct ClaudeRuntimeOptions {
     /// (one `message.id`), however many stream lines Claude Code writes for it; each
     /// message of a subagent counts as one too, and an `assistant` line without an ID
     /// counts as one. `None` disables the turn cap.
+    ///
+    /// At the limit `poll` returns `PollError::TurnCapReached { turns, limit }`, whose
+    /// text is `turn_cap_reached: N turns`.
     pub max_turns: Option<u32>,
 }
 
@@ -612,16 +615,13 @@ fn poll_unix(
             }
             Err(PollError::Failed(msg))
         }
-        DrainOutcome::TurnCapReached(count) => {
-            let msg = format!("turn_cap_reached: {} turns", count);
-            tracing::warn!("ClaudeRuntime: {msg} for run {run_id}");
-            if let Err(e) = tracker.mark_failed_if_running(run_id, &msg) {
-                tracing::warn!(
-                    "ClaudeRuntime: failed to persist turn-cap failure for {run_id}: {e}"
-                );
-            }
-            Err(PollError::Failed(msg))
-        }
+        DrainOutcome::TurnCapReached(count) => Err(fail_turn_cap(
+            tracker.as_ref(),
+            run_id,
+            "ClaudeRuntime",
+            count,
+            max_turns,
+        )),
     }
 }
 
@@ -1416,10 +1416,12 @@ mod tests {
         let runtime = make_test_runtime(None, Some(3));
         let (_pid, _script) = inject_turn_cap_child(&runtime);
         let result = runtime.poll("turn-cap-run", None, Duration::from_secs(30));
+        let err = result.expect_err("a stop at the turn limit is an error");
         assert!(
-            matches!(result, Err(PollError::Failed(ref msg)) if msg.contains("turn_cap_reached")),
-            "expected Failed(turn_cap_reached), got: {result:?}"
+            matches!(err, PollError::TurnCapReached { turns: 3, limit: 3 }),
+            "expected TurnCapReached {{ turns: 3, limit: 3 }}, got: {err:?}"
         );
+        assert_eq!(err.to_string(), "turn_cap_reached: 3 turns");
     }
     // ── ClaudeLineEventParser tool-call tests ──
 
