@@ -134,7 +134,8 @@ pub enum DrainOutcome {
     /// No output received for longer than `stall_threshold`.
     /// The subprocess was NOT killed here; the caller is responsible.
     StalledOut(std::time::Duration),
-    /// The host-enforced turn cap was reached. `u32` is the number of turns counted.
+    /// The host-enforced turn cap was reached: a line started turn n+1. The `u32` is the
+    /// cap n, the number of whole turns the agent was given.
     /// The subprocess was NOT killed here; the caller is responsible.
     TurnCapReached(u32),
 }
@@ -159,9 +160,13 @@ pub trait LineEventParser {
 pub enum ParseSignal {
     /// Emit an event without counting a turn.
     Emit(RuntimeEvent),
-    /// Count a turn tick without emitting an event.
+    /// A new turn starts on this line; count it without emitting an event. A parser that
+    /// sees one turn across several lines (such as one model message written as one line
+    /// per content block) returns this only on the turn's first line.
     TurnTick,
-    /// Count a turn AND emit an event (e.g. "assistant" with usage).
+    /// A new turn starts on this line; count it AND emit an event (e.g. "assistant" with
+    /// usage). As with [`ParseSignal::TurnTick`], only on the turn's first line. When the
+    /// turn goes over the cap, the drain stops before it sends the event.
     TurnWithEvent(RuntimeEvent),
     /// Agent signalled final status; the drain loop returns Completed.
     Terminal { final_event: RuntimeEvent },
@@ -175,9 +180,11 @@ pub enum ParseSignal {
 /// no output is received for longer than `t`. The caller must then kill the
 /// subprocess; passing `None` disables stall detection and behaves as before.
 ///
-/// When `max_turns` is `Some(n)`, returns `DrainOutcome::TurnCapReached(n)` after
-/// counting `n` turn-tick events. The caller must then kill the subprocess;
-/// passing `None` disables turn-cap enforcement.
+/// When `max_turns` is `Some(n)`, returns `DrainOutcome::TurnCapReached(n)` at the
+/// first line of turn n+1, so the agent is given n whole turns: every line of turn n
+/// is sent to the sink, and the event of the line that starts turn n+1 is not. What a
+/// turn is depends on the parser (see [`ParseSignal::TurnTick`]). The caller must then
+/// kill the subprocess; passing `None` disables turn-cap enforcement.
 ///
 /// `stdout` must be `Send + 'static` because it is moved into an inner reader
 /// thread so that the blocking `BufReader::lines()` loop can be interrupted by
@@ -265,21 +272,17 @@ pub fn drain_stream_json<S: RuntimeEventSink + ?Sized>(
         match parser.classify(&value) {
             ParseSignal::Ignore => {}
             ParseSignal::Emit(event) => sink.on_event(run_id, event),
-            ParseSignal::TurnTick => {
-                turn_count += 1;
+            signal @ (ParseSignal::TurnTick | ParseSignal::TurnWithEvent(_)) => {
+                turn_count = turn_count.saturating_add(1);
                 if let Some(cap) = max_turns {
-                    if turn_count >= cap {
-                        return DrainOutcome::TurnCapReached(turn_count);
+                    // This line starts a turn past the cap: the agent has had its `cap`
+                    // whole turns, and this one isn't given to it.
+                    if turn_count > cap {
+                        return DrainOutcome::TurnCapReached(cap);
                     }
                 }
-            }
-            ParseSignal::TurnWithEvent(event) => {
-                sink.on_event(run_id, event);
-                turn_count += 1;
-                if let Some(cap) = max_turns {
-                    if turn_count >= cap {
-                        return DrainOutcome::TurnCapReached(turn_count);
-                    }
+                if let ParseSignal::TurnWithEvent(event) = signal {
+                    sink.on_event(run_id, event);
                 }
             }
             ParseSignal::Terminal { final_event } => {
@@ -833,35 +836,39 @@ mod tests {
 
     #[test]
     fn drain_stream_json_turn_cap_reached() {
-        // Feed 4 assistant events with a cap of 3: drain must stop at turn 3.
+        // Feed 4 assistant events with a cap of 3: drain must stop at the first line of
+        // turn 4, after 3 whole turns.
         let lines = [
             r#"{"type":"assistant","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#,
             r#"{"type":"assistant","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#,
             r#"{"type":"assistant","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#,
             r#"{"type":"assistant","usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}"#,
         ];
-        let input = lines.join("\n");
-        let log_file = std::env::temp_dir().join(format!(
-            "test-drain-turncap-{:?}.log",
-            std::thread::current().id()
-        ));
-        let sink = RecordingSink::default();
-        let outcome = super::drain_stream_json(
-            std::io::Cursor::new(input.into_bytes()),
-            "cap-run",
-            &log_file,
-            &sink,
-            None,
-            Some(3),
-            TestParser,
-        );
-        let _ = std::fs::remove_file(&log_file);
+        let (outcome, _) = crate::test_support::drain_with_cap(&lines, Some(3), TestParser);
         assert_eq!(
             outcome,
             super::DrainOutcome::TurnCapReached(3),
             "expected TurnCapReached(3), got: {outcome:?}"
         );
     }
+
+    #[test]
+    fn drain_stream_json_completes_with_exactly_cap_turns() {
+        // Exactly `cap` turns, then a result: the agent gets all of its turns.
+        let lines = [
+            r#"{"type":"assistant"}"#,
+            r#"{"type":"assistant"}"#,
+            r#"{"type":"assistant"}"#,
+            r#"{"type":"result","result":"done"}"#,
+        ];
+        let (outcome, _) = crate::test_support::drain_with_cap(&lines, Some(3), TestParser);
+        assert_eq!(
+            outcome,
+            super::DrainOutcome::Completed,
+            "expected Completed with exactly cap turns, got: {outcome:?}"
+        );
+    }
+
     /// Reports a tool call for every `tool` line, besides `TestParser`'s signals.
     struct ToolParser;
 

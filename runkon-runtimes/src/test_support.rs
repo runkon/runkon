@@ -41,3 +41,46 @@ impl RunTracker for FixedRowTracker {
         (self.0)()
     }
 }
+
+/// A [`RuntimeEventSink`] that keeps every event it receives.
+#[derive(Default, Clone)]
+pub struct RecordingSink {
+    /// The events received, in order.
+    pub events: std::sync::Arc<std::sync::Mutex<Vec<crate::tracker::RuntimeEvent>>>,
+}
+
+impl crate::tracker::RuntimeEventSink for RecordingSink {
+    fn on_event(&self, _run_id: &str, event: crate::tracker::RuntimeEvent) {
+        self.events.lock().unwrap().push(event);
+    }
+}
+
+/// Drains `lines` through `parser` with a turn cap of `max_turns`, using a temp log file that is
+/// removed afterwards. Returns the outcome and the events the sink recorded.
+pub fn drain_with_cap<L: AsRef<str>>(
+    lines: &[L],
+    max_turns: Option<u32>,
+    parser: impl crate::headless::LineEventParser,
+) -> (crate::headless::DrainOutcome, RecordingSink) {
+    let input = lines
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let log_file = std::env::temp_dir().join(format!(
+        "test-drain-cap-{:?}.log",
+        std::thread::current().id()
+    ));
+    let sink = RecordingSink::default();
+    let outcome = crate::headless::drain_stream_json(
+        std::io::Cursor::new(input.into_bytes()),
+        "run-cap",
+        &log_file,
+        &sink,
+        None,
+        max_turns,
+        parser,
+    );
+    let _ = std::fs::remove_file(&log_file);
+    (outcome, sink)
+}
