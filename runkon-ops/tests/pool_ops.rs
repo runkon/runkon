@@ -713,11 +713,9 @@ fn record_statement(sql: &str) {
 #[test]
 fn a_list_on_an_opened_store_reads_the_sizes_once() {
     let conn = runkon_test_support::sql::memory_shared();
-    let setup = SqlitePoolStore::open_checked(
-        Arc::clone(&conn),
-        specs(&[("agent", 1), ("merge:*", 2)]),
-    )
-    .expect("open_checked");
+    let setup =
+        SqlitePoolStore::open_checked(Arc::clone(&conn), specs(&[("agent", 1), ("merge:*", 2)]))
+            .expect("open_checked");
     setup.migrate().expect("migrate");
     // A host opens the migrated database at startup.
     let store: Arc<dyn PoolStore> =

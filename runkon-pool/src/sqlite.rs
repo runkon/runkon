@@ -707,11 +707,7 @@ fn waiters_by_pool(
     filter: &str,
     params: impl Params,
 ) -> Result<BTreeMap<PoolKey, Vec<Waiter>>, PoolError> {
-    let lease = if has_lease {
-        "lease_until"
-    } else {
-        "NULL"
-    };
+    let lease = if has_lease { "lease_until" } else { "NULL" };
     let rows = query_all(
         conn,
         op,
@@ -3014,7 +3010,11 @@ mod tests {
         });
         assert!(sql.len() > 10, "the statements are traced: {sql:#?}");
         assert_eq!(schema_lookups(&sql), Vec::<&str>::new(), "{sql:#?}");
-        assert_eq!(wake_counts(&conn), vec![1], "the release raised the counter");
+        assert_eq!(
+            wake_counts(&conn),
+            vec![1],
+            "the release raised the counter"
+        );
     }
 
     #[test]
@@ -3038,7 +3038,11 @@ mod tests {
         assert_eq!(specs.count(), 1, "{sql:#?}");
         let begins = sql.iter().filter(|s| s.starts_with("BEGIN"));
         assert_eq!(begins.count(), 1, "{sql:#?}");
-        assert_eq!(sql.len(), 5, "begin, places, waiters, specs, commit: {sql:#?}");
+        assert_eq!(
+            sql.len(),
+            5,
+            "begin, places, waiters, specs, commit: {sql:#?}"
+        );
     }
 
     #[test]
@@ -3111,8 +3115,7 @@ mod tests {
             "{sql:#?}"
         );
         assert!(
-            !sql.iter()
-                .any(|s| s.contains("FROM runkon_pool_specs")),
+            !sql.iter().any(|s| s.contains("FROM runkon_pool_specs")),
             "{sql:#?}"
         );
         assert_eq!(status, store.status(t0()).unwrap());
@@ -3123,10 +3126,7 @@ mod tests {
             (Some(1), Some(1))
         );
         assert_eq!(status[0].waiters[0].holder, Holder::run("b", "step"));
-        let keys: Vec<_> = sizes
-            .iter()
-            .map(|s| (s.key.as_str(), s.capacity))
-            .collect();
+        let keys: Vec<_> = sizes.iter().map(|s| (s.key.as_str(), s.capacity)).collect();
         assert_eq!(keys, [("agent", Some(1)), ("merge:*", Some(2))]);
         let msg = message(store.set_capacity(&PoolKey::new("agent"), 3, None, t0()));
         assert!(msg.contains("set_capacity of agent: "), "{msg}");

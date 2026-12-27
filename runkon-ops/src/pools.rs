@@ -189,10 +189,7 @@ impl PoolOps {
     }
 
     fn read(&self, now: DateTime<Utc>) -> Result<Reading, OpError> {
-        let (pools, sizes) = self
-            .store
-            .status_and_sizes(now)
-            .map_err(OpError::failed)?;
+        let (pools, sizes) = self.store.status_and_sizes(now).map_err(OpError::failed)?;
         Ok(Reading { pools, sizes })
     }
 

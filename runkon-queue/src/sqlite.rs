@@ -3161,7 +3161,10 @@ mod tests {
         });
         assert_eq!(log.len(), 1, "{log:?}");
         assert!(log[0].ended_at.is_some(), "{log:?}");
-        assert!(sql.iter().any(|s| s.contains("runkon_queue_hold_log")), "{sql:#?}");
+        assert!(
+            sql.iter().any(|s| s.contains("runkon_queue_hold_log")),
+            "{sql:#?}"
+        );
         let lookups: Vec<&String> = sql
             .iter()
             .filter(|s| {
