@@ -726,6 +726,50 @@ macro_rules! stats_cases {
                 assert_eq!(run_set_times(&src, &[], &opts(), fx.now()).unwrap().runs, 0);
             }
 
+            #[test]
+            fn run_set_times_of_answers_as_run_set_times_does() {
+                let fx = fx();
+                let (parent, _child) = parent_with_child(&fx, 0);
+                let other = fx.write(run(20, 50).step(agent("a", 20, 50)));
+                let src = fx.src();
+                let ids = vec![other.clone(), parent.clone()];
+                let by_ids = run_set_times(&src, &ids, &opts(), fx.now()).unwrap();
+
+                // The summaries a host has already read, with one repeated.
+                let found = src.runs(&ids).unwrap();
+                let mut roots: Vec<_> = ids.iter().map(|id| found[id].clone()).collect();
+                roots.push(found[&parent].clone());
+                let of = run_set_times_of(&src, roots.clone(), &opts(), fx.now()).unwrap();
+                assert_eq!(of, by_ids);
+                assert_eq!(of.runs, 3, "the child is read, the repeat counts once");
+
+                let few_roots = opts().with_max_set_roots(1);
+                assert!(matches!(
+                    run_set_times_of(&src, roots, &few_roots, fx.now()),
+                    Err(StatsError::TooManyRuns {
+                        roots: 2,
+                        limit: 1,
+                        ..
+                    })
+                ));
+                let few_runs = opts().with_max_set_runs(2);
+                let roots: Vec<_> = ids.iter().map(|id| found[id].clone()).collect();
+                assert!(matches!(
+                    run_set_times_of(&src, roots, &few_runs, fx.now()),
+                    Err(StatsError::TooManyRuns {
+                        roots: 2,
+                        runs: 3,
+                        limit: 2
+                    })
+                ));
+                assert_eq!(
+                    run_set_times_of(&src, vec![], &opts(), fx.now())
+                        .unwrap()
+                        .runs,
+                    0
+                );
+            }
+
             // ---- every answer, every case --------------------------------------------
 
             /// A history shape: the sample runs it writes and what each answer should make

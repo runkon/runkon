@@ -697,6 +697,58 @@ fn a_process_is_shown_with_its_kind_and_label(open: Open) {
     assert_eq!(view.holders[0].label, "Script p1");
 }
 
+thread_local! {
+    /// The SQL traced on this thread, so tests running in parallel don't mix.
+    static TRACED: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_statement(sql: &str) {
+    TRACED.with_borrow_mut(|traced| traced.push(sql.to_string()));
+}
+
+/// One `list` on a store opened on a migrated database, with a place and a waiter: the
+/// sizes are read once, in the same transaction as the places and waiters, and nothing
+/// looks at the schema.
+#[test]
+fn a_list_on_an_opened_store_reads_the_sizes_once() {
+    let conn = runkon_test_support::sql::memory_shared();
+    let setup =
+        SqlitePoolStore::open_checked(Arc::clone(&conn), specs(&[("agent", 1), ("merge:*", 2)]))
+            .expect("open_checked");
+    setup.migrate().expect("migrate");
+    // A host opens the migrated database at startup.
+    let store: Arc<dyn PoolStore> =
+        Arc::new(SqlitePoolStore::open_checked(Arc::clone(&conn), vec![]).expect("open_checked"));
+    hold(&store, "agent", "r1");
+    assert!(take(&store, "agent", &Holder::run("r2", "step"), now()).is_none());
+    let pools = PoolOps::new(Arc::clone(&store));
+
+    TRACED.with_borrow_mut(Vec::clear);
+    conn.lock().unwrap().trace(Some(record_statement));
+    let listed = pools.list(now());
+    conn.lock().unwrap().trace(None);
+    // SQLite's legacy trace turned the recorder's profile callback off; turn it back on.
+    runkon_test_support::sql::record_shared(&conn);
+    let sql = TRACED.with_borrow_mut(std::mem::take);
+
+    let listed = listed.unwrap();
+    assert_eq!(keys(&listed), ["agent", "merge:*"]);
+    assert_eq!(holder_ids(&listed[0].holders), ["r1"]);
+    assert_eq!(holder_ids(&listed[0].waiters), ["r2"]);
+    assert_eq!(sizes(&listed[0]), (1, Some(1), None));
+    assert_eq!(sizes(&listed[1]), (2, Some(2), None));
+
+    let specs_reads = sql.iter().filter(|s| s.contains("runkon_pool_specs"));
+    assert_eq!(specs_reads.count(), 1, "{sql:#?}");
+    assert!(sql.len() <= 8, "{} statements: {sql:#?}", sql.len());
+    let lookups: Vec<&String> = sql
+        .iter()
+        .filter(|s| s.contains("sqlite_master") || s.contains("table_info"))
+        .collect();
+    assert!(lookups.is_empty(), "{lookups:#?}");
+}
+
 #[test]
 fn a_store_error_is_a_failure_with_its_source() {
     // Never migrated, so the tables are missing.
