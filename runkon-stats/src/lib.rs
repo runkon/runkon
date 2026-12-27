@@ -24,7 +24,7 @@
 //! | [`time_left`] | Over the runs that reached the current step, the working time from that step to the end, minus the time spent since; or the host's estimate with too little history. |
 //! | [`slow_steps`], [`run_pace`] | A step or run past `max(p95 × margin, floor)` of its usual working time, and a running step with no sign of progress. |
 //! | [`rank_run`] | Where a run's working time and cost lie among recent runs, as a percent. |
-//! | [`run_set_times`] | When a set of runs was running, waiting by kind, working and idle. |
+//! | [`run_set_times`], [`run_set_times_of`] | When a set of runs was running, waiting by kind, working and idle; the second takes runs already read. |
 //!
 //! **Samples** are completed runs that aren't dry runs. Failed, cancelled and stopped runs
 //! are not. A resumed run counts, with the time it sat failed or stopped left out. A
@@ -74,7 +74,7 @@ pub use interval::Interval;
 pub use numeric::{median, percentile, rank_percent, Trust};
 pub use options::StatsOptions;
 pub use rank::{rank_run, RunRank};
-pub use run_set::{run_set_times, RunSetTimes};
+pub use run_set::{run_set_times, run_set_times_of, RunSetTimes};
 pub use slow::{run_pace, slow_steps, RunPace, SlowReason, SlowStep};
 pub use time_left::{time_left, TimeLeft, TimeLeftSource};
 pub use usual::{

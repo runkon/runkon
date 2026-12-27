@@ -18,7 +18,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_pool::PoolKey;
+use runkon_pool::{PoolKey, SchemaFlag};
 use rusqlite::{
     params, params_from_iter, Connection, Params, Row, Transaction, TransactionBehavior,
 };
@@ -1266,13 +1266,14 @@ fn add_missing_columns(conn: &Connection, op: &str) -> Result<(), QueueError> {
     Ok(())
 }
 
-/// Refuse a database whose queue schema is newer than this build's.
-fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), QueueError> {
+/// Refuse a database whose queue schema is newer than this build's, returning the versions
+/// it read.
+fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<SchemaVersions, QueueError> {
     let versions = schema_versions(conn, op)?;
     if versions.is_newer() {
         return Err(newer_schema_error(versions));
     }
-    Ok(())
+    Ok(versions)
 }
 
 /// A [`QueueStore`] on SQLite.
@@ -1289,6 +1290,11 @@ fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), QueueError> {
 /// A host that keeps the queue, pool and workflow stores in one SQLite file can open each
 /// on one shared `Arc<Mutex<Connection>>`; no method joins a transaction of another store.
 ///
+/// The store looks for the hold log's table only until it has seen the current schema
+/// version: at open, in its own [`SchemaStore::migrate`] or in a later call, which reads the
+/// version first while the store hasn't seen it. A database migrated elsewhere is noticed at
+/// the next call that writes or reads the hold log.
+///
 /// ```rust,no_run
 /// use runkon_queue::{SchemaStore, SqliteQueueStore};
 /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -1299,6 +1305,10 @@ fn refuse_newer_schema(conn: &Connection, op: &str) -> Result<(), QueueError> {
 /// ```
 pub struct SqliteQueueStore {
     conn: Arc<Mutex<Connection>>,
+    /// Set once a version read has found [`QUEUE_SCHEMA_VERSION`]. Migrations never drop a
+    /// table, so only [`SchemaStore::schema_version`], which sets it to what it reads, ever
+    /// clears it.
+    schema_current: SchemaFlag,
 }
 
 impl std::fmt::Debug for SqliteQueueStore {
@@ -1323,9 +1333,10 @@ impl SqliteQueueStore {
             .map_err(db_err(&op, "set foreign_keys"))?;
         conn.pragma_update(None, "busy_timeout", 5000)
             .map_err(db_err(&op, "set busy_timeout"))?;
-        refuse_newer_schema(&conn, &op)?;
+        let versions = refuse_newer_schema(&conn, &op)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            schema_current: SchemaFlag::new(versions.is_current()),
         })
     }
 
@@ -1337,12 +1348,37 @@ impl SqliteQueueStore {
     /// build's [`QUEUE_SCHEMA_VERSION`]. It never migrates: an unmigrated database opens as
     /// it is, and the host calls [`SchemaStore::migrate`] at startup.
     pub fn open_checked(conn: Arc<Mutex<Connection>>) -> Result<Self, QueueError> {
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            schema_current: SchemaFlag::default(),
+        };
         {
             let conn = store.lock()?;
-            refuse_newer_schema(&conn, "open_checked")?;
+            let versions = refuse_newer_schema(&conn, "open_checked")?;
+            store.note_versions(versions);
         }
         Ok(store)
+    }
+
+    /// Note `versions`, just read: set the flag when they are current. Returns whether they
+    /// are.
+    fn note_versions(&self, versions: SchemaVersions) -> bool {
+        self.schema_current.note(versions.is_current())
+    }
+
+    /// Whether the schema is at [`QUEUE_SCHEMA_VERSION`], worked out inside the caller's
+    /// transaction: no SQL once the store has seen it, and otherwise a read of the version.
+    fn is_current(&self, conn: &Connection, op: &str) -> Result<bool, QueueError> {
+        if self.schema_current.is_set() {
+            return Ok(true);
+        }
+        Ok(self.note_versions(schema_versions(conn, op)?))
+    }
+
+    /// Whether the database has the hold log: known without SQL on a current schema, and
+    /// looked up on an older one.
+    fn has_hold_log(&self, conn: &Connection, op: &str) -> Result<bool, QueueError> {
+        Ok(self.is_current(conn, op)? || has_table(conn, op, HOLD_LOG_TABLE)?)
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, QueueError> {
@@ -2068,13 +2104,14 @@ const HOLD_LOG_TABLE: &str = "runkon_queue_hold_log";
 /// inside the write's transaction: open an entry for each pool that entered, unless it has
 /// an open one, and close the open entry of each pool that left.
 fn log_holds(
+    store: &SqliteQueueStore,
     conn: &Connection,
     op: &str,
     before: &[PoolHold],
     after: &[PoolHold],
     now: DateTime<Utc>,
 ) -> Result<(), QueueError> {
-    if before == after || !has_table(conn, op, HOLD_LOG_TABLE)? {
+    if before == after || !store.has_hold_log(conn, op)? {
         return Ok(());
     }
     let mut stmt = conn
@@ -2111,8 +2148,13 @@ fn log_holds(
 }
 
 /// Close every open entry of the hold log at `now`, inside the write's transaction.
-fn close_hold_log(conn: &Connection, op: &str, now: DateTime<Utc>) -> Result<(), QueueError> {
-    if !has_table(conn, op, HOLD_LOG_TABLE)? {
+fn close_hold_log(
+    store: &SqliteQueueStore,
+    conn: &Connection,
+    op: &str,
+    now: DateTime<Utc>,
+) -> Result<(), QueueError> {
+    if !store.has_hold_log(conn, op)? {
         return Ok(());
     }
     conn.execute(
@@ -2154,8 +2196,10 @@ impl SqliteQueueStore {
             let value = body(&mut record);
             update_runner(conn, op, &record, &stored)?;
             match hold_log {
-                HoldLogWrite::Change(now) => log_holds(conn, op, &held_before, &record.holds, now)?,
-                HoldLogWrite::CloseAll(now) => close_hold_log(conn, op, now)?,
+                HoldLogWrite::Change(now) => {
+                    log_holds(self, conn, op, &held_before, &record.holds, now)?;
+                }
+                HoldLogWrite::CloseAll(now) => close_hold_log(self, conn, op, now)?,
             }
             Ok(Fenced::Applied(value))
         })
@@ -2206,7 +2250,7 @@ impl RunnerStore for SqliteQueueStore {
                     Ok((record, token)) => {
                         insert_runner(conn, op, &record, &token)?;
                         // A takeover ends the holds of the runner before.
-                        close_hold_log(conn, op, record.started_at)?;
+                        close_hold_log(self, conn, op, record.started_at)?;
                         RunnerClaim::Granted(RunnerLease::of(&record, token))
                     }
                     Err(live) => RunnerClaim::Held(live),
@@ -2409,10 +2453,13 @@ impl RunnerStore for SqliteQueueStore {
     }
 
     /// `true` when the database has the hold log (queue schema version 11); `false` when it
-    /// hasn't, or it can't be read.
+    /// hasn't, or it can't be read. Runs no SQL once the store has seen the current schema.
     fn records_hold_log(&self) -> bool {
         let op = "records_hold_log";
-        match self.read(op, |conn| has_table(conn, op, HOLD_LOG_TABLE)) {
+        if self.schema_current.is_set() {
+            return true;
+        }
+        match self.read(op, |conn| self.has_hold_log(conn, op)) {
             Ok(has) => has,
             Err(e) => {
                 tracing::warn!("{op}: could not read the schema: {e}");
@@ -2429,7 +2476,7 @@ impl RunnerStore for SqliteQueueStore {
     ) -> Result<Vec<HoldLogEntry>, QueueError> {
         let op = format!("hold_log of pool {pool}");
         self.read(&op, |conn| {
-            if !has_table(conn, &op, HOLD_LOG_TABLE)? {
+            if !self.has_hold_log(conn, &op)? {
                 return Ok(Vec::new());
             }
             let rows: Vec<(String, String, String, String, Option<String>)> = query_all(
@@ -2465,7 +2512,11 @@ impl RunnerStore for SqliteQueueStore {
 impl SchemaStore for SqliteQueueStore {
     fn schema_version(&self) -> Result<SchemaVersions, QueueError> {
         let conn = self.lock()?;
-        schema_versions(&conn, "schema_version")
+        let versions = schema_versions(&conn, "schema_version")?;
+        // What it finds, either way: a database whose version went back (a test rolling
+        // one back by hand) is looked up again from the next call.
+        self.schema_current.set(versions.is_current());
+        Ok(versions)
     }
 
     /// Refuse a newer schema, then add the columns an older database's tables lack, create
@@ -2494,7 +2545,10 @@ impl SchemaStore for SqliteQueueStore {
                 .map_err(db_err(op, "record the schema version"))?;
             }
             Ok(())
-        })
+        })?;
+        // Committed: every table now exists.
+        self.schema_current.set(true);
+        Ok(())
     }
 }
 
@@ -3060,6 +3114,60 @@ mod tests {
         assert!(log[0].ended_at.is_none());
     }
 
+    use runkon_test_support::sql::traced;
+
+    /// A migrated store knows it has the hold log: telling so runs no SQL, and its writes
+    /// and reads of the log look for no table and read no schema version.
+    #[test]
+    fn a_migrated_store_looks_up_no_table_for_the_hold_log() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        let lease = acquired(&store);
+        let (records, sql) = traced(&conn, || store.records_hold_log());
+        assert!(records);
+        assert!(sql.is_empty(), "{sql:#?}");
+
+        let pool = PoolKey::new("agents");
+        // The entry opens and closes at `t0`, so the window starts before it.
+        let window = (t0() - Duration::days(1), t0() + Duration::days(1));
+        let (log, sql) = traced(&conn, || {
+            beat(&store, &lease, &[pool_hold("agents")], &[]);
+            beat(&store, &lease, &[], &[]);
+            store.hold_log(&pool, window.0, window.1).unwrap()
+        });
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].ended_at.is_some(), "{log:?}");
+        assert!(
+            sql.iter().any(|s| s.contains("runkon_queue_hold_log")),
+            "{sql:#?}"
+        );
+        let lookups: Vec<&String> = sql
+            .iter()
+            .filter(|s| {
+                (s.contains("sqlite_master") && !s.contains("runkon_wake"))
+                    || s.contains("table_info")
+                    || s.contains("runkon_queue_schema_versions")
+            })
+            .collect();
+        assert!(lookups.is_empty(), "{lookups:#?}");
+    }
+
+    /// A store opened before another store migrates the database finds the hold log at
+    /// its next call.
+    #[test]
+    fn a_store_notices_a_migration_another_store_made() {
+        let conn = in_memory();
+        let store = migrated(&conn);
+        roll_back(&conn, &store, 10);
+        let opened = SqliteQueueStore::open_checked(Arc::clone(&conn)).unwrap();
+        assert!(!opened.records_hold_log());
+        store.migrate().unwrap();
+        assert!(opened.records_hold_log());
+        let (records, sql) = traced(&conn, || opened.records_hold_log());
+        assert!(records);
+        assert!(sql.is_empty(), "{sql:#?}");
+    }
+
     /// What 0.25.0-alpha leaves (schema 11): no send-backs table, and no phase on an `after`
     /// hold. Its holds read back with no phase once migrated, and a hold on a phase is kept.
     #[test]
@@ -3420,6 +3528,7 @@ mod tests {
         // A store opened before a newer build wrote its version row.
         let store = SqliteQueueStore {
             conn: Arc::clone(&conn),
+            schema_current: SchemaFlag::default(),
         };
         assert!(matches!(
             store.migrate(),

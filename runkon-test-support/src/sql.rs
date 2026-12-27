@@ -64,3 +64,28 @@ pub fn record_shared(conn: &Arc<Mutex<Connection>>) -> bool {
     let mut conn = conn.lock().expect("the connection's mutex is not poisoned");
     record_sql(&mut conn)
 }
+
+thread_local! {
+    /// The SQL traced on this thread, so tests running in parallel don't mix.
+    static TRACED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_statement(sql: &str) {
+    TRACED.with_borrow_mut(|traced| traced.push(sql.to_string()));
+}
+
+/// Run `f` with every statement on `conn` traced: its result and the SQL it ran, in order.
+/// The recording of the query plan check goes on after it.
+pub fn traced<T>(conn: &Arc<Mutex<Connection>>, f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    TRACED.with_borrow_mut(Vec::clear);
+    conn.lock()
+        .expect("the connection's mutex is not poisoned")
+        .trace(Some(record_statement));
+    let out = f();
+    conn.lock()
+        .expect("the connection's mutex is not poisoned")
+        .trace(None);
+    // SQLite's legacy trace turned the recorder's profile callback off; turn it back on.
+    record_shared(conn);
+    (out, TRACED.with_borrow_mut(std::mem::take))
+}

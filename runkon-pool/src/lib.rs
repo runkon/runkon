@@ -96,7 +96,7 @@ pub use memory::InMemoryPoolStore;
 pub use schema::{SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{
-    create_wake_table, raise_wake, SqlitePoolStore, SqliteWakeSignal, POOL_SCHEMA_DDL,
+    create_wake_table, raise_wake, SchemaFlag, SqlitePoolStore, SqliteWakeSignal, POOL_SCHEMA_DDL,
     WAKE_TABLE_DDL,
 };
 pub use store::PoolStore;
