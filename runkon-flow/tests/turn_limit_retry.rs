@@ -538,15 +538,20 @@ fn a_pause_when_a_retry_is_due_keeps_the_turn_limit_count(b: Backend) {
     // then due waits for the resume.
     let (p, root) = (Arc::clone(&h.p), run_id.clone());
     *h.agent.during_first.lock().unwrap() = Some(Box::new(move || {
-        p.request_pause(
-            &root,
-            &PauseRequest {
-                by: "ann".to_string(),
-                reason: None,
-                requested_at: chrono::Utc::now().to_rfc3339(),
-            },
-        )
-        .expect("request_pause");
+        let stored = p
+            .request_pause(
+                &root,
+                &PauseRequest {
+                    by: "ann".to_string(),
+                    reason: None,
+                    requested_at: chrono::Utc::now().to_rfc3339(),
+                },
+            )
+            .expect("request_pause");
+        assert_eq!(
+            stored,
+            runkon_flow::traits::persistence::PauseWrite::Requested
+        );
     }));
     // Without the count kept, the second stop would be retried and the third attempt
     // would complete the step.

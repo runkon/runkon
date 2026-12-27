@@ -275,9 +275,7 @@ impl ResumeContext {
         name: &str,
         iteration: u32,
     ) -> Option<&crate::types::StepFailureCause> {
-        if self.unpaused_by.is_none() {
-            return None;
-        }
+        self.unpaused_by.as_ref()?;
         self.next_slot(name, iteration)?.last_failure_cause.as_ref()
     }
 
