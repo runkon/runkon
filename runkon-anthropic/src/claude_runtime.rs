@@ -350,7 +350,8 @@ impl LineEventParser for ClaudeLineEventParser {
                     }
                     // The first line of a new message: a new turn.
                     None => {
-                        self.messages.insert(id.to_string(), usage.unwrap_or_default());
+                        self.messages
+                            .insert(id.to_string(), usage.unwrap_or_default());
                         match usage {
                             Some(u) => ParseSignal::TurnWithEvent(u.into_event()),
                             None => ParseSignal::TurnTick,
@@ -988,7 +989,12 @@ mod tests {
             msg_line("msg_T", None, &text_block(), u),
             msg_line("msg_T", None, &tool_block("toolu_T", "Agent"), u),
             msg_line("msg_H1", Some("toolu_T"), &text_block(), u),
-            msg_line("msg_H1", Some("toolu_T"), &tool_block("toolu_h1", "Read"), u),
+            msg_line(
+                "msg_H1",
+                Some("toolu_T"),
+                &tool_block("toolu_h1", "Read"),
+                u,
+            ),
             msg_line("msg_H2", Some("toolu_T"), &text_block(), u),
             result_line(),
         ];
