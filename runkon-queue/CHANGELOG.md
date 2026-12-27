@@ -1,5 +1,9 @@
 # Changelog — runkon-queue
 
+## 0.27.0 — Breaking
+
+- **Changed:** queue schema version 14 (`QUEUE_SCHEMA_VERSION = 14`) adds a partial index on the open entries of the hold log (`idx_runkon_queue_hold_log_open` on `runkon_queue_hold_log (ended_at, pool) WHERE ended_at IS NULL`), so a heartbeat that changes the holds, `release_runner` and a takeover find the open entries without reading the whole log. Run `SchemaStore::migrate` at startup; stored entries are kept. A build older than this one refuses the migrated database, so upgrade every process that opens it.
+
 ## 0.26.0 — Breaking
 
 - **Added:** `RunVerdict::SendBack { phase, reason }` (and `RunVerdict::send_back(phase, kind, text)`): a phase's run ends with the item sent back to a named earlier phase, where it waits with no run and is never parked in between. Each send-back keeps a `SendBack` record on the item (`QueueItem::send_backs`, oldest first): the phase it came from and went to, the run, the time, and the host's `SendBackReason` (a `kind` and a `text`, neither empty, JSON `details` the queue never reads, and a `SendBackStart` of `continue` or `fresh`). The host gets the records on the item it is handed in `prepare`, `launch` and `create_run`, to pass them to the run; `QueueItem::send_backs_to(phase)` gives one phase's. A send-back isn't a failed attempt and gives the earlier phase fresh attempts, keeps the item's position, and the phases that run again reuse no remembered result on that pass. A phase that isn't the item's, the current one or a later one, or an empty kind or text, is the new `QueueError::InvalidSendBack`, and the runner parks the item as failed with it. See `docs/queue-runner.md`, "Sending an item back to an earlier phase".
