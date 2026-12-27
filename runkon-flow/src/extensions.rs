@@ -38,6 +38,9 @@ impl Extensions {
 /// Same convention as `OutputSchema`: executor-specific types live in extensions,
 /// not on the shared `ActionParams` surface.
 pub struct ClaudeActionParams {
+    /// The host-enforced turn cap. A turn is one agent message as the runtime counts it
+    /// (one `message.id`, however many stream lines it takes), not a stream line. With
+    /// `Some(n)` the agent is given n whole turns.
     pub max_turns: Option<u32>,
 }
 

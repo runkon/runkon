@@ -482,6 +482,11 @@ pub struct CallNode {
     pub timeout: Option<String>,
     /// Optional per-step host-enforced turn cap. Overrides the workflow-level default.
     /// `None` defers to `DEFAULT_MAX_TURNS` applied by the executor.
+    ///
+    /// A turn is one agent turn as the runtime counts it: for Claude one model message,
+    /// however many stream lines it takes, and for Gemini one tool call. It is not a
+    /// line of the agent's output. With `Some(n)` the agent is given n whole turns and is
+    /// stopped when it starts turn n+1.
     #[serde(default)]
     pub max_turns: Option<u32>,
     /// Fail the step when the agent ends without a parseable `<<<FLOW_OUTPUT>>>`

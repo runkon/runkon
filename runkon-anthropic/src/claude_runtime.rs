@@ -1,5 +1,6 @@
 //! ClaudeRuntime — wraps the existing headless subprocess spawn/poll logic.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use std::time::Duration;
@@ -57,8 +58,11 @@ pub struct ClaudeRuntimeOptions {
     /// If `Some(t)`, `drain_stream_json` returns `StalledOut` when no output
     /// is received for longer than `t`. `None` disables stall detection.
     pub stall_threshold: Option<Duration>,
-    /// If `Some(n)`, `drain_stream_json` returns `TurnCapReached(n)` after
-    /// counting `n` turn-tick events. `None` disables the turn cap.
+    /// If `Some(n)`, the agent is given n whole turns, and `drain_stream_json` returns
+    /// `TurnCapReached(n)` at the first line of turn n+1. A turn is one assistant message
+    /// (one `message.id`), however many stream lines Claude Code writes for it; each
+    /// message of a subagent counts as one too, and an `assistant` line without an ID
+    /// counts as one. `None` disables the turn cap.
     pub max_turns: Option<u32>,
 }
 
@@ -196,7 +200,86 @@ pub const SUBAGENT_TOOL_NAMES: &[&str] = &["Task", "Agent"];
 /// block in a `user` line is a [`RuntimeEvent::ToolCallEnded`]. Lines from inside a subagent
 /// (`parent_tool_use_id` set) report no tool calls: the subagent's own call is open and
 /// counts as working.
-pub struct ClaudeLineEventParser;
+///
+/// **Turns.** Claude Code writes one `assistant` line for each content block of a message
+/// (its text and each tool call), all with the same `message.id`. The parser counts a turn
+/// only on the first line of each message ([`ParseSignal::TurnTick`] or
+/// [`ParseSignal::TurnWithEvent`]), so a turn is one message. A subagent's messages carry
+/// their own IDs and count once each. An `assistant` line without an ID counts as a turn
+/// of its own.
+///
+/// **Tokens.** [`RuntimeEvent::Tokens`] is an increment. A message's first line sends the
+/// message's usage; a later line sends only the amount by which the usage grew, field by
+/// field, and nothing when it repeats. Adding the events up gives each message's usage
+/// once.
+///
+/// The parser remembers the messages it has seen, so use a new one for each run.
+#[derive(Debug, Default)]
+pub struct ClaudeLineEventParser {
+    /// The usage sent so far for each `message.id` seen, field by field.
+    messages: HashMap<String, Usage>,
+}
+
+impl ClaudeLineEventParser {
+    /// A parser for one run, which has seen no message yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// The token usage of an `assistant` line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Usage {
+    input: i64,
+    output: i64,
+    cache_read: i64,
+    cache_create: i64,
+}
+
+impl Usage {
+    fn from_json(u: &serde_json::Value) -> Self {
+        let field = |name: &str| u.get(name).and_then(|v| v.as_i64()).unwrap_or(0);
+        Self {
+            input: field("input_tokens"),
+            output: field("output_tokens"),
+            cache_read: field("cache_read_input_tokens"),
+            cache_create: field("cache_creation_input_tokens"),
+        }
+    }
+
+    /// How much `self` grew over `sent`, field by field, never below zero.
+    fn growth_over(self, sent: Usage) -> Usage {
+        Usage {
+            input: self.input.saturating_sub(sent.input).max(0),
+            output: self.output.saturating_sub(sent.output).max(0),
+            cache_read: self.cache_read.saturating_sub(sent.cache_read).max(0),
+            cache_create: self.cache_create.saturating_sub(sent.cache_create).max(0),
+        }
+    }
+
+    /// The larger of `self` and `other`, field by field.
+    fn field_max(self, other: Usage) -> Usage {
+        Usage {
+            input: self.input.max(other.input),
+            output: self.output.max(other.output),
+            cache_read: self.cache_read.max(other.cache_read),
+            cache_create: self.cache_create.max(other.cache_create),
+        }
+    }
+
+    fn is_zero(self) -> bool {
+        self == Usage::default()
+    }
+
+    fn into_event(self) -> RuntimeEvent {
+        RuntimeEvent::Tokens {
+            input: self.input,
+            output: self.output,
+            cache_read: self.cache_read,
+            cache_create: self.cache_create,
+        }
+    }
+}
 
 /// The content blocks of a top-level line's `message`, or none for a line from inside a
 /// subagent.
@@ -238,22 +321,41 @@ impl LineEventParser for ClaudeLineEventParser {
                 let usage = value
                     .get("message")
                     .and_then(|m| m.get("usage"))
-                    .or_else(|| value.get("usage"));
-                if let Some(u) = usage {
-                    ParseSignal::TurnWithEvent(RuntimeEvent::Tokens {
-                        input: u.get("input_tokens").and_then(|v| v.as_i64()).unwrap_or(0),
-                        output: u.get("output_tokens").and_then(|v| v.as_i64()).unwrap_or(0),
-                        cache_read: u
-                            .get("cache_read_input_tokens")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0),
-                        cache_create: u
-                            .get("cache_creation_input_tokens")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or(0),
-                    })
-                } else {
-                    ParseSignal::TurnTick
+                    .or_else(|| value.get("usage"))
+                    .map(Usage::from_json);
+                let message_id = value
+                    .get("message")
+                    .and_then(|m| m.get("id"))
+                    .and_then(|v| v.as_str());
+                let Some(id) = message_id else {
+                    // No ID to tell the lines of a message apart: the line is a turn.
+                    return match usage {
+                        Some(u) => ParseSignal::TurnWithEvent(u.into_event()),
+                        None => ParseSignal::TurnTick,
+                    };
+                };
+                match self.messages.get_mut(id) {
+                    // A later line of a message already counted: send only the growth.
+                    Some(sent) => {
+                        let Some(u) = usage else {
+                            return ParseSignal::Ignore;
+                        };
+                        let growth = u.growth_over(*sent);
+                        *sent = sent.field_max(u);
+                        if growth.is_zero() {
+                            ParseSignal::Ignore
+                        } else {
+                            ParseSignal::Emit(growth.into_event())
+                        }
+                    }
+                    // The first line of a new message: a new turn.
+                    None => {
+                        self.messages.insert(id.to_string(), usage.unwrap_or_default());
+                        match usage {
+                            Some(u) => ParseSignal::TurnWithEvent(u.into_event()),
+                            None => ParseSignal::TurnTick,
+                        }
+                    }
                 }
             }
             "result" => {
@@ -434,7 +536,7 @@ fn poll_unix(
             &*capture_for_drain,
             stall_threshold,
             max_turns,
-            ClaudeLineEventParser,
+            ClaudeLineEventParser::new(),
         );
         if let Some(pf) = prompt_file {
             let _ = std::fs::remove_file(pf);
@@ -594,7 +696,7 @@ mod tests {
             &sink,
             None,
             None,
-            ClaudeLineEventParser,
+            ClaudeLineEventParser::new(),
         );
         let _ = std::fs::remove_file(&log_file);
         (outcome, sink)
@@ -665,7 +767,7 @@ mod tests {
             &sink,
             None,
             None,
-            ClaudeLineEventParser,
+            ClaudeLineEventParser::new(),
         );
         let _ = std::fs::remove_file(&log_file);
         assert_eq!(outcome, runkon_runtimes::headless::DrainOutcome::NoResult);
@@ -691,6 +793,274 @@ mod tests {
                 cache_create: 3,
             }
         ));
+    }
+
+    // ── Turns are messages, not lines (#494) ──
+
+    fn run_drain_with_cap(
+        lines: &[String],
+        max_turns: Option<u32>,
+    ) -> (runkon_runtimes::headless::DrainOutcome, RecordingSink) {
+        let input = lines.join("\n");
+        let log_file = std::env::temp_dir().join(format!(
+            "test-drain-cap-{:?}.log",
+            std::thread::current().id()
+        ));
+        let sink = RecordingSink::default();
+        let outcome = drain_stream_json(
+            std::io::Cursor::new(input.into_bytes()),
+            "run-cap",
+            &log_file,
+            &sink,
+            None,
+            max_turns,
+            ClaudeLineEventParser::new(),
+        );
+        let _ = std::fs::remove_file(&log_file);
+        (outcome, sink)
+    }
+
+    /// The number of turns one parser counts over `lines`.
+    fn count_turns(lines: &[String]) -> usize {
+        let mut parser = ClaudeLineEventParser::new();
+        lines
+            .iter()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|v| {
+                matches!(
+                    parser.classify(v),
+                    ParseSignal::TurnTick | ParseSignal::TurnWithEvent(_)
+                )
+            })
+            .count()
+    }
+
+    fn text_block() -> String {
+        r#"{"type":"text","text":"working"}"#.to_string()
+    }
+
+    fn tool_block(id: &str, name: &str) -> String {
+        format!(r#"{{"type":"tool_use","id":"{id}","name":"{name}","input":{{}}}}"#)
+    }
+
+    /// One `assistant` line of message `id`, as Claude Code writes it: one content block,
+    /// and the message's usage `[input, output, cache_read, cache_create]`.
+    fn msg_line(id: &str, parent: Option<&str>, block: &str, usage: [i64; 4]) -> String {
+        let parent = parent.map_or("null".to_string(), |p| format!(r#""{p}""#));
+        let [input, output, cache_read, cache_create] = usage;
+        format!(
+            r#"{{"type":"assistant","parent_tool_use_id":{parent},"message":{{"id":"{id}","content":[{block}],"usage":{{"input_tokens":{input},"output_tokens":{output},"cache_read_input_tokens":{cache_read},"cache_creation_input_tokens":{cache_create}}}}}}}"#
+        )
+    }
+
+    /// An `assistant` line with no `message.id`.
+    fn idless_line(usage: [i64; 4]) -> String {
+        let [input, output, cache_read, cache_create] = usage;
+        format!(
+            r#"{{"type":"assistant","usage":{{"input_tokens":{input},"output_tokens":{output},"cache_read_input_tokens":{cache_read},"cache_creation_input_tokens":{cache_create}}}}}"#
+        )
+    }
+
+    fn result_line() -> String {
+        r#"{"type":"result","result":"done"}"#.to_string()
+    }
+
+    /// The `Tokens` events a sink recorded, as `[input, output, cache_read, cache_create]`.
+    fn tokens_of(sink: &RecordingSink) -> Vec<[i64; 4]> {
+        sink.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                RuntimeEvent::Tokens {
+                    input,
+                    output,
+                    cache_read,
+                    cache_create,
+                } => Some([*input, *output, *cache_read, *cache_create]),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn started_tool_ids(sink: &RecordingSink) -> Vec<String> {
+        sink.events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match e {
+                RuntimeEvent::ToolCallStarted { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn several_lines_per_message_count_one_turn_each() {
+        // Message A on 3 lines and message B on 2, their lines interleaved.
+        let u = [10, 20, 0, 0];
+        let lines = vec![
+            msg_line("msg_A", None, &text_block(), u),
+            msg_line("msg_B", None, &text_block(), u),
+            msg_line("msg_A", None, &tool_block("toolu_a1", "Bash"), u),
+            msg_line("msg_B", None, &tool_block("toolu_b1", "Read"), u),
+            msg_line("msg_A", None, &tool_block("toolu_a2", "Bash"), u),
+        ];
+        assert_eq!(count_turns(&lines), 2, "two different messages");
+
+        let mut with_result = lines.clone();
+        with_result.push(result_line());
+        let (outcome, _) = run_drain_with_cap(&with_result, Some(2));
+        assert_eq!(outcome, runkon_runtimes::headless::DrainOutcome::Completed);
+
+        // With a cap of 1, the drain stops at B's first line, the start of turn 2.
+        let (outcome, sink) = run_drain_with_cap(&with_result, Some(1));
+        assert_eq!(
+            outcome,
+            runkon_runtimes::headless::DrainOutcome::TurnCapReached(1)
+        );
+        assert_eq!(tokens_of(&sink), vec![u], "only message A's usage was sent");
+    }
+
+    #[test]
+    fn n_messages_in_more_than_n_lines_complete() {
+        // 3 messages in 7 lines, max_turns = 3.
+        let u = [1, 1, 0, 0];
+        let lines = vec![
+            msg_line("msg_1", None, &text_block(), u),
+            msg_line("msg_1", None, &tool_block("toolu_1", "Bash"), u),
+            msg_line("msg_2", None, &text_block(), u),
+            msg_line("msg_2", None, &tool_block("toolu_2a", "Read"), u),
+            msg_line("msg_2", None, &tool_block("toolu_2b", "Read"), u),
+            msg_line("msg_3", None, &text_block(), u),
+            msg_line("msg_3", None, &tool_block("toolu_3", "Edit"), u),
+            result_line(),
+        ];
+        let (outcome, sink) = run_drain_with_cap(&lines, Some(3));
+        assert_eq!(outcome, runkon_runtimes::headless::DrainOutcome::Completed);
+        assert!(sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, RuntimeEvent::Completed { .. })));
+    }
+
+    #[test]
+    fn n_plus_one_messages_stop_with_n_whole() {
+        // 4 messages of 2 lines each, max_turns = 3: messages 1 to 3 are whole, and the
+        // drain stops at message 4's first line.
+        let mut lines = Vec::new();
+        for n in 1..=4 {
+            let u = [n * 100, n, 0, 0];
+            lines.push(msg_line(&format!("msg_{n}"), None, &text_block(), u));
+            lines.push(msg_line(
+                &format!("msg_{n}"),
+                None,
+                &tool_block(&format!("toolu_{n}"), "Bash"),
+                u,
+            ));
+        }
+        lines.push(result_line());
+        let (outcome, sink) = run_drain_with_cap(&lines, Some(3));
+        assert_eq!(
+            outcome,
+            runkon_runtimes::headless::DrainOutcome::TurnCapReached(3)
+        );
+        // Every line of message 3 was handled: its tool call is recorded.
+        assert_eq!(
+            started_tool_ids(&sink),
+            vec!["toolu_1", "toolu_2", "toolu_3"]
+        );
+        // Each of messages 1 to 3 sent its usage once, and message 4 none.
+        assert_eq!(
+            tokens_of(&sink),
+            vec![[100, 1, 0, 0], [200, 2, 0, 0], [300, 3, 0, 0]]
+        );
+    }
+
+    #[test]
+    fn helper_messages_count_once_each() {
+        // A top-level message T on 2 lines starts a helper, whose messages H1 (2 lines)
+        // and H2 (1 line) come with `parent_tool_use_id` set.
+        let u = [5, 5, 0, 0];
+        let lines = vec![
+            msg_line("msg_T", None, &text_block(), u),
+            msg_line("msg_T", None, &tool_block("toolu_T", "Agent"), u),
+            msg_line("msg_H1", Some("toolu_T"), &text_block(), u),
+            msg_line("msg_H1", Some("toolu_T"), &tool_block("toolu_h1", "Read"), u),
+            msg_line("msg_H2", Some("toolu_T"), &text_block(), u),
+            result_line(),
+        ];
+        assert_eq!(count_turns(&lines), 3, "T, H1 and H2 once each");
+
+        let (outcome, sink) = run_drain_with_cap(&lines, Some(3));
+        assert_eq!(outcome, runkon_runtimes::headless::DrainOutcome::Completed);
+        assert_eq!(tokens_of(&sink), vec![u, u, u], "each message's usage once");
+
+        let (outcome, _) = run_drain_with_cap(&lines, Some(2));
+        assert_eq!(
+            outcome,
+            runkon_runtimes::headless::DrainOutcome::TurnCapReached(2)
+        );
+    }
+
+    #[test]
+    fn lines_without_an_id_count_one_each() {
+        let u = [1, 1, 0, 0];
+        let lines = vec![
+            idless_line(u),
+            idless_line(u),
+            idless_line(u),
+            result_line(),
+        ];
+        assert_eq!(count_turns(&lines), 3);
+
+        let (outcome, _) = run_drain_with_cap(&lines, Some(2));
+        assert_eq!(
+            outcome,
+            runkon_runtimes::headless::DrainOutcome::TurnCapReached(2)
+        );
+
+        let (outcome, sink) = run_drain_with_cap(&lines, Some(3));
+        assert_eq!(outcome, runkon_runtimes::headless::DrainOutcome::Completed);
+        assert_eq!(tokens_of(&sink), vec![u, u, u]);
+    }
+
+    #[test]
+    fn tokens_sum_to_each_message_once() {
+        // A: 3 lines repeating the same usage. B: 2 lines whose output grows from 5 to 9.
+        // Then one line without an ID.
+        let a = [10, 20, 5, 3];
+        let b1 = [7, 5, 0, 0];
+        let b2 = [7, 9, 0, 0];
+        let idless = [1, 2, 0, 0];
+        let lines = vec![
+            msg_line("msg_A", None, &text_block(), a),
+            msg_line("msg_A", None, &tool_block("toolu_a1", "Bash"), a),
+            msg_line("msg_A", None, &tool_block("toolu_a2", "Bash"), a),
+            msg_line("msg_B", None, &text_block(), b1),
+            msg_line("msg_B", None, &tool_block("toolu_b1", "Read"), b2),
+            idless_line(idless),
+            result_line(),
+        ];
+        let (outcome, sink) = run_drain_with_cap(&lines, None);
+        assert_eq!(outcome, runkon_runtimes::headless::DrainOutcome::Completed);
+
+        let tokens = tokens_of(&sink);
+        // A sends one event; B its first usage, then the growth; the ID-less line one.
+        assert_eq!(tokens, vec![a, b1, [0, 4, 0, 0], idless]);
+
+        let sum = tokens.iter().fold([0i64; 4], |acc, t| {
+            [acc[0] + t[0], acc[1] + t[1], acc[2] + t[2], acc[3] + t[3]]
+        });
+        let expected = [
+            a[0] + b2[0] + idless[0],
+            a[1] + b2[1] + idless[1],
+            a[2] + b2[2] + idless[2],
+            a[3] + b2[3] + idless[3],
+        ];
+        assert_eq!(sum, expected, "each message's usage, once");
     }
 
     #[test]
@@ -1072,7 +1442,7 @@ mod tests {
 
     fn tool_events(line: &str) -> Vec<RuntimeEvent> {
         let value: serde_json::Value = serde_json::from_str(line).unwrap();
-        ClaudeLineEventParser.extra_events(&value)
+        ClaudeLineEventParser::new().extra_events(&value)
     }
 
     #[test]
