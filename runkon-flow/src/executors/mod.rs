@@ -130,7 +130,10 @@ pub(super) fn record_step_cancelled(
             context_out,
             retry_count: Some(retry_count as i64),
             structured_output,
-            ..crate::traits::persistence::StepUpdate::new(generation, crate::status::WorkflowStepStatus::Failed)
+            ..crate::traits::persistence::StepUpdate::new(
+                generation,
+                crate::status::WorkflowStepStatus::Failed,
+            )
         },
     )
 }
@@ -298,7 +301,10 @@ pub(super) fn attempt_cancelled_update(
         retry_count: Some(retry_count as i64),
         step_error: Some(crate::constants::STEP_ERROR_CANCELLED.to_string()),
         output_file,
-        ..crate::traits::persistence::StepUpdate::new(generation, crate::status::WorkflowStepStatus::Failed)
+        ..crate::traits::persistence::StepUpdate::new(
+            generation,
+            crate::status::WorkflowStepStatus::Failed,
+        )
     }
 }
 

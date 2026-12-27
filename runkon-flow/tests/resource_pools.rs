@@ -2316,10 +2316,13 @@ impl Harness {
         let row = p.insert_step(new, now).expect("insert_step");
         let update = StepUpdate {
             child_run_id: child.map(str::to_string),
-            ..StepUpdate::new(generation, match child {
-                Some(_) => WorkflowStepStatus::Running,
-                None => WorkflowStepStatus::Waiting,
-            })
+            ..StepUpdate::new(
+                generation,
+                match child {
+                    Some(_) => WorkflowStepStatus::Running,
+                    None => WorkflowStepStatus::Waiting,
+                },
+            )
         };
         p.update_step(&row, update, now).expect("update_step");
         assert!(p

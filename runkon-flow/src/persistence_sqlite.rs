@@ -5430,7 +5430,10 @@ mod tests {
         crate::traits::persistence::StepUpdate {
             result_text: Some("rejected, continuing".into()),
             markers_out: Some("[\"rejected\"]".into()),
-            ..crate::traits::persistence::StepUpdate::new(1, crate::status::WorkflowStepStatus::Completed)
+            ..crate::traits::persistence::StepUpdate::new(
+                1,
+                crate::status::WorkflowStepStatus::Completed,
+            )
         }
     }
 
