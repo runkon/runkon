@@ -15,11 +15,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Duration, Utc};
-use runkon_pool::PoolKey;
+use runkon_pool::{PoolKey, SchemaFlag};
 use rusqlite::{
     params, params_from_iter, Connection, Params, Row, Transaction, TransactionBehavior,
 };
@@ -1309,7 +1308,7 @@ pub struct SqliteQueueStore {
     /// Set once a version read has found [`QUEUE_SCHEMA_VERSION`]. Migrations never drop a
     /// table, so only [`SchemaStore::schema_version`], which sets it to what it reads, ever
     /// clears it.
-    schema_current: AtomicBool,
+    schema_current: SchemaFlag,
 }
 
 impl std::fmt::Debug for SqliteQueueStore {
@@ -1337,7 +1336,7 @@ impl SqliteQueueStore {
         let versions = refuse_newer_schema(&conn, &op)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            schema_current: AtomicBool::new(versions.is_current()),
+            schema_current: SchemaFlag::new(versions.is_current()),
         })
     }
 
@@ -1351,7 +1350,7 @@ impl SqliteQueueStore {
     pub fn open_checked(conn: Arc<Mutex<Connection>>) -> Result<Self, QueueError> {
         let store = Self {
             conn,
-            schema_current: AtomicBool::new(false),
+            schema_current: SchemaFlag::default(),
         };
         {
             let conn = store.lock()?;
@@ -1364,17 +1363,13 @@ impl SqliteQueueStore {
     /// Note `versions`, just read: set the flag when they are current. Returns whether they
     /// are.
     fn note_versions(&self, versions: SchemaVersions) -> bool {
-        let current = versions.is_current();
-        if current {
-            self.schema_current.store(true, Ordering::Relaxed);
-        }
-        current
+        self.schema_current.note(versions.is_current())
     }
 
     /// Whether the schema is at [`QUEUE_SCHEMA_VERSION`], worked out inside the caller's
     /// transaction: no SQL once the store has seen it, and otherwise a read of the version.
     fn is_current(&self, conn: &Connection, op: &str) -> Result<bool, QueueError> {
-        if self.schema_current.load(Ordering::Relaxed) {
+        if self.schema_current.is_set() {
             return Ok(true);
         }
         Ok(self.note_versions(schema_versions(conn, op)?))
@@ -2461,7 +2456,7 @@ impl RunnerStore for SqliteQueueStore {
     /// hasn't, or it can't be read. Runs no SQL once the store has seen the current schema.
     fn records_hold_log(&self) -> bool {
         let op = "records_hold_log";
-        if self.schema_current.load(Ordering::Relaxed) {
+        if self.schema_current.is_set() {
             return true;
         }
         match self.read(op, |conn| self.has_hold_log(conn, op)) {
@@ -2520,8 +2515,7 @@ impl SchemaStore for SqliteQueueStore {
         let versions = schema_versions(&conn, "schema_version")?;
         // What it finds, either way: a database whose version went back (a test rolling
         // one back by hand) is looked up again from the next call.
-        self.schema_current
-            .store(versions.is_current(), Ordering::Relaxed);
+        self.schema_current.set(versions.is_current());
         Ok(versions)
     }
 
@@ -2553,7 +2547,7 @@ impl SchemaStore for SqliteQueueStore {
             Ok(())
         })?;
         // Committed: every table now exists.
-        self.schema_current.store(true, Ordering::Relaxed);
+        self.schema_current.set(true);
         Ok(())
     }
 }
@@ -3120,26 +3114,7 @@ mod tests {
         assert!(log[0].ended_at.is_none());
     }
 
-    thread_local! {
-        /// The SQL traced on this thread, so tests running in parallel don't mix.
-        static TRACED: std::cell::RefCell<Vec<String>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    fn record_statement(sql: &str) {
-        TRACED.with_borrow_mut(|traced| traced.push(sql.to_string()));
-    }
-
-    /// Run `f` with every statement on `conn` traced: its result and the SQL it ran.
-    fn traced<T>(conn: &Arc<Mutex<Connection>>, f: impl FnOnce() -> T) -> (T, Vec<String>) {
-        TRACED.with_borrow_mut(Vec::clear);
-        conn.lock().unwrap().trace(Some(record_statement));
-        let out = f();
-        conn.lock().unwrap().trace(None);
-        // SQLite's legacy trace turned the recorder's profile callback off; turn it back on.
-        runkon_test_support::sql::record_shared(conn);
-        (out, TRACED.with_borrow_mut(std::mem::take))
-    }
+    use runkon_test_support::sql::traced;
 
     /// A migrated store knows it has the hold log: telling so runs no SQL, and its writes
     /// and reads of the log look for no table and read no schema version.
@@ -3553,7 +3528,7 @@ mod tests {
         // A store opened before a newer build wrote its version row.
         let store = SqliteQueueStore {
             conn: Arc::clone(&conn),
-            schema_current: AtomicBool::new(false),
+            schema_current: SchemaFlag::default(),
         };
         assert!(matches!(
             store.migrate(),

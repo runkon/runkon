@@ -55,23 +55,37 @@ pub fn run_set_times(
     opts: &StatsOptions,
     now: DateTime<Utc>,
 ) -> Result<RunSetTimes, StatsError> {
-    opts.validate()?;
-    let mut seen = HashSet::new();
-    let ids: Vec<&String> = run_ids.iter().filter(|id| seen.insert(*id)).collect();
-    if ids.len() > opts.max_set_roots {
-        return Err(StatsError::TooManyRuns {
-            roots: ids.len(),
-            runs: ids.len(),
-            limit: opts.max_set_roots,
-        });
-    }
-    let wanted: Vec<String> = ids.iter().map(|id| (*id).clone()).collect();
+    let ids = bounded_roots(run_ids.iter(), |id| id.as_str(), opts)?;
+    let wanted: Vec<String> = ids.into_iter().cloned().collect();
     let mut found = src.runs(&wanted)?;
     let mut roots = Vec::with_capacity(wanted.len());
     for id in wanted {
         roots.push(found.remove(&id).ok_or(StatsError::RunNotFound(id))?);
     }
-    run_set_times_of(src, roots, opts, now)
+    times_of_roots(src, roots, opts, now)
+}
+
+/// Check `opts`, drop the repeats of an id (the first copy is kept) and refuse more than
+/// [`StatsOptions::max_set_roots`] roots, before anything is read.
+fn bounded_roots<T>(
+    roots: impl IntoIterator<Item = T>,
+    id: impl Fn(&T) -> &str,
+    opts: &StatsOptions,
+) -> Result<Vec<T>, StatsError> {
+    opts.validate()?;
+    let mut seen = HashSet::new();
+    let roots: Vec<T> = roots
+        .into_iter()
+        .filter(|root| seen.insert(id(root).to_string()))
+        .collect();
+    if roots.len() > opts.max_set_roots {
+        return Err(StatsError::TooManyRuns {
+            roots: roots.len(),
+            runs: roots.len(),
+            limit: opts.max_set_roots,
+        });
+    }
+    Ok(roots)
 }
 
 /// [`run_set_times`] of runs the caller has already read, so they aren't read again: a
@@ -89,19 +103,17 @@ pub fn run_set_times_of(
     opts: &StatsOptions,
     now: DateTime<Utc>,
 ) -> Result<RunSetTimes, StatsError> {
-    opts.validate()?;
-    let mut seen = HashSet::new();
-    let roots: Vec<RunSummary> = roots
-        .into_iter()
-        .filter(|run| seen.insert(run.id.clone()))
-        .collect();
-    if roots.len() > opts.max_set_roots {
-        return Err(StatsError::TooManyRuns {
-            roots: roots.len(),
-            runs: roots.len(),
-            limit: opts.max_set_roots,
-        });
-    }
+    let roots = bounded_roots(roots, |run| run.id.as_str(), opts)?;
+    times_of_roots(src, roots, opts, now)
+}
+
+/// The times of `roots`, already checked and deduplicated by [`bounded_roots`].
+fn times_of_roots(
+    src: &dyn HistorySource,
+    roots: Vec<RunSummary>,
+    opts: &StatsOptions,
+    now: DateTime<Utc>,
+) -> Result<RunSetTimes, StatsError> {
     let runs = collect_runs(src, roots, opts, Some(opts.max_set_runs))?;
     let facts = load_facts(src, runs)?;
     let holds = Holds::read(src, &[&facts], now)?;

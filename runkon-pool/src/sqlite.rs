@@ -290,7 +290,40 @@ fn raise_wake_in(conn: &Connection, op: &str, schema: Schema) -> Result<(), Pool
 pub struct SqliteWakeSignal {
     conn: Arc<Mutex<Connection>>,
     /// Set once a read has found `runkon_wake`.
-    has_table: AtomicBool,
+    has_table: SchemaFlag,
+}
+
+/// A fact about a database's schema that a store has seen and that migrations never undo
+/// (a table exists, the version is current), so it looks it up until it finds it and not
+/// after. Only a store that reads the version for a caller, which sets it to what it reads,
+/// ever clears it.
+#[derive(Debug, Default)]
+pub struct SchemaFlag(AtomicBool);
+
+impl SchemaFlag {
+    /// A flag that starts as `seen`.
+    pub fn new(seen: bool) -> Self {
+        Self(AtomicBool::new(seen))
+    }
+
+    /// Whether the store has seen the fact.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Set the flag to `seen`.
+    pub fn set(&self, seen: bool) {
+        self.0.store(seen, Ordering::Relaxed);
+    }
+
+    /// Note what a lookup just found: set the flag when `found`, and leave it as it is
+    /// otherwise. Returns `found`.
+    pub fn note(&self, found: bool) -> bool {
+        if found {
+            self.set(true);
+        }
+        found
+    }
 }
 
 impl std::fmt::Debug for SqliteWakeSignal {
@@ -314,7 +347,7 @@ impl SqliteWakeSignal {
             .map_err(db_err(&op, "set busy_timeout"))?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            has_table: AtomicBool::new(false),
+            has_table: SchemaFlag::default(),
         })
     }
 
@@ -324,7 +357,7 @@ impl SqliteWakeSignal {
     pub fn open_checked(conn: Arc<Mutex<Connection>>) -> Result<Self, PoolError> {
         let signal = Self {
             conn,
-            has_table: AtomicBool::new(false),
+            has_table: SchemaFlag::default(),
         };
         signal.read("open_checked the wake signal")?;
         Ok(signal)
@@ -332,14 +365,11 @@ impl SqliteWakeSignal {
 
     /// Whether the database has the counter's table, looked up only until it is found.
     fn has_table(&self, conn: &Connection, op: &str) -> Result<bool, PoolError> {
-        if self.has_table.load(Ordering::Relaxed) {
+        if self.has_table.is_set() {
             return Ok(true);
         }
         let found = has_wake_table(conn).map_err(db_err(op, "look for the table"))?;
-        if found {
-            self.has_table.store(true, Ordering::Relaxed);
-        }
-        Ok(found)
+        Ok(self.has_table.note(found))
     }
 
     fn read(&self, op: &str) -> Result<u64, PoolError> {
@@ -1119,7 +1149,7 @@ pub struct SqlitePoolStore {
     /// Set once a version read has found [`POOL_SCHEMA_VERSION`]. Migrations never drop a
     /// table or column, so only [`SchemaStore::schema_version`], which sets it to what it
     /// reads, ever clears it.
-    schema_current: AtomicBool,
+    schema_current: SchemaFlag,
 }
 
 impl std::fmt::Debug for SqlitePoolStore {
@@ -1194,7 +1224,7 @@ impl SqlitePoolStore {
             conn: connect()?,
             specs,
             defaults,
-            schema_current: AtomicBool::new(false),
+            schema_current: SchemaFlag::default(),
         })
     }
 
@@ -1214,8 +1244,7 @@ impl SqlitePoolStore {
     /// Note `versions`, just read: set the flag when they are current, and return what the
     /// caller may assume of the schema.
     fn note_versions(&self, versions: SchemaVersions) -> Schema {
-        if versions.is_current() {
-            self.schema_current.store(true, Ordering::Relaxed);
+        if self.schema_current.note(versions.is_current()) {
             Schema::CURRENT
         } else {
             Schema::PROBE
@@ -1226,10 +1255,28 @@ impl SqlitePoolStore {
     /// once the store has seen the current version, and otherwise a read of the version,
     /// which notices a migration made since the last call.
     fn schema(&self, conn: &Connection, op: &str) -> Result<Schema, PoolError> {
-        if self.schema_current.load(Ordering::Relaxed) {
+        if self.schema_current.is_set() {
             return Ok(Schema::CURRENT);
         }
         Ok(self.note_versions(schema_versions(conn, op)?))
+    }
+
+    /// One deferred transaction that reads the places, the waiters and the capacities once,
+    /// and gives the statuses and the sizes from that one reading.
+    fn read_status(
+        &self,
+        op: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<PoolStatus>, Vec<PoolSize>), PoolError> {
+        let conn = self.lock()?;
+        let tx = deferred(&conn, op)?;
+        let schema = self.schema(&tx, op)?;
+        let by_pool = places_and_waiters(&tx, op, schema.waiter_lease(&tx, op)?)?;
+        let capacities = self.capacities(&tx, op, schema)?;
+        let statuses = statuses_from(&capacities, now, by_pool)?;
+        let sizes = capacities.sizes(now);
+        tx.commit().map_err(db_err(op, "commit"))?;
+        Ok((statuses, sizes))
     }
 
     /// The capacities in force, read inside the caller's transaction: the stored rows, or
@@ -1697,14 +1744,7 @@ impl PoolStore for SqlitePoolStore {
     }
 
     fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError> {
-        let op = "status";
-        let conn = self.lock()?;
-        let tx = deferred(&conn, op)?;
-        let schema = self.schema(&tx, op)?;
-        let by_pool = places_and_waiters(&tx, op, schema.waiter_lease(&tx, op)?)?;
-        let out = statuses_from(&self.capacities(&tx, op, schema)?, now, by_pool)?;
-        tx.commit().map_err(db_err(op, "commit"))?;
-        Ok(out)
+        Ok(self.read_status("status", now)?.0)
     }
 
     fn sizes(&self, now: DateTime<Utc>) -> Result<Vec<PoolSize>, PoolError> {
@@ -1723,16 +1763,7 @@ impl PoolStore for SqlitePoolStore {
         &self,
         now: DateTime<Utc>,
     ) -> Result<(Vec<PoolStatus>, Vec<PoolSize>), PoolError> {
-        let op = "status_and_sizes";
-        let conn = self.lock()?;
-        let tx = deferred(&conn, op)?;
-        let schema = self.schema(&tx, op)?;
-        let by_pool = places_and_waiters(&tx, op, schema.waiter_lease(&tx, op)?)?;
-        let capacities = self.capacities(&tx, op, schema)?;
-        let statuses = statuses_from(&capacities, now, by_pool)?;
-        let sizes = capacities.sizes(now);
-        tx.commit().map_err(db_err(op, "commit"))?;
-        Ok((statuses, sizes))
+        self.read_status("status_and_sizes", now)
     }
 
     fn set_capacity(
@@ -1801,8 +1832,7 @@ impl SchemaStore for SqlitePoolStore {
         let versions = schema_versions(&conn, "schema_version")?;
         // What it finds, either way: a database whose version went back (a test rolling
         // one back by hand) is looked up again from the next call.
-        self.schema_current
-            .store(versions.is_current(), Ordering::Relaxed);
+        self.schema_current.set(versions.is_current());
         Ok(versions)
     }
 
@@ -1837,7 +1867,7 @@ impl SchemaStore for SqlitePoolStore {
         // Every table and column now exists.
         record_defaults(&tx, op, Schema::CURRENT, &self.specs)?;
         tx.commit().map_err(db_err(op, "commit"))?;
-        self.schema_current.store(true, Ordering::Relaxed);
+        self.schema_current.set(true);
         Ok(())
     }
 }
@@ -2955,26 +2985,7 @@ mod tests {
         STATEMENTS.get()
     }
 
-    thread_local! {
-        /// The SQL traced on this thread, so tests running in parallel don't mix.
-        static TRACED: std::cell::RefCell<Vec<String>> =
-            const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    fn record_statement(sql: &str) {
-        TRACED.with_borrow_mut(|traced| traced.push(sql.to_string()));
-    }
-
-    /// Run `f` with every statement on `conn` traced: its result and the SQL it ran.
-    fn traced<T>(conn: &Arc<Mutex<Connection>>, f: impl FnOnce() -> T) -> (T, Vec<String>) {
-        TRACED.with_borrow_mut(Vec::clear);
-        conn.lock().unwrap().trace(Some(record_statement));
-        let out = f();
-        conn.lock().unwrap().trace(None);
-        // SQLite's legacy trace turned the recorder's profile callback off; turn it back on.
-        runkon_test_support::sql::record_shared(conn);
-        (out, TRACED.with_borrow_mut(std::mem::take))
-    }
+    use runkon_test_support::sql::traced;
 
     /// The statements that look at the schema rather than the rows: a look for a table or
     /// a column, or a read of the schema version.
