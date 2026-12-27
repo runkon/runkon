@@ -351,6 +351,20 @@ pub trait PoolStore: Send + Sync {
     /// a pool.
     fn sizes(&self, now: DateTime<Utc>) -> Result<Vec<PoolSize>, PoolError>;
 
+    /// What [`status`](Self::status) and [`sizes`](Self::sizes) return at `now`, read in one
+    /// atomic step where the backend can, so both see the same committed state and the
+    /// capacities are read once.
+    ///
+    /// The provided body calls `status` and then `sizes`, two steps. The SQLite and in-memory
+    /// stores read both in one step; a store that wraps another should forward this method
+    /// to it, so its callers keep the single read.
+    fn status_and_sizes(
+        &self,
+        now: DateTime<Utc>,
+    ) -> Result<(Vec<PoolStatus>, Vec<PoolSize>), PoolError> {
+        Ok((self.status(now)?, self.sizes(now)?))
+    }
+
     /// Set the override capacity of `key`, a concrete key or a pattern ending in `*`, so
     /// every store on the same data enforces `capacity` from its next call, until `until` if
     /// one is given.

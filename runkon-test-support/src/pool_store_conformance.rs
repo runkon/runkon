@@ -61,8 +61,9 @@
 /// an override's `until` ending it in every method that reads capacity, refused when not
 /// after `now`, replaced by the next `set_capacity` and cleared by `reset_capacity`; `sizes`
 /// listing every stored key and pattern with a capacity in force, also when no pool uses it,
-/// and agreeing with `status`; `granted_at` set by `acquire`, `transfer` and a granting
-/// `reinstate`, and kept by `renew` and by `reinstate` of a held place;
+/// and agreeing with `status`; `status_and_sizes` giving both; `granted_at` set by `acquire`,
+/// `transfer` and a granting `reinstate`, and kept by `renew` and by `reinstate` of a held
+/// place;
 /// unlimited and external pools granting every `acquire` and `reacquire` at once with no
 /// waiters, listing every holder with no capacity, naming every waiter grantable, refusing
 /// `set_capacity` and `reset_capacity` and marking their places `external`;
@@ -1637,6 +1638,32 @@ macro_rules! pool_store_conformance {
                     assert!(p.reset_capacity(&key(k), now).expect("reset_capacity"));
                 }
                 assert_eq!(p.sizes(now).expect("sizes"), [size("agent", Some(1), None)]);
+            }
+
+            /// `status_and_sizes` gives what `status` and `sizes` give at the same time, with
+            /// places, waiters and an override with a time limit, before and after it.
+            #[test]
+            fn status_and_sizes_is_status_and_sizes() {
+                let store = ($make_store)(specs(&[("agent", 1), ("merge:*", 1)]));
+                let p: &dyn PoolStore = &store;
+                let now = FakeClock::new().now();
+                let until = now + ::chrono::Duration::hours(1);
+                assert_eq!(
+                    p.status_and_sizes(now).expect("status_and_sizes"),
+                    (p.status(now).expect("status"), p.sizes(now).expect("sizes")),
+                    "nothing held"
+                );
+                granted(p, "agent", &run("a"), now);
+                assert!(acquire(p, "agent", &run("b"), 0, now).is_none(), "b waits");
+                p.set_capacity(&key("merge:*"), 2, Some(until), now).expect("set_capacity");
+                granted(p, "merge:a", &run("c"), now);
+                for at in [now, until] {
+                    let (status, sizes) = p.status_and_sizes(at).expect("status_and_sizes");
+                    assert_eq!(status, p.status(at).expect("status"), "{at}");
+                    assert_eq!(sizes, p.sizes(at).expect("sizes"), "{at}");
+                    assert_eq!(status.len(), 2, "{status:?}");
+                    assert_eq!(status[0].waiters.len(), 1, "{status:?}");
+                }
             }
 
             /// For each pool in use, the entry of `sizes` that sizes it is the one `status`

@@ -35,12 +35,14 @@ type LabelHook = dyn Fn(&Holder) -> Option<String> + Send + Sync;
 /// about one, and [`set_capacity`](Self::set_capacity) and
 /// [`reset_capacity`](Self::reset_capacity) read every pool twice, before and after the
 /// change. A host that polls should call [`list`](Self::list) once rather than `get` for
-/// each pool.
+/// each pool. Each read of the pools is one [`PoolStore::status_and_sizes`] call, which the
+/// SQLite and in-memory stores answer in one step that reads the sizes once.
 ///
 /// # Several steps
 ///
-/// Each store call is one atomic step, but an operation makes several: it reads the pools,
-/// then the sizes, and a change also checks that the pool is known, writes, and reads again.
+/// Each store call is one atomic step, but a change makes several: it reads the pools and
+/// their sizes, checks that the pool is known, writes, and reads again. A store that
+/// doesn't override `status_and_sizes` reads the pools and the sizes in two steps.
 /// Another process may change something in between. At worst, a size is set for a pool that
 /// was just forgotten, or a view misses a change that the next call shows.
 #[derive(Clone)]
@@ -187,10 +189,11 @@ impl PoolOps {
     }
 
     fn read(&self, now: DateTime<Utc>) -> Result<Reading, OpError> {
-        Ok(Reading {
-            pools: self.store.status(now).map_err(OpError::failed)?,
-            sizes: self.store.sizes(now).map_err(OpError::failed)?,
-        })
+        let (pools, sizes) = self
+            .store
+            .status_and_sizes(now)
+            .map_err(OpError::failed)?;
+        Ok(Reading { pools, sizes })
     }
 
     /// The reading before a change to `key`, or `unknown_pool`.

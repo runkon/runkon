@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use runkon_flow::types::RunSummary;
 use serde::{Deserialize, Serialize};
 
 use crate::error::StatsError;
@@ -69,6 +70,37 @@ pub fn run_set_times(
     let mut roots = Vec::with_capacity(wanted.len());
     for id in wanted {
         roots.push(found.remove(&id).ok_or(StatsError::RunNotFound(id))?);
+    }
+    run_set_times_of(src, roots, opts, now)
+}
+
+/// [`run_set_times`] of runs the caller has already read, so they aren't read again: a
+/// host that has just listed the runs passes their summaries, in any status. Their order
+/// doesn't matter and a repeated id counts once (the first copy is kept). Their
+/// descendants, steps and waits are read from `src` as `run_set_times` reads them, and the
+/// answer is the same as `run_set_times` gives for their ids.
+///
+/// **Bounded** as `run_set_times`: more than [`StatsOptions::max_set_roots`] runs, or more
+/// than [`StatsOptions::max_set_runs`] once descendants are added, is refused with
+/// [`StatsError::TooManyRuns`].
+pub fn run_set_times_of(
+    src: &dyn HistorySource,
+    roots: Vec<RunSummary>,
+    opts: &StatsOptions,
+    now: DateTime<Utc>,
+) -> Result<RunSetTimes, StatsError> {
+    opts.validate()?;
+    let mut seen = HashSet::new();
+    let roots: Vec<RunSummary> = roots
+        .into_iter()
+        .filter(|run| seen.insert(run.id.clone()))
+        .collect();
+    if roots.len() > opts.max_set_roots {
+        return Err(StatsError::TooManyRuns {
+            roots: roots.len(),
+            runs: roots.len(),
+            limit: opts.max_set_roots,
+        });
     }
     let runs = collect_runs(src, roots, opts, Some(opts.max_set_runs))?;
     let facts = load_facts(src, runs)?;

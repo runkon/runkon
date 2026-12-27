@@ -32,7 +32,7 @@ runkon-pool = { workspace = true, features = ["sqlite"] }
 runkon-queue = { workspace = true, features = ["sqlite"] }
 # The SQLite workflow store, for the runs' tests on every store.
 runkon-flow = { workspace = true, features = ["sqlite"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 tempfile = "3"
 
 [[test]]
