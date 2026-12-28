@@ -7694,11 +7694,10 @@ mod tests {
                             calls += 1;
                         }))
                     });
-                    let p = SqliteWorkflowPersistence::open_checked(
-                        runkon_test_support::sql::shared(runkon_test_support::sql::file_conn(
-                            &path,
-                        )),
-                    );
+                    let p =
+                        SqliteWorkflowPersistence::open_checked(runkon_test_support::sql::shared(
+                            runkon_test_support::sql::file_conn(&path),
+                        ));
                     start.wait();
                     p?.migrate()
                 })
@@ -7757,8 +7756,14 @@ mod tests {
     fn v3_ddl_without_added_columns() -> String {
         let mut ddl = CANONICAL_SCHEMA_DDL.to_string();
         for (with, without) in [
-            (",\n    progress          TEXT,\n    last_output_at    TEXT", ""),
-            (",\n    script_file       TEXT,\n    script_layer      TEXT", ""),
+            (
+                ",\n    progress          TEXT,\n    last_output_at    TEXT",
+                "",
+            ),
+            (
+                ",\n    script_file       TEXT,\n    script_layer      TEXT",
+                "",
+            ),
             (",\n    failure_cause     TEXT\n);", "\n);"),
             (
                 "    generation                        INTEGER NOT NULL DEFAULT 0,\n    \
@@ -7837,7 +7842,10 @@ mod tests {
 
         add_missing_columns(&conn, "workflow_run_steps", &V11_STEP_COLUMNS).unwrap();
 
-        assert!(!conn.is_autocommit(), "the caller's transaction is still open");
+        assert!(
+            !conn.is_autocommit(),
+            "the caller's transaction is still open"
+        );
         assert!(step_columns(&conn).contains(&"failure_cause".to_string()));
         conn.execute_batch("ROLLBACK").unwrap();
         assert!(!step_columns(&conn).contains(&"failure_cause".to_string()));
