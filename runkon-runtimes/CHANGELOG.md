@@ -1,5 +1,14 @@
 # Changelog — runkon-runtimes
 
+## 0.28.0 — Breaking
+
+- **Changed (breaking):** `PollError` has a new variant `TurnCapReached { turns, limit }` for an agent stopped at its turn limit (`RuntimeOptions::max_turns`): the turns counted before the stop and the limit in effect. Its text is `turn_cap_reached: N turns`, the text such a stop had as `PollError::Failed` before. Add an arm where you match on `PollError`; code that only reads the text sees no change.
+- **Changed:** runkon-google's `GeminiRuntime::poll` returns `PollError::TurnCapReached { turns, limit }` instead of `PollError::Failed("turn_cap_reached: N turns")` when the agent reaches `max_turns`. The run row's failure text is unchanged.
+- **Added:** `PollError::turn_cap(turns, max_turns)` and `runtime::fail_turn_cap(tracker, run_id, label, turns, max_turns)`, which a runtime calls when its drain loop stops the agent at the turn limit: it logs the stop, marks the run failed with the `turn_cap_reached: N turns` text and returns the `PollError::TurnCapReached`. The Claude and Gemini runtimes use it.
+
+- **Changed:** `drain_stream_json` with `max_turns = Some(n)` stops at the first line of turn n+1 and returns `TurnCapReached(n)`, so the agent gets n whole turns; before, it stopped on the line that reached turn n. A host with its own `LineEventParser` gets one more turn for the same limit, and the Gemini runtime one more tool call. A parser that sees one turn across several lines returns `TurnTick` or `TurnWithEvent` only on its first line.
+- **Changed:** the docs of `RuntimeEvent::Tokens` say the events are increments, to be added up; the Claude runtime no longer sends one for each stream line. The docs of `max_turns` say what a turn is.
+
 ## 0.22.0 — Breaking
 
 - **Changed (breaking):** `RuntimeEvent` gets `ToolCallStarted { id, runs_agent }` and `ToolCallEnded { id }`, the tool calls an agent starts and ends (`runs_agent`: the call runs a subagent), and is now `#[non_exhaustive]`. A `match` on `RuntimeEvent` outside this crate needs a `_` arm.

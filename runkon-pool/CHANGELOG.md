@@ -1,5 +1,11 @@
 # Changelog — runkon-pool
 
+## 0.28.0 — Breaking
+
+- **Added:** `PoolStore::status_and_sizes(now)`, which returns what `status` and `sizes` return, read in one atomic step where the backend can. It has a default body that calls the two, so existing implementations keep working; the SQLite store reads the places, the waiters and `runkon_pool_specs` once in one deferred transaction, and the in-memory store reads both under one lock. A store that wraps another should forward it. `pool_store_conformance!` checks that it equals `(status, sizes)`.
+- **Changed:** `SqlitePoolStore` works out its schema once. Once the check at open, its own `migrate` or a later call has seen version 6, no call looks for a table or column (the specs table and its columns, the waiters' `lease_until`), and its writes raise the wake counter without looking for its table. Until then each call reads the schema version first and looks up only what an older version may lack, so an unmigrated database gives the same answers as before and a migration made by another process or store is noticed at the next call. `SqliteWakeSignal` looks for `runkon_wake` only until it finds it.
+- **Added:** `SchemaFlag` (with the `sqlite` feature), the flag a store keeps for a schema fact it has seen and migrations never undo; `SqliteQueueStore` of `runkon-queue` uses it too.
+
 ## 0.24.0 — Breaking
 
 - **Added:** a holder for a process outside any run, such as a script that wraps one command: `Holder::Process { id, label }` (`Holder::process(id, label)`, `Holder::is_process()`), stored as `holder_kind` `process` with its label in `holder_part`. It waits in line with runs by priority and `waiting_since`, takes its place itself with `acquire`, and lives by its leases. In JSON it is `{"kind": "process", "id": …, "label": …}`.

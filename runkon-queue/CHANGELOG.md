@@ -1,5 +1,9 @@
 # Changelog — runkon-queue
 
+## 0.28.0 — Breaking
+
+- **Changed:** `SqliteQueueStore` no longer looks for the hold log's table on each runner write and hold log read once it has seen the current schema version, at open, in its own `migrate` or at a later call. An unmigrated database still logs nothing, and a migration made elsewhere is noticed at the next call that writes or reads the log.
+
 ## 0.27.0 — Breaking
 
 - **Changed:** queue schema version 14 (`QUEUE_SCHEMA_VERSION = 14`) adds a partial index on the open entries of the hold log (`idx_runkon_queue_hold_log_open` on `runkon_queue_hold_log (ended_at, pool) WHERE ended_at IS NULL`), so a heartbeat that changes the holds, `release_runner` and a takeover find the open entries without reading the whole log. Run `SchemaStore::migrate` at startup; stored entries are kept. A build older than this one refuses the migrated database, so upgrade every process that opens it.

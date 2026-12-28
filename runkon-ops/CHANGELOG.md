@@ -1,5 +1,9 @@
 # Changelog — runkon-ops
 
+## 0.28.0 — Breaking
+
+- **Changed:** `PoolOps` reads the pools and their sizes with one `PoolStore::status_and_sizes` call, so a `list`, `get` or the reads around `set_capacity` and `reset_capacity` are one atomic step that reads the capacity table once. On a migrated SQLite store a pool list runs 5 statements instead of about 20.
+
 ## 0.26.0 — Breaking
 
 - **Added:** `ItemView::send_backs`, every time the item was sent back to an earlier phase, oldest first, with the phases, the run, the time and the host's reason. The `utoipa` schema of `ItemView` has the field.
