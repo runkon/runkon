@@ -1,5 +1,13 @@
 # Changelog — runkon-anthropic
 
+## 0.28.0 — Breaking
+
+- **Changed:** `ClaudeRuntime::poll` returns `PollError::TurnCapReached { turns, limit }` instead of `PollError::Failed("turn_cap_reached: N turns")` when the agent reaches `max_turns`, so a host can tell a stop at the turn limit from any other failure. The error text and the run row's failure text are unchanged.
+
+- **Fixed:** `max_turns` counts one turn per assistant message (one `message.id`), not one per line of Claude Code's stream, which writes a line for each content block of a message. A helper's messages count once each, and an `assistant` line without an ID counts as one. Existing limits become about twice as generous, so a host that tuned its number should lower it, by about half, to keep the old stopping point.
+- **Fixed:** `RuntimeEvent::Tokens` is sent once per message, with the message's usage, plus an increment when a later line of the same message reports more usage. Adding the events up now gives each message's usage once; before, a message's usage was sent again on each of its lines.
+- **Changed (breaking):** `ClaudeLineEventParser` now holds the messages it has seen. Build it with `ClaudeLineEventParser::new()` or `ClaudeLineEventParser::default()` instead of the unit expression, and use a new parser for each run.
+
 ## 0.22.0 — Breaking
 
 - **Added:** the Claude runtime reports its agent's tool calls: `ClaudeLineEventParser` turns `tool_use` blocks into `RuntimeEvent::ToolCallStarted` and `tool_result` blocks into `ToolCallEnded`. Calls of the tools in `SUBAGENT_TOOL_NAMES` (`Task`, `Agent`) report `runs_agent: true`, and lines from inside a subagent report none. For runkon-flow to give an agent step's pool place back during long tool calls, set `ClaudeAgentContext::event_sink` to `runkon_flow_executors::with_tool_call_reporter(sink, &params.extensions)`; without it the step keeps its place as before.
