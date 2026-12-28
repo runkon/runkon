@@ -20,7 +20,9 @@
 //! Inside a transaction the host opened on the shared connection, the helper opens a
 //! savepoint, and the write lock is the host's: a host that reads before it calls the store
 //! begins its own transaction with `BEGIN IMMEDIATE`. A method that writes in one statement
-//! runs it on its own, and a method that only reads takes no write lock.
+//! runs it on its own, and a method that only reads takes no write lock. The migration adds
+//! a missing column in a transaction that holds the write lock, and takes none for a table
+//! that lacks no column.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -1117,11 +1119,58 @@ fn add_missing_step_columns(
 /// Add each of `columns` to `table` that it lacks. A nullable column added this way changes
 /// no existing column or row. `table` and `columns` are fixed names from this file's
 /// consts, never user input.
+///
+/// The columns are read first with no lock: a table that lacks none of them is left as it
+/// is, and no write lock is taken (a column is never dropped, so that answer holds). When
+/// one is missing, the columns are read again and the missing ones added in one
+/// transaction that holds the write lock: [`immediate`] when `conn` is in autocommit mode,
+/// otherwise the transaction the caller opened, whose write lock is the caller's to take.
+/// A second connection migrating at the same time waits for the lock, then finds the
+/// columns there and adds none.
 fn add_missing_columns(
     conn: &Connection,
     table: &str,
     columns: &[(&str, &str)],
 ) -> Result<(), EngineError> {
+    if missing_columns(conn, table, columns)?.is_empty() {
+        return Ok(());
+    }
+    if conn.is_autocommit() {
+        let tx = immediate(conn)?;
+        add_columns_still_missing(&tx, table, columns)?;
+        tx.commit().map_err(db_err)
+    } else {
+        add_columns_still_missing(conn, table, columns)
+    }
+}
+
+/// Read `table`'s columns again, inside the transaction `conn` holds, and add each of
+/// `columns` it still lacks.
+fn add_columns_still_missing(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> Result<(), EngineError> {
+    let missing = missing_columns(conn, table, columns)?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    tests::after_add_columns_read(table);
+    for (column, ty) in missing {
+        // Fixed names and types from the consts above, never user input.
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))
+            .map_err(db_err)?;
+    }
+    Ok(())
+}
+
+/// The ones of `columns` that `table` lacks, in their order.
+fn missing_columns<'a>(
+    conn: &Connection,
+    table: &str,
+    columns: &[(&'a str, &'a str)],
+) -> Result<Vec<(&'a str, &'a str)>, EngineError> {
     let existing: HashSet<String> = {
         let mut stmt = conn
             .prepare("SELECT name FROM pragma_table_info(?1)")
@@ -1133,14 +1182,11 @@ fn add_missing_columns(
             .map_err(db_err)?;
         names
     };
-    for (column, ty) in columns {
-        if !existing.contains(*column) {
-            // Fixed names and types from the consts above, never user input.
-            conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))
-                .map_err(db_err)?;
-        }
-    }
-    Ok(())
+    Ok(columns
+        .iter()
+        .filter(|(column, _)| !existing.contains(*column))
+        .copied()
+        .collect())
 }
 
 /// v2: rebuild a legacy runkon-made `workflow_run_steps` so its role CHECK admits
@@ -3718,10 +3764,11 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        as_value_list, check_exprs, check_values, create_canonical_schema, names_column,
-        record_version, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL, LEGACY_ROLE_CHECK,
-        LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, PRE_257_ROLE_CHECK, ROLE_CHECK,
-        RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
+        add_missing_columns, as_value_list, check_exprs, check_values, create_canonical_schema,
+        names_column, record_version, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL,
+        LEGACY_ROLE_CHECK, LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, PRE_257_ROLE_CHECK,
+        ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
+        V10_RUN_COLUMNS, V11_STEP_COLUMNS, V4_STEP_COLUMNS, V6_STEP_COLUMNS,
     };
     use crate::engine_error::EngineError;
     use crate::traits::persistence::prelude::*;
@@ -7570,6 +7617,230 @@ mod tests {
             assert!(has_waits_index(&c));
             assert_eq!(history_versions(&c), all_versions());
         }
+    }
+
+    // --- Two connections add the missing columns at once (#500) ---
+
+    type ColumnsHook = Box<dyn FnMut(&str)>;
+
+    thread_local! {
+        static AFTER_ADD_COLUMNS_READ: std::cell::RefCell<Option<ColumnsHook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Called by `add_missing_columns` after it has read, in its transaction, that `table`
+    /// still lacks a column, before it adds one: runs the hook the test on this thread set,
+    /// each time.
+    pub(super) fn after_add_columns_read(table: &str) {
+        AFTER_ADD_COLUMNS_READ.with(|h| {
+            if let Some(hook) = h.borrow_mut().as_mut() {
+                hook(table);
+            }
+        });
+    }
+
+    /// Where two threads meet: the `n`th arrival of each thread waits for the other's `n`th
+    /// arrival, or for [`Self::WAIT`] when the other can't come (the locking keeps it out).
+    #[derive(Clone, Default)]
+    struct Rendezvous(Arc<(Mutex<HashMap<usize, usize>>, std::sync::Condvar)>);
+
+    impl Rendezvous {
+        /// Far under the 5-second busy timeout, so a connection waiting for the write lock
+        /// the other holds here doesn't give up.
+        const WAIT: std::time::Duration = std::time::Duration::from_millis(400);
+
+        fn arrive(&self, n: usize) {
+            let (arrived, met) = &*self.0;
+            let mut arrived = arrived.lock().unwrap();
+            *arrived.entry(n).or_insert(0) += 1;
+            met.notify_all();
+            let (_arrived, _timed_out) = met
+                .wait_timeout_while(arrived, Self::WAIT, |a| a[&n] < 2)
+                .unwrap();
+        }
+    }
+
+    /// A file database holding `ddl` with versions 1 to `recorded_up_to` recorded, which two
+    /// threads, each on its own connection, migrate at once. Each read that finds a column
+    /// missing waits for the other thread's read where the locking lets that come, so
+    /// without one write transaction around the read and the add both would add the column.
+    /// Both succeed; the database is at the current version and has each column once.
+    fn two_connections_migrate_at_once(ddl: &str, recorded_up_to: i64) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flow.db");
+        {
+            let conn = runkon_test_support::sql::file_conn(&path);
+            conn.execute_batch(ddl).unwrap();
+            conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+            if recorded_up_to >= 7 {
+                runkon_pool::create_wake_table(&conn).unwrap();
+            }
+            for v in 1..=recorded_up_to {
+                record_version(&conn, v, "earlier").unwrap();
+            }
+        }
+        let rendezvous = Rendezvous::default();
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                let rendezvous = rendezvous.clone();
+                let start = start.clone();
+                std::thread::spawn(move || {
+                    let mut calls = 0;
+                    AFTER_ADD_COLUMNS_READ.with(|h| {
+                        *h.borrow_mut() = Some(Box::new(move |_table: &str| {
+                            rendezvous.arrive(calls);
+                            calls += 1;
+                        }))
+                    });
+                    let p = SqliteWorkflowPersistence::open_checked(
+                        runkon_test_support::sql::shared(runkon_test_support::sql::file_conn(
+                            &path,
+                        )),
+                    );
+                    start.wait();
+                    p?.migrate()
+                })
+            })
+            .collect();
+        for thread in threads {
+            let migrated = thread.join().unwrap();
+            assert!(migrated.is_ok(), "both connections migrate: {migrated:?}");
+        }
+
+        let conn = runkon_test_support::sql::file_conn(&path);
+        assert_eq!(history_versions(&conn), all_versions());
+        let step_added = [
+            &V4_STEP_COLUMNS[..],
+            &V6_STEP_COLUMNS[..],
+            &V11_STEP_COLUMNS[..],
+        ]
+        .concat();
+        for (table, added) in [
+            ("workflow_run_steps", step_added),
+            ("workflow_runs", V10_RUN_COLUMNS.to_vec()),
+        ] {
+            let columns: Vec<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT name FROM pragma_table_info(?1)")
+                    .unwrap();
+                let names = stmt
+                    .query_map([table], |r| r.get(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap();
+                names
+            };
+            let distinct: std::collections::HashSet<&String> = columns.iter().collect();
+            assert_eq!(
+                distinct.len(),
+                columns.len(),
+                "{table} has each column once: {columns:?}"
+            );
+            for (column, _) in added {
+                assert_eq!(
+                    columns.iter().filter(|c| c.as_str() == column).count(),
+                    1,
+                    "{table} has {column} once: {columns:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn two_connections_migrate_a_v10_database_at_once() {
+        two_connections_migrate_at_once(&v10_ddl(), 10);
+    }
+
+    /// The canonical DDL as v3 left it: without the columns v4, v6, v10 and v11 add.
+    fn v3_ddl_without_added_columns() -> String {
+        let mut ddl = CANONICAL_SCHEMA_DDL.to_string();
+        for (with, without) in [
+            (",\n    progress          TEXT,\n    last_output_at    TEXT", ""),
+            (",\n    script_file       TEXT,\n    script_layer      TEXT", ""),
+            (",\n    failure_cause     TEXT\n);", "\n);"),
+            (
+                "    generation                        INTEGER NOT NULL DEFAULT 0,\n    \
+                 pause_requested_by                TEXT,\n    \
+                 pause_reason                      TEXT,\n    \
+                 pause_requested_at                TEXT\n);",
+                "    generation                        INTEGER NOT NULL DEFAULT 0\n);",
+            ),
+        ] {
+            assert!(ddl.contains(with), "the DDL has {with:?}");
+            ddl = ddl.replacen(with, without, 1);
+        }
+        ddl
+    }
+
+    #[test]
+    fn two_connections_migrate_a_database_without_the_v4_v6_and_v10_columns_at_once() {
+        two_connections_migrate_at_once(&v3_ddl_without_added_columns(), 3);
+    }
+
+    /// A database that lacks no column is migrated again with no `BEGIN` and no
+    /// `ALTER TABLE`, and `add_missing_columns` returns at once while another connection
+    /// holds the write lock and this one's busy timeout is 0: it asks for no write lock.
+    #[test]
+    fn migrate_of_a_database_that_lacks_no_column_takes_no_write_lock_for_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flow.db");
+        let conn = runkon_test_support::sql::file_shared(&path);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        p.migrate().unwrap();
+
+        let (migrated, statements) = runkon_test_support::sql::traced(&conn, || p.migrate());
+        migrated.unwrap();
+        assert!(!statements.is_empty(), "the migration's SQL is traced");
+        let locking: Vec<&String> = statements
+            .iter()
+            .filter(|s| {
+                let s = s.trim_start().to_ascii_uppercase();
+                s.starts_with("BEGIN") || s.contains("ALTER TABLE")
+            })
+            .collect();
+        assert!(
+            locking.is_empty(),
+            "no transaction and no column add: {locking:?}"
+        );
+
+        let other = runkon_test_support::sql::file_conn(&path);
+        other.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let c = conn.lock().unwrap();
+        c.busy_timeout(std::time::Duration::ZERO).unwrap();
+        match c.execute_batch("BEGIN IMMEDIATE") {
+            Err(rusqlite::Error::SqliteFailure(e, _)) => {
+                assert_eq!(e.code, rusqlite::ErrorCode::DatabaseBusy, "{e}")
+            }
+            result => panic!("the other connection holds the write lock: {result:?}"),
+        }
+        for (table, columns) in [
+            ("workflow_run_steps", &V4_STEP_COLUMNS[..]),
+            ("workflow_run_steps", &V6_STEP_COLUMNS[..]),
+            ("workflow_runs", &V10_RUN_COLUMNS[..]),
+            ("workflow_run_steps", &V11_STEP_COLUMNS[..]),
+        ] {
+            add_missing_columns(&c, table, columns).unwrap();
+        }
+        assert!(c.is_autocommit());
+        other.execute_batch("COMMIT").unwrap();
+    }
+
+    /// Inside a transaction the caller opened, the missing column is added in it: the
+    /// connection stays in that transaction, and its rollback takes the column away.
+    #[test]
+    fn add_missing_columns_adds_them_in_the_transaction_the_caller_opened() {
+        let conn = runkon_test_support::sql::memory_conn();
+        conn.execute_batch(&v10_ddl()).unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+        add_missing_columns(&conn, "workflow_run_steps", &V11_STEP_COLUMNS).unwrap();
+
+        assert!(!conn.is_autocommit(), "the caller's transaction is still open");
+        assert!(step_columns(&conn).contains(&"failure_cause".to_string()));
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert!(!step_columns(&conn).contains(&"failure_cause".to_string()));
     }
 
     // --- Pause columns (#447) ---
