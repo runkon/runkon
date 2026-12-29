@@ -26,7 +26,12 @@ pub const MAX_OUTPUT_CORRECTION_ATTEMPTS: u32 = 2;
 #[derive(Debug, Clone)]
 pub struct AgentRunOutcome {
     /// The final attempt's handle: status, `result_text` and `session_id` are the
-    /// final attempt's, while the metric fields are summed across all attempts.
+    /// final attempt's. `num_turns`, `duration_ms` and the token fields are per
+    /// attempt and summed across all attempts. `cost_usd` counts each session once:
+    /// a resumed Claude session reports its cost so far, so an attempt in the session
+    /// it resumed adds only what that cost grew by, and an attempt in a new session
+    /// adds its own. A resumed attempt that reports less than the session's earlier
+    /// cost can't include it, so it is added as that attempt's own cost.
     pub run: RunHandle,
     pub markers: Vec<String>,
     pub context: String,
@@ -90,8 +95,10 @@ fn add_opt<T: std::ops::Add<Output = T>>(a: Option<T>, b: Option<T>) -> Option<T
     }
 }
 
-fn add_metrics(total: &mut RunHandle, next: &RunHandle) {
-    total.cost_usd = add_opt(total.cost_usd, next.cost_usd);
+/// Add the per-attempt metrics of `next` to `total`: turns, `duration_ms` and the
+/// `usage` tokens, which a Claude `result` event reports for that attempt alone.
+/// The cost is merged apart, by [`merge_session_cost`].
+fn add_attempt_metrics(total: &mut RunHandle, next: &RunHandle) {
     total.num_turns = add_opt(total.num_turns, next.num_turns);
     total.duration_ms = add_opt(total.duration_ms, next.duration_ms);
     total.input_tokens = add_opt(total.input_tokens, next.input_tokens);
@@ -102,6 +109,40 @@ fn add_metrics(total: &mut RunHandle, next: &RunHandle) {
         total.cache_creation_input_tokens,
         next.cache_creation_input_tokens,
     );
+}
+
+/// The step's cost after an attempt that reported `next`, and the cost its session
+/// has reported so far.
+///
+/// `total` is the cost recorded over all attempts until now, and `session_cost` the
+/// cost the resumed session last reported (`None` when it reported none, or when
+/// there was no earlier attempt to count). `same_session` says whether the attempt
+/// ran in the session it resumed.
+///
+/// Claude Code's `total_cost_usd` covers a resumed session so far, so an attempt in
+/// the same session adds only what that cost grew by. An attempt in a new session
+/// adds its cost in full. An attempt without a cost leaves the total as it is.
+///
+/// An older Claude Code may have reported a resumed attempt's cost alone. A
+/// session's cost can't go down, so a resumed attempt that reports less than the
+/// session's earlier cost can't include it, and is added as that attempt's own
+/// cost. This is a heuristic: such an attempt that cost more than all the earlier
+/// ones together would be read as a session total. Only current Claude Code, which
+/// reports the session's cost so far, is supported.
+fn merge_session_cost(
+    total: Option<f64>,
+    session_cost: Option<f64>,
+    same_session: bool,
+    next: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    let Some(next_cost) = next else {
+        return (total, if same_session { session_cost } else { None });
+    };
+    let added = match session_cost {
+        Some(prev) if same_session && next_cost >= prev => next_cost - prev,
+        _ => next_cost,
+    };
+    (add_opt(total, Some(added)), Some(next_cost))
 }
 
 /// Spawn `request`, poll it to completion and interpret its output.
@@ -119,7 +160,16 @@ pub fn run_agent_with_output_correction(
     schema: Option<&OutputSchema>,
 ) -> Result<AgentRunOutcome, AgentError> {
     let run = spawn_and_poll(runtime, &request, shutdown, step_timeout)?;
-    correct_from(runtime, &mut request, run, shutdown, step_timeout, schema)
+    let session_cost = run.cost_usd;
+    correct_from(
+        runtime,
+        &mut request,
+        run,
+        session_cost,
+        shutdown,
+        step_timeout,
+        schema,
+    )
 }
 
 /// Reuse the output of an earlier, completed agent run of a step that is being resumed.
@@ -134,7 +184,8 @@ pub fn run_agent_with_output_correction(
 ///   [`MAX_OUTPUT_CORRECTION_ATTEMPTS`] times.
 ///
 /// The prior run's metrics are cleared first: the failed attempt already recorded them,
-/// so the outcome only carries new spend.
+/// so the outcome only carries new spend. The prior run's reported cost is kept as the
+/// session's cost so far, so a resumed attempt adds only what the session's cost grew by.
 pub fn recover_prior_output(
     runtime: &dyn AgentRuntime,
     request: &mut RuntimeRequest,
@@ -152,7 +203,7 @@ pub fn recover_prior_output(
         return None;
     }
     let prior_id = prior.id.clone();
-    prior.cost_usd = None;
+    let session_cost = prior.cost_usd.take();
     prior.num_turns = None;
     prior.duration_ms = None;
     prior.input_tokens = None;
@@ -164,6 +215,7 @@ pub fn recover_prior_output(
             runtime,
             request,
             prior,
+            session_cost,
             shutdown,
             step_timeout,
             Some(schema),
@@ -316,10 +368,15 @@ pub fn run_agent_step(
 
 /// Interpret `run`'s output and, while it fails validation and the run has a session,
 /// resume that session with a correction prompt.
+///
+/// `session_cost` is the cost `run`'s session has reported so far, which can differ
+/// from `run.cost_usd` (the cost recorded for the step) when `run` was recovered from
+/// a prior run whose metrics were already recorded.
 fn correct_from(
     runtime: &dyn AgentRuntime,
     request: &mut RuntimeRequest,
     mut run: RunHandle,
+    mut session_cost: Option<f64>,
     shutdown: Option<&Arc<AtomicBool>>,
     step_timeout: Duration,
     schema: Option<&OutputSchema>,
@@ -360,7 +417,7 @@ fn correct_from(
                     correction_attempts: 0,
                 };
                 request.prompt = output_correction_prompt(&original.to_string(), schema);
-                request.resume_session_id = Some(session_id);
+                request.resume_session_id = Some(session_id.clone());
                 // A correction run stopped at the turn limit fails with that cause, like
                 // the first run; any other failure names the original error.
                 let next =
@@ -379,9 +436,15 @@ fn correct_from(
                     )));
                 }
                 // The resumed run overwrites the host's row, so carry the earlier
-                // attempts' metrics forward into the new handle.
+                // attempts' metrics forward into the new handle. The cost counts a
+                // session once; the other metrics are per attempt and summed.
+                let same_session = next.session_id.as_deref() == Some(session_id.as_str());
+                let (cost, next_session_cost) =
+                    merge_session_cost(run.cost_usd, session_cost, same_session, next.cost_usd);
+                session_cost = next_session_cost;
                 let mut merged = next;
-                add_metrics(&mut merged, &run);
+                add_attempt_metrics(&mut merged, &run);
+                merged.cost_usd = cost;
                 run = merged;
             }
         }
@@ -541,6 +604,97 @@ mod tests {
         assert!((out.run.cost_usd.unwrap() - 0.45).abs() < 1e-9);
     }
 
+    fn handle_without_cost(text: &str, session: Option<&str>, turns: i64) -> RunHandle {
+        RunHandle {
+            cost_usd: None,
+            ..handle(text, session, 0.0, turns)
+        }
+    }
+
+    #[test]
+    fn three_attempts_in_one_session_record_the_session_cost_once() {
+        let rt = ScriptedRuntime::new(vec![
+            Ok(handle(BAD, Some("sess-1"), 5.70, 30)),
+            Ok(handle(BAD, Some("sess-1"), 5.80, 1)),
+            Ok(handle(GOOD, Some("sess-1"), 5.99, 1)),
+        ]);
+        let s = schema();
+        let out = run(&rt, Some(&s)).unwrap();
+        assert_eq!(out.correction_attempts, 2);
+        assert!(
+            (out.run.cost_usd.unwrap() - 5.99).abs() < 1e-9,
+            "{:?}",
+            out.run.cost_usd
+        );
+        assert_eq!(out.run.num_turns, Some(32));
+    }
+
+    #[test]
+    fn attempts_in_two_sessions_record_the_sum_of_the_sessions() {
+        let rt = ScriptedRuntime::new(vec![
+            Ok(handle(BAD, Some("sess-a"), 1.0, 10)),
+            Ok(handle(BAD, Some("sess-a"), 1.2, 1)),
+            Ok(handle(GOOD, Some("sess-b"), 0.4, 1)),
+        ]);
+        let s = schema();
+        let out = run(&rt, Some(&s)).unwrap();
+        assert_eq!(out.correction_attempts, 2);
+        // sess-a cost 1.2 in all, sess-b 0.4.
+        assert!(
+            (out.run.cost_usd.unwrap() - 1.6).abs() < 1e-9,
+            "{:?}",
+            out.run.cost_usd
+        );
+        assert_eq!(out.run.num_turns, Some(12));
+    }
+
+    #[test]
+    fn an_attempt_without_a_cost_keeps_the_cost_known_before() {
+        let rt = ScriptedRuntime::new(vec![
+            Ok(handle(BAD, Some("sess-1"), 5.70, 30)),
+            Ok(handle_without_cost(GOOD, Some("sess-1"), 1)),
+        ]);
+        let s = schema();
+        let out = run(&rt, Some(&s)).unwrap();
+        assert_eq!(out.correction_attempts, 1);
+        assert!(
+            (out.run.cost_usd.unwrap() - 5.70).abs() < 1e-9,
+            "{:?}",
+            out.run.cost_usd
+        );
+
+        // A later attempt that reports a cost again counts only the session's growth.
+        let rt = ScriptedRuntime::new(vec![
+            Ok(handle(BAD, Some("sess-1"), 5.70, 30)),
+            Ok(handle_without_cost(BAD, Some("sess-1"), 1)),
+            Ok(handle(GOOD, Some("sess-1"), 5.99, 1)),
+        ]);
+        let out = run(&rt, Some(&s)).unwrap();
+        assert_eq!(out.correction_attempts, 2);
+        assert!(
+            (out.run.cost_usd.unwrap() - 5.99).abs() < 1e-9,
+            "{:?}",
+            out.run.cost_usd
+        );
+        assert_eq!(out.run.num_turns, Some(32));
+    }
+
+    #[test]
+    fn a_resumed_attempt_reporting_less_than_the_session_is_its_own_cost() {
+        // An older Claude Code that reported a resumed attempt's cost alone.
+        let rt = ScriptedRuntime::new(vec![
+            Ok(handle(BAD, Some("sess-1"), 1.0, 10)),
+            Ok(handle(GOOD, Some("sess-1"), 0.3, 1)),
+        ]);
+        let s = schema();
+        let out = run(&rt, Some(&s)).unwrap();
+        assert!(
+            (out.run.cost_usd.unwrap() - 1.3).abs() < 1e-9,
+            "{:?}",
+            out.run.cost_usd
+        );
+    }
+
     #[test]
     fn fails_after_max_corrections() {
         let rt = ScriptedRuntime::new(vec![
@@ -648,6 +802,22 @@ mod tests {
         // The prior attempt's metrics were already recorded; only the new run counts.
         assert_eq!(out.run.num_turns, Some(1));
         assert!((out.run.cost_usd.unwrap() - 0.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn recovery_counts_only_what_the_session_cost_grew_by() {
+        let rt = ScriptedRuntime::new(vec![Ok(handle(GOOD, Some("sess-1"), 0.45, 1))]);
+        let out = recover(&rt, handle(BAD, Some("sess-1"), 0.40, 20))
+            .expect("recovery applies")
+            .unwrap();
+        assert_eq!(out.correction_attempts, 1);
+        // The prior run recorded its 0.40; the session's cost grew by 0.05.
+        assert!(
+            (out.run.cost_usd.unwrap() - 0.05).abs() < 1e-9,
+            "{:?}",
+            out.run.cost_usd
+        );
+        assert_eq!(out.run.num_turns, Some(1));
     }
 
     #[test]
