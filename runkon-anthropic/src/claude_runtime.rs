@@ -1528,4 +1528,100 @@ mod tests {
         assert!(matches!(&events[2], RuntimeEvent::ToolCallEnded { id } if id == "toolu_1"));
         assert!(matches!(&events[3], RuntimeEvent::Completed { .. }));
     }
+
+    // ── Output correction over a resumed session (#503) ──
+
+    /// The `result` events of one Claude session resumed twice, as the ticket's
+    /// evidence reports them: `total_cost_usd`, `duration_api_ms` and `modelUsage`
+    /// cover the session so far; `num_turns`, `duration_ms` and `usage` this attempt.
+    const RESUMED_SESSION_RESULTS: &str = include_str!("testdata/resumed_session_results.jsonl");
+
+    /// The handle a host would build from a `result` line, parsed by the real parser.
+    fn handle_from_result_line(line: &str) -> RunHandle {
+        let (outcome, sink) = run_drain(&[line]);
+        assert_eq!(outcome, runkon_runtimes::headless::DrainOutcome::Completed);
+        let events = sink.events.lock().unwrap();
+        let Some(RuntimeEvent::Completed {
+            result_text,
+            session_id,
+            cost_usd,
+            num_turns,
+            duration_ms,
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+        }) = events.last().cloned()
+        else {
+            panic!("expected a Completed event, got: {events:?}");
+        };
+        RunHandle {
+            session_id,
+            result_text,
+            cost_usd,
+            num_turns,
+            duration_ms,
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            ..runkon_flow_executors::test_support::scripted_handle("")
+        }
+    }
+
+    #[test]
+    fn output_correction_records_a_resumed_sessions_cost_once() {
+        use runkon_flow::output_schema::{FieldDef, FieldType, OutputSchema};
+        use runkon_flow_executors::correction::run_agent_with_output_correction;
+        use runkon_flow_executors::test_support::ScriptedRuntime;
+
+        let handles: Vec<RunHandle> = RESUMED_SESSION_RESULTS
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(handle_from_result_line)
+            .collect();
+        assert_eq!(handles.len(), 3);
+        let resumes = Arc::new(Mutex::new(Vec::new()));
+        let runtime = ScriptedRuntime {
+            results: Mutex::new(handles),
+            resumes: resumes.clone(),
+        };
+        let schema = OutputSchema {
+            name: "summary".to_string(),
+            fields: vec![FieldDef {
+                name: "summary".to_string(),
+                required: true,
+                field_type: FieldType::String,
+                desc: None,
+                examples: None,
+            }],
+            markers: None,
+        };
+        let request = RuntimeRequest {
+            run_id: "run-1".to_string(),
+            prompt: "work".to_string(),
+            ..Default::default()
+        };
+
+        let out = run_agent_with_output_correction(
+            &runtime,
+            request,
+            None,
+            Duration::from_secs(1),
+            Some(&schema),
+        )
+        .expect("the third attempt's output passes");
+
+        assert_eq!(out.correction_attempts, 2);
+        let session = Some("7b1d2c9e-3f4a-4b5c-8d6e-0f1a2b3c4d5e".to_string());
+        assert_eq!(
+            *resumes.lock().unwrap(),
+            vec![None, session.clone(), session]
+        );
+        let cost = out.run.cost_usd.expect("a cost is recorded");
+        assert!((cost - 0.000848).abs() < 1e-12, "cost: {cost}");
+        assert_eq!(out.run.num_turns, Some(3));
+        assert_eq!(out.run.duration_ms, Some(2700));
+        assert_eq!(out.run.output_tokens, Some(137));
+    }
 }
