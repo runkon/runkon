@@ -1,5 +1,9 @@
 # Changelog — runkon-flow
 
+## 0.28.1 — Fixed
+
+- **Fixed:** `runkon-flow-executors`' `run_agent_with_output_correction` and `run_agent_step` record a resumed Claude session's cost once, as the session's total, instead of adding it again with each output correction (a step with two corrections was recorded at about three times its cost). A correction that runs in a new session still adds its own cost, and turns, duration and tokens are still summed per attempt. A resumed attempt that reports less than the session's earlier cost can't include it, so it is counted as that attempt's own cost, as an older Claude Code reported it.
+
 ## 0.28.0 — Breaking
 
 - **Added:** a step whose agent is stopped at its turn limit (`max_turns`) has a cause of its own, `StepFailureCause::TurnLimit { turns, limit }`, with the turns counted and the limit. An executor reports it with the new `EngineError::StepFailed { message, cause }`; the engine stores it on the failed step row (`WorkflowRunStep::failure_cause`) and on the run's failure (`RunFailureCause::cause`, read from the stored rows, so it is there after an engine restart too). The error text stays `turn_cap_reached: N turns`.
