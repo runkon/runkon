@@ -203,6 +203,8 @@ pub struct StartHold {
 /// What may still go on while the runner is paused. Two separate permissions: whether
 /// suspended runs that already started go on ([`started_runs`](Self::started_runs)), and
 /// whether finishing phases may start ([`finish_phases`](Self::finish_phases)).
+///
+/// A client must accept a value it doesn't know.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -355,46 +357,47 @@ pub struct RunnerLease {
     pub lease_until: DateTime<Utc>,
 }
 
-/// The runner record a store keeps.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct RunnerRecord {
-    /// The runner's id.
-    pub runner_id: String,
-    /// The host's label for it.
-    pub label: String,
-    /// The lease's generation.
-    pub generation: u64,
-    /// When it took the lease.
-    pub started_at: DateTime<Utc>,
-    /// Its last heartbeat (the grant counts as one).
-    pub heartbeat_at: DateTime<Utc>,
-    /// Its lease holds up to and including this time.
-    pub lease_until: DateTime<Utc>,
-    /// When it released the lease, if it did.
-    pub stopped_at: Option<DateTime<Utc>>,
-    /// Whether a stop was asked for and not yet seen through.
-    pub stop_requested: bool,
-    /// Whether a heartbeat told the runner of that stop, so it acts on it and
-    /// [`RunnerStore::cancel_stop`] can't withdraw it.
-    #[serde(default)]
-    pub stop_delivered: bool,
-    /// The admission holds it reported at its last heartbeat.
-    pub holds: Vec<PoolHold>,
-    /// Whether the runner was asked to drop its holds ([`RunnerStore::drop_holds`]) and
-    /// hasn't beaten since.
-    #[serde(default)]
-    pub drop_holds_requested: bool,
-    /// The items whose start the host held, as reported at its last heartbeat. Read them
-    /// with [`start_holds_at`](Self::start_holds_at), which leaves out those of a runner that
-    /// is no longer live. Empty in a record stored before this field existed.
-    #[serde(default)]
-    pub start_holds: Vec<StartHold>,
-    /// The pause stored ([`RunnerStore::set_paused`]), kept apart from the lease: it
-    /// survives a restart. It may have run out; [`pause_at`](Self::pause_at) says whether
-    /// it holds.
-    #[serde(default)]
-    pub paused: Option<Pause>,
+runkon_pool::__schema_twin! {
+    /// The runner record a store keeps.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RunnerRecord {
+        /// The runner's id.
+        pub runner_id: String,
+        /// The host's label for it.
+        pub label: String,
+        /// The lease's generation.
+        pub generation: u64,
+        /// When it took the lease.
+        pub started_at: DateTime<Utc>,
+        /// Its last heartbeat (the grant counts as one).
+        pub heartbeat_at: DateTime<Utc>,
+        /// Its lease holds up to and including this time.
+        pub lease_until: DateTime<Utc>,
+        /// When it released the lease, if it did.
+        pub stopped_at: Option<DateTime<Utc>>,
+        /// Whether a stop was asked for and not yet seen through.
+        pub stop_requested: bool,
+        /// Whether a heartbeat told the runner of that stop, so it acts on it and
+        /// [`RunnerStore::cancel_stop`] can't withdraw it.
+        #[serde(default)]
+        pub stop_delivered: bool,
+        /// The admission holds it reported at its last heartbeat.
+        pub holds: Vec<PoolHold>,
+        /// Whether the runner was asked to drop its holds ([`RunnerStore::drop_holds`]) and
+        /// hasn't beaten since.
+        #[serde(default)]
+        pub drop_holds_requested: bool,
+        /// The items whose start the host held, as reported at its last heartbeat. Read them
+        /// with [`start_holds_at`](Self::start_holds_at), which leaves out those of a runner
+        /// that is no longer live. Empty in a record stored before this field existed.
+        #[serde(default)]
+        pub start_holds: Vec<StartHold>,
+        /// The pause stored ([`RunnerStore::set_paused`]), kept apart from the lease: it
+        /// survives a restart. It may have run out; [`pause_at`](Self::pause_at) says whether
+        /// it holds.
+        #[serde(default)]
+        pub paused: Option<Pause>,
+    }
 }
 
 impl RunnerRecord {
@@ -511,36 +514,43 @@ impl RunnerRecord {
     }
 }
 
-/// What [`acquire_runner`](RunnerStore::acquire_runner) did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum RunnerClaim {
-    /// The caller is the runner now.
-    Granted(RunnerLease),
-    /// Another runner is live.
-    Held(RunnerRecord),
+runkon_pool::__schema_twin! {
+    /// What [`acquire_runner`](RunnerStore::acquire_runner) did.
+    ///
+    /// A client must accept a value it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RunnerClaim {
+        /// The caller is the runner now.
+        Granted(RunnerLease),
+        /// Another runner is live.
+        Held(RunnerRecord),
+    }
 }
 
-/// A heartbeat applied: the renewed lease and what was asked of the runner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct RunnerBeat {
-    /// The lease, renewed.
-    pub lease: RunnerLease,
-    /// Whether someone asked the runner to stop ([`request_stop`](RunnerStore::request_stop)).
-    pub stop_requested: bool,
-    /// Whether someone asked the runner to drop its admission holds
-    /// ([`drop_holds`](RunnerStore::drop_holds)) since its last heartbeat. Reported once.
-    pub drop_holds: bool,
-    /// The pause, when one holds at the heartbeat's `now` ([`RunnerStore::set_paused`]).
-    pub paused: Option<Pause>,
+runkon_pool::__schema_twin! {
+    /// A heartbeat applied: the renewed lease and what was asked of the runner.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RunnerBeat {
+        /// The lease, renewed.
+        pub lease: RunnerLease,
+        /// Whether someone asked the runner to stop
+        /// ([`request_stop`](RunnerStore::request_stop)).
+        pub stop_requested: bool,
+        /// Whether someone asked the runner to drop its admission holds
+        /// ([`drop_holds`](RunnerStore::drop_holds)) since its last heartbeat. Reported once.
+        pub drop_holds: bool,
+        /// The pause, when one holds at the heartbeat's `now` ([`RunnerStore::set_paused`]).
+        pub paused: Option<Pause>,
+    }
 }
 
 /// What the runner knows of a run tree that died while it waited at a gate for a person,
 /// kept under its root run ([`RunnerStore::set_gate_death`]). Such a death isn't counted
 /// towards [`max_resumes`](crate::RunnerConfig::max_resumes) unless the resume after it
 /// doesn't bring the tree back to a gate.
+///
+/// A client must accept a value it doesn't know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]

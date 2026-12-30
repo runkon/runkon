@@ -1136,6 +1136,7 @@ dependencies = [
  "runkon-queue",
  "runkon-sql-check",
  "rusqlite",
+ "serde",
  "serde_json",
  "ulid",
 ]

@@ -14,249 +14,253 @@ use crate::remember::RememberedOutcome;
 use crate::runner_store::PauseAllow;
 use crate::send_back::SendBack;
 
-/// Something that happened in the queue, for the host to deliver
-/// ([`QueueHost::notify`](crate::QueueHost::notify)).
-///
-/// The transition methods on [`QueueItem`](crate::QueueItem) return the events their move
-/// makes; a store records none. Each event serializes with its [`name`](Self::name) in the
-/// `event` field. Items' events are named `queue.*` (conductor's names); the
-/// [runner](crate::Runner)'s pool and run events are `pool.*` and `run.*`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "event")]
-#[non_exhaustive]
-pub enum QueueEvent {
-    /// An item was enqueued.
-    #[serde(rename = "queue.item_added")]
-    ItemAdded {
-        /// The item.
-        item: ItemId,
-    },
-    /// An item's phase started a run.
-    #[serde(rename = "queue.phase_started")]
-    PhaseStarted {
-        /// The item.
-        item: ItemId,
-        /// The phase.
-        phase: PhaseName,
-        /// The run it started.
-        run_id: String,
-    },
-    /// An item finished a phase.
-    #[serde(rename = "queue.phase_done")]
-    PhaseDone {
-        /// The item.
-        item: ItemId,
-        /// The phase.
-        phase: PhaseName,
-    },
-    /// An item went past a phase whose run could not be started, because the host said to
-    /// ([`StartVerdict::Skip`](crate::StartVerdict::Skip)). Comes instead of
-    /// [`PhaseDone`](Self::PhaseDone): the phase's work wasn't done.
-    #[serde(rename = "queue.phase_skipped")]
-    PhaseSkipped {
-        /// The item.
-        item: ItemId,
-        /// The phase.
-        phase: PhaseName,
-        /// The run that was created, never started and cancelled, if there was one.
-        run_id: Option<String>,
-        /// Why the run could not be started.
-        error: String,
-        /// The host's note for people, if it gave one.
-        note: Option<String>,
-    },
-    /// A remembered phase's stored ending was reused, so no run started. Comes before the
-    /// [`PhaseDone`](Self::PhaseDone) or [`ItemParked`](Self::ItemParked) it causes.
-    #[serde(rename = "queue.phase_reused")]
-    PhaseReused {
-        /// The item.
-        item: ItemId,
-        /// The phase.
-        phase: PhaseName,
-        /// What the item works on ([`QueueHost::subject`](crate::QueueHost::subject)).
-        subject: String,
-        /// The fingerprint that matched.
-        fingerprint: String,
-        /// The ending reused.
-        outcome: RememberedOutcome,
-        /// The run that first ended so, when known.
-        run_id: Option<String>,
-    },
-    /// The input of an item parked on a remembered answer changed, so the item went back to
-    /// the phase.
-    #[serde(rename = "queue.phase_rechecked")]
-    PhaseRechecked {
-        /// The item.
-        item: ItemId,
-        /// The phase.
-        phase: PhaseName,
-        /// The input's new fingerprint.
-        fingerprint: String,
-    },
-    /// An item's run waits at a gate.
-    #[serde(rename = "queue.item_gated")]
-    ItemGated {
-        /// The item.
-        item: ItemId,
-        /// The phase.
-        phase: PhaseName,
-        /// The gate, when the run reported it.
-        gate: Option<GateWait>,
-    },
-    /// An item was parked for a person.
-    #[serde(rename = "queue.item_parked")]
-    ItemParked {
-        /// The item.
-        item: ItemId,
-        /// Why.
-        reason: ParkReason,
-        /// What a person may do, the recommended option first.
-        options: Vec<RetryOption>,
-    },
-    /// An item was sent back to an earlier phase, where it waits with no run
-    /// ([`RunVerdict::SendBack`](crate::RunVerdict::SendBack),
-    /// [`QueueItem::send_back`](crate::QueueItem::send_back)). Not sent for a send-back
-    /// past its phase's limit, which parks the item ([`ItemParked`](Self::ItemParked)).
-    #[serde(rename = "queue.item_sent_back")]
-    ItemSentBack {
-        /// The item.
-        item: ItemId,
-        /// The phase it was in.
-        from: PhaseName,
-        /// The phase it waits in now.
-        to: PhaseName,
-        /// The record stored on the item, the last of its
-        /// [`send_backs`](crate::QueueItem::send_backs).
-        record: SendBack,
-    },
-    /// A person retried a parked item.
-    #[serde(rename = "queue.item_retried")]
-    ItemRetried {
-        /// The item.
-        item: ItemId,
-        /// The option they chose.
-        option: RetryOption,
-    },
-    /// An item is done: it finished its last phase, or a person closed it.
-    #[serde(rename = "queue.item_done")]
-    ItemDone {
-        /// The item.
-        item: ItemId,
-        /// Whether a person closed it.
-        closed_by_person: bool,
-    },
-    /// An item left the queue.
-    #[serde(rename = "queue.item_removed")]
-    ItemRemoved {
-        /// The item.
-        item: ItemId,
-    },
-    /// Someone claimed an item.
-    #[serde(rename = "queue.claim_started")]
-    ClaimStarted {
-        /// The item.
-        item: ItemId,
-        /// Who claimed it.
-        claimant: Claimant,
-    },
-    /// A claim ended.
-    #[serde(rename = "queue.claim_ended")]
-    ClaimEnded {
-        /// The item.
-        item: ItemId,
-        /// Who held the claim.
-        claimant: Claimant,
-        /// The attempt it counts as, when it failed or expired.
-        attempt: Option<Attempt>,
-    },
-    /// Items wait on something that isn't ready (a blocker, a pool, a hold).
-    #[serde(rename = "queue.items_not_ready")]
-    ItemsNotReady {
-        /// The items.
-        items: Vec<ItemId>,
-    },
-    /// The queue has nothing left to run.
-    #[serde(rename = "queue.empty")]
-    Empty,
-    /// The runner granted a place in a pool to a holder: a queue item starting a phase, or
-    /// a suspended run it then resumes.
-    #[serde(rename = "pool.granted")]
-    PoolGranted {
-        /// The pool.
-        pool: PoolKey,
-        /// Who got the place.
-        holder: Holder,
-        /// The queue item the holder is or whose phase run it belongs to, if any.
-        item: Option<ItemId>,
-    },
-    /// A holder joined a pool's line: a queue item ready to start a phase, or a run that
-    /// suspended on a full pool.
-    #[serde(rename = "pool.waiting")]
-    PoolWaiting {
-        /// The pool.
-        pool: PoolKey,
-        /// Who waits.
-        holder: Holder,
-        /// The queue item the holder is or whose phase run it belongs to, if any.
-        item: Option<ItemId>,
-    },
-    /// A run suspended because the pool its next step needs was full.
-    #[serde(rename = "run.suspended")]
-    RunSuspended {
-        /// The run that waits (a descendant of the item's run, in a run tree).
-        run_id: String,
-        /// The pool.
-        pool: PoolKey,
-        /// The step that waits.
-        step: String,
-        /// The queue item whose phase run it belongs to, if any.
-        item: Option<ItemId>,
-    },
-    /// The runner resumed a run (the root of its run tree) through the host.
-    #[serde(rename = "run.resumed")]
-    RunResumed {
-        /// The run resumed.
-        run_id: String,
-        /// Why.
-        reason: ResumeReason,
-        /// The queue item whose phase run it is, if any.
-        item: Option<ItemId>,
-    },
-    /// A runner started on the queue's database.
-    #[serde(rename = "queue.runner_started")]
-    RunnerStarted {
-        /// The runner's id.
-        runner: String,
-    },
-    /// A runner stopped. Runs it started go on.
-    #[serde(rename = "queue.runner_stopped")]
-    RunnerStopped {
-        /// The runner's id.
-        runner: String,
-    },
-    /// The runner saw a pause ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)):
-    /// at its start, or at the poll after the pause was set or changed. It starts nothing
-    /// new, except what `allow` permits, but keeps the queue's books.
-    #[serde(rename = "queue.paused")]
-    Paused {
-        /// The runner's id.
-        runner: String,
-        /// Why, in the host's words.
-        reason: String,
-        /// When the pause was set.
-        since: DateTime<Utc>,
-        /// When it lifts by itself, if it does.
-        until: Option<DateTime<Utc>>,
-        /// What may still go on.
-        allow: PauseAllow,
-    },
-    /// The runner saw the pause cleared, or its `until` pass, and starts work again.
-    #[serde(rename = "queue.resumed")]
-    Resumed {
-        /// The runner's id.
-        runner: String,
-    },
+runkon_pool::__schema_twin! {
+    /// Something that happened in the queue, for the host to deliver
+    /// ([`QueueHost::notify`](crate::QueueHost::notify)).
+    ///
+    /// The transition methods on [`QueueItem`](crate::QueueItem) return the events their move
+    /// makes; a store records none. Each event serializes with its [`name`](Self::name) in the
+    /// `event` field. Items' events are named `queue.*` (conductor's names); the
+    /// [runner](crate::Runner)'s pool and run events are `pool.*` and `run.*`.
+    ///
+    /// A client must accept an `event` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    #[serde(tag = "event")]
+    #[non_exhaustive]
+    pub enum QueueEvent {
+        /// An item was enqueued.
+        #[serde(rename = "queue.item_added")]
+        ItemAdded {
+            /// The item.
+            item: ItemId,
+        },
+        /// An item's phase started a run.
+        #[serde(rename = "queue.phase_started")]
+        PhaseStarted {
+            /// The item.
+            item: ItemId,
+            /// The phase.
+            phase: PhaseName,
+            /// The run it started.
+            run_id: String,
+        },
+        /// An item finished a phase.
+        #[serde(rename = "queue.phase_done")]
+        PhaseDone {
+            /// The item.
+            item: ItemId,
+            /// The phase.
+            phase: PhaseName,
+        },
+        /// An item went past a phase whose run could not be started, because the host said to
+        /// ([`StartVerdict::Skip`](crate::StartVerdict::Skip)). Comes instead of
+        /// [`PhaseDone`](Self::PhaseDone): the phase's work wasn't done.
+        #[serde(rename = "queue.phase_skipped")]
+        PhaseSkipped {
+            /// The item.
+            item: ItemId,
+            /// The phase.
+            phase: PhaseName,
+            /// The run that was created, never started and cancelled, if there was one.
+            run_id: Option<String>,
+            /// Why the run could not be started.
+            error: String,
+            /// The host's note for people, if it gave one.
+            note: Option<String>,
+        },
+        /// A remembered phase's stored ending was reused, so no run started. Comes before the
+        /// [`PhaseDone`](Self::PhaseDone) or [`ItemParked`](Self::ItemParked) it causes.
+        #[serde(rename = "queue.phase_reused")]
+        PhaseReused {
+            /// The item.
+            item: ItemId,
+            /// The phase.
+            phase: PhaseName,
+            /// What the item works on ([`QueueHost::subject`](crate::QueueHost::subject)).
+            subject: String,
+            /// The fingerprint that matched.
+            fingerprint: String,
+            /// The ending reused.
+            outcome: RememberedOutcome,
+            /// The run that first ended so, when known.
+            run_id: Option<String>,
+        },
+        /// The input of an item parked on a remembered answer changed, so the item went back
+        /// to the phase.
+        #[serde(rename = "queue.phase_rechecked")]
+        PhaseRechecked {
+            /// The item.
+            item: ItemId,
+            /// The phase.
+            phase: PhaseName,
+            /// The input's new fingerprint.
+            fingerprint: String,
+        },
+        /// An item's run waits at a gate.
+        #[serde(rename = "queue.item_gated")]
+        ItemGated {
+            /// The item.
+            item: ItemId,
+            /// The phase.
+            phase: PhaseName,
+            /// The gate, when the run reported it.
+            gate: Option<GateWait>,
+        },
+        /// An item was parked for a person.
+        #[serde(rename = "queue.item_parked")]
+        ItemParked {
+            /// The item.
+            item: ItemId,
+            /// Why.
+            reason: ParkReason,
+            /// What a person may do, the recommended option first.
+            options: Vec<RetryOption>,
+        },
+        /// An item was sent back to an earlier phase, where it waits with no run
+        /// ([`RunVerdict::SendBack`](crate::RunVerdict::SendBack),
+        /// [`QueueItem::send_back`](crate::QueueItem::send_back)). Not sent for a send-back
+        /// past its phase's limit, which parks the item ([`ItemParked`](Self::ItemParked)).
+        #[serde(rename = "queue.item_sent_back")]
+        ItemSentBack {
+            /// The item.
+            item: ItemId,
+            /// The phase it was in.
+            from: PhaseName,
+            /// The phase it waits in now.
+            to: PhaseName,
+            /// The record stored on the item, the last of its
+            /// [`send_backs`](crate::QueueItem::send_backs).
+            record: SendBack,
+        },
+        /// A person retried a parked item.
+        #[serde(rename = "queue.item_retried")]
+        ItemRetried {
+            /// The item.
+            item: ItemId,
+            /// The option they chose.
+            option: RetryOption,
+        },
+        /// An item is done: it finished its last phase, or a person closed it.
+        #[serde(rename = "queue.item_done")]
+        ItemDone {
+            /// The item.
+            item: ItemId,
+            /// Whether a person closed it.
+            closed_by_person: bool,
+        },
+        /// An item left the queue.
+        #[serde(rename = "queue.item_removed")]
+        ItemRemoved {
+            /// The item.
+            item: ItemId,
+        },
+        /// Someone claimed an item.
+        #[serde(rename = "queue.claim_started")]
+        ClaimStarted {
+            /// The item.
+            item: ItemId,
+            /// Who claimed it.
+            claimant: Claimant,
+        },
+        /// A claim ended.
+        #[serde(rename = "queue.claim_ended")]
+        ClaimEnded {
+            /// The item.
+            item: ItemId,
+            /// Who held the claim.
+            claimant: Claimant,
+            /// The attempt it counts as, when it failed or expired.
+            attempt: Option<Attempt>,
+        },
+        /// Items wait on something that isn't ready (a blocker, a pool, a hold).
+        #[serde(rename = "queue.items_not_ready")]
+        ItemsNotReady {
+            /// The items.
+            items: Vec<ItemId>,
+        },
+        /// The queue has nothing left to run.
+        #[serde(rename = "queue.empty")]
+        Empty,
+        /// The runner granted a place in a pool to a holder: a queue item starting a phase,
+        /// or a suspended run it then resumes.
+        #[serde(rename = "pool.granted")]
+        PoolGranted {
+            /// The pool.
+            pool: PoolKey,
+            /// Who got the place.
+            holder: Holder,
+            /// The queue item the holder is or whose phase run it belongs to, if any.
+            item: Option<ItemId>,
+        },
+        /// A holder joined a pool's line: a queue item ready to start a phase, or a run that
+        /// suspended on a full pool.
+        #[serde(rename = "pool.waiting")]
+        PoolWaiting {
+            /// The pool.
+            pool: PoolKey,
+            /// Who waits.
+            holder: Holder,
+            /// The queue item the holder is or whose phase run it belongs to, if any.
+            item: Option<ItemId>,
+        },
+        /// A run suspended because the pool its next step needs was full.
+        #[serde(rename = "run.suspended")]
+        RunSuspended {
+            /// The run that waits (a descendant of the item's run, in a run tree).
+            run_id: String,
+            /// The pool.
+            pool: PoolKey,
+            /// The step that waits.
+            step: String,
+            /// The queue item whose phase run it belongs to, if any.
+            item: Option<ItemId>,
+        },
+        /// The runner resumed a run (the root of its run tree) through the host.
+        #[serde(rename = "run.resumed")]
+        RunResumed {
+            /// The run resumed.
+            run_id: String,
+            /// Why.
+            reason: ResumeReason,
+            /// The queue item whose phase run it is, if any.
+            item: Option<ItemId>,
+        },
+        /// A runner started on the queue's database.
+        #[serde(rename = "queue.runner_started")]
+        RunnerStarted {
+            /// The runner's id.
+            runner: String,
+        },
+        /// A runner stopped. Runs it started go on.
+        #[serde(rename = "queue.runner_stopped")]
+        RunnerStopped {
+            /// The runner's id.
+            runner: String,
+        },
+        /// The runner saw a pause
+        /// ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)): at its start, or at
+        /// the poll after the pause was set or changed. It starts nothing new, except what
+        /// `allow` permits, but keeps the queue's books.
+        #[serde(rename = "queue.paused")]
+        Paused {
+            /// The runner's id.
+            runner: String,
+            /// Why, in the host's words.
+            reason: String,
+            /// When the pause was set.
+            since: DateTime<Utc>,
+            /// When it lifts by itself, if it does.
+            until: Option<DateTime<Utc>>,
+            /// What may still go on.
+            allow: PauseAllow,
+        },
+        /// The runner saw the pause cleared, or its `until` pass, and starts work again.
+        #[serde(rename = "queue.resumed")]
+        Resumed {
+            /// The runner's id.
+            runner: String,
+        },
+    }
 }
 
 impl QueueEvent {

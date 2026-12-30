@@ -965,11 +965,19 @@ impl From<GateKind> for String {
     }
 }
 
-// The OpenAPI schema is the plain string the kind serializes as.
+// The OpenAPI schema is the plain string the kind serializes as: any gate type, the
+// custom ones included, so it lists no values.
 #[cfg(feature = "utoipa")]
 impl utoipa::PartialSchema for GateKind {
     fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
-        <String as utoipa::PartialSchema>::schema()
+        utoipa::openapi::schema::ObjectBuilder::new()
+            .schema_type(utoipa::openapi::schema::Type::String)
+            .description(Some(
+                "What a gate waits for: its gate type, such as `human_approval`, \
+                 `human_review`, `pr_approval`, `pr_checks`, `quality_gate` or a custom \
+                 type. A client must accept a value it doesn't know.",
+            ))
+            .into()
     }
 }
 

@@ -12,95 +12,99 @@ use crate::phase::PhaseName;
 use crate::remember::PhaseMemo;
 use crate::state::{PhaseState, ResumeFrom};
 
-/// Why an item is parked and what a person may do about it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct Park {
-    /// Why.
-    pub reason: ParkReason,
-    /// What a person may do, the recommended option first. Never empty.
-    pub options: Vec<RetryOption>,
-    /// When the item was parked.
-    pub since: DateTime<Utc>,
-    /// A mark that someone is fixing the cause, while it counts.
-    pub being_fixed: Option<BeingFixed>,
+runkon_pool::__schema_twin! {
+    /// Why an item is parked and what a person may do about it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Park {
+        /// Why.
+        pub reason: ParkReason,
+        /// What a person may do, the recommended option first. Never empty.
+        pub options: Vec<RetryOption>,
+        /// When the item was parked.
+        pub since: DateTime<Utc>,
+        /// A mark that someone is fixing the cause, while it counts.
+        pub being_fixed: Option<BeingFixed>,
+    }
 }
 
-/// Why an item was parked. Neutral: a host's own reasons (a sign-off, "already fixed",
-/// "not ready") go in [`NeedsPerson`](Self::NeedsPerson) with the host's label as `kind`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "reason", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ParkReason {
-    /// A phase's run failed or could not be started.
-    Failed {
-        /// The phase, when the item was in one.
-        phase: Option<PhaseName>,
-        /// The run that failed or never started, when there was one.
-        run_id: Option<String>,
-        /// What went wrong.
-        error: String,
-    },
-    /// The host wants a person to look: a sign-off, a question, a check that can't decide.
-    NeedsPerson {
-        /// The phase, when the item was in one.
-        phase: Option<PhaseName>,
-        /// The run that asked, when there was one.
-        run_id: Option<String>,
-        /// The host's label for the request, such as `sign_off`.
-        kind: String,
-        /// What the person is asked.
-        message: String,
-    },
-    /// Claims on the item failed or expired `max_attempts` times.
-    AttemptsExhausted {
-        /// Every attempt, oldest first: who claimed, the run, and why it ended.
-        attempts: Vec<Attempt>,
-    },
-    /// The item waited for another item that failed, left or needs a person.
-    AfterEnded {
-        /// The other item.
-        item: ItemId,
-        /// How its wait ended.
-        end: AfterEnd,
-        /// Why the other item was parked when the hold ended. A copy: retrying or removing
-        /// that item later doesn't change it. It nests when the other item was itself
-        /// parked with `AfterEnded`, keeping at most
-        /// [`MAX_AFTER_REASONS`](Self::MAX_AFTER_REASONS) reasons below this one; the
-        /// deepest ones in a longer chain are dropped. `None` when the other item left the
-        /// queue, for a park stored before this field existed, and at that limit.
-        ///
-        /// Serialized as `other_reason`, because `reason` is this enum's tag.
-        #[serde(
-            rename = "other_reason",
-            default,
-            skip_serializing_if = "Option::is_none"
-        )]
-        // Its own type: collecting the schemas would never end.
-        #[cfg_attr(feature = "utoipa", schema(no_recursion))]
-        reason: Option<Box<ParkReason>>,
-    },
-    /// A person held the item.
-    Held {
-        /// Why.
-        note: String,
-    },
-    /// The phase's run died (its engine's lease ran out) more often than the runner's
-    /// `max_resumes` allows, so the runner stopped resuming it and failed it.
-    RunDied {
-        /// The phase.
-        phase: PhaseName,
-        /// The run (the root of its run tree).
-        run_id: String,
-        /// How many of its resumes counted towards `max_resumes` before the runner gave up:
-        /// all but those after which a run that waited for a person was back at a gate
-        /// ([`RunnerConfig::max_resumes`](crate::RunnerConfig::max_resumes)).
-        resumes: u32,
-        /// Why the host's last attempt to resume it failed, if it did.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        last_error: Option<String>,
-    },
+runkon_pool::__schema_twin! {
+    omitted("other_reason");
+    /// Why an item was parked. Neutral: a host's own reasons (a sign-off, "already fixed",
+    /// "not ready") go in [`NeedsPerson`](Self::NeedsPerson) with the host's label as `kind`.
+    ///
+    /// A client must accept a `reason` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "reason", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum ParkReason {
+        /// A phase's run failed or could not be started.
+        Failed {
+            /// The phase, when the item was in one.
+            phase: Option<PhaseName>,
+            /// The run that failed or never started, when there was one.
+            run_id: Option<String>,
+            /// What went wrong.
+            error: String,
+        },
+        /// The host wants a person to look: a sign-off, a question, a check that can't
+        /// decide.
+        NeedsPerson {
+            /// The phase, when the item was in one.
+            phase: Option<PhaseName>,
+            /// The run that asked, when there was one.
+            run_id: Option<String>,
+            /// The host's label for the request, such as `sign_off`.
+            kind: String,
+            /// What the person is asked.
+            message: String,
+        },
+        /// Claims on the item failed or expired `max_attempts` times.
+        AttemptsExhausted {
+            /// Every attempt, oldest first: who claimed, the run, and why it ended.
+            attempts: Vec<Attempt>,
+        },
+        /// The item waited for another item that failed, left or needs a person.
+        AfterEnded {
+            /// The other item.
+            item: ItemId,
+            /// How its wait ended.
+            end: AfterEnd,
+            /// Why the other item was parked when the hold ended. A copy: retrying or
+            /// removing that item later doesn't change it. It nests when the other item was
+            /// itself parked with `AfterEnded`, keeping at most
+            /// [`MAX_AFTER_REASONS`](Self::MAX_AFTER_REASONS) reasons below this one; the
+            /// deepest ones in a longer chain are dropped. `None` when the other item left
+            /// the queue, for a park stored before this field existed, and at that limit.
+            ///
+            /// Serialized as `other_reason`, because `reason` is this enum's tag.
+            #[serde(
+                rename = "other_reason",
+                default,
+                skip_serializing_if = "Option::is_none"
+            )]
+            reason: Option<Box<ParkReason>>,
+        },
+        /// A person held the item.
+        Held {
+            /// Why.
+            note: String,
+        },
+        /// The phase's run died (its engine's lease ran out) more often than the runner's
+        /// `max_resumes` allows, so the runner stopped resuming it and failed it.
+        RunDied {
+            /// The phase.
+            phase: PhaseName,
+            /// The run (the root of its run tree).
+            run_id: String,
+            /// How many of its resumes counted towards `max_resumes` before the runner gave
+            /// up: all but those after which a run that waited for a person was back at a
+            /// gate ([`RunnerConfig::max_resumes`](crate::RunnerConfig::max_resumes)).
+            resumes: u32,
+            /// Why the host's last attempt to resume it failed, if it did.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            last_error: Option<String>,
+        },
+    }
 }
 
 impl ParkReason {
@@ -158,24 +162,27 @@ impl ParkReason {
     }
 }
 
-/// What a person may do with a parked item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "option", rename_all = "snake_case")]
-pub enum RetryOption {
-    /// Resume the phase's run, from `step` or from the step that stopped it.
-    ResumeFrom {
-        /// The run to resume.
-        run_id: String,
-        /// The step to resume from; `None` re-runs the step that stopped the run.
-        step: Option<String>,
-    },
-    /// Run the current phase again from its start, in a new run.
-    RunPhaseAgain,
-    /// Go back to the first planned phase.
-    StartOver,
-    /// Close the item as done.
-    CloseAsDone,
+runkon_pool::__schema_twin! {
+    /// What a person may do with a parked item.
+    ///
+    /// A client must accept an `option` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "option", rename_all = "snake_case")]
+    pub enum RetryOption {
+        /// Resume the phase's run, from `step` or from the step that stopped it.
+        ResumeFrom {
+            /// The run to resume.
+            run_id: String,
+            /// The step to resume from; `None` re-runs the step that stopped the run.
+            step: Option<String>,
+        },
+        /// Run the current phase again from its start, in a new run.
+        RunPhaseAgain,
+        /// Go back to the first planned phase.
+        StartOver,
+        /// Close the item as done.
+        CloseAsDone,
+    }
 }
 
 impl RetryOption {

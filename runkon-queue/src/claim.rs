@@ -24,6 +24,8 @@ use crate::park::{Park, ParkReason};
 use crate::store::QueueStore;
 
 /// Whether a claimant is a person or an agent.
+///
+/// A client must accept a value it doesn't know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -94,44 +96,50 @@ impl Claim {
     }
 }
 
-/// Why a claim was refused.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "refusal", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum ClaimRefusal {
-    /// Another claimant holds the item.
-    Held {
-        /// Who.
-        by: Claimant,
-        /// Until when its lease holds.
-        lease_until: DateTime<Utc>,
-    },
-    /// The item has used its attempts; a person must retry it.
-    AttemptsExhausted,
-    /// The item is parked for a person.
-    Parked,
-    /// The item is done.
-    Done,
-    /// The host's admission check held an agent back (see
-    /// [`QueueHost::admit`](crate::QueueHost::admit)).
-    NotAdmitted {
-        /// When to ask again, if the host knows.
-        until: Option<DateTime<Utc>>,
-        /// Why, in the host's words.
-        reason: String,
-    },
+runkon_pool::__schema_twin! {
+    /// Why a claim was refused.
+    ///
+    /// A client must accept a `refusal` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "refusal", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum ClaimRefusal {
+        /// Another claimant holds the item.
+        Held {
+            /// Who.
+            by: Claimant,
+            /// Until when its lease holds.
+            lease_until: DateTime<Utc>,
+        },
+        /// The item has used its attempts; a person must retry it.
+        AttemptsExhausted,
+        /// The item is parked for a person.
+        Parked,
+        /// The item is done.
+        Done,
+        /// The host's admission check held an agent back (see
+        /// [`QueueHost::admit`](crate::QueueHost::admit)).
+        NotAdmitted {
+            /// When to ask again, if the host knows.
+            until: Option<DateTime<Utc>>,
+            /// Why, in the host's words.
+            reason: String,
+        },
+    }
 }
 
-/// A claim granted, or why not.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ClaimOutcome {
-    /// The claim.
-    Granted(Claim),
-    /// Why it was refused.
-    Refused(ClaimRefusal),
+runkon_pool::__schema_twin! {
+    /// A claim granted, or why not.
+    ///
+    /// A client must accept a value it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ClaimOutcome {
+        /// The claim.
+        Granted(Claim),
+        /// Why it was refused.
+        Refused(ClaimRefusal),
+    }
 }
 
 impl ClaimOutcome {
@@ -152,15 +160,16 @@ impl ClaimOutcome {
     }
 }
 
-/// What a claim call did: its outcome, and the expired claim it ended first, if any.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct Claimed {
-    /// Granted or refused.
-    pub outcome: ClaimOutcome,
-    /// A previous claim whose lease had run out, which the call ended as an
-    /// [`AttemptEnd::Expired`] attempt before deciding.
-    pub expired: Option<ClaimEnded>,
+runkon_pool::__schema_twin! {
+    /// What a claim call did: its outcome, and the expired claim it ended first, if any.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct Claimed {
+        /// Granted or refused.
+        pub outcome: ClaimOutcome,
+        /// A previous claim whose lease had run out, which the call ended as an
+        /// [`AttemptEnd::Expired`] attempt before deciding.
+        pub expired: Option<ClaimEnded>,
+    }
 }
 
 impl Claimed {
@@ -183,18 +192,21 @@ impl Claimed {
     }
 }
 
-/// How the claimant says a claim ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "end", rename_all = "snake_case")]
-pub enum ClaimEnd {
-    /// The work under the claim went as it should. Not an attempt.
-    Succeeded,
-    /// It failed: an attempt.
-    Failed {
-        /// Why.
-        why: String,
-    },
+runkon_pool::__schema_twin! {
+    /// How the claimant says a claim ended.
+    ///
+    /// A client must accept an `end` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "end", rename_all = "snake_case")]
+    pub enum ClaimEnd {
+        /// The work under the claim went as it should. Not an attempt.
+        Succeeded,
+        /// It failed: an attempt.
+        Failed {
+            /// Why.
+            why: String,
+        },
+    }
 }
 
 /// One failed or expired claim.
@@ -213,32 +225,36 @@ pub struct Attempt {
     pub end: AttemptEnd,
 }
 
-/// Why an attempt ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "end", rename_all = "snake_case")]
-pub enum AttemptEnd {
-    /// The claimant ended it as failed.
-    Failed {
-        /// Why.
-        why: String,
-    },
-    /// Its lease ran out.
-    Expired,
+runkon_pool::__schema_twin! {
+    /// Why an attempt ended.
+    ///
+    /// A client must accept an `end` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "end", rename_all = "snake_case")]
+    pub enum AttemptEnd {
+        /// The claimant ended it as failed.
+        Failed {
+            /// Why.
+            why: String,
+        },
+        /// Its lease ran out.
+        Expired,
+    }
 }
 
-/// A claim that ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct ClaimEnded {
-    /// The item.
-    pub item: ItemId,
-    /// The claim, as it was when it ended.
-    pub claim: Claim,
-    /// The attempt it counts as, when it failed or expired.
-    pub attempt: Option<Attempt>,
-    /// The park, when this attempt reached the item's cap and parked it.
-    pub parked: Option<Park>,
+runkon_pool::__schema_twin! {
+    /// A claim that ended.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ClaimEnded {
+        /// The item.
+        pub item: ItemId,
+        /// The claim, as it was when it ended.
+        pub claim: Claim,
+        /// The attempt it counts as, when it failed or expired.
+        pub attempt: Option<Attempt>,
+        /// The park, when this attempt reached the item's cap and parked it.
+        pub parked: Option<Park>,
+    }
 }
 
 impl ClaimEnded {

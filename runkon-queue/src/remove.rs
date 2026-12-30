@@ -28,17 +28,20 @@ impl ItemRevision {
     }
 }
 
-/// What a [`QueueStore::remove_unchanged`](crate::QueueStore::remove_unchanged) did.
-#[must_use]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum RemoveOutcome {
-    /// Every item given was removed.
-    Removed,
-    /// Nothing was removed, because of these items: every one that stood in the way, in the
-    /// order given. Never empty.
-    Blocked(Vec<RemoveBlock>),
+runkon_pool::__schema_twin! {
+    /// What a [`QueueStore::remove_unchanged`](crate::QueueStore::remove_unchanged) did.
+    ///
+    /// A client must accept a value it doesn't know.
+    #[must_use]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum RemoveOutcome {
+        /// Every item given was removed.
+        Removed,
+        /// Nothing was removed, because of these items: every one that stood in the way, in
+        /// the order given. Never empty.
+        Blocked(Vec<RemoveBlock>),
+    }
 }
 
 impl RemoveOutcome {
@@ -66,27 +69,30 @@ pub struct RemoveBlock {
     pub why: RemoveBlocked,
 }
 
-/// Why an item stood in the way of a removal. An item that is claimed and has changed too is
-/// reported as [`Claimed`](Self::Claimed).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "blocked", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum RemoveBlocked {
-    /// The item isn't stored: it was removed already, or never enqueued.
-    Gone,
-    /// The item was written since the caller read it.
-    Changed {
-        /// The stored revision.
-        revision: u64,
-    },
-    /// The item has a claim whose lease still holds, so it may be in flight.
-    Claimed {
-        /// Who holds it.
-        by: Claimant,
-        /// Until when the lease holds.
-        lease_until: DateTime<Utc>,
-    },
+runkon_pool::__schema_twin! {
+    /// Why an item stood in the way of a removal. An item that is claimed and has changed too
+    /// is reported as [`Claimed`](Self::Claimed).
+    ///
+    /// A client must accept a `blocked` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "blocked", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum RemoveBlocked {
+        /// The item isn't stored: it was removed already, or never enqueued.
+        Gone,
+        /// The item was written since the caller read it.
+        Changed {
+            /// The stored revision.
+            revision: u64,
+        },
+        /// The item has a claim whose lease still holds, so it may be in flight.
+        Claimed {
+            /// Who holds it.
+            by: Claimant,
+            /// Until when the lease holds.
+            lease_until: DateTime<Utc>,
+        },
+    }
 }
 
 /// The items of `items` that stand in the way of removing them all at `now`, in the order

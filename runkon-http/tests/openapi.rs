@@ -9,7 +9,7 @@ use std::sync::Arc;
 use axum::body::Body;
 use axum::http::Request;
 use axum::Router;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use common::{
     disk_error, empty, full_queue_ops_with, json_request, request, send, working_ops,
     working_queue_ops, Events, Fixed, Reply, BUSY_ITEM, DONE_ITEM, NO_ITEM, OPEN_ITEM, PARKED_ITEM,
@@ -18,6 +18,7 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_http::{openapi, read_only, with_changes, Actor, Denied, HttpConfig, Ops};
 use runkon_ops::RunOps;
 use runkon_pool::{InMemoryPoolStore, PoolSpec};
+use runkon_test_support::openapi::{assert_lint_clean, check, refs, resolve};
 use serde_json::{json, Value};
 
 /// An operation, a status, and the `code` if it is an error.
@@ -211,164 +212,6 @@ fn check_reply(api: &Value, operation: &Value, reply: &Reply, id: &str) {
     assert_eq!(described.contains("www-authenticate"), has_challenge);
 }
 
-/// Check that `value` matches `schema`. It knows what utoipa writes for our types and panics
-/// on anything else, so a new keyword can't go unchecked.
-#[track_caller]
-fn check(api: &Value, schema: &Value, value: &Value, at: &str) {
-    if let Err(problem) = matches(api, schema, value, at) {
-        panic!("{problem}");
-    }
-}
-
-fn matches(api: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), String> {
-    let wrong = |why: String| Err(format!("{at}: {why}: {value}"));
-    let known = schema.as_object().expect("a schema is an object");
-    for (keyword, rule) in known {
-        match keyword.as_str() {
-            "title" | "description" | "example" | "examples" | "default" | "deprecated" => {}
-            "$ref" => matches(api, resolve(api, rule.as_str().unwrap()), value, at)?,
-            "type" => {
-                let types = match rule {
-                    Value::Array(types) => types.clone(),
-                    one => vec![one.clone()],
-                };
-                if !types.iter().any(|name| is_a(value, name.as_str().unwrap())) {
-                    return wrong(format!("not of type {rule}"));
-                }
-            }
-            "enum" => {
-                if !rule.as_array().unwrap().contains(value) {
-                    return wrong(format!("not one of {rule}"));
-                }
-            }
-            "minimum" => {
-                if value.as_f64().is_some_and(|n| n < rule.as_f64().unwrap()) {
-                    return wrong(format!("under {rule}"));
-                }
-            }
-            "format" => match (rule.as_str().unwrap(), value.as_str()) {
-                ("date-time", Some(text)) => {
-                    if DateTime::parse_from_rfc3339(text).is_err() {
-                        return wrong("not a date-time".to_string());
-                    }
-                }
-                ("date-time" | "int32" | "int64", None) => {}
-                (other, _) => panic!("{at}: unknown format {other}"),
-            },
-            "oneOf" => {
-                let all = rule.as_array().unwrap().iter();
-                let hits = all.filter(|one| matches(api, one, value, at).is_ok());
-                let hits = hits.count();
-                if hits != 1 {
-                    return wrong(format!("matches {hits} of {rule}"));
-                }
-            }
-            "allOf" => {
-                // Each part describes some of the fields, so a part sees only its own, and
-                // between them they must describe every one.
-                let parts = rule.as_array().unwrap();
-                let own: Vec<BTreeSet<&str>> = parts
-                    .iter()
-                    .map(|part| described_fields(api, part))
-                    .collect();
-                for (name, _) in value.as_object().into_iter().flatten() {
-                    if !own.iter().any(|names| names.contains(name.as_str())) {
-                        return wrong(format!("{name} isn't described"));
-                    }
-                }
-                for (part, names) in parts.iter().zip(&own) {
-                    let mut seen = value.clone();
-                    if let Some(fields) = seen.as_object_mut() {
-                        fields.retain(|name, _| names.contains(name.as_str()));
-                    }
-                    matches(api, part, &seen, at)?;
-                }
-            }
-            "items" => {
-                for (index, item) in value.as_array().into_iter().flatten().enumerate() {
-                    matches(api, rule, item, &format!("{at}[{index}]"))?;
-                }
-            }
-            "required" => {
-                for name in rule.as_array().unwrap() {
-                    let name = name.as_str().unwrap();
-                    if value.is_object() && value.get(name).is_none() {
-                        return wrong(format!("no {name}"));
-                    }
-                }
-            }
-            "properties" => {
-                let described = rule.as_object().unwrap();
-                for (name, field) in value.as_object().into_iter().flatten() {
-                    // Stricter than JSON schema: a field that isn't described is a mistake.
-                    let Some(schema) = described.get(name) else {
-                        return wrong(format!("{name} isn't described"));
-                    };
-                    matches(api, schema, field, &format!("{at}.{name}"))?;
-                }
-            }
-            other => panic!("{at}: the checker doesn't know the keyword {other}: {schema}"),
-        }
-    }
-    Ok(())
-}
-
-/// The names of the fields `schema` describes, through its `$ref` and `allOf`.
-fn described_fields<'a>(api: &'a Value, schema: &'a Value) -> BTreeSet<&'a str> {
-    let mut names = BTreeSet::new();
-    if let Some(target) = schema["$ref"].as_str() {
-        names.extend(described_fields(api, resolve(api, target)));
-    }
-    if let Some(parts) = schema["allOf"].as_array().or(schema["oneOf"].as_array()) {
-        for part in parts {
-            names.extend(described_fields(api, part));
-        }
-    }
-    if let Some(properties) = schema["properties"].as_object() {
-        names.extend(properties.keys().map(String::as_str));
-    }
-    names
-}
-
-fn is_a(value: &Value, name: &str) -> bool {
-    match name {
-        "null" => value.is_null(),
-        "boolean" => value.is_boolean(),
-        "integer" => value.is_i64() || value.is_u64(),
-        "number" => value.is_number(),
-        "string" => value.is_string(),
-        "array" => value.is_array(),
-        "object" => value.is_object(),
-        other => panic!("unknown type {other}"),
-    }
-}
-
-/// The schema a `$ref` leads to.
-fn resolve<'a>(api: &'a Value, target: &str) -> &'a Value {
-    let name = target
-        .strip_prefix("#/components/schemas/")
-        .unwrap_or_else(|| panic!("{target} isn't a schema"));
-    let schema = &api["components"]["schemas"][name];
-    assert!(schema.is_object(), "{target} leads nowhere");
-    schema
-}
-
-/// Every `$ref` in `json`.
-fn refs<'a>(json: &'a Value, found: &mut Vec<&'a str>) {
-    match json {
-        Value::Object(fields) => {
-            for (name, value) in fields {
-                match value.as_str() {
-                    Some(target) if name == "$ref" => found.push(target),
-                    _ => refs(value, found),
-                }
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|item| refs(item, found)),
-        _ => {}
-    }
-}
-
 /// The descriptions of the routers over `ops`: the reads, and with the changes.
 fn descriptions_of(ops: &Ops) -> [Value; 2] {
     [openapi::read_only(ops), openapi::with_changes(ops)]
@@ -466,6 +309,15 @@ async fn a_message_of_the_event_stream_matches_its_schema() {
         let answer = &api["paths"]["/events"]["get"]["responses"]["200"];
         let schema = &answer["content"]["text/event-stream"]["schema"];
         check(&api, schema, &message, "a message");
+    }
+}
+
+#[test]
+fn the_schemas_have_the_shapes_a_generated_client_needs() {
+    for ops in [working_queue_ops(), ops_with_runs()] {
+        for api in descriptions_of(&ops) {
+            assert_lint_clean(&api);
+        }
     }
 }
 

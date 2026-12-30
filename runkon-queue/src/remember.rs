@@ -17,27 +17,30 @@ use serde::{Deserialize, Serialize};
 
 use crate::phase::PhaseName;
 
-/// How a remembered phase ended.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "outcome", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum RememberedOutcome {
-    /// The item moved on.
-    Advance {
-        /// Text for people about the ending, such as what a check looked at or assumed.
-        /// The queue stores it and returns it, and never acts on it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-    },
-    /// The item was parked for a person, as
-    /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson).
-    Park {
-        /// The host's label for the request.
-        kind: String,
-        /// What the person is told (the park's `message`).
-        reason: String,
-    },
+runkon_pool::__schema_twin! {
+    /// How a remembered phase ended.
+    ///
+    /// A client must accept an `outcome` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "outcome", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum RememberedOutcome {
+        /// The item moved on.
+        Advance {
+            /// Text for people about the ending, such as what a check looked at or assumed.
+            /// The queue stores it and returns it, and never acts on it.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            note: Option<String>,
+        },
+        /// The item was parked for a person, as
+        /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson).
+        Park {
+            /// The host's label for the request.
+            kind: String,
+            /// What the person is told (the park's `message`).
+            reason: String,
+        },
+    }
 }
 
 /// The ending of a phase for one subject, against a fingerprint of its input. A store keeps
@@ -60,34 +63,36 @@ pub struct RememberedResult {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// What an item keeps about its current phase, in
-/// [`PhaseState::InPhase`](crate::PhaseState::InPhase): what is remembered about it, the
-/// failed starts of its run, and whether that run gives its place back at gates. The queue sets
-/// it; leaving the phase clears it.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[non_exhaustive]
-pub struct PhaseMemo {
-    /// The fingerprint the phase's run saw when it started, or that of the stored result the
-    /// phase reused. `None` when nothing is remembered for the run.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fingerprint: Option<String>,
-    /// A person's retry put the item in this phase: it runs whatever result is stored.
-    #[serde(default)]
-    pub forced: bool,
-    /// The item's park is a remembered answer, so the runner checks at each poll whether the
-    /// fingerprint changed.
-    #[serde(default)]
-    pub parked: bool,
-    /// The starts of the phase's run, once one of them failed or had to be made again.
-    /// `None` again once the run starts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub starts: Option<StartTries>,
-    /// The pool of a run that gives the item's place back while it waits at a gate for a
-    /// person ([`PhaseDef::yields_at_gates`](crate::PhaseDef::yields_at_gates)). Set when the
-    /// run starts, and kept for the whole run. `None` for a run that keeps its place.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate_pool: Option<PoolKey>,
+runkon_pool::__schema_twin! {
+    omitted("starts", "gate_pool");
+    /// What an item keeps about its current phase, in
+    /// [`PhaseState::InPhase`](crate::PhaseState::InPhase): what is remembered about it, the
+    /// failed starts of its run, and whether that run gives its place back at gates. The
+    /// queue sets it; leaving the phase clears it.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub struct PhaseMemo {
+        /// The fingerprint the phase's run saw when it started, or that of the stored result
+        /// the phase reused. `None` when nothing is remembered for the run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub fingerprint: Option<String>,
+        /// A person's retry put the item in this phase: it runs whatever result is stored.
+        #[serde(default)]
+        pub forced: bool,
+        /// The item's park is a remembered answer, so the runner checks at each poll whether
+        /// the fingerprint changed.
+        #[serde(default)]
+        pub parked: bool,
+        /// The starts of the phase's run, once one of them failed or had to be made again.
+        /// `None` again once the run starts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub starts: Option<StartTries>,
+        /// The pool of a run that gives the item's place back while it waits at a gate for a
+        /// person ([`PhaseDef::yields_at_gates`](crate::PhaseDef::yields_at_gates)). Set when
+        /// the run starts, and kept for the whole run. `None` for a run that keeps its place.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub gate_pool: Option<PoolKey>,
+    }
 }
 
 /// How starting a phase's run has gone while no engine has taken it. Stored with the item, so

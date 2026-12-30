@@ -29,21 +29,23 @@ use crate::phase::PhaseName;
 use crate::remember::PhaseMemo;
 use crate::state::{PhaseState, PhaseStep};
 
-/// An item's hold on another item.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct After {
-    /// The item it waits for.
-    pub item: ItemId,
-    /// What to do when that item is done: the retry option a person chose with the hold,
-    /// or `None` to carry on where the item is.
-    pub then: Option<RetryOption>,
-    /// The phase the hold keeps back, or `None` for whichever phase the item starts next.
-    /// With a phase, the item runs its earlier phases as usual and waits before this one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<PhaseName>,
-    /// When the hold was set.
-    pub since: DateTime<Utc>,
+runkon_pool::__schema_twin! {
+    omitted("phase");
+    /// An item's hold on another item.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct After {
+        /// The item it waits for.
+        pub item: ItemId,
+        /// What to do when that item is done: the retry option a person chose with the hold,
+        /// or `None` to carry on where the item is.
+        pub then: Option<RetryOption>,
+        /// The phase the hold keeps back, or `None` for whichever phase the item starts next.
+        /// With a phase, the item runs its earlier phases as usual and waits before this one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub phase: Option<PhaseName>,
+        /// When the hold was set.
+        pub since: DateTime<Utc>,
+    }
 }
 
 /// A hold to set with [`set_after_hold`](QueueItem::set_after_hold) or
@@ -85,6 +87,8 @@ impl AfterHold {
 }
 
 /// How a hold ended without the other item finishing.
+///
+/// A client must accept a value it doesn't know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -97,19 +101,22 @@ pub enum AfterEnd {
     OtherNeedsPerson,
 }
 
-/// Where a hold stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum AfterStatus {
-    /// The other item is still on its way (waiting, running, gated, or parked with a
-    /// being-fixed mark that counts).
-    Holding,
-    /// The other item is done; [`release_after`](QueueItem::release_after) applies.
-    Released,
-    /// The hold ended; [`end_after`](QueueItem::end_after) parks the item, given this and
-    /// the other item's park reason.
-    Ended(AfterEnd),
+runkon_pool::__schema_twin! {
+    /// Where a hold stands.
+    ///
+    /// A client must accept a value it doesn't know.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum AfterStatus {
+        /// The other item is still on its way (waiting, running, gated, or parked with a
+        /// being-fixed mark that counts).
+        Holding,
+        /// The other item is done; [`release_after`](QueueItem::release_after) applies.
+        Released,
+        /// The hold ended; [`end_after`](QueueItem::end_after) parks the item, given this and
+        /// the other item's park reason.
+        Ended(AfterEnd),
+    }
 }
 
 /// What the `after` checks need to know of a target item.
