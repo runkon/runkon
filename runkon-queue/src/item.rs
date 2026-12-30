@@ -96,6 +96,7 @@ impl ItemRef {
 
 runkon_pool::__schema_twin! {
     omitted("base_conflict");
+    derive(::utoipa::ToSchema);
     /// One item in the queue, with the host's data `P`.
     ///
     /// Stores keep `P` as JSON ([`StoredItem`]); [`encode`](Self::encode) and

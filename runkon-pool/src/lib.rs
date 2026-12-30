@@ -123,6 +123,11 @@ pub use wake::{WakeCounter, WakeMark, WakeSignal, WakeWatch, Woke};
 /// `omitted("a", "b");` names the serialized fields that are left out of the JSON when they
 /// are `None`, `required("a");` the ones that are `required` although they are an `Option`
 /// (`schema(required)`), and `deprecated("a");` the ones the description marks deprecated.
+///
+/// A type with a type parameter also starts with `derive(::utoipa::ToSchema);`, after the
+/// directives. For a field of the parameter's type, utoipa's derive writes a use of its own
+/// variable with the span of the field's type, which comes from the caller. The variable is
+/// only in scope there when the derive's path comes from the caller too.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __schema_twin {
@@ -171,6 +176,7 @@ macro_rules! __schema_twin {
         };
     };
     (@twin [$($omit:literal),*] [$($mark:tt),*]
+        derive($($derive:tt)*);
         $(#[$m:meta])* $vis:vis struct $name:ident < $p:ident > { $($body:tt)* }
     ) => {
         $(#[$m])*
@@ -178,7 +184,7 @@ macro_rules! __schema_twin {
 
         #[cfg(feature = "utoipa")]
         const _: () = {
-            #[derive(::utoipa::ToSchema)]
+            #[derive($($derive)*)]
             $(#[$m])*
             #[allow(dead_code, clippy::all)]
             struct __Twin<$p> { $($body)* }
@@ -265,8 +271,9 @@ macro_rules! __schema_twin {
     };
     (@$($rest:tt)*) => {
         ::core::compile_error!(
-            "__schema_twin! takes `omitted(\"field\", ...);`, `required(..);` and `deprecated(..);`, then one enum or struct with \
-             at most one type parameter and no where clause"
+            "__schema_twin! takes `omitted(\"field\", ...);`, `required(..);` and \
+             `deprecated(..);`, then one enum or struct without a where clause; a struct \
+             with a type parameter (at most one) needs `derive(::utoipa::ToSchema);` before it"
         );
     };
     ($($rest:tt)*) => {

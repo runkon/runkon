@@ -537,6 +537,7 @@ mod tests {
     }
 
     crate::__schema_twin! {
+        derive(::utoipa::ToSchema);
         #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
         struct Holds<P> {
             payload: P,

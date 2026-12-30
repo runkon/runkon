@@ -1823,8 +1823,9 @@ pub enum RunResumed<D = serde_json::Value> {
 }
 
 runkon_pool::__schema_twin! {
-    /// What a run waits for after a gate was answered. A client must accept a `for` it
-    /// doesn't know.
+    /// What a run waits for after a gate was answered.
+    ///
+    /// A client must accept a `for` it doesn't know.
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(tag = "for", rename_all = "snake_case")]
     #[non_exhaustive]
