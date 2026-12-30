@@ -135,7 +135,11 @@ fn one_of(api: &Value, schema: &Value, branches: &[Value], at: &str, problems: &
             }
         }
     }
-    for target in mapping.into_iter().flat_map(|m| m.values()) {
+    for target in mapping
+        .into_iter()
+        .flat_map(|m| m.values())
+        .map(|v| v.as_str().unwrap_or_default())
+    {
         if !seen.insert(target) {
             problems.push(format!("{at}: two values map to {target}"));
         }
