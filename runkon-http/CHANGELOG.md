@@ -1,5 +1,9 @@
 # Changelog — runkon-http
 
+## 0.29.0 — Breaking
+
+- **Changed:** the API description takes the new shapes of the schemas of runkon-flow, runkon-pool, runkon-queue and runkon-ops: each tagged enum is a `oneOf` of named variant schemas (such as `HolderRun`, `HolderQueueItem` and `HolderProcess`, or `RunResumedRunner` and `RunResumedHost`) with a `discriminator`, each object variant of `ItemRef` and `Placement` is a named schema, an optional field of a named type is `anyOf` that schema or `null`, and every enum's description says a client must accept a value it doesn't know. Those crates' changelogs list the new schema names. The routes and their JSON don't change; a client generated from the description gets the new type names.
+
 ## 0.26.0 — Breaking
 
 - **Added:** the item views of `GET /queue` and `GET /queue/{item}` (and every result with an item) show `send_backs`: every time the item was sent back to an earlier phase, oldest first, with the phases, the run, the time and the host's reason. The API description has the field. No route sends an item back; the host does with `QueueOps::send_back`.
