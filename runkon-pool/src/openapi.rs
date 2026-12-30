@@ -21,8 +21,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use utoipa::openapi::schema::{
-    AdditionalProperties, AnyOf, ArrayItems, Discriminator, Object, OneOf, Schema, SchemaType,
-    Type,
+    AdditionalProperties, AnyOf, ArrayItems, Discriminator, Object, OneOf, Schema, SchemaType, Type,
 };
 use utoipa::openapi::{Ref, RefOr};
 
@@ -218,7 +217,9 @@ fn object_tags(object: &Object) -> Vec<(String, String)> {
         .iter()
         .filter(|(key, _)| object.required.contains(key))
         .filter_map(|(key, property)| match property {
-            RefOr::T(Schema::Object(p)) if matches!(p.schema_type, SchemaType::Type(Type::String)) => {
+            RefOr::T(Schema::Object(p))
+                if matches!(p.schema_type, SchemaType::Type(Type::String)) =>
+            {
                 match p.enum_values.as_deref() {
                     Some([value]) => value.as_str().map(|v| (key.clone(), v.to_owned())),
                     _ => None,
@@ -438,7 +439,10 @@ mod tests {
         // A newtype variant of a tagged enum is derived as an `allOf` of its type and the tag.
         let wraps = &variants["TaggedWraps"];
         assert_eq!(wraps["allOf"][0]["$ref"], "#/components/schemas/Inner");
-        assert_eq!(wraps["allOf"][1]["properties"]["kind"]["enum"], json!(["wraps"]));
+        assert_eq!(
+            wraps["allOf"][1]["properties"]["kind"]["enum"],
+            json!(["wraps"])
+        );
         assert_eq!(variants["TaggedBare"]["required"], json!(["kind"]));
     }
 
@@ -462,7 +466,10 @@ mod tests {
             variants["ExternalItem"]["properties"]["item"]["$ref"],
             "#/components/schemas/Inner"
         );
-        assert_eq!(variants["ExternalBeforeUnstarted"]["required"], json!(["before_unstarted"]));
+        assert_eq!(
+            variants["ExternalBeforeUnstarted"]["required"],
+            json!(["before_unstarted"])
+        );
     }
 
     #[test]
@@ -548,7 +555,10 @@ mod tests {
             json,
             json!({ "kind": "nested", "other": { "kind": "leaf" }, "inner": null })
         );
-        assert_eq!(serde_json::from_value::<Selfish>(json).expect("reads"), value);
+        assert_eq!(
+            serde_json::from_value::<Selfish>(json).expect("reads"),
+            value
+        );
     }
 
     #[test]

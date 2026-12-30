@@ -7,10 +7,10 @@ use runkon_ops::{
     Added, AnswerGate, BaseConflictCleared, BeingFixedCleared, CancelRun, Cancelled, CapacityReset,
     CapacitySet, Changes, ClaimView, FanOutView, GateAnswerView, GateAnswered, GateChoice,
     GateDecision, GateView, HolderView, HoldsDropped, IdKind, ItemChanged, ItemFilter, ItemView,
-    MarkBeingFixed, MoveItems, Moved, NeedsPerson, NextWait, NoAdd, PauseRequest, PauseRun,
-    Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId, RemoveItems, Removed,
-    ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunPaused, RunQuery, RunResumed, RunView,
-    RunnerView, SetAfter, SetCapacity, StepGate, StepView, StopAsked, StopCancelled, Topic,
+    MarkBeingFixed, MoveItems, Moved, NeedsPerson, NextWait, NoAdd, PauseRequest, PauseRun, Paused,
+    PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId, RemoveItems, Removed, ResumeRun,
+    Resumed, RetryItem, RunDetail, RunPage, RunPaused, RunQuery, RunResumed, RunView, RunnerView,
+    SetAfter, SetCapacity, StepGate, StepView, StopAsked, StopCancelled, Topic,
 };
 use runkon_test_support::openapi::{
     assert_lint_clean, assert_lists_every_type, assert_wire, resolve,
@@ -143,7 +143,11 @@ fn a_next_wait_is_a_named_variant_per_for_with_a_discriminator() {
         .contains("A client must accept a `for` it doesn't know."));
     for (value, name) in variants {
         let variant = resolve(&api, &reference(name));
-        assert_eq!(variant["properties"]["for"]["enum"], json!([value]), "{name}");
+        assert_eq!(
+            variant["properties"]["for"]["enum"],
+            json!([value]),
+            "{name}"
+        );
     }
 }
 
@@ -256,8 +260,14 @@ fn a_phase_left_out_is_a_plain_ref_outside_required() {
     let set_after = &api["components"]["schemas"]["SetAfter"];
     let phase = &set_after["properties"]["phase"];
     assert_eq!(phase["$ref"], "#/components/schemas/PhaseName", "{phase}");
-    assert!(phase.get("oneOf").is_none() && phase.get("anyOf").is_none(), "{phase}");
-    let required = set_after["required"].as_array().cloned().unwrap_or_default();
+    assert!(
+        phase.get("oneOf").is_none() && phase.get("anyOf").is_none(),
+        "{phase}"
+    );
+    let required = set_after["required"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
     assert!(!required.contains(&json!("phase")), "{set_after}");
 }
 

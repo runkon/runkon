@@ -246,8 +246,7 @@ fn an_optional_enum_field_is_any_of_it_or_null_and_null_on_the_wire() {
     for name in ["WorkflowRun", "RunSummary"] {
         let waiting_on = &schema(&api, name)["properties"]["waiting_on"];
         assert_eq!(
-            waiting_on["anyOf"][0]["$ref"],
-            "#/components/schemas/WaitingOn",
+            waiting_on["anyOf"][0]["$ref"], "#/components/schemas/WaitingOn",
             "{name}"
         );
         assert_eq!(waiting_on["anyOf"][1]["type"], "null", "{name}");

@@ -102,13 +102,7 @@ fn walk(api: &Value, schema: &Value, at: &str, problems: &mut Vec<String>) {
     }
 }
 
-fn one_of(
-    api: &Value,
-    schema: &Value,
-    branches: &[Value],
-    at: &str,
-    problems: &mut Vec<String>,
-) {
+fn one_of(api: &Value, schema: &Value, branches: &[Value], at: &str, problems: &mut Vec<String>) {
     for (i, branch) in branches.iter().enumerate() {
         if branch["type"] == "null" {
             problems.push(format!("{at}: a oneOf with a null branch (use anyOf)"));
@@ -374,7 +368,12 @@ pub fn matches(api: &Value, schema: &Value, value: &Value, at: &str) -> Result<(
             }
             "propertyNames" => {
                 for name in value.as_object().into_iter().flat_map(|o| o.keys()) {
-                    matches(api, rule, &Value::String(name.clone()), &format!("{at}.{name}"))?;
+                    matches(
+                        api,
+                        rule,
+                        &Value::String(name.clone()),
+                        &format!("{at}.{name}"),
+                    )?;
                 }
             }
             other => panic!("{at}: the checker doesn't know the keyword {other}: {schema}"),
@@ -424,16 +423,15 @@ pub fn schema_types(src_dir: &Path) -> BTreeSet<String> {
     let mut files = Vec::new();
     rust_files(src_dir, &mut files);
     for file in files {
-        let text = std::fs::read_to_string(&file)
-            .unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        let text =
+            std::fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
         scan(&text, &mut names);
     }
     names
 }
 
 fn rust_files(dir: &Path, found: &mut Vec<std::path::PathBuf>) {
-    let entries =
-        std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
     for entry in entries {
         let path = entry.expect("a directory entry").path();
         if path.is_dir() {
@@ -638,8 +636,10 @@ mod tests {
             "run": "#/components/schemas/HolderRun" } });
         assert_eq!(
             lint(&holder(partial)),
-            ["Holder: the discriminator's mapping doesn't take `kind: process` to \
-              #/components/schemas/HolderProcess"]
+            [
+                "Holder: the discriminator's mapping doesn't take `kind: process` to \
+              #/components/schemas/HolderProcess"
+            ]
         );
         let whole = json!({ "propertyName": "kind", "mapping": {
             "run": "#/components/schemas/HolderRun",
@@ -656,8 +656,10 @@ mod tests {
         })));
         assert_eq!(
             problems,
-            ["Status: an enum whose description doesn't say that a client must accept a \
-              value it doesn't know"]
+            [
+                "Status: an enum whose description doesn't say that a client must accept a \
+              value it doesn't know"
+            ]
         );
     }
 

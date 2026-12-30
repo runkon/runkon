@@ -78,7 +78,11 @@ fn a_holder_is_a_named_variant_per_kind_with_a_discriminator() {
     ] {
         let schema = &schemas[variant];
         assert_eq!(schema["type"], "object", "{variant}");
-        assert_eq!(schema["properties"]["kind"]["enum"], json!([kind]), "{variant}");
+        assert_eq!(
+            schema["properties"]["kind"]["enum"],
+            json!([kind]),
+            "{variant}"
+        );
         let mut required: Vec<&str> = schema["required"]
             .as_array()
             .unwrap()
@@ -90,7 +94,10 @@ fn a_holder_is_a_named_variant_per_kind_with_a_discriminator() {
         expected.sort();
         assert_eq!(required, expected, "{variant}");
         for field in fields {
-            assert_eq!(schema["properties"][field]["type"], "string", "{variant}.{field}");
+            assert_eq!(
+                schema["properties"][field]["type"], "string",
+                "{variant}.{field}"
+            );
         }
     }
 }
