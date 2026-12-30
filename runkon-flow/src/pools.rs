@@ -995,9 +995,8 @@ fn is_unlimited(config: &PoolConfig, place: &Place) -> bool {
         return true;
     }
     match config.store.sizes(chrono::Utc::now()) {
-        Ok(sizes) => {
-            runkon_pool::PoolSize::sizing(&sizes, &place.pool).is_some_and(|size| size.unlimited)
-        }
+        Ok(sizes) => runkon_pool::PoolSize::sizing(&sizes, &place.pool)
+            .is_some_and(|size| size.size.is_unlimited()),
         Err(e) => {
             tracing::warn!(
                 "could not read pool {} to see whether it is unlimited: {e}",

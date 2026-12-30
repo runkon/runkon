@@ -7,8 +7,8 @@ use runkon_ops::{
     HolderView, IdKind, OpError, PoolOps, PoolView, Refusal, RefusalCode, SetCapacity,
 };
 use runkon_pool::{
-    Holder, InMemoryPoolStore, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, PoolStore,
-    SchemaStore, SqlitePoolStore,
+    Holder, InMemoryPoolStore, LiveCapacity, Place, PoolCapacity, PoolKey, PoolSize, PoolSpec,
+    PoolStatus, PoolStore, SchemaStore, SqlitePoolStore,
 };
 use runkon_test_support::FakeClock;
 
@@ -79,7 +79,9 @@ fn an_unlimited_pool_is_shown_and_its_size_is_refused(open: OpenSpecs) {
         .into_iter()
         .map(|p| {
             let key = p.key.to_string();
-            (key, p.capacity, p.unlimited, p.external, p.holders.len())
+            let size = &p.size;
+            let kinds = (size.limit(), size.is_unlimited(), size.is_external());
+            (key, kinds.0, kinds.1, kinds.2, p.holders.len())
         })
         .collect();
     let kind =
@@ -96,7 +98,7 @@ fn an_unlimited_pool_is_shown_and_its_size_is_refused(open: OpenSpecs) {
         ]
     );
     let ci = pools.get("ci", now()).unwrap();
-    assert_eq!((ci.default_capacity, ci.override_capacity), (None, None));
+    assert_eq!(ci.size, PoolCapacity::External, "no default or live size");
     assert_eq!(holder_ids(&ci.holders), ["r1", "r2"]);
 
     for id in ["ci", "net:*", "net:a", "net:b"] {
@@ -112,6 +114,191 @@ fn an_unlimited_pool_is_shown_and_its_size_is_refused(open: OpenSpecs) {
             pools.reset_capacity(id, now())
         });
     }
+}
+
+/// The cases of each kind of size, on every store.
+mod sizes_of_each_kind {
+    #[test]
+    fn in_memory() {
+        super::a_view_writes_its_size_and_the_old_fields_for_each_kind(super::open_in_memory_specs);
+        super::zero_places_not_configured_and_unlimited_are_three_sizes(
+            super::open_in_memory_specs,
+        );
+    }
+
+    #[test]
+    fn sqlite() {
+        super::a_view_writes_its_size_and_the_old_fields_for_each_kind(super::open_sqlite_specs);
+        super::zero_places_not_configured_and_unlimited_are_three_sizes(super::open_sqlite_specs);
+    }
+}
+
+/// A store with a pool of each kind: `agent` limited by its default, `live` and `timed`
+/// limited by a size set live (without and with an end), `lane` sized live only, `net:a`
+/// unlimited, `ci` external and `gone` in use with nothing that sizes it.
+fn a_pool_of_each_kind(open: OpenSpecs) -> (Arc<dyn PoolStore>, DateTime<Utc>) {
+    let store = open(vec![
+        PoolSpec::new("agent", 2),
+        PoolSpec::new("live", 2),
+        PoolSpec::new("timed", 2),
+        PoolSpec::new("ci", 0).external(),
+        PoolSpec::new("net:*", 0).unlimited(),
+    ]);
+    let until = now() + Duration::hours(1);
+    let set = |key: &str, places, until| {
+        store
+            .set_capacity(&PoolKey::new(key), places, until, now())
+            .expect("set_capacity");
+    };
+    set("live", 1, None);
+    set("timed", 3, Some(until));
+    set("lane", 4, None);
+    set("gone", 1, None);
+    hold(&store, "gone", "r1");
+    assert!(store.reset_capacity(&PoolKey::new("gone"), now()).unwrap());
+    hold(&store, "net:a", "r2");
+    (store, until)
+}
+
+fn a_view_writes_its_size_and_the_old_fields_for_each_kind(open: OpenSpecs) {
+    let (store, until) = a_pool_of_each_kind(open);
+    let pools = PoolOps::new(store);
+    let until_text = "2031-01-01T01:00:00Z";
+    assert_eq!(serde_json::to_value(until).unwrap(), until_text);
+    let old = [
+        "capacity",
+        "unlimited",
+        "external",
+        "default_capacity",
+        "override_capacity",
+        "override_until",
+    ];
+    use serde_json::{json, Value};
+    for (id, size, before) in [
+        (
+            "agent",
+            json!({"kind": "limited", "places": 2, "default": 2, "live": null}),
+            [
+                json!(2),
+                json!(false),
+                json!(false),
+                json!(2),
+                Value::Null,
+                Value::Null,
+            ],
+        ),
+        (
+            "live",
+            json!({"kind": "limited", "places": 1, "default": 2,
+                   "live": {"places": 1, "until": null}}),
+            [
+                json!(1),
+                json!(false),
+                json!(false),
+                json!(2),
+                json!(1),
+                Value::Null,
+            ],
+        ),
+        (
+            "timed",
+            json!({"kind": "limited", "places": 3, "default": 2,
+                   "live": {"places": 3, "until": until_text}}),
+            [
+                json!(3),
+                json!(false),
+                json!(false),
+                json!(2),
+                json!(3),
+                json!(until_text),
+            ],
+        ),
+        (
+            "lane",
+            json!({"kind": "limited", "places": 4, "default": null,
+                   "live": {"places": 4, "until": null}}),
+            [
+                json!(4),
+                json!(false),
+                json!(false),
+                Value::Null,
+                json!(4),
+                Value::Null,
+            ],
+        ),
+        (
+            "net:a",
+            json!({"kind": "unlimited"}),
+            [
+                Value::Null,
+                json!(true),
+                json!(false),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+        ),
+        (
+            "ci",
+            json!({"kind": "external"}),
+            [
+                Value::Null,
+                json!(true),
+                json!(true),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+        ),
+        (
+            "gone",
+            json!({"kind": "not_configured"}),
+            [
+                json!(0),
+                json!(false),
+                json!(false),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+        ),
+    ] {
+        let view = pools.get(id, now()).unwrap();
+        let written = serde_json::to_value(&view).unwrap();
+        assert_eq!(written["size"], size, "{id}");
+        let fields: Vec<Value> = old.iter().map(|name| written[*name].clone()).collect();
+        assert_eq!(fields, before, "{id}: the old fields keep their values");
+        for name in old {
+            assert!(written.get(name).is_some(), "{id}.{name} is written");
+        }
+        let read: PoolView = serde_json::from_value(written).unwrap();
+        assert_eq!(read, view, "{id}");
+    }
+}
+
+fn zero_places_not_configured_and_unlimited_are_three_sizes(open: OpenSpecs) {
+    let (store, _) = a_pool_of_each_kind(open);
+    store
+        .set_capacity(&PoolKey::new("agent"), 0, None, now())
+        .unwrap();
+    let pools = PoolOps::new(store);
+    let size = |id: &str| pools.get(id, now()).unwrap().size;
+    let zero = PoolCapacity::Limited {
+        places: 0,
+        default: Some(2),
+        live: Some(LiveCapacity {
+            places: 0,
+            until: None,
+        }),
+    };
+    assert_eq!(size("agent"), zero);
+    assert_eq!(size("gone"), PoolCapacity::NotConfigured);
+    assert_eq!(size("net:a"), PoolCapacity::Unlimited);
+    let sizes = [size("agent"), size("gone"), size("net:a")];
+    assert!(
+        sizes[0] != sizes[1] && sizes[1] != sizes[2] && sizes[0] != sizes[2],
+        "{sizes:?}"
+    );
 }
 
 /// Runs each case on every store.
@@ -196,8 +383,9 @@ fn sized_by(pool: &PoolView) -> Option<&str> {
 
 /// The capacity in force, the default and the override.
 fn sizes(pool: &PoolView) -> (u32, Option<u32>, Option<u32>) {
-    let capacity = pool.capacity.expect("a limited pool");
-    (capacity, pool.default_capacity, pool.override_capacity)
+    let capacity = pool.size.limit().expect("a limited pool");
+    let live = pool.size.live().map(|l| l.places);
+    (capacity, pool.size.default(), live)
 }
 
 fn state(store: &Arc<dyn PoolStore>) -> (Vec<PoolStatus>, Vec<PoolSize>) {
@@ -267,6 +455,7 @@ fn get_shows_a_pool_in_use(open: Open) {
             "id": "merge:shop~2Fmain",
             "key": "merge:shop/main",
             "is_pattern": false,
+            "size": { "kind": "limited", "places": 1, "default": 1, "live": null },
             "capacity": 1,
             "unlimited": false,
             "external": false,
@@ -359,11 +548,14 @@ fn setting_a_pattern_returns_every_pool_it_sizes(open: Open) {
         assert_eq!(sizes(pool), (4, Some(1), Some(4)), "{}", pool.key);
         assert_eq!(sized_by(pool), Some("merge:*"), "{}", pool.key);
     }
-    assert_eq!(pools.get("merge:main", now()).unwrap().capacity, Some(1));
+    assert_eq!(
+        pools.get("merge:main", now()).unwrap().size.limit(),
+        Some(1)
+    );
 
     let reset = pools.reset_capacity("merge:*", now()).unwrap();
     assert_eq!(keys(&reset.pools), ["merge:*", "merge:a", "merge:b"]);
-    assert!(reset.pools.iter().all(|p| p.capacity == Some(1)));
+    assert!(reset.pools.iter().all(|p| p.size.limit() == Some(1)));
 }
 
 fn setting_an_idle_pool_gives_it_a_size_of_its_own(open: Open) {
@@ -375,7 +567,7 @@ fn setting_an_idle_pool_gives_it_a_size_of_its_own(open: Open) {
     assert_eq!(keys(&set.pools), ["merge:b"]);
     assert_eq!(sizes(&set.pools[0]), (2, None, Some(2)));
     assert_eq!(sized_by(&set.pools[0]), Some("merge:b"));
-    assert_eq!(pools.get("merge:a", now()).unwrap().capacity, Some(1));
+    assert_eq!(pools.get("merge:a", now()).unwrap().size.limit(), Some(1));
     assert_eq!(
         keys(&pools.list(now()).unwrap()),
         ["merge:*", "merge:a", "merge:b"]
@@ -441,11 +633,15 @@ fn a_size_with_an_end_is_shown_until_it_passes(open: Open) {
     for id in ["agent", "merge:*"] {
         let set = pools.set_capacity(id, &request, now()).unwrap();
         assert_eq!(sizes(&set.pools[0]), (2, Some(1), Some(2)), "{id}");
-        assert_eq!(set.pools[0].override_until, Some(until), "{id}");
+        assert_eq!(
+            set.pools[0].size.live().and_then(|l| l.until),
+            Some(until),
+            "{id}"
+        );
 
         let ended = pools.get(id, until).unwrap();
         assert_eq!(sizes(&ended), (1, Some(1), None), "{id}");
-        assert_eq!(ended.override_until, None, "{id}");
+        assert_eq!(ended.size.live().and_then(|l| l.until), None, "{id}");
         let reset = pools.reset_capacity(id, until).unwrap();
         assert!(!reset.had_override, "{id}: it had ended by itself");
     }
@@ -460,8 +656,8 @@ fn setting_again_replaces_the_end(open: Open) {
     };
     pools.set_capacity("agent", &request, now()).unwrap();
     let set = pools.set_capacity("agent", &places(3), now()).unwrap();
-    assert_eq!(set.pools[0].override_until, None);
-    assert_eq!(pools.get("agent", until).unwrap().capacity, Some(3));
+    assert_eq!(set.pools[0].size.live().and_then(|l| l.until), None);
+    assert_eq!(pools.get("agent", until).unwrap().size.limit(), Some(3));
 }
 
 fn reset_says_whether_there_was_an_override(open: Open) {
@@ -580,7 +776,7 @@ fn a_capacity_over_the_limit_is_refused(open: Open) {
     assert!(refusal.message.contains('8'), "{}", refusal.message);
     let set = pools.set_capacity("agent", &places(8), now()).unwrap();
     assert_eq!(
-        set.pools[0].capacity,
+        set.pools[0].size.limit(),
         Some(8),
         "the limit itself is allowed"
     );
@@ -589,7 +785,7 @@ fn a_capacity_over_the_limit_is_refused(open: Open) {
     let set = unlimited
         .set_capacity("agent", &places(u32::MAX), now())
         .unwrap();
-    assert_eq!(set.pools[0].capacity, Some(u32::MAX));
+    assert_eq!(set.pools[0].size.limit(), Some(u32::MAX));
 }
 
 fn refusals_are_checked_in_order(open: Open) {

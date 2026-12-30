@@ -65,7 +65,7 @@
 /// `transfer` and a granting `reinstate`, and kept by `renew` and by `reinstate` of a held
 /// place;
 /// unlimited and external pools granting every `acquire` and `reacquire` at once with no
-/// waiters, listing every holder with no capacity, naming every waiter grantable, refusing
+/// waiters, listing every holder with a size of their kind, naming every waiter grantable, refusing
 /// `set_capacity` and `reset_capacity` and marking their places `external`;
 /// process holders waiting in line with runs, joining with a waiter lease, renewing it
 /// with `renew_wait` or `acquire`, being reaped once it runs out (never a waiter with no
@@ -84,8 +84,8 @@ macro_rules! pool_store_conformance {
             use super::*;
 
             use ::runkon_pool::{
-                Fenced, Holder, Place, PoolError, PoolKey, PoolSize, PoolSpec, PoolStatus,
-                PoolStore, SchemaStore,
+                Fenced, Holder, LiveCapacity, Place, PoolCapacity, PoolError, PoolKey, PoolSize,
+                PoolSpec, PoolStatus, PoolStore, SchemaStore,
             };
             use $crate::FakeClock;
 
@@ -129,12 +129,7 @@ macro_rules! pool_store_conformance {
                     .find(|s| s.pool.as_str() == pool)
                     .unwrap_or_else(|| PoolStatus {
                         pool: key(pool),
-                        capacity: Some(0),
-                        unlimited: false,
-                        external: false,
-                        default_capacity: None,
-                        override_capacity: None,
-                        override_until: None,
+                        size: PoolCapacity::NotConfigured,
                         sized_by: None,
                         places: Vec::new(),
                         waiters: Vec::new(),
@@ -189,7 +184,7 @@ macro_rules! pool_store_conformance {
 
                 let p: &dyn PoolStore = &*store;
                 let status = pool_status(p, "agent", clock.now());
-                assert_eq!(status.capacity, Some(3));
+                assert_eq!(status.size.limit(), Some(3));
                 assert_eq!(status.places.len(), 3);
                 assert_eq!(status.waiters.len(), THREADS - 3);
                 assert_eq!(acquire(p, "agent", &run("late"), 0, clock.now()), None);
@@ -649,9 +644,9 @@ macro_rules! pool_store_conformance {
                 assert!(acquire(p, "merge:main", &run("m2"), 0, now).is_some());
                 assert_eq!(acquire(p, "merge:main", &run("m3"), 0, now), None);
 
-                assert_eq!(pool_status(p, "merge:a", now).capacity, Some(1));
-                assert_eq!(pool_status(p, "merge:b", now).capacity, Some(1));
-                assert_eq!(pool_status(p, "merge:main", now).capacity, Some(2));
+                assert_eq!(pool_status(p, "merge:a", now).size.limit(), Some(1));
+                assert_eq!(pool_status(p, "merge:b", now).size.limit(), Some(1));
+                assert_eq!(pool_status(p, "merge:main", now).size.limit(), Some(2));
                 assert!(
                     p.status(now).expect("status").iter().all(|s| s.pool.as_str() != "merge:*"),
                     "a pattern is listed only through its concrete keys"
@@ -1087,8 +1082,8 @@ macro_rules! pool_store_conformance {
                 now: Time,
             ) -> (u32, Option<u32>, Option<u32>) {
                 let s = pool_status(p, pool, now);
-                let capacity = s.capacity.expect("a limited pool");
-                (capacity, s.default_capacity, s.override_capacity)
+                let capacity = s.size.limit().expect("a limited pool");
+                (capacity, s.size.default(), s.size.live().map(|l| l.places))
             }
 
             /// Raising capacity makes waiters grantable at once, in grant order, with no
@@ -1126,7 +1121,7 @@ macro_rules! pool_store_conformance {
 
                 p.set_capacity(&key("agent"), 1, None, clock.now()).expect("set_capacity");
                 let status = pool_status(p, "agent", clock.now());
-                assert_eq!(status.capacity, Some(1));
+                assert_eq!(status.size.limit(), Some(1));
                 assert_eq!(status.places.len(), 3, "no place is taken back");
                 assert!(p.renew(&c, lease(), clock.advance(1)).expect("renew").is_applied());
                 assert_eq!(acquire(p, "agent", &run("d"), 0, clock.advance(1)), None);
@@ -1281,9 +1276,9 @@ macro_rules! pool_store_conformance {
                     .map(|s| {
                         (
                             s.pool.to_string(),
-                            s.capacity,
-                            s.default_capacity,
-                            s.override_capacity,
+                            s.size.limit(),
+                            s.size.default(),
+                            s.size.live().map(|l| l.places),
                         )
                     })
                     .collect();
@@ -1329,7 +1324,7 @@ macro_rules! pool_store_conformance {
                     ("gone", 0, None),
                 ] {
                     assert_eq!(sized_by(p, pool, now).as_deref(), by, "{pool}");
-                    assert_eq!(pool_status(p, pool, now).capacity, Some(capacity), "{pool}");
+                    assert_eq!(pool_status(p, pool, now).size.limit(), Some(capacity), "{pool}");
                 }
                 assert_eq!(pool_status(p, "gone", now).places.len(), 1);
             }
@@ -1367,7 +1362,7 @@ macro_rules! pool_store_conformance {
 
                 let a = granted(p, "agent", &run("a"), now);
                 granted(p, "agent", &run("b"), last);
-                assert_eq!(pool_status(p, "agent", last).override_until, Some(until));
+                assert_eq!(pool_status(p, "agent", last).size.live().and_then(|l| l.until), Some(until));
                 assert_eq!(capacities(p, "agent", last), (3, Some(1), Some(3)));
                 assert!(p.join(&key("agent"), &run("c"), 0, None, last).expect("join"));
                 assert_eq!(grantable_ids(p, "agent", last), ["c"]);
@@ -1377,7 +1372,7 @@ macro_rules! pool_store_conformance {
                     assert_eq!(acquire(p, "agent", &run("c"), 0, later), None);
                     assert_eq!(capacities(p, "agent", later), (1, Some(1), None));
                     let status = pool_status(p, "agent", later);
-                    assert_eq!(status.override_until, None);
+                    assert_eq!(status.size.live().and_then(|l| l.until), None);
                     assert_eq!(status.sized_by, Some(key("agent")));
                     assert_eq!(status.places.len(), 2, "no place is taken back");
                 }
@@ -1402,7 +1397,7 @@ macro_rules! pool_store_conformance {
                 assert_eq!(acquire(p, "merge:a", &run("a"), 0, last), None);
                 assert!(grantable_ids(p, "merge:a", last).is_empty());
                 assert_eq!(capacities(p, "merge:a", last), (0, Some(1), Some(0)));
-                assert_eq!(pool_status(p, "merge:a", last).override_until, Some(until));
+                assert_eq!(pool_status(p, "merge:a", last).size.live().and_then(|l| l.until), Some(until));
 
                 assert_eq!(grantable_ids(p, "merge:a", until), ["a"]);
                 assert_eq!(capacities(p, "merge:a", until), (1, Some(1), None));
@@ -1498,7 +1493,7 @@ macro_rules! pool_store_conformance {
                 let before = p.status(now).expect("status");
                 refused("agent");
                 assert_eq!(p.status(now).expect("status"), before);
-                assert_eq!(before[0].override_until, Some(until));
+                assert_eq!(before[0].size.live().and_then(|l| l.until), Some(until));
             }
 
             /// An `until` is kept to whole microseconds.
@@ -1510,7 +1505,7 @@ macro_rules! pool_store_conformance {
                 let until = now + ::chrono::Duration::microseconds(1_500_001);
                 let finer = until + ::chrono::Duration::nanoseconds(789);
                 p.set_capacity(&key("agent"), 2, Some(finer), now).expect("set_capacity");
-                assert_eq!(pool_status(p, "agent", now).override_until, Some(until));
+                assert_eq!(pool_status(p, "agent", now).size.live().and_then(|l| l.until), Some(until));
                 assert_eq!(capacities(p, "agent", until), (1, Some(1), None));
             }
 
@@ -1525,12 +1520,12 @@ macro_rules! pool_store_conformance {
 
                 p.set_capacity(&key("agent"), 2, Some(soon), now).expect("set_capacity");
                 p.set_capacity(&key("agent"), 3, Some(late), now).expect("set_capacity");
-                assert_eq!(pool_status(p, "agent", soon).override_until, Some(late));
+                assert_eq!(pool_status(p, "agent", soon).size.live().and_then(|l| l.until), Some(late));
                 assert_eq!(capacities(p, "agent", soon), (3, Some(1), Some(3)));
                 assert_eq!(capacities(p, "agent", late), (1, Some(1), None));
 
                 p.set_capacity(&key("agent"), 4, None, now).expect("set_capacity");
-                assert_eq!(pool_status(p, "agent", late).override_until, None);
+                assert_eq!(pool_status(p, "agent", late).size.live().and_then(|l| l.until), None);
                 assert_eq!(capacities(p, "agent", late), (4, Some(1), Some(4)));
 
                 // One that has ended is replaced like any other.
@@ -1559,25 +1554,24 @@ macro_rules! pool_store_conformance {
                     assert!(!p.reset_capacity(&key(pool), now).expect("reset_capacity"));
                 }
                 assert_eq!(capacities(p, "agent", now), (1, Some(1), None));
-                assert_eq!(pool_status(p, "agent", now).override_until, None);
+                assert_eq!(pool_status(p, "agent", now).size.live().and_then(|l| l.until), None);
             }
 
             /// The entry `sizes` is expected to have for a key with this default and
             /// override.
             fn size(
                 k: &str,
-                default_capacity: Option<u32>,
+                default: Option<u32>,
                 live: Option<(u32, Option<Time>)>,
             ) -> PoolSize {
-                let override_capacity = live.map(|(capacity, _)| capacity);
+                let live = live.map(|(places, until)| LiveCapacity { places, until });
                 PoolSize {
                     key: key(k),
-                    capacity: Some(override_capacity.or(default_capacity).expect("a capacity")),
-                    unlimited: false,
-                    external: false,
-                    default_capacity,
-                    override_capacity,
-                    override_until: live.and_then(|(_, until)| until),
+                    size: PoolCapacity::Limited {
+                        places: live.map(|l| l.places).or(default).expect("a capacity"),
+                        default,
+                        live,
+                    },
                 }
             }
 
@@ -1701,21 +1695,7 @@ macro_rules! pool_store_conformance {
                         assert_eq!(sizing.map(|s| s.key.as_str()), expected, "{pool}");
                         assert_eq!(status.sized_by.as_ref(), sizing.map(|s| &s.key), "{pool}");
                         let Some(sizing) = sizing else { continue };
-                        assert_eq!(
-                            (
-                                status.capacity,
-                                status.default_capacity,
-                                status.override_capacity,
-                                status.override_until,
-                            ),
-                            (
-                                sizing.capacity,
-                                sizing.default_capacity,
-                                sizing.override_capacity,
-                                sizing.override_until,
-                            ),
-                            "{pool}"
-                        );
+                        assert_eq!(status.size, sizing.size, "{pool}");
                     }
                 }
             }
@@ -1804,7 +1784,7 @@ macro_rules! pool_store_conformance {
             }
 
             /// An unlimited pool grants every `acquire` at once, nobody waits, and
-            /// `status` lists every holder with no capacity and `unlimited`.
+            /// `status` lists every holder with a size of kind unlimited or external.
             #[test]
             fn an_unlimited_pool_grants_every_acquire_at_once() {
                 let store = ($make_store)(kinds_specs());
@@ -1817,18 +1797,19 @@ macro_rules! pool_store_conformance {
                         assert!(place.is_some(), "{pool}: {} is granted at once", holder.id());
                     }
                     let status = pool_status(p, pool, now);
-                    assert_eq!(status.capacity, None, "{pool}");
-                    assert!(status.unlimited, "{pool}");
-                    assert_eq!(status.external, pool == "ci", "{pool}");
-                    assert_eq!((status.default_capacity, status.override_capacity), (None, None));
+                    assert_eq!(status.size.limit(), None, "{pool}");
+                    assert!(status.size.is_unlimited(), "{pool}");
+                    assert_eq!(status.size.is_external(), pool == "ci", "{pool}");
+                    assert_eq!((status.size.default(), status.size.live()), (None, None));
                     assert_eq!(status.places.len(), 25, "{pool} lists every holder");
                     assert!(status.waiters.is_empty(), "{pool} has no waiters");
                     assert!(grantable_ids(p, pool, now).is_empty());
                 }
                 let limited = pool_status(p, "net:limited", now);
-                assert_eq!((limited.capacity, limited.unlimited), (Some(1), false));
+                assert_eq!((limited.size.limit(), limited.size.is_unlimited()), (Some(1), false));
                 let agent = pool_status(p, "agent", now);
-                assert_eq!((agent.capacity, agent.unlimited, agent.external), (Some(1), false, false));
+                let kinds = (agent.size.limit(), agent.size.is_unlimited(), agent.size.is_external());
+                assert_eq!(kinds, (Some(1), false, false));
             }
 
             /// `reacquire` in an unlimited pool keeps the place, under the new step's name.
@@ -1907,7 +1888,7 @@ macro_rules! pool_store_conformance {
                     .into_iter()
                     .find(|s| s.key == key("ci"))
                     .expect("ci is sized");
-                assert_eq!((size.capacity, size.unlimited, size.external), (None, true, true));
+                assert_eq!(size.size, PoolCapacity::External);
 
                 let place = granted(p, "ci", &run("a"), now);
                 assert!(place.external, "acquire");
@@ -2262,7 +2243,7 @@ macro_rules! pool_store_conformance {
             let q: &dyn PoolStore = &second;
 
             for store in [p, q] {
-                assert_eq!(pool_status(store, "agent", now).override_until, Some(until));
+                assert_eq!(pool_status(store, "agent", now).size.live().and_then(|l| l.until), Some(until));
                 assert_eq!(capacities(store, "agent", now), (2, Some(1), Some(2)));
                 assert_eq!(capacities(store, "agent", until), (1, Some(1), None));
             }
@@ -2287,8 +2268,8 @@ macro_rules! pool_store_conformance {
             let second = ($reopen)(&first, vec![PoolSpec::new("agent", 0).external()]);
             for store in [&first as &dyn PoolStore, &second] {
                 let status = pool_status(store, "agent", now);
-                assert_eq!((status.capacity, status.unlimited, status.external), (None, true, true));
-                assert_eq!(status.override_capacity, None);
+                assert_eq!((status.size.limit(), status.size.is_unlimited(), status.size.is_external()), (None, true, true));
+                assert_eq!(status.size.live().map(|l| l.places), None);
                 assert!(status.places.iter().all(|pl| pl.external));
             }
             for id in ["b", "c", "d"] {
@@ -2297,8 +2278,8 @@ macro_rules! pool_store_conformance {
 
             let third = ($reopen)(&first, specs(&[("agent", 2)]));
             let status = pool_status(&third, "agent", now);
-            assert_eq!((status.capacity, status.unlimited, status.external), (Some(2), false, false));
-            assert_eq!(status.override_capacity, None, "the override was cleared");
+            assert_eq!((status.size.limit(), status.size.is_unlimited(), status.size.is_external()), (Some(2), false, false));
+            assert_eq!(status.size.live().map(|l| l.places), None, "the override was cleared");
             assert_eq!(status.places.len(), 4, "no place is taken back");
             assert!(status.places.iter().all(|pl| !pl.external));
             assert_eq!(acquire(&third, "agent", &run("e"), 0, now), None);

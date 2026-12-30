@@ -8,74 +8,140 @@ use chrono::{DateTime, Datelike, Duration, DurationRound, Utc};
 
 use crate::error::PoolError;
 use crate::types::{
-    resolve_sizing, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter,
+    resolve_sizing, Holder, LiveCapacity, Place, PoolCapacity, PoolKey, PoolSize, PoolSpec,
+    PoolStatus, SpecCapacity, Waiter,
 };
 
 /// A live override of a capacity, from `set_capacity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Override {
-    pub(crate) capacity: u32,
+    pub(crate) places: u32,
     /// When it stops counting (truncated), or `None` for no time limit.
     pub(crate) until: Option<DateTime<Utc>>,
 }
 
-/// The capacity [`Capacities::capacity_for`] gives an unlimited pool: the stores' grant
-/// rules treat it as a pool that never fills, so every holder is granted at once, nobody
-/// waits, and [`grantable`](crate::PoolStore::grantable) returns every waiter left in line.
-pub(crate) const UNLIMITED: u32 = u32::MAX;
-
-/// One key's or pattern's stored capacity: a default (from the specs of the latest open
-/// that listed it) and an optional override (from `set_capacity`). A stored entry always
-/// has at least one of the two. An entry the latest open recorded as unlimited (or
-/// external, which implies it) has no size: its default is stored as 0 and an override
-/// on it is ignored. An override past its time limit stays stored and is ignored:
-/// expiry is worked out from the caller's `now` and never written, so a read needs no write
-/// and both backends agree whatever order the callers' times come in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Entry {
-    pub(crate) default: Option<u32>,
-    pub(crate) override_: Option<Override>,
+/// One key's or pattern's stored size.
+///
+/// A limited entry has a default (from the specs of the latest open that listed it) and an
+/// optional override (from `set_capacity`); a stored one always has at least one of the
+/// two. An entry the latest open recorded as unlimited or external has no size and no
+/// override. An override past its time limit stays stored and is ignored: expiry is worked
+/// out from the caller's `now` and never written, so a read needs no write and both
+/// backends agree whatever order the callers' times come in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// The pools it sizes have so many places.
+    Limited {
+        default: Option<u32>,
+        override_: Option<Override>,
+    },
     /// The pools it sizes have no limit.
-    pub(crate) unlimited: bool,
-    /// The pools it sizes are external: holding one is a wait for an outside source.
-    /// Implies `unlimited`.
-    pub(crate) external: bool,
+    Unlimited,
+    /// The pools it sizes have no limit, and holding one is a wait for an outside source.
+    External,
+}
+
+impl Default for Entry {
+    fn default() -> Self {
+        Self::Limited {
+            default: None,
+            override_: None,
+        }
+    }
 }
 
 impl Entry {
-    /// The override, when it counts at `now`: it has no time limit, or `now` (truncated) is
-    /// before it.
+    /// The entry a stored row holds: its default, its override, and its `unlimited` and
+    /// `external` columns (both false on a database not yet migrated to version 5).
+    /// `external` wins, then `unlimited`; an unlimited or external row's default and
+    /// override mean nothing. `None` for a row with neither a default nor an override,
+    /// which sizes nothing. This and [`spec_columns`] are the one place a stored row is
+    /// read and written, so the stored form needs no migration.
+    #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+    pub(crate) fn from_row(
+        default: Option<u32>,
+        override_: Option<Override>,
+        unlimited: bool,
+        external: bool,
+    ) -> Option<Self> {
+        if default.is_none() && override_.is_none() {
+            return None;
+        }
+        Some(if external {
+            Self::External
+        } else if unlimited {
+            Self::Unlimited
+        } else {
+            Self::Limited { default, override_ }
+        })
+    }
+
+    /// The entry a spec records, keeping the override of a limited entry that stays
+    /// limited.
+    fn recorded(self, size: SpecCapacity) -> Self {
+        match (size, self) {
+            (SpecCapacity::Limited { places }, Self::Limited { override_, .. }) => Self::Limited {
+                default: Some(places),
+                override_,
+            },
+            (SpecCapacity::Limited { places }, _) => Self::Limited {
+                default: Some(places),
+                override_: None,
+            },
+            (SpecCapacity::Unlimited, _) => Self::Unlimited,
+            (SpecCapacity::External, _) => Self::External,
+        }
+    }
+
+    /// Whether the pools it sizes have no limit.
+    fn is_unlimited(&self) -> bool {
+        matches!(self, Self::Unlimited | Self::External)
+    }
+
+    /// The override, when the entry is limited and the override counts at `now`: it has no
+    /// time limit, or `now` (truncated) is before it.
     fn live_override(&self, now: DateTime<Utc>) -> Option<Override> {
-        self.override_
-            .filter(|o| o.until.is_none_or(|until| truncate(now) < until))
-    }
-
-    /// The capacity in force at `now`: [`UNLIMITED`] for an unlimited entry, else the live
-    /// override if there is one, else the default.
-    fn in_force(&self, now: DateTime<Utc>) -> Option<u32> {
-        if self.unlimited {
-            return Some(UNLIMITED);
-        }
-        self.live_override(now).map(|o| o.capacity).or(self.default)
-    }
-
-    /// The capacity in force as reported: `None` for an unlimited entry.
-    fn reported(&self, now: DateTime<Utc>) -> Option<u32> {
-        if self.unlimited {
-            None
-        } else {
-            self.in_force(now)
+        match self {
+            Self::Limited { override_, .. } => {
+                override_.filter(|o| o.until.is_none_or(|until| truncate(now) < until))
+            }
+            Self::Unlimited | Self::External => None,
         }
     }
 
-    /// The default and live override as reported: neither for an unlimited entry.
-    fn reported_parts(&self, now: DateTime<Utc>) -> (Option<u32>, Option<Override>) {
-        if self.unlimited {
-            (None, None)
-        } else {
-            (self.default, self.live_override(now))
+    /// The size in force at `now`: unlimited or external, else limited with the live
+    /// override's places if there is one, else the default's. `None` for a limited entry
+    /// with neither, which sizes nothing at `now`.
+    fn in_force(&self, now: DateTime<Utc>) -> Option<PoolCapacity> {
+        match self {
+            Self::Unlimited => Some(PoolCapacity::Unlimited),
+            Self::External => Some(PoolCapacity::External),
+            Self::Limited { default, .. } => {
+                let live = self.live_override(now);
+                let places = live.map(|o| o.places).or(*default)?;
+                Some(PoolCapacity::Limited {
+                    places,
+                    default: *default,
+                    live: live.map(|o| LiveCapacity {
+                        places: o.places,
+                        until: o.until,
+                    }),
+                })
+            }
         }
     }
+}
+
+/// What a row records for `size`: its `default_capacity`, `unlimited` and `external`
+/// columns. An unlimited or external spec has no places, so its default is 0, which means
+/// nothing there.
+#[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
+pub(crate) fn spec_columns(size: &SpecCapacity) -> (i64, bool, bool) {
+    (
+        i64::from(size.places().unwrap_or(0)),
+        size.is_unlimited(),
+        size.is_external(),
+    )
 }
 
 /// The capacities a store resolves pools with: an [`Entry`] per exact key and per
@@ -106,19 +172,12 @@ impl Capacities {
         Ok(capacities)
     }
 
-    /// Capacities from stored rows. The key is unique in the store, so no duplicate check
-    /// is needed; a row with neither a default nor an override is skipped.
+    /// Capacities from stored rows, each read with [`Entry::from_row`]. The key is unique
+    /// in the store, so no duplicate check is needed.
     #[cfg_attr(not(feature = "sqlite"), allow(dead_code))]
     pub(crate) fn from_rows(rows: impl IntoIterator<Item = (String, Entry)>) -> Self {
         let mut capacities = Self::default();
         for (key, entry) in rows {
-            if entry.default.is_none() && entry.override_.is_none() {
-                continue;
-            }
-            let entry = Entry {
-                unlimited: entry.unlimited || entry.external,
-                ..entry
-            };
             *capacities.entry_mut(&key) = entry;
         }
         capacities
@@ -155,14 +214,8 @@ impl Capacities {
     /// reset there.
     pub(crate) fn record_defaults(&mut self, specs: &[PoolSpec]) {
         for spec in specs {
-            let unlimited = spec.is_unlimited();
             let entry = self.entry_mut(spec.key.as_str());
-            entry.default = Some(spec.capacity);
-            entry.unlimited = unlimited;
-            entry.external = spec.external;
-            if unlimited {
-                entry.override_ = None;
-            }
+            *entry = entry.recorded(spec.size);
         }
     }
 
@@ -178,15 +231,16 @@ impl Capacities {
     /// [`PoolError::Unlimited`] when `key`'s size can't be set or reset at `now`: its own
     /// entry is unlimited, or it is a concrete key that an unlimited entry sizes.
     fn refuse_unlimited(&self, key: &PoolKey, now: DateTime<Utc>) -> Result<(), PoolError> {
-        let own = self.own_entry(key).is_some_and(|e| e.unlimited);
-        let sized = !key.is_pattern() && self.winner(key, now).is_some_and(|(_, e)| e.unlimited);
+        let own = self.own_entry(key).is_some_and(Entry::is_unlimited);
+        let sized =
+            !key.is_pattern() && self.winner(key, now).is_some_and(|(_, e)| e.is_unlimited());
         if own || sized {
             return Err(PoolError::Unlimited(key.clone()));
         }
         Ok(())
     }
 
-    /// Replace `key`'s override with `capacity` until `until`, creating its entry if it has
+    /// Replace `key`'s override with `places` until `until`, creating its entry if it has
     /// none.
     ///
     /// Errors, checked in this order: [`PoolError::InvalidSpec`] for a bad key,
@@ -195,14 +249,17 @@ impl Capacities {
     pub(crate) fn set_override(
         &mut self,
         key: &PoolKey,
-        capacity: u32,
+        places: u32,
         until: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Result<(), PoolError> {
         key.validate()?;
         let until = override_until(until, now)?;
         self.refuse_unlimited(key, now)?;
-        self.entry_mut(key.as_str()).override_ = Some(Override { capacity, until });
+        // `refuse_unlimited` passed, so the key's own entry, if it has one, is limited.
+        if let Entry::Limited { override_, .. } = self.entry_mut(key.as_str()) {
+            *override_ = Some(Override { places, until });
+        }
         Ok(())
     }
 
@@ -231,8 +288,12 @@ impl Capacities {
             return Ok(false);
         };
         let had = entry.live_override(now).is_some();
-        entry.override_ = None;
-        if entry.default.is_none() {
+        let Entry::Limited { default, override_ } = entry else {
+            // `refuse_unlimited` passed, so the entry is limited.
+            return Ok(false);
+        };
+        *override_ = None;
+        if default.is_none() {
             if key.is_pattern() {
                 self.patterns.retain(|(p, _)| p != key);
             } else {
@@ -265,14 +326,15 @@ impl Capacities {
         resolve_sizing(pool, exact, patterns)
     }
 
-    /// The capacity in force for a concrete key at `now`: [`UNLIMITED`] when the winning
-    /// entry is unlimited, else its override, else its default (exact beats pattern, the
-    /// longest pattern wins), else [`PoolError::UnknownPool`].
+    /// The size in force for a concrete key at `now`: the winning entry's (exact beats
+    /// pattern, the longest pattern wins), unlimited, external, or limited with its
+    /// override's places, else its default's. [`PoolError::UnknownPool`] when no entry
+    /// sizes the key, so never [`PoolCapacity::NotConfigured`].
     pub(crate) fn capacity_for(
         &self,
         pool: &PoolKey,
         now: DateTime<Utc>,
-    ) -> Result<u32, PoolError> {
+    ) -> Result<PoolCapacity, PoolError> {
         self.winner(pool, now)
             .and_then(|(_, entry)| entry.in_force(now))
             .ok_or_else(|| PoolError::UnknownPool(pool.clone()))
@@ -281,7 +343,8 @@ impl Capacities {
     /// Whether the entry that sizes a concrete key at `now` is external. `false` for a pool
     /// nothing sizes, so it never errors.
     pub(crate) fn is_external(&self, pool: &PoolKey, now: DateTime<Utc>) -> bool {
-        self.winner(pool, now).is_some_and(|(_, e)| e.external)
+        self.winner(pool, now)
+            .is_some_and(|(_, e)| matches!(e, Entry::External))
     }
 
     /// `place` with its `external` flag set from the capacities in force at `now`.
@@ -290,37 +353,27 @@ impl Capacities {
         place
     }
 
-    /// What `sizes` reports at `now`: every entry, exact or pattern, with a capacity in
-    /// force, in key order, each with its default and live override.
+    /// What `sizes` reports at `now`: every entry, exact or pattern, with a size in force,
+    /// in key order, a limited one with its default and live override.
     pub(crate) fn sizes(&self, now: DateTime<Utc>) -> Vec<PoolSize> {
         let exact = self.exact.iter().map(|(k, e)| (PoolKey::new(k.clone()), e));
         let patterns = self.patterns.iter().map(|(p, e)| (p.clone(), e));
         let mut sizes: Vec<PoolSize> = exact
             .chain(patterns)
             .filter_map(|(key, entry)| {
-                entry.in_force(now)?;
-                let (default, live) = entry.reported_parts(now);
-                Some(PoolSize {
-                    key,
-                    capacity: entry.reported(now),
-                    unlimited: entry.unlimited,
-                    external: entry.external,
-                    default_capacity: default,
-                    override_capacity: live.map(|o| o.capacity),
-                    override_until: live.and_then(|o| o.until),
-                })
+                let size = entry.in_force(now)?;
+                Some(PoolSize { key, size })
             })
             .collect();
         sizes.sort_by(|a, b| a.key.cmp(&b.key));
         sizes
     }
 
-    /// What `status` reports at `now`: every exact-key entry with a capacity in force and
+    /// What `status` reports at `now`: every exact-key entry with a size in force and
     /// every pool in `stored` (those with places or waiters), in key order, each with the
-    /// capacity in force, the entry that sizes it and that entry's default and live
-    /// override. A stored pool that no entry matches has capacity 0 and none of these. An
-    /// unlimited pool has no capacity, default or override. Each place's `external` flag is
-    /// set from the entry that sizes its pool.
+    /// size in force and the entry that sizes it. A stored pool that no entry matches is
+    /// [`PoolCapacity::NotConfigured`]. Each place's `external` flag is set from the entry
+    /// that sizes its pool.
     /// `load` returns a pool's places (ordered by holder) and waiters (in grant order).
     pub(crate) fn statuses(
         &self,
@@ -338,26 +391,16 @@ impl Capacities {
         keys.into_iter()
             .map(|pool| {
                 let (mut places, waiters) = load(&pool)?;
-                let (sized_by, entry) = self
-                    .winner(&pool, now)
-                    .map(|(key, entry)| (key.clone(), *entry))
-                    .unzip();
-                let entry = entry.unwrap_or_default();
+                let (sized_by, size) = match self.winner(&pool, now) {
+                    Some((key, entry)) => (Some(key.clone()), entry.in_force(now)),
+                    None => (None, None),
+                };
+                let size = size.unwrap_or(PoolCapacity::NotConfigured);
                 for place in &mut places {
-                    place.external = entry.external;
+                    place.external = size.is_external();
                 }
-                let (default, live) = entry.reported_parts(now);
                 Ok(PoolStatus {
-                    capacity: if entry.unlimited {
-                        None
-                    } else {
-                        Some(entry.in_force(now).unwrap_or(0))
-                    },
-                    unlimited: entry.unlimited,
-                    external: entry.external,
-                    default_capacity: default,
-                    override_capacity: live.map(|o| o.capacity),
-                    override_until: live.and_then(|o| o.until),
+                    size,
                     sized_by,
                     places,
                     waiters,
@@ -483,9 +526,30 @@ pub(crate) fn grant_order(a: &Waiter, b: &Waiter) -> Ordering {
         .then_with(|| a.holder.kind().cmp(b.holder.kind()))
 }
 
-/// Whether `candidate` may take a place now: its rank among `waiters` (its own row, if
-/// any, excluded and replaced by `candidate`) is below `free`.
-pub(crate) fn may_take(candidate: &Waiter, waiters: &[Waiter], free: u32) -> bool {
+/// The places of a pool of size `capacity` with `taken` places that are free, or `None`
+/// when the pool has no limit.
+pub(crate) fn free(capacity: &PoolCapacity, taken: u32) -> Option<u32> {
+    capacity.limit().map(|limit| limit.saturating_sub(taken))
+}
+
+/// The holders among `waiters` (in grant order) that a pool with `free` places can grant
+/// now: all of them when the pool has no limit (`free` is `None`), else the first `free`.
+pub(crate) fn grantable(waiters: impl Iterator<Item = Holder>, free: Option<u32>) -> Vec<Holder> {
+    match free {
+        Some(free) => waiters
+            .take(usize::try_from(free).unwrap_or(usize::MAX))
+            .collect(),
+        None => waiters.collect(),
+    }
+}
+
+/// Whether `candidate` may take a place now: the pool has no limit (`free` is `None`), or
+/// its rank among `waiters` (its own row, if any, excluded and replaced by `candidate`) is
+/// below `free`.
+pub(crate) fn may_take(candidate: &Waiter, waiters: &[Waiter], free: Option<u32>) -> bool {
+    let Some(free) = free else {
+        return true;
+    };
     if free == 0 {
         return false;
     }
@@ -497,7 +561,8 @@ pub(crate) fn may_take(candidate: &Waiter, waiters: &[Waiter], free: u32) -> boo
     (ahead as u64) < u64::from(free)
 }
 
-/// For a `holder` with no place: `None` when it may take one of the `free` places now,
+/// For a `holder` with no place: `None` when it may take one of the `free` places now (or
+/// the pool has no limit, `free` being `None`),
 /// else the waiter row it stands in line with, which is the row it has among `waiters`, or
 /// a new one with `priority`, waiting since `now`. Either way the row's lease is
 /// `lease_until` (from [`waiter_lease`]): a waiting process's lease moves on, and its
@@ -508,7 +573,7 @@ pub(crate) fn must_wait(
     now: DateTime<Utc>,
     lease_until: Option<DateTime<Utc>>,
     waiters: &[Waiter],
-    free: u32,
+    free: Option<u32>,
 ) -> Option<Waiter> {
     let mut candidate = waiters
         .iter()
@@ -526,10 +591,10 @@ pub(crate) fn must_wait(
 
 /// Whether a holder that asks again with `reacquire` keeps its place: the pool, with
 /// `taken` places of which one is the holder's, isn't over its `capacity` (always so for
-/// an unlimited pool, whose capacity is [`UNLIMITED`]). One that doesn't
-/// gives the place back and asks as a holder with none.
-pub(crate) fn keeps_place(taken: u32, capacity: u32) -> bool {
-    taken <= capacity
+/// a pool with no limit). One that doesn't gives the place back and asks as a holder with
+/// none.
+pub(crate) fn keeps_place(taken: u32, capacity: &PoolCapacity) -> bool {
+    capacity.limit().is_none_or(|limit| taken <= limit)
 }
 
 #[cfg(test)]
@@ -545,8 +610,22 @@ mod tests {
         Capacities::new(specs.iter().map(|(k, c)| PoolSpec::new(*k, *c)).collect())
     }
 
+    /// The places in force of a limited pool, or `None` when nothing sizes it.
     fn cap(c: &Capacities, key: &str) -> Option<u32> {
+        size(c, key).map(|s| s.limit().expect("a limited pool"))
+    }
+
+    /// The size in force of a pool, or `None` when nothing sizes it.
+    fn size(c: &Capacities, key: &str) -> Option<PoolCapacity> {
         c.capacity_for(&PoolKey::new(key), t0()).ok()
+    }
+
+    fn limited(places: u32) -> PoolCapacity {
+        PoolCapacity::Limited {
+            places,
+            default: Some(places),
+            live: None,
+        }
     }
 
     #[test]
@@ -618,7 +697,7 @@ mod tests {
             .statuses(t0(), stored, |_| Ok((Vec::new(), Vec::new())))
             .unwrap()
             .into_iter()
-            .map(|s| (s.pool.to_string(), s.capacity))
+            .map(|s| (s.pool.to_string(), s.size.limit()))
             .collect();
         let expected = [("agent", 2), ("check", 1), ("gone", 0), ("merge:a", 3)];
         assert_eq!(listed, expected.map(|(k, n)| (k.to_string(), Some(n))));
@@ -695,28 +774,53 @@ mod tests {
 
     #[test]
     fn from_rows_resolves_like_new() {
-        let row = |key: &str, default, override_: Option<u32>| {
-            let override_ = override_.map(|capacity| Override {
-                capacity,
+        let row = |key: &str, default, override_: Option<u32>, unlimited, external| {
+            let override_ = override_.map(|places| Override {
+                places,
                 until: None,
             });
-            let entry = Entry {
-                default,
-                override_,
-                ..Entry::default()
-            };
-            (key.to_string(), entry)
+            Entry::from_row(default, override_, unlimited, external).map(|e| (key.to_string(), e))
         };
-        let c = Capacities::from_rows([
-            row("merge:*", Some(1), None),
-            row("merge:repo/*", None, Some(2)),
-            row("agent", Some(3), Some(0)),
-            row("empty", None, None),
-        ]);
+        let c = Capacities::from_rows(
+            [
+                row("merge:*", Some(1), None, false, false),
+                row("merge:repo/*", None, Some(2), false, false),
+                row("agent", Some(3), Some(0), false, false),
+                row("empty", None, None, false, false),
+                row("net", Some(0), None, true, false),
+                row("ci", Some(0), None, true, true),
+                row("only-external", Some(3), None, false, true),
+            ]
+            .into_iter()
+            .flatten(),
+        );
         assert_eq!(cap(&c, "merge:repo/main"), Some(2));
         assert_eq!(cap(&c, "merge:elsewhere"), Some(1));
         assert_eq!(cap(&c, "agent"), Some(0));
         assert_eq!(cap(&c, "empty"), None);
+        assert_eq!(size(&c, "net"), Some(PoolCapacity::Unlimited));
+        assert_eq!(size(&c, "ci"), Some(PoolCapacity::External));
+        assert_eq!(
+            size(&c, "only-external"),
+            Some(PoolCapacity::External),
+            "external alone is unlimited too"
+        );
+    }
+
+    #[test]
+    fn spec_columns_record_what_from_row_reads() {
+        for spec in [
+            SpecCapacity::Limited { places: 3 },
+            SpecCapacity::Unlimited,
+            SpecCapacity::External,
+        ] {
+            let (default, unlimited, external) = spec_columns(&spec);
+            let default = u32::try_from(default).unwrap();
+            let entry = Entry::from_row(Some(default), None, unlimited, external).unwrap();
+            assert_eq!(entry, Entry::default().recorded(spec), "{spec:?}");
+        }
+        assert_eq!(spec_columns(&SpecCapacity::Unlimited), (0, true, false));
+        assert_eq!(spec_columns(&SpecCapacity::External), (0, true, true));
     }
 
     #[test]
@@ -734,9 +838,9 @@ mod tests {
             .map(|s| {
                 (
                     s.pool.to_string(),
-                    s.capacity,
-                    s.default_capacity,
-                    s.override_capacity,
+                    s.size.limit(),
+                    s.size.default(),
+                    s.size.live().map(|l| l.places),
                 )
             })
             .collect();
@@ -759,13 +863,10 @@ mod tests {
         let status = statuses.into_iter().find(|s| s.pool == pool).unwrap();
         assert_eq!(
             c.capacity_for(&pool, now).ok(),
-            status
-                .sized_by
-                .as_ref()
-                .map(|_| status.capacity.unwrap_or(UNLIMITED)),
+            status.sized_by.as_ref().map(|_| status.size.clone()),
             "status and acquire agree"
         );
-        let capacity = status.capacity.expect("a limited pool");
+        let capacity = status.size.limit().expect("a limited pool");
         (capacity, status.sized_by.map(|k| k.to_string()))
     }
 
@@ -811,8 +912,13 @@ mod tests {
                 .statuses(now, [], |_| Ok((Vec::new(), Vec::new())))
                 .unwrap()
                 .remove(0);
-            assert_eq!(Some(c.capacity_for(&agent, now).unwrap()), s.capacity);
-            (s.capacity.unwrap(), s.override_capacity, s.override_until)
+            assert_eq!(c.capacity_for(&agent, now).unwrap(), s.size);
+            let live = s.size.live();
+            (
+                s.size.limit().unwrap(),
+                live.map(|l| l.places),
+                live.and_then(|l| l.until),
+            )
         };
         let live = (2, Some(2), Some(until));
         assert_eq!(at(t0()), live);
@@ -851,14 +957,16 @@ mod tests {
             c.set_override(&PoolKey::new(key), 5, Some(until), t0())
                 .unwrap();
         }
-        let size = |key: &str, default_capacity: Option<u32>, live: bool| PoolSize {
+        let size = |key: &str, default: Option<u32>, live: bool| PoolSize {
             key: PoolKey::new(key),
-            capacity: Some(if live { 5 } else { default_capacity.unwrap() }),
-            unlimited: false,
-            external: false,
-            default_capacity,
-            override_capacity: live.then_some(5),
-            override_until: live.then_some(until),
+            size: PoolCapacity::Limited {
+                places: if live { 5 } else { default.unwrap() },
+                default,
+                live: live.then_some(LiveCapacity {
+                    places: 5,
+                    until: Some(until),
+                }),
+            },
         };
         assert_eq!(
             c.sizes(t0()),
@@ -969,11 +1077,12 @@ mod tests {
             lease_until: None,
         };
         let line = vec![w("a", 0), w("b", 5)];
-        assert!(!may_take(&w("new", 9), &line, 1));
-        assert!(may_take(&w("new", 9), &line, 3));
-        assert!(may_take(&w("a", 0), &line, 1));
-        assert!(!may_take(&w("b", 5), &line, 1));
-        assert!(!may_take(&w("a", 0), &line, 0));
+        assert!(!may_take(&w("new", 9), &line, Some(1)));
+        assert!(may_take(&w("new", 9), &line, Some(3)));
+        assert!(may_take(&w("a", 0), &line, Some(1)));
+        assert!(!may_take(&w("b", 5), &line, Some(1)));
+        assert!(!may_take(&w("a", 0), &line, Some(0)));
+        assert!(may_take(&w("new", 9), &line, None), "no limit");
     }
 
     #[test]
@@ -986,7 +1095,8 @@ mod tests {
             lease_until: None,
         };
         let line = vec![row("a", 0), row("b", 5)];
-        let ask = |id: &str, free| must_wait(&Holder::run(id, "next"), 9, now, None, &line, free);
+        let ask =
+            |id: &str, free| must_wait(&Holder::run(id, "next"), 9, now, None, &line, Some(free));
         assert_eq!(ask("a", 1), None);
         assert_eq!(ask("b", 1), Some(row("b", 5)));
         assert_eq!(
@@ -1020,7 +1130,7 @@ mod tests {
             },
             process.clone(),
         ];
-        let waits = must_wait(&process.holder, 9, now, Some(until), &line, 1);
+        let waits = must_wait(&process.holder, 9, now, Some(until), &line, Some(1));
         assert_eq!(
             waits,
             Some(Waiter {
@@ -1076,10 +1186,11 @@ mod tests {
 
     #[test]
     fn a_place_is_kept_while_the_pool_is_not_over_its_capacity() {
-        assert!(keeps_place(1, 2));
-        assert!(keeps_place(2, 2));
-        assert!(!keeps_place(3, 2));
-        assert!(!keeps_place(1, 0));
+        assert!(keeps_place(1, &limited(2)));
+        assert!(keeps_place(2, &limited(2)));
+        assert!(!keeps_place(3, &limited(2)));
+        assert!(!keeps_place(1, &limited(0)));
+        assert!(!keeps_place(1, &PoolCapacity::NotConfigured));
     }
 
     fn unlimited_caps() -> Capacities {
@@ -1095,14 +1206,15 @@ mod tests {
     #[test]
     fn an_unlimited_pool_never_fills() {
         let c = unlimited_caps();
-        assert_eq!(cap(&c, "ci"), Some(UNLIMITED));
-        assert_eq!(cap(&c, "net:a"), Some(UNLIMITED));
+        assert_eq!(size(&c, "ci"), Some(PoolCapacity::External));
+        assert_eq!(size(&c, "net:a"), Some(PoolCapacity::Unlimited));
         assert_eq!(
             cap(&c, "net:limited"),
             Some(1),
             "an exact key beats the pattern"
         );
-        assert!(keeps_place(1000, UNLIMITED));
+        assert!(keeps_place(1000, &PoolCapacity::Unlimited));
+        assert!(keeps_place(1000, &PoolCapacity::External));
         let line: Vec<Waiter> = (0..5)
             .map(|i| Waiter {
                 holder: Holder::run(format!("w{i}"), "s"),
@@ -1111,7 +1223,8 @@ mod tests {
                 lease_until: None,
             })
             .collect();
-        let free = UNLIMITED - 3;
+        let free = free(&PoolCapacity::Unlimited, 3);
+        assert_eq!(free, None, "no limit, so no number of free places");
         assert_eq!(
             must_wait(&Holder::run("new", "s"), 9, t0(), None, &line, free),
             None
@@ -1135,10 +1248,10 @@ mod tests {
             .map(|s| {
                 (
                     s.pool.as_str(),
-                    s.capacity,
-                    s.unlimited,
-                    s.external,
-                    s.default_capacity,
+                    s.size.limit(),
+                    s.size.is_unlimited(),
+                    s.size.is_external(),
+                    s.size.default(),
                 )
             })
             .collect();
@@ -1154,7 +1267,14 @@ mod tests {
         let sizes: Vec<_> = c
             .sizes(t0())
             .into_iter()
-            .map(|s| (s.key.to_string(), s.capacity, s.unlimited, s.external))
+            .map(|s| {
+                (
+                    s.key.to_string(),
+                    s.size.limit(),
+                    s.size.is_unlimited(),
+                    s.size.is_external(),
+                )
+            })
             .collect();
         assert_eq!(
             sizes,
@@ -1181,7 +1301,11 @@ mod tests {
                 "{key}"
             );
         }
-        assert_eq!(cap(&c, "net:a"), Some(UNLIMITED), "nothing changed");
+        assert_eq!(
+            size(&c, "net:a"),
+            Some(PoolCapacity::Unlimited),
+            "nothing changed"
+        );
         assert!(!c.exact.contains_key("net:a"));
         // A limited exact key under an unlimited pattern, and a new pattern, may be sized.
         c.set_override(&PoolKey::new("net:limited"), 4, None, t0())
@@ -1198,8 +1322,8 @@ mod tests {
         c.set_override(&PoolKey::new("agent"), 4, None, t0())
             .unwrap();
         c.record_defaults(&[PoolSpec::new("agent", 0).unlimited()]);
-        assert_eq!(cap(&c, "agent"), Some(UNLIMITED));
-        assert_eq!(c.exact["agent"].override_, None);
+        assert_eq!(size(&c, "agent"), Some(PoolCapacity::Unlimited));
+        assert_eq!(c.exact["agent"], Entry::Unlimited, "with no override");
         c.record_defaults(&[PoolSpec::new("agent", 2)]);
         assert_eq!(
             cap(&c, "agent"),

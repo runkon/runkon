@@ -1,12 +1,24 @@
-//! The `DateTime` fields have date-time string schemas, an unlimited pool's capacity is
-//! null, and a holder may be a process (`utoipa` feature).
+//! The `DateTime` fields have date-time string schemas, a pool's size is one value with a
+//! schema per kind, a spec keeps its JSON form, and a holder may be a process (`utoipa`
+//! feature).
 
-use runkon_pool::{Holder, Place, PoolSize, PoolStatus, Waiter};
+use runkon_pool::{
+    Holder, LiveCapacity, Place, PoolCapacity, PoolSize, PoolSpec, PoolStatus, Waiter,
+};
 use serde_json::{json, Value};
 use utoipa::OpenApi;
 
 #[derive(OpenApi)]
-#[openapi(components(schemas(Holder, Place, PoolSize, PoolStatus, Waiter)))]
+#[openapi(components(schemas(
+    Holder,
+    LiveCapacity,
+    Place,
+    PoolCapacity,
+    PoolSize,
+    PoolSpec,
+    PoolStatus,
+    Waiter
+)))]
 struct Api;
 
 #[test]
@@ -24,29 +36,69 @@ fn date_time_fields_are_date_time_strings() {
         assert_eq!(schema["type"], "string", "{ty}.{name}");
         assert_eq!(schema["format"], "date-time", "{ty}.{name}");
     }
-    for ty in ["PoolStatus", "PoolSize"] {
-        let schema = field(ty, "override_until");
-        assert_eq!(schema["type"], json!(["string", "null"]), "{ty}");
-        assert_eq!(schema["format"], "date-time", "{ty}");
-    }
+    let until = field("LiveCapacity", "until");
+    assert_eq!(until["type"], json!(["string", "null"]));
+    assert_eq!(until["format"], "date-time");
 }
 
 #[test]
-fn capacity_is_nullable_and_the_kinds_are_booleans() {
+fn size_is_one_value_with_a_schema_per_kind() {
     let api = serde_json::to_value(Api::openapi()).unwrap();
     let schema = |ty: &str| api["components"]["schemas"][ty].clone();
     for ty in ["PoolStatus", "PoolSize"] {
         let s = schema(ty);
         assert_eq!(
-            s["properties"]["capacity"]["type"],
-            json!(["integer", "null"]),
+            s["properties"]["size"]["$ref"], "#/components/schemas/PoolCapacity",
             "{ty}"
         );
-        for name in ["unlimited", "external"] {
-            assert_eq!(s["properties"][name]["type"], "boolean", "{ty}.{name}");
+        for old in [
+            "capacity",
+            "unlimited",
+            "external",
+            "default_capacity",
+            "override_capacity",
+            "override_until",
+        ] {
+            assert!(s["properties"].get(old).is_none(), "{ty}.{old}");
         }
     }
+    let capacity = schema("PoolCapacity");
+    let variants = capacity["oneOf"].as_array().expect("one schema per kind");
+    let kind = |v: &Value| v["properties"]["kind"]["enum"][0].clone();
+    let kinds: Vec<Value> = variants.iter().map(kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            json!("limited"),
+            json!("unlimited"),
+            json!("external"),
+            json!("not_configured")
+        ]
+    );
+    let limited = &variants[0];
+    let required = limited["required"].as_array().expect("required fields");
+    for name in ["kind", "places", "default", "live"] {
+        assert!(
+            required.contains(&json!(name)),
+            "limited.{name} is required"
+        );
+    }
+    let description = capacity["description"].as_str().expect("a description");
+    assert!(
+        description.contains("must accept a `kind` it doesn't know"),
+        "{description}"
+    );
     assert_eq!(schema("Place")["properties"]["external"]["type"], "boolean");
+}
+
+#[test]
+fn a_spec_keeps_its_json_form() {
+    let api = serde_json::to_value(Api::openapi()).unwrap();
+    let spec = &api["components"]["schemas"]["PoolSpec"];
+    assert_eq!(spec["properties"]["capacity"]["type"], "integer");
+    for name in ["unlimited", "external"] {
+        assert_eq!(spec["properties"][name]["type"], "boolean", "{name}");
+    }
 }
 
 #[test]

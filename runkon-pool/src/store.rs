@@ -34,8 +34,9 @@
 //!   external, which implies it ([`PoolSpec::unlimited`](crate::PoolSpec::unlimited),
 //!   [`PoolSpec::external`](crate::PoolSpec::external)). An unlimited pool never fills:
 //!   `acquire` and `reacquire` grant at once, nobody waits, and `grantable` names every
-//!   waiter left in line. Its status and size report `capacity: None` and `unlimited`, with
-//!   no default or override. `set_capacity` and `reset_capacity` refuse a key whose own
+//!   waiter left in line. Its status and size report a size of kind
+//!   [`Unlimited`](crate::PoolCapacity::Unlimited) or
+//!   [`External`](crate::PoolCapacity::External), which has no places, default or override. `set_capacity` and `reset_capacity` refuse a key whose own
 //!   entry is unlimited, or a concrete key an unlimited entry sizes, with
 //!   [`PoolError::Unlimited`]. The one exception to "an open never touches an override":
 //!   an open that records a key as unlimited clears its override, and a later open that
@@ -331,18 +332,20 @@ pub trait PoolStore: Send + Sync {
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError>;
 
     /// Every pool with places or waiters, and every exact key with a stored default or an
-    /// override that counts at `now`, ordered by key; each with its capacity in force, the
-    /// key or pattern that sizes it and that one's default, override and time limit, its
+    /// override that counts at `now`, ordered by key; each with its size (the places in
+    /// force, the default, and the live size with its time limit), the key or pattern that
+    /// sizes it, its
     /// places (ordered by holder) and its waiters in grant order. A pattern appears only
     /// through the concrete keys in use. A default a later open no longer lists stays in
     /// force and is listed. An override past its time limit is reported as none. A pool that
-    /// holds rows but that nothing stored matches is listed with capacity 0 and `None` for
-    /// the rest. An unlimited pool has capacity `None`.
+    /// holds rows but that nothing stored matches is listed with a size of kind
+    /// [`NotConfigured`](crate::PoolCapacity::NotConfigured) and no `sized_by`. An unlimited
+    /// or external pool has a size of that kind.
     fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>, PoolError>;
 
     /// Every stored key and pattern with its own size, ordered by key, also when no pool it
-    /// sizes is in use: its capacity in force, its default, and its override with the time
-    /// limit. Reads only, in one atomic step.
+    /// sizes is in use: its size (the places in force, the default, and the live size with its
+    /// time limit, or unlimited or external). Reads only, in one atomic step.
     ///
     /// An override past its time limit is reported as none. An entry with nothing in force at
     /// `now` (such an override and no default) is left out: [`status`](Self::status) and

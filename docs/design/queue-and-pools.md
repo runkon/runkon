@@ -111,7 +111,7 @@ pub struct PoolKey(String);
 
 pub struct PoolSpec {
     pub key: PoolKey,        // or a key pattern like "merge:*", sized per concrete key
-    pub capacity: u32,
+    pub size: SpecCapacity,  // Limited { places }, Unlimited or External (#506)
 }
 
 /// Who holds or waits for a place: a workflow run (and the step it holds for), a queue item's phase, or a
@@ -154,7 +154,8 @@ pub trait PoolStore: Send + Sync {
     /// Places whose lease ran out: returned to the pool, holders reported so the host can resume or fail them.
     /// Process waiters whose waiter lease ran out leave the line in the same step.
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>>;
-    /// Per pool: capacity (in force, default, override and its time limit), what sizes it, holders, waiters.
+    /// Per pool: its size (a `PoolCapacity`: limited with the places in force, the default and the live size
+    /// with its time limit, unlimited, external or not configured), what sizes it, holders, waiters.
     fn status(&self, now: DateTime<Utc>) -> Result<Vec<PoolStatus>>;
     /// Change capacity live: an override that wins over the default, for every process on the store, until `until`.
     fn set_capacity(&self, key: &PoolKey, capacity: u32, until: Option<DateTime<Utc>>, now: DateTime<Utc>) -> Result<()>;
