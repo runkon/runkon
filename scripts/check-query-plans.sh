@@ -18,11 +18,12 @@ usage() {
 # The features of each crate's tests, as in .conductor/verify.toml's [features].
 features_of() {
   case "$1" in
-    runkon-flow) echo "runkon-flow/test-utils,runkon-flow/sqlite" ;;
+    runkon-flow) echo "runkon-flow/test-utils,runkon-flow/sqlite,runkon-flow/utoipa" ;;
     runkon-http) echo "runkon-http/utoipa" ;;
     runkon-ops) echo "runkon-ops/utoipa" ;;
     runkon-pool) echo "runkon-pool/sqlite,runkon-pool/utoipa" ;;
     runkon-queue) echo "runkon-queue/sqlite,runkon-queue/utoipa" ;;
+    runkon-runtimes) echo "runkon-runtimes/utoipa" ;;
     runkon-anthropic | runkon-flow-executors | runkon-google | runkon-notify) echo "$1/test-utils" ;;
     *) echo "" ;;
   esac
@@ -41,7 +42,7 @@ full=()
 if [ ${#select[@]} -eq 0 ]; then
   select=(--workspace)
   # As CI's Test job runs the suite.
-  features="runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa"
+  features="runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa,runkon-runtimes/utoipa"
   full=(--full)
 fi
 feature_args=()

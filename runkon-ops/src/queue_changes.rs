@@ -1152,36 +1152,39 @@ pub struct RemoveItems {
     pub items: Vec<String>,
 }
 
-/// The body of a retry.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(deny_unknown_fields)]
-pub struct RetryItem {
-    /// One of the options the park offers, or `None` for the recommended one, the first.
-    #[serde(default)]
-    pub option: Option<RetryOption>,
+runkon_pool::__schema_twin! {
+    /// The body of a retry.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct RetryItem {
+        /// One of the options the park offers, or `None` for the recommended one, the first.
+        #[serde(default)]
+        pub option: Option<RetryOption>,
+    }
 }
 
-/// The body of an `after` hold.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(deny_unknown_fields)]
-pub struct SetAfter {
-    /// The id of the item to wait for.
-    pub other: String,
-    /// For a parked item, the retry option applied once `other` is done, or `None` for the
-    /// recommended one. Not for an item that isn't parked. With `phase`, it is applied
-    /// now.
-    #[serde(default)]
-    pub option: Option<RetryOption>,
-    /// The phase to hold: the item runs its earlier phases as usual and waits before this
-    /// one. `None` holds whichever phase it starts next.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub phase: Option<PhaseName>,
-    /// Accept an `other` that is already done: the hold is released at the runner's next
-    /// poll. Without it, a done `other` is refused.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub accept_done: bool,
+runkon_pool::__schema_twin! {
+    omitted("phase");
+    /// The body of an `after` hold.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct SetAfter {
+        /// The id of the item to wait for.
+        pub other: String,
+        /// For a parked item, the retry option applied once `other` is done, or `None` for
+        /// the recommended one. Not for an item that isn't parked. With `phase`, it is
+        /// applied now.
+        #[serde(default)]
+        pub option: Option<RetryOption>,
+        /// The phase to hold: the item runs its earlier phases as usual and waits before this
+        /// one. `None` holds whichever phase it starts next.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub phase: Option<PhaseName>,
+        /// Accept an `other` that is already done: the hold is released at the runner's next
+        /// poll. Without it, a done `other` is refused.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        pub accept_done: bool,
+    }
 }
 
 impl SetAfter {
@@ -1365,15 +1368,16 @@ pub struct Paused {
     pub runner_live: bool,
 }
 
-/// What [`QueueOps::resume`] did.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[non_exhaustive]
-pub struct Resumed {
-    /// The pause cleared, or `None` when none held.
-    pub cleared: Option<Pause>,
-    /// Whether a runner is live to start work again.
-    pub runner_live: bool,
+runkon_pool::__schema_twin! {
+    /// What [`QueueOps::resume`] did.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub struct Resumed {
+        /// The pause cleared, or `None` when none held.
+        pub cleared: Option<Pause>,
+        /// Whether a runner is live to start work again.
+        pub runner_live: bool,
+    }
 }
 
 /// What [`QueueOps::stop_runner`] did.

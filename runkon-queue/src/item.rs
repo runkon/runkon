@@ -63,22 +63,25 @@ impl FromStr for ItemId {
     }
 }
 
-/// Something an item depends on: another queue item, which the queue resolves itself, or
-/// something outside the queue (a pull request, an issue in another tracker), which the
-/// host resolves through [`QueueHost::blocker`](crate::QueueHost::blocker).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum ItemRef {
-    /// Another item in this queue.
-    Item(ItemId),
-    /// Something the host knows about, named by a kind and an id of the host's choosing.
-    External {
-        /// What it is, such as `pr` or `issue`.
-        kind: String,
-        /// Its id, in the host's terms.
-        id: String,
-    },
+runkon_pool::__schema_twin! {
+    /// Something an item depends on: another queue item, which the queue resolves itself, or
+    /// something outside the queue (a pull request, an issue in another tracker), which the
+    /// host resolves through [`QueueHost::blocker`](crate::QueueHost::blocker).
+    ///
+    /// A client must accept a value it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ItemRef {
+        /// Another item in this queue.
+        Item(ItemId),
+        /// Something the host knows about, named by a kind and an id of the host's choosing.
+        External {
+            /// What it is, such as `pr` or `issue`.
+            kind: String,
+            /// Its id, in the host's terms.
+            id: String,
+        },
+    }
 }
 
 impl ItemRef {
@@ -91,69 +94,72 @@ impl ItemRef {
     }
 }
 
-/// One item in the queue, with the host's data `P`.
-///
-/// Stores keep `P` as JSON ([`StoredItem`]); [`encode`](Self::encode) and
-/// [`StoredItem::decode`] convert. `claim`, `claim_generation` and `revision` belong to the
-/// store: [`QueueStore::update`](crate::QueueStore::update) ignores the caller's copies.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct QueueItem<P> {
-    /// The item's id.
-    pub id: ItemId,
-    /// The item's place in the queue, lower first; also its priority in the pools it waits
-    /// for, unless the host's [`pool_priority`](crate::QueueHost::pool_priority) says
-    /// otherwise.
-    pub position: i64,
-    /// The host's data.
-    pub payload: P,
-    /// This item's phases, in order: the host's phases minus the optional ones it skips.
-    pub phases: Vec<PhaseName>,
-    /// Which phase the item is in, and how far it got.
-    pub phase: PhaseState,
-    /// What must be done before the item starts. Resolved by the queue for
-    /// [`ItemRef::Item`] and by the host otherwise.
-    pub depends_on: Vec<ItemRef>,
-    /// Another item this one waits for, and what to do when it is done.
-    pub after: Option<After>,
-    /// Why the item is parked and what a person may do, when it is parked.
-    pub park: Option<Park>,
-    /// The current claim. Store-owned.
-    pub claim: Option<Claim>,
-    /// Claims that failed or expired since the item was enqueued or a person last retried
-    /// it, oldest first.
-    pub attempts: Vec<Attempt>,
-    /// How many failed or expired claims park the item for a person. At least 1.
-    pub max_attempts: u32,
-    /// The host's key for the work the item stands for, if it gave one. At most one item
-    /// that isn't done has a given key; a done item keeps its key as history, and no longer
-    /// counts. See [`QueueStore::enqueue`](crate::QueueStore::enqueue).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub unique_key: Option<String>,
-    /// The host's mark that merging the new base conflicts, for its merge to resolve at the
-    /// item's turn. Set and cleared by the host only
-    /// ([`set_base_conflict`](Self::set_base_conflict),
-    /// [`clear_base_conflict`](Self::clear_base_conflict)); no transition touches it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_conflict: Option<BaseConflict>,
-    /// Every time the item was sent back to an earlier phase, oldest first: where from and
-    /// to, the run, when, and the host's reason
-    /// ([`RunVerdict::SendBack`](crate::RunVerdict::SendBack),
-    /// [`send_back`](Self::send_back)). The host passes them to the run it creates for the
-    /// phase. A person's retry keeps them, no longer [counted](SendBack::counted). The queue's
-    /// to change: [`QueueStore::update`](crate::QueueStore::update) writes the caller's copy,
-    /// so a host keeps the records it read.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub send_backs: Vec<SendBack>,
-    /// The highest claim generation granted on this item. Store-owned.
-    pub claim_generation: u64,
-    /// The item's revision, which fences [`QueueStore::update`](crate::QueueStore::update).
-    /// Store-owned.
-    pub revision: u64,
-    /// The caller's `now` when the item was enqueued.
-    pub created_at: DateTime<Utc>,
-    /// The caller's `now` at the item's last write.
-    pub updated_at: DateTime<Utc>,
+runkon_pool::__schema_twin! {
+    omitted("base_conflict");
+    /// One item in the queue, with the host's data `P`.
+    ///
+    /// Stores keep `P` as JSON ([`StoredItem`]); [`encode`](Self::encode) and
+    /// [`StoredItem::decode`] convert. `claim`, `claim_generation` and `revision` belong to
+    /// the store: [`QueueStore::update`](crate::QueueStore::update) ignores the caller's
+    /// copies.
+    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+    pub struct QueueItem<P> {
+        /// The item's id.
+        pub id: ItemId,
+        /// The item's place in the queue, lower first; also its priority in the pools it
+        /// waits for, unless the host's [`pool_priority`](crate::QueueHost::pool_priority)
+        /// says otherwise.
+        pub position: i64,
+        /// The host's data.
+        pub payload: P,
+        /// This item's phases, in order: the host's phases minus the optional ones it skips.
+        pub phases: Vec<PhaseName>,
+        /// Which phase the item is in, and how far it got.
+        pub phase: PhaseState,
+        /// What must be done before the item starts. Resolved by the queue for
+        /// [`ItemRef::Item`] and by the host otherwise.
+        pub depends_on: Vec<ItemRef>,
+        /// Another item this one waits for, and what to do when it is done.
+        pub after: Option<After>,
+        /// Why the item is parked and what a person may do, when it is parked.
+        pub park: Option<Park>,
+        /// The current claim. Store-owned.
+        pub claim: Option<Claim>,
+        /// Claims that failed or expired since the item was enqueued or a person last
+        /// retried it, oldest first.
+        pub attempts: Vec<Attempt>,
+        /// How many failed or expired claims park the item for a person. At least 1.
+        pub max_attempts: u32,
+        /// The host's key for the work the item stands for, if it gave one. At most one item
+        /// that isn't done has a given key; a done item keeps its key as history, and no
+        /// longer counts. See [`QueueStore::enqueue`](crate::QueueStore::enqueue).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub unique_key: Option<String>,
+        /// The host's mark that merging the new base conflicts, for its merge to resolve at
+        /// the item's turn. Set and cleared by the host only
+        /// ([`set_base_conflict`](Self::set_base_conflict),
+        /// [`clear_base_conflict`](Self::clear_base_conflict)); no transition touches it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub base_conflict: Option<BaseConflict>,
+        /// Every time the item was sent back to an earlier phase, oldest first: where from
+        /// and to, the run, when, and the host's reason
+        /// ([`RunVerdict::SendBack`](crate::RunVerdict::SendBack),
+        /// [`send_back`](Self::send_back)). The host passes them to the run it creates for
+        /// the phase. A person's retry keeps them, no longer [counted](SendBack::counted).
+        /// The queue's to change: [`QueueStore::update`](crate::QueueStore::update) writes
+        /// the caller's copy, so a host keeps the records it read.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub send_backs: Vec<SendBack>,
+        /// The highest claim generation granted on this item. Store-owned.
+        pub claim_generation: u64,
+        /// The item's revision, which fences
+        /// [`QueueStore::update`](crate::QueueStore::update). Store-owned.
+        pub revision: u64,
+        /// The caller's `now` when the item was enqueued.
+        pub created_at: DateTime<Utc>,
+        /// The caller's `now` at the item's last write.
+        pub updated_at: DateTime<Utc>,
+    }
 }
 
 /// A queue item as a store keeps it: the payload as JSON.

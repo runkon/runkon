@@ -25,3 +25,7 @@ utoipa = { version = "5", optional = true }
 runkon-test-support = { path = "../runkon-test-support" }
 tempfile = "3"
 toml = "0.8"
+
+[[test]]
+name = "openapi"
+required-features = ["utoipa"]

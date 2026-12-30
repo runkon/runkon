@@ -71,13 +71,15 @@ run = "scripts/check-query-plans.sh"
 # gates the SQLite queue store, its conformance run and the shared-connection test (#286);
 # runkon-ops's utoipa gates the OpenAPI schemas and their test (#368), and runkon-queue's
 # gates its own (#371), as runkon-pool's does; runkon-http's gates the API description and
-# its test (#369).
+# its test (#369). runkon-flow's and runkon-runtimes' utoipa gate the shape check of their
+# schemas (#505).
 [features]
-runkon-flow = ["test-utils", "sqlite"]
+runkon-flow = ["test-utils", "sqlite", "utoipa"]
 runkon-http = ["utoipa"]
 runkon-ops = ["utoipa"]
 runkon-pool = ["sqlite", "utoipa"]
 runkon-queue = ["sqlite", "utoipa"]
+runkon-runtimes = ["utoipa"]
 runkon-anthropic = ["test-utils"]
 runkon-flow-executors = ["test-utils"]
 runkon-google = ["test-utils"]

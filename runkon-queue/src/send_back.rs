@@ -41,6 +41,8 @@ use crate::state::{PhaseState, PhaseStep};
 
 /// Whether the phase an item is sent back to goes on from the work that is there or starts
 /// fresh. The queue only hands it on: the host acts on it when it creates the phase's run.
+///
+/// A client must accept a value it doesn't know.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]

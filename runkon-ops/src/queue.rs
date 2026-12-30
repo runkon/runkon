@@ -523,7 +523,8 @@ fn runner_view(record: &RunnerRecord, now: DateTime<Utc>) -> RunnerView {
     }
 }
 
-/// Which items [`QueueOps::list`] shows. Serialized as `open` or `all`.
+/// Which items [`QueueOps::list`] shows. Serialized as `open` or `all`. A client must accept
+/// a value it doesn't know.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -804,7 +805,7 @@ pub(crate) mod schema {
     use std::borrow::Cow;
 
     use utoipa::openapi::schema::{
-        ArrayBuilder, KnownFormat, ObjectBuilder, OneOfBuilder, Schema, SchemaFormat, Type,
+        ArrayBuilder, KnownFormat, ObjectBuilder, Schema, SchemaFormat, Type,
     };
     use utoipa::openapi::{Ref, RefOr};
     use utoipa::{PartialSchema, ToSchema};
@@ -817,11 +818,9 @@ pub(crate) mod schema {
         Ref::from_schema_name(T::name()).into()
     }
 
+    /// `schema` or `null`, as `anyOf`: a field written as `null` when it is `None`.
     pub(crate) fn nullable(schema: RefOr<Schema>) -> RefOr<Schema> {
-        OneOfBuilder::new()
-            .item(ObjectBuilder::new().schema_type(Type::Null))
-            .item(schema)
-            .into()
+        runkon_pool::__openapi::nullable(schema)
     }
 
     pub(crate) fn array(items: RefOr<Schema>) -> RefOr<Schema> {
@@ -847,7 +846,7 @@ pub(crate) mod schema {
                 ("id", reference::<ItemId>(), true),
                 ("position", i64::schema(), true),
                 ("label", String::schema(), true),
-                ("link", Option::<String>::schema(), false),
+                ("link", nullable(String::schema()), false),
                 ("phases", array(reference::<PhaseName>()), true),
                 ("phase", reference::<PhaseState>(), true),
                 ("next_phase", nullable(reference::<PhaseName>()), false),

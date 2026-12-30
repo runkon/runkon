@@ -12,7 +12,7 @@ set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/lib-runkon-release.sh"
 
 # Keep in step with .github/workflows/release.yml's "Pre-flight build & test" step.
-FEATURES="runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa"
+FEATURES="runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa,runkon-runtimes/utoipa"
 
 if [ "$(rr_clean DRY_RUN)" = "true" ]; then
   rr_emit "[dry run] the workspace tests did not run."

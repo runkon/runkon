@@ -11,42 +11,47 @@ use crate::error::QueueError;
 use crate::item::{ItemId, NewItem, StoredItem};
 use crate::phase::PhaseName;
 
-/// Where a block of items goes in the queue.
-///
-/// The block keeps the order it is given in, and every other item keeps its relative
-/// order. Order only decides which unclaimed item is lined up and granted next: moving a
-/// block ahead of a claimed or running item changes nothing for that item, which keeps its
-/// claim, its run and any pool place it holds.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(rename_all = "snake_case")]
-pub enum Placement {
-    /// Directly before this item.
-    Before(ItemId),
-    /// Directly after this item.
-    After(ItemId),
-    /// Ahead of every other item, started ones too. Position is also the priority for pool
-    /// places, so the block takes the next free place ahead of an item that is halfway.
-    First,
-    /// Behind every other item (where [`QueueStore::enqueue`](crate::QueueStore::enqueue)
-    /// puts an item with no position).
-    Last,
-    /// Directly ahead of the first item in the queue that hasn't started
-    /// ([`QueueItem::has_started`](crate::QueueItem::has_started)), so ahead of every item
-    /// that hasn't; [`Last`](Self::Last) when there is none. Build it with
-    /// [`Phases::before_unstarted`](crate::Phases::before_unstarted).
+runkon_pool::__schema_twin! {
+    /// Where a block of items goes in the queue.
     ///
-    /// The store finds that item in the same atomic step as the write, so an item the runner
-    /// claims meanwhile is seen either before its claim or after it. Started items ahead of
-    /// that point stay ahead of the block. One that stands behind an unstarted item ends up
-    /// behind the block.
+    /// The block keeps the order it is given in, and every other item keeps its relative
+    /// order. Order only decides which unclaimed item is lined up and granted next: moving a
+    /// block ahead of a claimed or running item changes nothing for that item, which keeps
+    /// its claim, its run and any pool place it holds.
     ///
-    /// The item is found before the block is taken out: when it is one of the items placed,
-    /// the block goes where it stood. A started item among the items placed moves with them.
-    BeforeUnstarted {
-        /// The phases that don't count as a start.
-        preparatory: Vec<PhaseName>,
-    },
+    /// A client must accept a value it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum Placement {
+        /// Directly before this item.
+        Before(ItemId),
+        /// Directly after this item.
+        After(ItemId),
+        /// Ahead of every other item, started ones too. Position is also the priority for
+        /// pool places, so the block takes the next free place ahead of an item that is
+        /// halfway.
+        First,
+        /// Behind every other item (where [`QueueStore::enqueue`](crate::QueueStore::enqueue)
+        /// puts an item with no position).
+        Last,
+        /// Directly ahead of the first item in the queue that hasn't started
+        /// ([`QueueItem::has_started`](crate::QueueItem::has_started)), so ahead of every
+        /// item that hasn't; [`Last`](Self::Last) when there is none. Build it with
+        /// [`Phases::before_unstarted`](crate::Phases::before_unstarted).
+        ///
+        /// The store finds that item in the same atomic step as the write, so an item the
+        /// runner claims meanwhile is seen either before its claim or after it. Started items
+        /// ahead of that point stay ahead of the block. One that stands behind an unstarted
+        /// item ends up behind the block.
+        ///
+        /// The item is found before the block is taken out: when it is one of the items
+        /// placed, the block goes where it stood. A started item among the items placed moves
+        /// with them.
+        BeforeUnstarted {
+            /// The phases that don't count as a start.
+            preparatory: Vec<PhaseName>,
+        },
+    }
 }
 
 impl Placement {

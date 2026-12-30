@@ -151,54 +151,56 @@ fn gate_option_values(json: &str, step: &WorkflowRunStep) -> Vec<String> {
         .collect()
 }
 
-/// What a run in `Waiting` status waits for.
-///
-/// - `Person`: a person answers a gate (human gates and custom resolver gates).
-/// - `Automatic`: a resolver decides a gate on its own (`pr_approval`, `pr_checks`).
-/// - `Resource`: the run waits for a place in a resource pool.
-/// - `Paused`: a person paused the run tree ([`PauseRequest`]); it goes on only when
-///   resumed. The gate a paused run waited at keeps its waiting step row and can still be
-///   answered.
-///
-/// A child run's wait also shows on every ancestor in the same store, so `run_id` names
-/// the run that is actually waiting. `since` is an RFC 3339 UTC timestamp.
-///
-/// Values stored by earlier versions (the removed `BlockedOn`) read through
-/// [`WaitingOn::from_stored_json`]: human gates and custom gates as `Person`, PR gates as
-/// `Automatic`, with an empty `run_id` and `since` that the backends fill from the run row.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WaitingOn {
-    Person(GateWait),
-    Automatic(GateWait),
-    Resource {
-        /// The run that waits for the pool.
-        run_id: String,
-        #[cfg_attr(feature = "utoipa", schema(value_type = String))]
-        pool: PoolKey,
-        /// The step that waits.
-        step: String,
-        /// When the wait began, as an RFC 3339 UTC timestamp.
-        #[serde(default)]
-        since: String,
-    },
-    /// The run tree was paused at a step boundary, at a gate or while it waited for a
-    /// pool place.
-    Paused {
-        /// The run where the pause took effect: a descendant when a child run paused.
-        run_id: String,
-        /// Who asked for the pause.
-        by: String,
-        /// Why, when they said.
-        #[serde(default)]
-        reason: Option<String>,
-        /// The step the run paused before: it runs, or its gate waits again, on resume.
-        step: String,
-        /// When the pause took effect, as an RFC 3339 UTC timestamp.
-        #[serde(default)]
-        since: String,
-    },
+runkon_pool::__schema_twin! {
+    /// What a run in `Waiting` status waits for.
+    ///
+    /// - `Person`: a person answers a gate (human gates and custom resolver gates).
+    /// - `Automatic`: a resolver decides a gate on its own (`pr_approval`, `pr_checks`).
+    /// - `Resource`: the run waits for a place in a resource pool.
+    /// - `Paused`: a person paused the run tree ([`PauseRequest`]); it goes on only when
+    ///   resumed. The gate a paused run waited at keeps its waiting step row and can still be
+    ///   answered.
+    ///
+    /// A child run's wait also shows on every ancestor in the same store, so `run_id` names
+    /// the run that is actually waiting. `since` is an RFC 3339 UTC timestamp.
+    ///
+    /// Values stored by earlier versions (the removed `BlockedOn`) read through
+    /// [`WaitingOn::from_stored_json`]: human gates and custom gates as `Person`, PR gates as
+    /// `Automatic`, with an empty `run_id` and `since` that the backends fill from the run row.
+    ///
+    /// A client must accept a `type` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum WaitingOn {
+        Person(GateWait),
+        Automatic(GateWait),
+        Resource {
+            /// The run that waits for the pool.
+            run_id: String,
+            pool: PoolKey,
+            /// The step that waits.
+            step: String,
+            /// When the wait began, as an RFC 3339 UTC timestamp.
+            #[serde(default)]
+            since: String,
+        },
+        /// The run tree was paused at a step boundary, at a gate or while it waited for a
+        /// pool place.
+        Paused {
+            /// The run where the pause took effect: a descendant when a child run paused.
+            run_id: String,
+            /// Who asked for the pause.
+            by: String,
+            /// Why, when they said.
+            #[serde(default)]
+            reason: Option<String>,
+            /// The step the run paused before: it runs, or its gate waits again, on resume.
+            step: String,
+            /// When the pause took effect, as an RFC 3339 UTC timestamp.
+            #[serde(default)]
+            since: String,
+        },
+    }
 }
 
 impl WaitingOn {
@@ -387,47 +389,48 @@ impl WaitingOn {
     }
 }
 
-/// A workflow run record from the database.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize)]
-pub struct WorkflowRun {
-    pub id: String,
-    pub workflow_name: String,
-    pub parent_run_id: String,
-    pub status: WorkflowRunStatus,
-    pub dry_run: bool,
-    pub trigger: String,
-    pub started_at: String,
-    pub ended_at: Option<String>,
-    pub result_summary: Option<String>,
-    /// Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it
-    /// stopped.
-    ///
-    /// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
-    pub error: Option<String>,
-    pub definition_snapshot: Option<String>,
-    pub inputs: HashMap<String, String>,
-    pub parent_workflow_run_id: Option<String>,
-    pub iteration: i64,
-    /// What the run waits for while `Waiting`: its own gate, or a descendant's wait.
-    /// Stored in the `blocked_on` column.
-    pub waiting_on: Option<WaitingOn>,
-    pub workflow_title: Option<String>,
-    pub total_duration_ms: Option<i64>,
-    pub dismissed: bool,
-    /// The pause asked for this run's tree, on the root run only: there from the request
-    /// until the resume, or until the run ends. A request whose run is not `waiting` on
-    /// [`WaitingOn::Paused`] has not taken effect yet.
-    #[serde(default)]
-    pub pause: Option<PauseRequest>,
-    #[serde(skip)]
-    pub extensions: Extensions,
-    #[serde(skip)]
-    pub owner_token: Option<String>,
-    #[serde(skip)]
-    pub lease_until: Option<String>,
-    #[serde(skip)]
-    pub generation: i64,
+runkon_pool::__schema_twin! {
+    /// A workflow run record from the database.
+    #[derive(Debug, Clone, Serialize)]
+    pub struct WorkflowRun {
+        pub id: String,
+        pub workflow_name: String,
+        pub parent_run_id: String,
+        pub status: WorkflowRunStatus,
+        pub dry_run: bool,
+        pub trigger: String,
+        pub started_at: String,
+        pub ended_at: Option<String>,
+        pub result_summary: Option<String>,
+        /// Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it
+        /// stopped.
+        ///
+        /// [`WorkflowRunStatus::Stopped`]: crate::status::WorkflowRunStatus::Stopped
+        pub error: Option<String>,
+        pub definition_snapshot: Option<String>,
+        pub inputs: HashMap<String, String>,
+        pub parent_workflow_run_id: Option<String>,
+        pub iteration: i64,
+        /// What the run waits for while `Waiting`: its own gate, or a descendant's wait.
+        /// Stored in the `blocked_on` column.
+        pub waiting_on: Option<WaitingOn>,
+        pub workflow_title: Option<String>,
+        pub total_duration_ms: Option<i64>,
+        pub dismissed: bool,
+        /// The pause asked for this run's tree, on the root run only: there from the request
+        /// until the resume, or until the run ends. A request whose run is not `waiting` on
+        /// [`WaitingOn::Paused`] has not taken effect yet.
+        #[serde(default)]
+        pub pause: Option<PauseRequest>,
+        #[serde(skip)]
+        pub extensions: Extensions,
+        #[serde(skip)]
+        pub owner_token: Option<String>,
+        #[serde(skip)]
+        pub lease_until: Option<String>,
+        #[serde(skip)]
+        pub generation: i64,
+    }
 }
 
 /// A pause asked for a run tree, stored on its root run
@@ -448,61 +451,62 @@ pub struct PauseRequest {
     pub requested_at: String,
 }
 
-/// A run as [`RunStore::list_runs`](crate::traits::persistence::RunStore::list_runs)
-/// returns it: every field of [`WorkflowRun`] except the definition snapshot, which can be
-/// large and which a list leaves out. There is no snapshot field to read as "none":
-/// [`has_definition_snapshot`](Self::has_definition_snapshot) says whether the run has
-/// one, and [`get_run`](crate::traits::persistence::RunStore::get_run) reads it.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Serialize)]
-pub struct RunSummary {
-    pub id: String,
-    pub workflow_name: String,
-    pub parent_run_id: String,
-    pub status: WorkflowRunStatus,
-    pub dry_run: bool,
-    pub trigger: String,
-    pub started_at: String,
-    pub ended_at: Option<String>,
-    pub result_summary: Option<String>,
-    /// Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it
-    /// stopped.
-    pub error: Option<String>,
-    /// Whether the run has a definition snapshot. A list leaves the snapshot itself out.
-    pub has_definition_snapshot: bool,
-    pub inputs: HashMap<String, String>,
-    pub parent_workflow_run_id: Option<String>,
-    pub iteration: i64,
-    /// What the run waits for while `Waiting`: its own gate, or a descendant's wait.
-    pub waiting_on: Option<WaitingOn>,
-    pub workflow_title: Option<String>,
-    pub total_duration_ms: Option<i64>,
-    pub dismissed: bool,
-    /// The pause asked for this run's tree, on the root run only (see
-    /// [`WorkflowRun::pause`]).
-    #[serde(default)]
-    pub pause: Option<PauseRequest>,
-    /// The run's own summed cost in US dollars, from its `workflow_step_usage` rows.
-    /// Child runs are not included (see
-    /// [`run_usage`](crate::traits::persistence::StepStore::run_usage)). `None` when the
-    /// run has no rows, or no row has a cost.
-    pub cost_usd: Option<f64>,
-    /// The run's own summed input tokens; `None` as [`cost_usd`](Self::cost_usd) is.
-    pub input_tokens: Option<i64>,
-    /// The run's own summed output tokens; `None` as [`cost_usd`](Self::cost_usd) is.
-    pub output_tokens: Option<i64>,
-    /// The run's own summed cache-read tokens; `None` as [`cost_usd`](Self::cost_usd) is.
-    pub cache_read_tokens: Option<i64>,
-    /// The run's own summed cache-write tokens; `None` as [`cost_usd`](Self::cost_usd) is.
-    pub cache_write_tokens: Option<i64>,
-    #[serde(skip)]
-    pub extensions: Extensions,
-    #[serde(skip)]
-    pub owner_token: Option<String>,
-    #[serde(skip)]
-    pub lease_until: Option<String>,
-    #[serde(skip)]
-    pub generation: i64,
+runkon_pool::__schema_twin! {
+    /// A run as [`RunStore::list_runs`](crate::traits::persistence::RunStore::list_runs)
+    /// returns it: every field of [`WorkflowRun`] except the definition snapshot, which can be
+    /// large and which a list leaves out. There is no snapshot field to read as "none":
+    /// [`has_definition_snapshot`](Self::has_definition_snapshot) says whether the run has
+    /// one, and [`get_run`](crate::traits::persistence::RunStore::get_run) reads it.
+    #[derive(Debug, Clone, Serialize)]
+    pub struct RunSummary {
+        pub id: String,
+        pub workflow_name: String,
+        pub parent_run_id: String,
+        pub status: WorkflowRunStatus,
+        pub dry_run: bool,
+        pub trigger: String,
+        pub started_at: String,
+        pub ended_at: Option<String>,
+        pub result_summary: Option<String>,
+        /// Why the run failed, or, for a [`WorkflowRunStatus::Stopped`] run, the reason it
+        /// stopped.
+        pub error: Option<String>,
+        /// Whether the run has a definition snapshot. A list leaves the snapshot itself out.
+        pub has_definition_snapshot: bool,
+        pub inputs: HashMap<String, String>,
+        pub parent_workflow_run_id: Option<String>,
+        pub iteration: i64,
+        /// What the run waits for while `Waiting`: its own gate, or a descendant's wait.
+        pub waiting_on: Option<WaitingOn>,
+        pub workflow_title: Option<String>,
+        pub total_duration_ms: Option<i64>,
+        pub dismissed: bool,
+        /// The pause asked for this run's tree, on the root run only (see
+        /// [`WorkflowRun::pause`]).
+        #[serde(default)]
+        pub pause: Option<PauseRequest>,
+        /// The run's own summed cost in US dollars, from its `workflow_step_usage` rows.
+        /// Child runs are not included (see
+        /// [`run_usage`](crate::traits::persistence::StepStore::run_usage)). `None` when the
+        /// run has no rows, or no row has a cost.
+        pub cost_usd: Option<f64>,
+        /// The run's own summed input tokens; `None` as [`cost_usd`](Self::cost_usd) is.
+        pub input_tokens: Option<i64>,
+        /// The run's own summed output tokens; `None` as [`cost_usd`](Self::cost_usd) is.
+        pub output_tokens: Option<i64>,
+        /// The run's own summed cache-read tokens; `None` as [`cost_usd`](Self::cost_usd) is.
+        pub cache_read_tokens: Option<i64>,
+        /// The run's own summed cache-write tokens; `None` as [`cost_usd`](Self::cost_usd) is.
+        pub cache_write_tokens: Option<i64>,
+        #[serde(skip)]
+        pub extensions: Extensions,
+        #[serde(skip)]
+        pub owner_token: Option<String>,
+        #[serde(skip)]
+        pub lease_until: Option<String>,
+        #[serde(skip)]
+        pub generation: i64,
+    }
 }
 
 impl RunSummary {
@@ -679,94 +683,98 @@ impl WorkflowRun {
     }
 }
 
-/// A workflow step execution record from the database.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct WorkflowRunStep {
-    pub id: String,
-    pub workflow_run_id: String,
-    pub step_name: String,
-    pub role: String,
-    pub can_commit: bool,
-    pub condition_expr: Option<String>,
-    pub status: WorkflowStepStatus,
-    pub child_run_id: Option<String>,
-    pub position: i64,
-    pub started_at: Option<String>,
-    pub ended_at: Option<String>,
-    pub result_text: Option<String>,
-    pub condition_met: Option<bool>,
-    pub iteration: i64,
-    pub parallel_group_id: Option<String>,
-    pub context_out: Option<String>,
-    pub markers_out: Option<String>,
-    pub retry_count: i64,
-    pub gate_type: Option<String>,
-    pub gate_prompt: Option<String>,
-    pub gate_timeout: Option<String>,
-    pub gate_approved_by: Option<String>,
-    pub gate_approved_at: Option<String>,
-    pub gate_feedback: Option<String>,
-    pub structured_output: Option<String>,
-    /// Meaning depends on `role`: for agent rows it is the prior-output file
-    /// (feeds `{{prior_output_file}}`); for `STEP_ROLE_SCRIPT` rows it is the
-    /// host-owned capped stderr log (#183), which must not be restored as a
-    /// prior output. Check `role` before treating this as a prior-output path.
-    pub output_file: Option<String>,
-    pub gate_options: Option<String>,
-    pub gate_selections: Option<String>,
-    pub fan_out_total: Option<i64>,
-    pub fan_out_completed: i64,
-    pub fan_out_failed: i64,
-    pub fan_out_skipped: i64,
-    pub step_error: Option<String>,
-    /// The newest progress a script step reported with a
-    /// [`PROGRESS_MARKER`](crate::constants::PROGRESS_MARKER) line, written at most once per
-    /// [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the step runs.
-    /// Display only: no condition, marker, output or retry reads it. A retry's row, and a
-    /// row reopened on resume, start without one; a step that ended keeps its last value.
-    pub progress: Option<StepProgress>,
-    /// When a script step last printed anything (RFC 3339), written with `progress` at
-    /// most once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the
-    /// step runs. Cleared like `progress`.
-    pub last_output_at: Option<String>,
-    /// The file a script step's attempt ran: the canonical path of a file found through
-    /// the layered lookup, or the worktree path of a `run` found in the worktree as
-    /// written. `None` for other steps and for a script `run` that is a shell command.
-    pub script_file: Option<String>,
-    /// The layer `script_file` was found in: `worktree`, `repo` or `fallback:<i>` (the
-    /// index of the fallback root). Set together with `script_file`.
-    pub script_layer: Option<String>,
-    /// Why this attempt failed, when the failure has a cause of its own, such as an agent
-    /// stopped at its turn limit ([`StepFailureCause::TurnLimit`]). `None` for any other
-    /// failure and for a row that didn't fail. Written with the failed status; a row
-    /// reopened on resume starts without one, and the rows of earlier attempts keep theirs.
-    pub failure_cause: Option<StepFailureCause>,
+runkon_pool::__schema_twin! {
+    /// A workflow step execution record from the database.
+    #[derive(Debug, Clone, Default, Serialize)]
+    pub struct WorkflowRunStep {
+        pub id: String,
+        pub workflow_run_id: String,
+        pub step_name: String,
+        pub role: String,
+        pub can_commit: bool,
+        pub condition_expr: Option<String>,
+        pub status: WorkflowStepStatus,
+        pub child_run_id: Option<String>,
+        pub position: i64,
+        pub started_at: Option<String>,
+        pub ended_at: Option<String>,
+        pub result_text: Option<String>,
+        pub condition_met: Option<bool>,
+        pub iteration: i64,
+        pub parallel_group_id: Option<String>,
+        pub context_out: Option<String>,
+        pub markers_out: Option<String>,
+        pub retry_count: i64,
+        pub gate_type: Option<String>,
+        pub gate_prompt: Option<String>,
+        pub gate_timeout: Option<String>,
+        pub gate_approved_by: Option<String>,
+        pub gate_approved_at: Option<String>,
+        pub gate_feedback: Option<String>,
+        pub structured_output: Option<String>,
+        /// Meaning depends on `role`: for agent rows it is the prior-output file
+        /// (feeds `{{prior_output_file}}`); for `STEP_ROLE_SCRIPT` rows it is the
+        /// host-owned capped stderr log (#183), which must not be restored as a
+        /// prior output. Check `role` before treating this as a prior-output path.
+        pub output_file: Option<String>,
+        pub gate_options: Option<String>,
+        pub gate_selections: Option<String>,
+        pub fan_out_total: Option<i64>,
+        pub fan_out_completed: i64,
+        pub fan_out_failed: i64,
+        pub fan_out_skipped: i64,
+        pub step_error: Option<String>,
+        /// The newest progress a script step reported with a
+        /// [`PROGRESS_MARKER`](crate::constants::PROGRESS_MARKER) line, written at most once per
+        /// [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the step runs.
+        /// Display only: no condition, marker, output or retry reads it. A retry's row, and a
+        /// row reopened on resume, start without one; a step that ended keeps its last value.
+        pub progress: Option<StepProgress>,
+        /// When a script step last printed anything (RFC 3339), written with `progress` at
+        /// most once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the
+        /// step runs. Cleared like `progress`.
+        pub last_output_at: Option<String>,
+        /// The file a script step's attempt ran: the canonical path of a file found through
+        /// the layered lookup, or the worktree path of a `run` found in the worktree as
+        /// written. `None` for other steps and for a script `run` that is a shell command.
+        pub script_file: Option<String>,
+        /// The layer `script_file` was found in: `worktree`, `repo` or `fallback:<i>` (the
+        /// index of the fallback root). Set together with `script_file`.
+        pub script_layer: Option<String>,
+        /// Why this attempt failed, when the failure has a cause of its own, such as an agent
+        /// stopped at its turn limit ([`StepFailureCause::TurnLimit`]). `None` for any other
+        /// failure and for a row that didn't fail. Written with the failed status; a row
+        /// reopened on resume starts without one, and the rows of earlier attempts keep theirs.
+        pub failure_cause: Option<StepFailureCause>,
+    }
 }
 
-/// Why a step attempt failed, when the failure has a cause of its own.
-///
-/// Stored as JSON on the failed step row ([`WorkflowRunStep::failure_cause`]), for example
-/// `{"kind":"turn_limit","turns":40,"limit":40}`, and carried on the run's failure
-/// ([`RunFailureCause::cause`](crate::extensions::RunFailureCause::cause)). New causes may
-/// be added, so match with a wildcard arm.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum StepFailureCause {
-    /// The agent was stopped at its turn limit (the call's `max_turns`).
+runkon_pool::__schema_twin! {
+    /// Why a step attempt failed, when the failure has a cause of its own.
     ///
-    /// The engine retries such a stop once in a row at most: when the next attempt of the
-    /// step stops at the limit too, the step fails with this cause whatever retries are
-    /// left. An attempt that fails for another reason in between starts the count again.
-    TurnLimit {
-        /// The whole turns the runtime counted before it stopped the agent.
-        turns: u32,
-        /// The turn limit in effect. Equal to `turns` with today's runtimes; kept apart
-        /// so the cause keeps its shape if a runtime counts differently.
-        limit: u32,
-    },
+    /// Stored as JSON on the failed step row ([`WorkflowRunStep::failure_cause`]), for example
+    /// `{"kind":"turn_limit","turns":40,"limit":40}`, and carried on the run's failure
+    /// ([`RunFailureCause::cause`](crate::extensions::RunFailureCause::cause)). New causes may
+    /// be added, so match with a wildcard arm.
+    ///
+    /// A client must accept a `kind` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum StepFailureCause {
+        /// The agent was stopped at its turn limit (the call's `max_turns`).
+        ///
+        /// The engine retries such a stop once in a row at most: when the next attempt of the
+        /// step stops at the limit too, the step fails with this cause whatever retries are
+        /// left. An attempt that fails for another reason in between starts the count again.
+        TurnLimit {
+            /// The whole turns the runtime counted before it stopped the agent.
+            turns: u32,
+            /// The turn limit in effect. Equal to `turns` with today's runtimes; kept apart
+            /// so the cause keeps its shape if a runtime counts differently.
+            limit: u32,
+        },
+    }
 }
 
 impl StepFailureCause {
@@ -972,24 +980,26 @@ pub struct RunSuspension {
     pub since: String,
 }
 
-/// Why a run suspended.
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum SuspensionKind {
-    /// It waits for a place in this pool.
-    Pool {
-        #[cfg_attr(feature = "utoipa", schema(value_type = String))]
-        pool: PoolKey,
-    },
-    /// Its tree was paused ([`PauseRequest`]).
-    Paused {
-        /// Who asked for the pause.
-        by: String,
-        /// Why, when they said.
-        #[serde(default)]
-        reason: Option<String>,
-    },
+runkon_pool::__schema_twin! {
+    /// Why a run suspended.
+    ///
+    /// A client must accept a `type` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    pub enum SuspensionKind {
+        /// It waits for a place in this pool.
+        Pool {
+            pool: PoolKey,
+        },
+        /// Its tree was paused ([`PauseRequest`]).
+        Paused {
+            /// Who asked for the pause.
+            by: String,
+            /// Why, when they said.
+            #[serde(default)]
+            reason: Option<String>,
+        },
+    }
 }
 
 impl RunSuspension {
@@ -1330,6 +1340,8 @@ impl UsageTotals {
 /// working time. Stored as `pool`, `external` or `stopped` in the `kind` column.
 ///
 /// Waits for a gate are not recorded here: a gate's own step row holds its times.
+///
+/// A client must accept a value it doesn't know.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

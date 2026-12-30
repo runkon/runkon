@@ -13,6 +13,9 @@ chrono = "0.4"
 # published, and the crates that use it take it as a dev-dependency.
 runkon-sql-check = { path = "../runkon-sql-check" }
 rusqlite = { version = "0.32", features = ["bundled", "trace"] }
+# For `openapi`, the checks of the OpenAPI schemas.
+serde = "1"
+serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -24,5 +27,4 @@ runkon-flow = { path = "../runkon-flow", features = ["test-utils"] }
 runkon-pool = { path = "../runkon-pool" }
 # For tests/queue_store_conformance.rs, which builds the queue conformance suite here.
 runkon-queue = { path = "../runkon-queue" }
-serde_json = "1"
 ulid = "1"

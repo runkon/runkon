@@ -1,13 +1,21 @@
-//! The types a web API shows or takes have OpenAPI schemas (`utoipa` feature).
+//! The types a web API shows or takes have OpenAPI schemas (`utoipa` feature), with the
+//! shapes a generated client needs, and their JSON is what it was (#505).
+
+use std::path::Path;
 
 use runkon_ops::{
     Added, AnswerGate, BaseConflictCleared, BeingFixedCleared, CancelRun, Cancelled, CapacityReset,
-    CapacitySet, Changes, ClaimView, GateAnswered, GateView, HolderView, HoldsDropped, IdKind,
-    ItemChanged, ItemFilter, ItemView, MarkBeingFixed, MoveItems, Moved, NeedsPerson, NoAdd,
-    PauseRequest, PauseRun, Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId,
-    RemoveItems, Removed, ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunPaused, RunResumed,
-    RunnerView, SetAfter, SetCapacity, StopAsked, StopCancelled, Topic,
+    CapacitySet, Changes, ClaimView, FanOutView, GateAnswerView, GateAnswered, GateChoice,
+    GateDecision, GateView, HolderView, HoldsDropped, IdKind, ItemChanged, ItemFilter, ItemView,
+    MarkBeingFixed, MoveItems, Moved, NeedsPerson, NextWait, NoAdd, PauseRequest, PauseRun,
+    Paused, PoolRef, PoolView, QueueView, Refusal, RefusalCode, RefusedId, RemoveItems, Removed,
+    ResumeRun, Resumed, RetryItem, RunDetail, RunPage, RunPaused, RunQuery, RunResumed, RunView,
+    RunnerView, SetAfter, SetCapacity, StepGate, StepView, StopAsked, StopCancelled, Topic,
 };
+use runkon_test_support::openapi::{
+    assert_lint_clean, assert_lists_every_type, assert_wire, resolve,
+};
+use serde_json::{json, Value};
 use utoipa::openapi::schema::Schema;
 use utoipa::openapi::RefOr;
 use utoipa::{OpenApi, ToSchema};
@@ -52,8 +60,223 @@ use utoipa::{OpenApi, ToSchema};
     ResumeRun,
     PauseRun,
     RunPaused,
+    RunQuery,
+    RunView,
+    StepView,
+    StepGate,
+    FanOutView,
+    GateChoice,
+    GateAnswerView,
+    GateDecision,
+    NextWait,
 )))]
 struct Api;
+
+/// The description of every ops type with a schema: [`Api`], and the types generic over the
+/// host's detail, which are named without it (`ItemView`), with [`TicketDetail`].
+fn api() -> Value {
+    let mut api = serde_json::to_value(Api::openapi()).unwrap();
+    let components = api["components"]["schemas"].as_object_mut().unwrap();
+    for schemas in [
+        schemas_of::<QueueView<TicketDetail>>(),
+        schemas_of::<Added<TicketDetail>>(),
+        schemas_of::<Removed<TicketDetail>>(),
+        schemas_of::<ItemChanged<TicketDetail>>(),
+        schemas_of::<BeingFixedCleared<TicketDetail>>(),
+        schemas_of::<BaseConflictCleared<TicketDetail>>(),
+        schemas_of::<NeedsPerson<TicketDetail>>(),
+        schemas_of::<RunResumed<TicketDetail>>(),
+    ] {
+        for (name, schema) in schemas.as_object().unwrap() {
+            components.insert(name.clone(), schema.clone());
+        }
+    }
+    api
+}
+
+/// `schemas` (a map of schemas by name) as a description, to follow its `$ref`s.
+fn as_api(schemas: &Value) -> Value {
+    json!({ "components": { "schemas": schemas } })
+}
+
+#[test]
+fn the_schemas_have_the_shapes_a_generated_client_needs() {
+    // `NoAdd` is an empty enum, `enum: []`: no value matches it, so there is no value a
+    // client could have to accept, and the lint skips it.
+    assert_lint_clean(&api());
+}
+
+#[test]
+fn the_description_has_every_type_with_a_schema() {
+    assert_lists_every_type(&api(), &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+}
+
+#[test]
+fn a_next_wait_is_a_named_variant_per_for_with_a_discriminator() {
+    let api = api();
+    let next = &api["components"]["schemas"]["NextWait"];
+    let reference = |name: &str| format!("#/components/schemas/{name}");
+    let variants = [
+        ("gate", "NextWaitGate"),
+        ("paused", "NextWaitPaused"),
+        ("engine", "NextWaitEngine"),
+        ("runner", "NextWaitRunner"),
+        ("runner_stopped", "NextWaitRunnerStopped"),
+        ("host", "NextWaitHost"),
+    ];
+    let one_of: Vec<Value> = variants
+        .iter()
+        .map(|(_, name)| json!({ "$ref": reference(name) }))
+        .collect();
+    assert_eq!(next["oneOf"], Value::Array(one_of));
+    let mapping: serde_json::Map<String, Value> = variants
+        .iter()
+        .map(|(value, name)| (value.to_string(), json!(reference(name))))
+        .collect();
+    assert_eq!(
+        next["discriminator"],
+        json!({ "propertyName": "for", "mapping": mapping })
+    );
+    assert!(next["description"]
+        .as_str()
+        .unwrap()
+        .contains("A client must accept a `for` it doesn't know."));
+    for (value, name) in variants {
+        let variant = resolve(&api, &reference(name));
+        assert_eq!(variant["properties"]["for"]["enum"], json!([value]), "{name}");
+    }
+}
+
+#[test]
+fn the_json_of_each_next_wait_is_as_before() {
+    let api = api();
+    assert_wire(
+        &api,
+        "NextWait",
+        &NextWait::Gate {
+            run_id: "run-1".into(),
+            step_id: "step-1".into(),
+        },
+        json!({ "for": "gate", "run_id": "run-1", "step_id": "step-1" }),
+    );
+    for (value, wire) in [
+        (NextWait::Paused, "paused"),
+        (NextWait::Engine, "engine"),
+        (NextWait::Runner, "runner"),
+        (NextWait::RunnerStopped, "runner_stopped"),
+        (NextWait::Host, "host"),
+    ] {
+        assert_wire(&api, "NextWait", &value, json!({ "for": wire }));
+    }
+}
+
+/// A run's JSON, as [`RunView`] writes it.
+fn run_json() -> Value {
+    json!({
+        "id": "run-1",
+        "workflow_name": "ship",
+        "workflow_title": null,
+        "label": "ship",
+        "status": "waiting",
+        "parent_run_id": null,
+        "started_at": "2026-01-02T03:04:05Z",
+        "ended_at": null,
+        "error": null,
+        "result_summary": null,
+        "waiting_on": null,
+        "pause": null,
+        "dry_run": false,
+        "trigger": "manual",
+        "iteration": 0,
+        "total_duration_ms": null,
+        "has_definition_snapshot": true,
+        "held": false,
+    })
+}
+
+/// An item's JSON, as [`ItemView`] writes it with a [`TicketDetail`].
+fn item_json() -> Value {
+    json!({
+        "id": "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+        "position": 1,
+        "label": "Fix the build",
+        "link": null,
+        "phases": ["build"],
+        "phase": { "state": "pending" },
+        "next_phase": "build",
+        "depends_on": [],
+        "after": null,
+        "park": null,
+        "base_conflict": null,
+        "send_backs": [],
+        "claim": null,
+        "attempts": [],
+        "max_attempts": 3,
+        "created_at": "2026-01-02T03:04:05Z",
+        "updated_at": "2026-01-02T03:04:05Z",
+        "wait": null,
+        "detail": { "repo": "shop", "number": 7 },
+    })
+}
+
+#[test]
+fn the_json_of_each_run_resumed_is_as_before() {
+    let api = api();
+    for wire in [
+        json!({
+            "by": "runner",
+            "changed": { "item": item_json(), "runner_live": true },
+        }),
+        json!({ "by": "host", "run": run_json() }),
+        json!({ "by": "pause_taken_back", "run": run_json() }),
+        json!({ "by": "unpaused", "run": run_json(), "item": "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
+    ] {
+        // The views can't be built outside the crate: read the value from its JSON, which
+        // assert_wire writes again and checks against the schema.
+        let value: RunResumed<TicketDetail> = serde_json::from_value(wire.clone()).unwrap();
+        assert_wire(&api, "RunResumed", &value, wire);
+    }
+}
+
+#[test]
+fn a_phase_left_out_is_a_plain_ref_outside_required() {
+    let api = api();
+    assert_wire(
+        &api,
+        "SetAfter",
+        &SetAfter::on("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+        json!({ "other": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "option": null }),
+    );
+    assert_wire(
+        &api,
+        "SetAfter",
+        &SetAfter::on("01ARZ3NDEKTSV4RRFFQ69G5FAV").at_phase("review"),
+        json!({ "other": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "option": null, "phase": "review" }),
+    );
+    let set_after = &api["components"]["schemas"]["SetAfter"];
+    let phase = &set_after["properties"]["phase"];
+    assert_eq!(phase["$ref"], "#/components/schemas/PhaseName", "{phase}");
+    assert!(phase.get("oneOf").is_none() && phase.get("anyOf").is_none(), "{phase}");
+    let required = set_after["required"].as_array().cloned().unwrap_or_default();
+    assert!(!required.contains(&json!("phase")), "{set_after}");
+}
+
+#[test]
+fn an_option_written_as_null_is_any_of_its_schema_or_null() {
+    let api = api();
+    assert_wire(
+        &api,
+        "RetryItem",
+        &RetryItem::default(),
+        json!({ "option": null }),
+    );
+    let option = &api["components"]["schemas"]["RetryItem"]["properties"]["option"];
+    assert_eq!(
+        option["anyOf"],
+        json!([{ "$ref": "#/components/schemas/RetryOption" }, { "type": "null" }]),
+        "{option}"
+    );
+}
 
 /// Every `$ref` in `json`.
 fn refs<'a>(json: &'a serde_json::Value, found: &mut Vec<&'a str>) {
@@ -299,12 +522,44 @@ fn a_resume_result_is_the_runners_or_the_hosts() {
         let name = target.trim_start_matches("#/components/schemas/");
         assert!(schemas[name].is_object(), "{target} leads nowhere");
     }
-    let variants = schemas["RunResumed"]["oneOf"].as_array().unwrap();
+    // Each variant is a named schema: follow the `$ref`s of the `oneOf`.
+    let api = as_api(&schemas);
+    let variants: Vec<&Value> = schemas["RunResumed"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|branch| resolve(&api, branch["$ref"].as_str().unwrap()))
+        .collect();
     let tags: Vec<Option<&str>> = variants
         .iter()
         .map(|variant| variant["properties"]["by"]["enum"][0].as_str())
         .collect();
-    assert_eq!(tags, [Some("runner"), Some("host")]);
+    assert_eq!(
+        tags,
+        [
+            Some("runner"),
+            Some("host"),
+            Some("pause_taken_back"),
+            Some("unpaused")
+        ]
+    );
+    let reference = |name: &str| format!("#/components/schemas/{name}");
+    assert_eq!(
+        schemas["RunResumed"]["discriminator"],
+        json!({
+            "propertyName": "by",
+            "mapping": {
+                "runner": reference("RunResumedRunner"),
+                "host": reference("RunResumedHost"),
+                "pause_taken_back": reference("RunResumedPauseTakenBack"),
+                "unpaused": reference("RunResumedUnpaused"),
+            },
+        })
+    );
+    assert!(schemas["RunResumed"]["description"]
+        .as_str()
+        .unwrap()
+        .contains("A client must accept a `by` it doesn't know."));
     assert_eq!(
         variants[0]["properties"]["changed"]["$ref"],
         "#/components/schemas/ItemChanged"
@@ -325,7 +580,7 @@ fn a_resume_result_is_the_runners_or_the_hosts() {
 }
 
 /// A host's detail.
-#[derive(serde::Serialize, utoipa::ToSchema)]
+#[derive(serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[allow(dead_code)]
 struct TicketDetail {
     repo: String,

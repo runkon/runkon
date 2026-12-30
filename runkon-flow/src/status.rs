@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 /// Status of a workflow run.
+///
+/// A client must accept a value it doesn't know.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +126,8 @@ impl WorkflowRunStatus {
 }
 
 /// Status of a single workflow step execution.
+///
+/// A client must accept a value it doesn't know.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

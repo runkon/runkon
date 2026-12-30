@@ -50,117 +50,128 @@ pub struct PhaseLaunch {
     pub inputs: HashMap<String, String>,
 }
 
-/// The host's answer to an admission check.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "admission", rename_all = "snake_case")]
-pub enum Admission {
-    /// The agent may claim the item.
-    Admitted,
-    /// Not now.
-    Held {
-        /// When to ask again, if the host knows.
-        until: Option<DateTime<Utc>>,
-        /// Why, in the host's words (a usage limit, a budget).
-        reason: String,
-    },
-}
-
-/// The host's answer to [`QueueHost::may_start`]: whether the runner may start an item's
-/// phase now.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "gate", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum StartGate {
-    /// The item may start once its pool has a place for it.
-    Go,
-    /// Skip this item this poll, with no claim, no attempt and no effect on other items or
-    /// the pool. It keeps its place in the queue's order, and is asked about again next
-    /// poll.
-    NotYet {
-        /// Why, in the host's words. [`Runner::start_holds`](crate::Runner::start_holds)
-        /// reports it, for [`WaitFacts::host_hold`](crate::WaitFacts::host_hold).
-        reason: String,
-    },
-}
-
-/// The host's answer to [`QueueHost::run_ended`] and [`QueueHost::run_missing`]: what the
-/// runner does with an item whose phase's run ended or is missing.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "verdict", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum RunVerdict {
-    /// What the runner does on its own: move the item on when the run completed, fail the
-    /// phase (and run it again up to the item's `max_attempts`) when it failed, was
-    /// cancelled or is missing, and park the item as
-    /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with the kind `stopped`
-    /// when it stopped.
-    Default,
-    /// Move the item to its next phase, or finish it, whatever the run's status.
-    Advance {
-        /// Text for people about the ending, such as what a check looked at or assumed.
-        /// Stored with the result when the phase is
-        /// [remembered](PhaseDef::remembered()) and the run completed, and ignored
-        /// otherwise, or when `remember` is false. The queue never acts on it.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-        /// Whether a [remembered](PhaseDef::remembered()) phase keeps this ending. `true`
-        /// when absent from JSON.
-        ///
-        /// `false` is for a completed run that gave no answer worth keeping, such as a check
-        /// that ended without a verdict. The item moves on, but nothing is stored and `note`
-        /// is dropped, so the same input runs the phase next time. A result stored earlier
-        /// stays as it was, and is still reused while its fingerprint matches.
-        ///
-        /// It changes nothing in a phase that isn't remembered, or for a run that didn't
-        /// complete: neither stores anything.
-        #[serde(default = "default_true", skip_serializing_if = "is_true")]
-        remember: bool,
-    },
-    /// Park the item for a person, as
-    /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason` as its
-    /// `message`. The phase keeps its run and no attempt is recorded.
-    Park {
-        /// The host's label for the request, such as `already_fixed` or `hold_merge`, so
-        /// it can offer the right action without parsing `reason`.
-        kind: String,
-        /// What the person is told.
-        reason: String,
-    },
-    /// Park the item as failed, as [`ParkReason::Failed`](crate::ParkReason::Failed), with
-    /// no retry. The phase keeps its run and no attempt is recorded.
-    Fail {
-        /// What went wrong.
-        error: String,
-    },
-    /// The run will come back (a resume the host will do): keep the item in this phase
-    /// with its claim and place, start no other run, count no attempt, and ask again at
-    /// every poll while the run stays ended.
-    Wait,
-    /// Send the item back to the earlier phase `phase`, where it waits with no run and is
-    /// never parked on the way. The item gets a [`SendBack`](crate::SendBack) record of
-    /// `reason`, with the phase it came from, this run and the time, on its
-    /// [`send_backs`](crate::QueueItem::send_backs), which the host hands to the phase's
-    /// next run. The item's place and claim are given back, no attempt is counted, the
-    /// earlier phase starts with fresh attempts, the item keeps its position, and the phases
-    /// that run again reuse no [remembered](PhaseDef::remembered()) result on this pass.
-    /// Nothing is stored for this run's ending. A [`QueueEvent::ItemSentBack`] reports it.
+runkon_pool::__schema_twin! {
+    /// The host's answer to an admission check.
     ///
-    /// `phase` must be one of the item's phases and come before the current one, and
-    /// `reason`'s kind and text must not be empty. Otherwise the item is parked as
-    /// [`ParkReason::Failed`](crate::ParkReason::Failed) with the error
-    /// ([`QueueError::InvalidSendBack`]'s text). Past the phase's
-    /// [`max_send_backs`](PhaseDef::max_send_backs) the item is parked for a person instead,
-    /// as [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason`'s kind
-    /// and text. See [`send_back`](crate::send_back).
-    SendBack {
-        /// The earlier phase the item goes back to.
-        phase: PhaseName,
-        /// Why, which the record keeps.
-        reason: SendBackReason,
-    },
+    /// A client must accept an `admission` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "admission", rename_all = "snake_case")]
+    pub enum Admission {
+        /// The agent may claim the item.
+        Admitted,
+        /// Not now.
+        Held {
+            /// When to ask again, if the host knows.
+            until: Option<DateTime<Utc>>,
+            /// Why, in the host's words (a usage limit, a budget).
+            reason: String,
+        },
+    }
+}
+
+runkon_pool::__schema_twin! {
+    /// The host's answer to [`QueueHost::may_start`]: whether the runner may start an item's
+    /// phase now.
+    ///
+    /// A client must accept a `gate` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "gate", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum StartGate {
+        /// The item may start once its pool has a place for it.
+        Go,
+        /// Skip this item this poll, with no claim, no attempt and no effect on other items
+        /// or the pool. It keeps its place in the queue's order, and is asked about again
+        /// next poll.
+        NotYet {
+            /// Why, in the host's words. [`Runner::start_holds`](crate::Runner::start_holds)
+            /// reports it, for [`WaitFacts::host_hold`](crate::WaitFacts::host_hold).
+            reason: String,
+        },
+    }
+}
+
+runkon_pool::__schema_twin! {
+    /// The host's answer to [`QueueHost::run_ended`] and [`QueueHost::run_missing`]: what the
+    /// runner does with an item whose phase's run ended or is missing.
+    ///
+    /// A client must accept a `verdict` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "verdict", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum RunVerdict {
+        /// What the runner does on its own: move the item on when the run completed, fail
+        /// the phase (and run it again up to the item's `max_attempts`) when it failed, was
+        /// cancelled or is missing, and park the item as
+        /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with the kind
+        /// `stopped` when it stopped.
+        Default,
+        /// Move the item to its next phase, or finish it, whatever the run's status.
+        Advance {
+            /// Text for people about the ending, such as what a check looked at or assumed.
+            /// Stored with the result when the phase is
+            /// [remembered](PhaseDef::remembered()) and the run completed, and ignored
+            /// otherwise, or when `remember` is false. The queue never acts on it.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            note: Option<String>,
+            /// Whether a [remembered](PhaseDef::remembered()) phase keeps this ending.
+            /// `true` when absent from JSON.
+            ///
+            /// `false` is for a completed run that gave no answer worth keeping, such as a
+            /// check that ended without a verdict. The item moves on, but nothing is stored
+            /// and `note` is dropped, so the same input runs the phase next time. A result
+            /// stored earlier stays as it was, and is still reused while its fingerprint
+            /// matches.
+            ///
+            /// It changes nothing in a phase that isn't remembered, or for a run that didn't
+            /// complete: neither stores anything.
+            #[serde(default = "default_true", skip_serializing_if = "is_true")]
+            remember: bool,
+        },
+        /// Park the item for a person, as
+        /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason` as its
+        /// `message`. The phase keeps its run and no attempt is recorded.
+        Park {
+            /// The host's label for the request, such as `already_fixed` or `hold_merge`, so
+            /// it can offer the right action without parsing `reason`.
+            kind: String,
+            /// What the person is told.
+            reason: String,
+        },
+        /// Park the item as failed, as [`ParkReason::Failed`](crate::ParkReason::Failed),
+        /// with no retry. The phase keeps its run and no attempt is recorded.
+        Fail {
+            /// What went wrong.
+            error: String,
+        },
+        /// The run will come back (a resume the host will do): keep the item in this phase
+        /// with its claim and place, start no other run, count no attempt, and ask again at
+        /// every poll while the run stays ended.
+        Wait,
+        /// Send the item back to the earlier phase `phase`, where it waits with no run and
+        /// is never parked on the way. The item gets a [`SendBack`](crate::SendBack) record
+        /// of `reason`, with the phase it came from, this run and the time, on its
+        /// [`send_backs`](crate::QueueItem::send_backs), which the host hands to the phase's
+        /// next run. The item's place and claim are given back, no attempt is counted, the
+        /// earlier phase starts with fresh attempts, the item keeps its position, and the
+        /// phases that run again reuse no [remembered](PhaseDef::remembered()) result on
+        /// this pass. Nothing is stored for this run's ending. A
+        /// [`QueueEvent::ItemSentBack`] reports it.
+        ///
+        /// `phase` must be one of the item's phases and come before the current one, and
+        /// `reason`'s kind and text must not be empty. Otherwise the item is parked as
+        /// [`ParkReason::Failed`](crate::ParkReason::Failed) with the error
+        /// ([`QueueError::InvalidSendBack`]'s text). Past the phase's
+        /// [`max_send_backs`](PhaseDef::max_send_backs) the item is parked for a person
+        /// instead, as [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with
+        /// `reason`'s kind and text. See [`send_back`](crate::send_back).
+        SendBack {
+            /// The earlier phase the item goes back to.
+            phase: PhaseName,
+            /// Why, which the record keeps.
+            reason: SendBackReason,
+        },
+    }
 }
 
 impl RunVerdict {
@@ -212,79 +223,85 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
-/// The host's answer to [`QueueHost::start_failed`]: what the runner does with an item whose
-/// phase's run could not be started.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "verdict", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum StartVerdict {
-    /// What the runner does on its own: count the failure, try again, and park the item once
-    /// the count reaches its `max_attempts`.
+runkon_pool::__schema_twin! {
+    /// The host's answer to [`QueueHost::start_failed`]: what the runner does with an item
+    /// whose phase's run could not be started.
     ///
-    /// With no run created, the failure is an attempt of the item like any other. Failed
-    /// starts of a created run have a count of their own
-    /// ([`StartTries::failed`](crate::StartTries::failed)), apart from the item's attempts;
-    /// at the limit the item is parked as [`ParkReason::Failed`](crate::ParkReason::Failed).
-    Default,
-    /// Park the item as failed now, as [`ParkReason::Failed`](crate::ParkReason::Failed). No
-    /// attempt is recorded.
-    Fail {
-        /// What went wrong.
-        error: String,
-    },
-    /// Park the item for a person now, as
-    /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason` as its
-    /// `message`. No attempt is recorded.
-    Park {
-        /// The host's label for the request, so it can offer the right action without
-        /// parsing `reason`.
-        kind: String,
-        /// What the person is told.
-        reason: String,
-    },
-    /// Go on without the phase: move the item to its next phase, or finish it. Nothing is
-    /// stored for a [remembered](PhaseDef::remembered()) phase.
-    Skip {
-        /// Text for people about why the item goes on. Logged, and carried by
-        /// [`QueueEvent::PhaseSkipped`]; not stored.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        note: Option<String>,
-    },
+    /// A client must accept a `verdict` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "verdict", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum StartVerdict {
+        /// What the runner does on its own: count the failure, try again, and park the item
+        /// once the count reaches its `max_attempts`.
+        ///
+        /// With no run created, the failure is an attempt of the item like any other. Failed
+        /// starts of a created run have a count of their own
+        /// ([`StartTries::failed`](crate::StartTries::failed)), apart from the item's
+        /// attempts; at the limit the item is parked as
+        /// [`ParkReason::Failed`](crate::ParkReason::Failed).
+        Default,
+        /// Park the item as failed now, as [`ParkReason::Failed`](crate::ParkReason::Failed).
+        /// No attempt is recorded.
+        Fail {
+            /// What went wrong.
+            error: String,
+        },
+        /// Park the item for a person now, as
+        /// [`ParkReason::NeedsPerson`](crate::ParkReason::NeedsPerson) with `reason` as its
+        /// `message`. No attempt is recorded.
+        Park {
+            /// The host's label for the request, so it can offer the right action without
+            /// parsing `reason`.
+            kind: String,
+            /// What the person is told.
+            reason: String,
+        },
+        /// Go on without the phase: move the item to its next phase, or finish it. Nothing
+        /// is stored for a [remembered](PhaseDef::remembered()) phase.
+        Skip {
+            /// Text for people about why the item goes on. Logged, and carried by
+            /// [`QueueEvent::PhaseSkipped`]; not stored.
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            note: Option<String>,
+        },
+    }
 }
 
-/// How the runner starts a phase's run: what a host passes to the engine.
-///
-/// [`apply`](Self::apply) sets the engine's fields on the run's
-/// [`WorkflowExecConfig`], so a host's [`QueueHost::start_run`] is: build the run's
-/// execution state, call `start.apply(&mut state.exec_config)`, and run it with
-/// `FlowEngine::run` in a new process or thread.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct RunStart {
-    /// The workflow and inputs (the host's [`launch`](QueueHost::launch) with
-    /// [`prepare`](QueueHost::prepare)'s inputs merged over them).
-    pub launch: PhaseLaunch,
-    /// The item's place, which the run takes over when it starts
-    /// ([`WorkflowExecConfig::start_place`]): set for a phase that
-    /// [runs agents](PhaseDef::runs_agents), so the run holds the item's place.
-    pub start_place: Option<Place>,
-    /// The pool the run's agent steps use ([`WorkflowExecConfig::agent_pool`]): the
-    /// item's [pool](QueueHost::pool) for a phase that runs agents (`check` for a check).
-    /// For any other phase it is [`NO_AGENT_POOL`](runkon_flow::types::NO_AGENT_POOL), an
-    /// empty key that names no pool: the agent steps take no place beyond the one the item
-    /// holds. The runner never passes `None`, which means the engine's agent pool.
-    pub agent_pool: Option<PoolKey>,
-    /// The priority the run's pool waits rank by ([`WorkflowExecConfig::pool_priority`]):
-    /// the host's [`pool_priority`](QueueHost::pool_priority) for the item and the phase
-    /// it starts (the item's position by default).
-    pub pool_priority: i64,
-    /// The item's place, which the run gives back while it waits at a gate for a person
-    /// ([`WorkflowExecConfig::gate_place`]): set for a phase that
-    /// [yields at gates](PhaseDef::yields_at_gates), unless the host
-    /// [exempts](QueueHost::keeps_place_at_gates) the item.
-    #[serde(default)]
-    pub gate_place: Option<GatePlace>,
+runkon_pool::__schema_twin! {
+    /// How the runner starts a phase's run: what a host passes to the engine.
+    ///
+    /// [`apply`](Self::apply) sets the engine's fields on the run's
+    /// [`WorkflowExecConfig`], so a host's [`QueueHost::start_run`] is: build the run's
+    /// execution state, call `start.apply(&mut state.exec_config)`, and run it with
+    /// `FlowEngine::run` in a new process or thread.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RunStart {
+        /// The workflow and inputs (the host's [`launch`](QueueHost::launch) with
+        /// [`prepare`](QueueHost::prepare)'s inputs merged over them).
+        pub launch: PhaseLaunch,
+        /// The item's place, which the run takes over when it starts
+        /// ([`WorkflowExecConfig::start_place`]): set for a phase that
+        /// [runs agents](PhaseDef::runs_agents), so the run holds the item's place.
+        pub start_place: Option<Place>,
+        /// The pool the run's agent steps use ([`WorkflowExecConfig::agent_pool`]): the
+        /// item's [pool](QueueHost::pool) for a phase that runs agents (`check` for a check).
+        /// For any other phase it is [`NO_AGENT_POOL`](runkon_flow::types::NO_AGENT_POOL), an
+        /// empty key that names no pool: the agent steps take no place beyond the one the
+        /// item holds. The runner never passes `None`, which means the engine's agent pool.
+        pub agent_pool: Option<PoolKey>,
+        /// The priority the run's pool waits rank by
+        /// ([`WorkflowExecConfig::pool_priority`]): the host's
+        /// [`pool_priority`](QueueHost::pool_priority) for the item and the phase it starts
+        /// (the item's position by default).
+        pub pool_priority: i64,
+        /// The item's place, which the run gives back while it waits at a gate for a person
+        /// ([`WorkflowExecConfig::gate_place`]): set for a phase that
+        /// [yields at gates](PhaseDef::yields_at_gates), unless the host
+        /// [exempts](QueueHost::keeps_place_at_gates) the item.
+        #[serde(default)]
+        pub gate_place: Option<GatePlace>,
+    }
 }
 
 impl RunStart {
@@ -297,58 +314,62 @@ impl RunStart {
     }
 }
 
-/// Why the runner resumes a run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "reason", rename_all = "snake_case")]
-pub enum ResumeReason {
-    /// The run suspended on a full pool, and the runner granted it a place there; the run
-    /// takes it at its waiting step.
-    Granted {
-        /// The pool.
-        pool: PoolKey,
-    },
-    /// The run's engine died (its lease ran out while it was running); the run was marked
-    /// `needs_resume`.
-    Died,
-    /// A person retried the item's phase choosing to resume its run, from `step` or from
-    /// the step that stopped it.
-    Retried {
-        /// The step to resume from; `None` re-runs the step that stopped the run.
-        step: Option<String>,
-    },
-    /// A person resumed the paused run (`RunOps::resume`, which cleared its pause request);
-    /// it goes on from the step it paused before.
-    Unpaused,
+runkon_pool::__schema_twin! {
+    /// Why the runner resumes a run.
+    ///
+    /// A client must accept a `reason` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "reason", rename_all = "snake_case")]
+    pub enum ResumeReason {
+        /// The run suspended on a full pool, and the runner granted it a place there; the
+        /// run takes it at its waiting step.
+        Granted {
+            /// The pool.
+            pool: PoolKey,
+        },
+        /// The run's engine died (its lease ran out while it was running); the run was
+        /// marked `needs_resume`.
+        Died,
+        /// A person retried the item's phase choosing to resume its run, from `step` or from
+        /// the step that stopped it.
+        Retried {
+            /// The step to resume from; `None` re-runs the step that stopped the run.
+            step: Option<String>,
+        },
+        /// A person resumed the paused run (`RunOps::resume`, which cleared its pause
+        /// request); it goes on from the step it paused before.
+        Unpaused,
+    }
 }
 
-/// How the runner resumes a run: what a host passes to the engine.
-///
-/// The runner always names the **root** of a run tree: resume it with
-/// `FlowEngine::resume`, which resumes the suspended or dead descendant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct RunResume {
-    /// Why.
-    pub reason: ResumeReason,
-    /// The priority the run's pool waits rank by: the host's
-    /// [`pool_priority`](QueueHost::pool_priority) for its item and the phase the item is in
-    /// (the item's position by default). A run whose gate was answered resumes with its
-    /// item's position, without asking the host. A run of no item resumes with the priority
-    /// it waited with, or 0 after its engine died.
-    pub pool_priority: i64,
-    /// The pool the run's agent steps use, as in [`RunStart::agent_pool`]: the item's pool
-    /// for a phase that runs agents, and
-    /// [`NO_AGENT_POOL`](runkon_flow::types::NO_AGENT_POOL) for any other phase. `None` for a
-    /// run that belongs to no item: its agent steps use the engine's agent pool.
-    pub agent_pool: Option<PoolKey>,
-    /// A place the run takes over when it resumes: the item's place, when a person
-    /// retried a phase that runs agents by resuming its run.
-    pub start_place: Option<Place>,
-    /// The item's place, which the run gives back while it waits at a gate for a person, as
-    /// in [`RunStart::gate_place`].
-    #[serde(default)]
-    pub gate_place: Option<GatePlace>,
+runkon_pool::__schema_twin! {
+    /// How the runner resumes a run: what a host passes to the engine.
+    ///
+    /// The runner always names the **root** of a run tree: resume it with
+    /// `FlowEngine::resume`, which resumes the suspended or dead descendant.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RunResume {
+        /// Why.
+        pub reason: ResumeReason,
+        /// The priority the run's pool waits rank by: the host's
+        /// [`pool_priority`](QueueHost::pool_priority) for its item and the phase the item is
+        /// in (the item's position by default). A run whose gate was answered resumes with
+        /// its item's position, without asking the host. A run of no item resumes with the
+        /// priority it waited with, or 0 after its engine died.
+        pub pool_priority: i64,
+        /// The pool the run's agent steps use, as in [`RunStart::agent_pool`]: the item's
+        /// pool for a phase that runs agents, and
+        /// [`NO_AGENT_POOL`](runkon_flow::types::NO_AGENT_POOL) for any other phase. `None`
+        /// for a run that belongs to no item: its agent steps use the engine's agent pool.
+        pub agent_pool: Option<PoolKey>,
+        /// A place the run takes over when it resumes: the item's place, when a person
+        /// retried a phase that runs agents by resuming its run.
+        pub start_place: Option<Place>,
+        /// The item's place, which the run gives back while it waits at a gate for a person,
+        /// as in [`RunStart::gate_place`].
+        #[serde(default)]
+        pub gate_place: Option<GatePlace>,
+    }
 }
 
 impl RunResume {

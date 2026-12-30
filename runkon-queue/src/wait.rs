@@ -39,61 +39,65 @@ use crate::phase::PhaseName;
 use crate::runner_store::Pause;
 use crate::state::{PhaseState, PhaseStep};
 
-/// What an item waits for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "wait", rename_all = "snake_case")]
-pub enum Wait {
-    /// A person must act.
-    Person(PersonRequest),
-    /// Parked, but someone is fixing the cause until the mark runs out.
-    BeingFixed(BeingFixed),
-    /// Things it depends on that aren't done.
-    Blocker {
-        /// The open blockers.
-        blockers: Vec<Blocker>,
-    },
-    /// Another item it holds on.
-    After {
-        /// The other item.
-        item: ItemId,
-        /// The phase the hold keeps back, when it names one ([`After::phase`](crate::After::phase));
-        /// `None` for a hold on whichever phase the item starts next.
-        #[serde(default)]
-        phase: Option<PhaseName>,
-    },
-    /// Merging the new base into the item's work conflicts; the host's merge resolves it at
-    /// the item's turn, with no person. The item keeps its place and its turn.
-    BaseConflict(BaseConflict),
-    /// The runner is paused ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)),
-    /// so it doesn't start the item's next phase.
-    Paused {
-        /// Why, in the host's words.
-        reason: String,
-        /// When the pause was set.
-        since: DateTime<Utc>,
-    },
-    /// A person paused the run of the item's phase: the item keeps its phase, gives back
-    /// its place, and waits until the run is resumed. Not a park.
-    RunPaused(RunPause),
-    /// The host doesn't let the item start its next phase yet
-    /// ([`QueueHost::may_start`](crate::QueueHost::may_start)).
-    Host {
-        /// Why, in the host's words.
-        reason: String,
-    },
-    /// A place in a pool.
-    Slot {
-        /// The pool.
-        pool: PoolKey,
-        /// Its place among the pool's waiters (1 is next), or `None` when it hasn't joined
-        /// them yet.
-        place_in_line: Option<usize>,
-    },
-    /// The runner that starts items is stopped.
-    RunnerStopped,
-    /// Agent work is held (a usage limit).
-    UsageHold(UsageHold),
+runkon_pool::__schema_twin! {
+    /// What an item waits for.
+    ///
+    /// A client must accept a `wait` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "wait", rename_all = "snake_case")]
+    pub enum Wait {
+        /// A person must act.
+        Person(PersonRequest),
+        /// Parked, but someone is fixing the cause until the mark runs out.
+        BeingFixed(BeingFixed),
+        /// Things it depends on that aren't done.
+        Blocker {
+            /// The open blockers.
+            blockers: Vec<Blocker>,
+        },
+        /// Another item it holds on.
+        After {
+            /// The other item.
+            item: ItemId,
+            /// The phase the hold keeps back, when it names one
+            /// ([`After::phase`](crate::After::phase)); `None` for a hold on whichever phase
+            /// the item starts next.
+            #[serde(default)]
+            phase: Option<PhaseName>,
+        },
+        /// Merging the new base into the item's work conflicts; the host's merge resolves it
+        /// at the item's turn, with no person. The item keeps its place and its turn.
+        BaseConflict(BaseConflict),
+        /// The runner is paused ([`RunnerStore::set_paused`](crate::RunnerStore::set_paused)),
+        /// so it doesn't start the item's next phase.
+        Paused {
+            /// Why, in the host's words.
+            reason: String,
+            /// When the pause was set.
+            since: DateTime<Utc>,
+        },
+        /// A person paused the run of the item's phase: the item keeps its phase, gives back
+        /// its place, and waits until the run is resumed. Not a park.
+        RunPaused(RunPause),
+        /// The host doesn't let the item start its next phase yet
+        /// ([`QueueHost::may_start`](crate::QueueHost::may_start)).
+        Host {
+            /// Why, in the host's words.
+            reason: String,
+        },
+        /// A place in a pool.
+        Slot {
+            /// The pool.
+            pool: PoolKey,
+            /// Its place among the pool's waiters (1 is next), or `None` when it hasn't
+            /// joined them yet.
+            place_in_line: Option<usize>,
+        },
+        /// The runner that starts items is stopped.
+        RunnerStopped,
+        /// Agent work is held (a usage limit).
+        UsageHold(UsageHold),
+    }
 }
 
 /// The pause of an item's run, from its `WaitingOn::Paused`.
@@ -132,25 +136,28 @@ impl RunPause {
     }
 }
 
-/// What a person is asked to do.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "request", rename_all = "snake_case")]
-pub enum PersonRequest {
-    /// Decide about a parked item.
-    Parked {
-        /// Why it is parked.
-        reason: ParkReason,
-        /// The options, the recommended first.
-        options: Vec<RetryOption>,
-    },
-    /// Answer the gate the item's run waits at.
-    Gate {
-        /// The phase.
-        phase: PhaseName,
-        /// The gate, when the run reported it.
-        gate: Option<GateWait>,
-    },
+runkon_pool::__schema_twin! {
+    /// What a person is asked to do.
+    ///
+    /// A client must accept a `request` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "request", rename_all = "snake_case")]
+    pub enum PersonRequest {
+        /// Decide about a parked item.
+        Parked {
+            /// Why it is parked.
+            reason: ParkReason,
+            /// The options, the recommended first.
+            options: Vec<RetryOption>,
+        },
+        /// Answer the gate the item's run waits at.
+        Gate {
+            /// The phase.
+            phase: PhaseName,
+            /// The gate, when the run reported it.
+            gate: Option<GateWait>,
+        },
+    }
 }
 
 /// One open blocker of an item.
@@ -163,20 +170,23 @@ pub struct Blocker {
     pub label: String,
 }
 
-/// Whether a dependency is done, as the host or the queue resolves it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum BlockerStatus {
-    /// Done; it no longer blocks.
-    Done,
-    /// Not done.
-    Open {
-        /// How to show it.
-        label: String,
-    },
-    /// The host can't tell; it counts as open.
-    Unknown,
+runkon_pool::__schema_twin! {
+    /// Whether a dependency is done, as the host or the queue resolves it.
+    ///
+    /// A client must accept a `status` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    pub enum BlockerStatus {
+        /// Done; it no longer blocks.
+        Done,
+        /// Not done.
+        Open {
+            /// How to show it.
+            label: String,
+        },
+        /// The host can't tell; it counts as open.
+        Unknown,
+    }
 }
 
 /// An item's place in the line for a pool.
@@ -200,6 +210,8 @@ pub struct UsageHold {
 }
 
 /// Whether the runner that starts items is going.
+///
+/// A client must accept a value it doesn't know.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -211,41 +223,42 @@ pub enum RunnerState {
     Stopped,
 }
 
-/// The facts [`wait_for`] needs beyond the item, gathered by the caller.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct WaitFacts {
-    /// The item's open blockers (resolved through the queue and
-    /// [`QueueHost::blocker`](crate::QueueHost::blocker)); empty when none.
-    pub blockers: Vec<Blocker>,
-    /// Where the item's `after` hold stands, from [`after_status`](crate::after_status).
-    /// `None` with a hold counts as holding.
-    pub after: Option<AfterStatus>,
-    /// The item's line for the pool of its next phase, when it waits for a place there
-    /// ([`pool_line`], with the pool [`QueueHost::pool`](crate::QueueHost::pool) answers);
-    /// `None` when it holds one or needs none.
-    pub pool_line: Option<PoolLine>,
-    /// Whether the runner is going.
-    pub runner: RunnerState,
-    /// A usage hold, set by the caller only when the item's next phase runs agents.
-    pub usage_hold: Option<UsageHold>,
-    /// The runner's pause, set by the caller only when it holds the item's next phase
-    /// ([`Pause::holds`], which is about starts; a suspended run's own wait isn't reported
-    /// here). One that isn't active at `now` is ignored.
-    #[serde(default)]
-    pub pause: Option<Pause>,
-    /// Why the host holds the item's next phase, when it does: the reason of the
-    /// [`StartGate::NotYet`](crate::StartGate::NotYet) that
-    /// [`QueueHost::may_start`](crate::QueueHost::may_start) answers (or its error's text),
-    /// or the item's entry, for that phase, in
-    /// [`Runner::start_holds`](crate::Runner::start_holds) or, in another process, in
-    /// [`RunnerRecord::start_holds_at`](crate::RunnerRecord::start_holds_at).
-    #[serde(default)]
-    pub host_hold: Option<String>,
-    /// The pause of the run of the item's current phase, when that run is paused (`waiting`
-    /// on `WaitingOn::Paused`, from [`RunPause::of`]).
-    #[serde(default)]
-    pub run_paused: Option<RunPause>,
+runkon_pool::__schema_twin! {
+    /// The facts [`wait_for`] needs beyond the item, gathered by the caller.
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct WaitFacts {
+        /// The item's open blockers (resolved through the queue and
+        /// [`QueueHost::blocker`](crate::QueueHost::blocker)); empty when none.
+        pub blockers: Vec<Blocker>,
+        /// Where the item's `after` hold stands, from [`after_status`](crate::after_status).
+        /// `None` with a hold counts as holding.
+        pub after: Option<AfterStatus>,
+        /// The item's line for the pool of its next phase, when it waits for a place there
+        /// ([`pool_line`], with the pool [`QueueHost::pool`](crate::QueueHost::pool)
+        /// answers); `None` when it holds one or needs none.
+        pub pool_line: Option<PoolLine>,
+        /// Whether the runner is going.
+        pub runner: RunnerState,
+        /// A usage hold, set by the caller only when the item's next phase runs agents.
+        pub usage_hold: Option<UsageHold>,
+        /// The runner's pause, set by the caller only when it holds the item's next phase
+        /// ([`Pause::holds`], which is about starts; a suspended run's own wait isn't
+        /// reported here). One that isn't active at `now` is ignored.
+        #[serde(default)]
+        pub pause: Option<Pause>,
+        /// Why the host holds the item's next phase, when it does: the reason of the
+        /// [`StartGate::NotYet`](crate::StartGate::NotYet) that
+        /// [`QueueHost::may_start`](crate::QueueHost::may_start) answers (or its error's
+        /// text), or the item's entry, for that phase, in
+        /// [`Runner::start_holds`](crate::Runner::start_holds) or, in another process, in
+        /// [`RunnerRecord::start_holds_at`](crate::RunnerRecord::start_holds_at).
+        #[serde(default)]
+        pub host_hold: Option<String>,
+        /// The pause of the run of the item's current phase, when that run is paused
+        /// (`waiting` on `WaitingOn::Paused`, from [`RunPause::of`]).
+        #[serde(default)]
+        pub run_paused: Option<RunPause>,
+    }
 }
 
 /// What `item` waits for at `now`, the first in the module's order, or `None`.
