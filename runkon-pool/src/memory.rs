@@ -445,13 +445,7 @@ impl PoolStore for InMemoryPoolStore {
             return Ok(Vec::new());
         };
         let waiters = state.waiters_in_order().into_iter().map(|w| w.holder);
-        // A pool with no limit never fills, so every waiter is grantable.
-        Ok(match state.free(&capacity) {
-            Some(free) => waiters
-                .take(usize::try_from(free).unwrap_or(usize::MAX))
-                .collect(),
-            None => waiters.collect(),
-        })
+        Ok(spec::grantable(waiters, state.free(&capacity)))
     }
 
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError> {

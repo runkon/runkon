@@ -532,6 +532,17 @@ pub(crate) fn free(capacity: &PoolCapacity, taken: u32) -> Option<u32> {
     capacity.limit().map(|limit| limit.saturating_sub(taken))
 }
 
+/// The holders among `waiters` (in grant order) that a pool with `free` places can grant
+/// now: all of them when the pool has no limit (`free` is `None`), else the first `free`.
+pub(crate) fn grantable(waiters: impl Iterator<Item = Holder>, free: Option<u32>) -> Vec<Holder> {
+    match free {
+        Some(free) => waiters
+            .take(usize::try_from(free).unwrap_or(usize::MAX))
+            .collect(),
+        None => waiters.collect(),
+    }
+}
+
 /// Whether `candidate` may take a place now: the pool has no limit (`free` is `None`), or
 /// its rank among `waiters` (its own row, if any, excluded and replaced by `candidate`) is
 /// below `free`.

@@ -1688,13 +1688,7 @@ impl PoolStore for SqlitePoolStore {
         let waiters = waiters_in(&tx, &op, schema.waiter_lease(&tx, &op)?, pool)?;
         tx.commit().map_err(db_err(&op, "commit"))?;
         let holders = waiters.into_iter().map(|w| w.holder);
-        // A pool with no limit never fills, so every waiter is grantable.
-        Ok(match free {
-            Some(free) => holders
-                .take(usize::try_from(free).unwrap_or(usize::MAX))
-                .collect(),
-            None => holders.collect(),
-        })
+        Ok(spec::grantable(holders, free))
     }
 
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError> {
