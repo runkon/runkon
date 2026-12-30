@@ -80,12 +80,10 @@ impl Entry {
     /// limited.
     fn recorded(self, size: SpecCapacity) -> Self {
         match (size, self) {
-            (SpecCapacity::Limited { places }, Self::Limited { override_, .. }) => {
-                Self::Limited {
-                    default: Some(places),
-                    override_,
-                }
-            }
+            (SpecCapacity::Limited { places }, Self::Limited { override_, .. }) => Self::Limited {
+                default: Some(places),
+                override_,
+            },
             (SpecCapacity::Limited { places }, _) => Self::Limited {
                 default: Some(places),
                 override_: None,

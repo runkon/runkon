@@ -120,9 +120,7 @@ fn an_unlimited_pool_is_shown_and_its_size_is_refused(open: OpenSpecs) {
 mod sizes_of_each_kind {
     #[test]
     fn in_memory() {
-        super::a_view_writes_its_size_and_the_old_fields_for_each_kind(
-            super::open_in_memory_specs,
-        );
+        super::a_view_writes_its_size_and_the_old_fields_for_each_kind(super::open_in_memory_specs);
         super::zero_places_not_configured_and_unlimited_are_three_sizes(
             super::open_in_memory_specs,
         );
@@ -180,40 +178,89 @@ fn a_view_writes_its_size_and_the_old_fields_for_each_kind(open: OpenSpecs) {
         (
             "agent",
             json!({"kind": "limited", "places": 2, "default": 2, "live": null}),
-            [json!(2), json!(false), json!(false), json!(2), Value::Null, Value::Null],
+            [
+                json!(2),
+                json!(false),
+                json!(false),
+                json!(2),
+                Value::Null,
+                Value::Null,
+            ],
         ),
         (
             "live",
             json!({"kind": "limited", "places": 1, "default": 2,
                    "live": {"places": 1, "until": null}}),
-            [json!(1), json!(false), json!(false), json!(2), json!(1), Value::Null],
+            [
+                json!(1),
+                json!(false),
+                json!(false),
+                json!(2),
+                json!(1),
+                Value::Null,
+            ],
         ),
         (
             "timed",
             json!({"kind": "limited", "places": 3, "default": 2,
                    "live": {"places": 3, "until": until_text}}),
-            [json!(3), json!(false), json!(false), json!(2), json!(3), json!(until_text)],
+            [
+                json!(3),
+                json!(false),
+                json!(false),
+                json!(2),
+                json!(3),
+                json!(until_text),
+            ],
         ),
         (
             "lane",
             json!({"kind": "limited", "places": 4, "default": null,
                    "live": {"places": 4, "until": null}}),
-            [json!(4), json!(false), json!(false), Value::Null, json!(4), Value::Null],
+            [
+                json!(4),
+                json!(false),
+                json!(false),
+                Value::Null,
+                json!(4),
+                Value::Null,
+            ],
         ),
         (
             "net:a",
             json!({"kind": "unlimited"}),
-            [Value::Null, json!(true), json!(false), Value::Null, Value::Null, Value::Null],
+            [
+                Value::Null,
+                json!(true),
+                json!(false),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
         ),
         (
             "ci",
             json!({"kind": "external"}),
-            [Value::Null, json!(true), json!(true), Value::Null, Value::Null, Value::Null],
+            [
+                Value::Null,
+                json!(true),
+                json!(true),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
         ),
         (
             "gone",
             json!({"kind": "not_configured"}),
-            [json!(0), json!(false), json!(false), Value::Null, Value::Null, Value::Null],
+            [
+                json!(0),
+                json!(false),
+                json!(false),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
         ),
     ] {
         let view = pools.get(id, now()).unwrap();
@@ -501,7 +548,10 @@ fn setting_a_pattern_returns_every_pool_it_sizes(open: Open) {
         assert_eq!(sizes(pool), (4, Some(1), Some(4)), "{}", pool.key);
         assert_eq!(sized_by(pool), Some("merge:*"), "{}", pool.key);
     }
-    assert_eq!(pools.get("merge:main", now()).unwrap().size.limit(), Some(1));
+    assert_eq!(
+        pools.get("merge:main", now()).unwrap().size.limit(),
+        Some(1)
+    );
 
     let reset = pools.reset_capacity("merge:*", now()).unwrap();
     assert_eq!(keys(&reset.pools), ["merge:*", "merge:a", "merge:b"]);
@@ -583,7 +633,11 @@ fn a_size_with_an_end_is_shown_until_it_passes(open: Open) {
     for id in ["agent", "merge:*"] {
         let set = pools.set_capacity(id, &request, now()).unwrap();
         assert_eq!(sizes(&set.pools[0]), (2, Some(1), Some(2)), "{id}");
-        assert_eq!(set.pools[0].size.live().and_then(|l| l.until), Some(until), "{id}");
+        assert_eq!(
+            set.pools[0].size.live().and_then(|l| l.until),
+            Some(until),
+            "{id}"
+        );
 
         let ended = pools.get(id, until).unwrap();
         assert_eq!(sizes(&ended), (1, Some(1), None), "{id}");

@@ -48,8 +48,7 @@ fn size_is_one_value_with_a_schema_per_kind() {
     for ty in ["PoolStatus", "PoolSize"] {
         let s = schema(ty);
         assert_eq!(
-            s["properties"]["size"]["$ref"],
-            "#/components/schemas/PoolCapacity",
+            s["properties"]["size"]["$ref"], "#/components/schemas/PoolCapacity",
             "{ty}"
         );
         for old in [
@@ -79,7 +78,10 @@ fn size_is_one_value_with_a_schema_per_kind() {
     let limited = &variants[0];
     let required = limited["required"].as_array().expect("required fields");
     for name in ["kind", "places", "default", "live"] {
-        assert!(required.contains(&json!(name)), "limited.{name} is required");
+        assert!(
+            required.contains(&json!(name)),
+            "limited.{name} is required"
+        );
     }
     let description = capacity["description"].as_str().expect("a description");
     assert!(

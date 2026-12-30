@@ -854,11 +854,17 @@ mod tests {
             ),
             (PoolCapacity::Unlimited, json!({"kind": "unlimited"})),
             (PoolCapacity::External, json!({"kind": "external"})),
-            (PoolCapacity::NotConfigured, json!({"kind": "not_configured"})),
+            (
+                PoolCapacity::NotConfigured,
+                json!({"kind": "not_configured"}),
+            ),
         ] {
             let written = serde_json::to_value(&size).unwrap();
             assert_eq!(written, expected);
-            assert_eq!(serde_json::from_value::<PoolCapacity>(written).unwrap(), size);
+            assert_eq!(
+                serde_json::from_value::<PoolCapacity>(written).unwrap(),
+                size
+            );
         }
     }
 

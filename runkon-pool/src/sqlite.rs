@@ -2166,7 +2166,13 @@ mod tests {
         assert_eq!(spec_columns(&conn), spec_columns(&fresh));
 
         store.set_capacity(&agent, 2, until, t0()).unwrap();
-        assert_eq!(store.status(t0()).unwrap()[0].size.live().and_then(|l| l.until), until);
+        assert_eq!(
+            store.status(t0()).unwrap()[0]
+                .size
+                .live()
+                .and_then(|l| l.until),
+            until
+        );
         assert_eq!(store.status(years_on).unwrap()[0].size.limit(), Some(3));
     }
 
@@ -2233,7 +2239,11 @@ mod tests {
         let status = store.status(t0()).unwrap();
         let agent = &status[0];
         assert_eq!(
-            (agent.size.limit(), agent.size.is_unlimited(), agent.size.is_external()),
+            (
+                agent.size.limit(),
+                agent.size.is_unlimited(),
+                agent.size.is_external()
+            ),
             (Some(1), false, false),
             "the override of 1 still counts"
         );
@@ -2277,7 +2287,11 @@ mod tests {
         let status = store.status(t0()).unwrap();
         let held = &status[0];
         assert_eq!(
-            (held.size.limit(), held.size.is_unlimited(), held.size.is_external()),
+            (
+                held.size.limit(),
+                held.size.is_unlimited(),
+                held.size.is_external()
+            ),
             (None, true, true)
         );
         assert_eq!(held.places, {
@@ -2577,7 +2591,13 @@ mod tests {
 
         // A limit with no override, as a version 2 build's reset leaves, means nothing.
         set_until("2031-01-01T01:00:00.000000Z");
-        assert_eq!(store.status(t0()).unwrap()[0].size.live().and_then(|l| l.until), None);
+        assert_eq!(
+            store.status(t0()).unwrap()[0]
+                .size
+                .live()
+                .and_then(|l| l.until),
+            None
+        );
         assert_eq!(store.status(t0()).unwrap()[0].size.limit(), Some(1));
     }
 
@@ -3138,7 +3158,10 @@ mod tests {
             (Some(1), Some(1))
         );
         assert_eq!(status[0].waiters[0].holder, Holder::run("b", "step"));
-        let keys: Vec<_> = sizes.iter().map(|s| (s.key.as_str(), s.size.limit())).collect();
+        let keys: Vec<_> = sizes
+            .iter()
+            .map(|s| (s.key.as_str(), s.size.limit()))
+            .collect();
         assert_eq!(keys, [("agent", Some(1)), ("merge:*", Some(2))]);
         let msg = message(store.set_capacity(&PoolKey::new("agent"), 3, None, t0()));
         assert!(msg.contains("set_capacity of agent: "), "{msg}");
