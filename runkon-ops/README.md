@@ -19,7 +19,7 @@ What people do with runkon from a CLI, a terminal UI or a web app, as functions 
 | `reset_capacity(pool, now)` | the same, and whether there was an override | `unknown_pool`, `invalid_pool_id` |
 
 - **`pool` is a pool's id**, the text of a `runkon_pool::PoolId`. Every view has the `id` to pass back.
-- **Views.** A `PoolView` has the capacity, the default, the override and when it ends, the key or pattern the size comes from (`sized_by`), whether it is a pattern, and the holders and waiters, each with a label and since when.
+- **Views.** A `PoolView` has its `size` (a `runkon_pool::PoolCapacity`: limited with the places in force, the default and the size set live with when it ends; unlimited; external; or not configured), the key or pattern the size comes from (`sized_by`), whether it is a pattern, and the holders and waiters, each with a label and since when. Its JSON also has the older `capacity`, `unlimited`, `external`, `default_capacity`, `override_capacity` and `override_until`, with the values they always had, deprecated in the schema; a later release removes them. A client must accept a `size.kind` it doesn't know and show such a pool without a size.
 - **Labels** come from the host through `with_labels`. Without one, a holder is shown by its kind and id, such as `run 01J…`. The hook runs for every row, so it must not use the network.
 - **Refusals.** `OpError::Refused` means nothing changed and the caller can act on it. Its `Refusal` has a stable `code`, a message for a person and the ids involved. `code.kind()` says whether something isn't there, the state doesn't allow it, or the request can't be right. `OpError::Failed` is a store or host error.
 - **Typos.** A pool that is neither configured nor in use is refused as `unknown_pool`, so a typo doesn't create one. A name that a pattern covers is accepted: giving `merge:mian` a size of its own works while `merge:*` is configured, and that size stays until it is reset.
@@ -156,8 +156,8 @@ fn two_merges_for_an_hour(store: Arc<dyn PoolStore>) -> Result<(), OpError> {
     match pools.set_capacity("merge:*", &request, now) {
         Ok(set) => {
             for pool in set.pools {
-                // An unlimited pool has no capacity.
-                let capacity = pool.capacity.map_or("unlimited".to_string(), |c| c.to_string());
+                // An unlimited or external pool has no limit.
+                let capacity = pool.size.limit().map_or("unlimited".to_string(), |c| c.to_string());
                 println!("{}: {} of {capacity} taken", pool.key, pool.holders.len());
             }
             Ok(())

@@ -886,12 +886,11 @@ mod tests {
     fn status(places: &[&str], waiters: &[&str]) -> PoolStatus {
         PoolStatus {
             pool: PoolKey::new("agent"),
-            capacity: Some(1),
-            unlimited: false,
-            external: false,
-            default_capacity: Some(1),
-            override_capacity: None,
-            override_until: None,
+            size: runkon_pool::PoolCapacity::Limited {
+                places: 1,
+                default: Some(1),
+                live: None,
+            },
             sized_by: Some(PoolKey::new("agent")),
             places: places
                 .iter()

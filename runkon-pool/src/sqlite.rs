@@ -37,7 +37,9 @@ use crate::error::PoolError;
 use crate::schema::{newer_schema_error, SchemaStore, SchemaVersions, POOL_SCHEMA_VERSION};
 use crate::spec::{self, Capacities, Entry, Override};
 use crate::store::PoolStore;
-use crate::types::{Fenced, Holder, Place, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter};
+use crate::types::{
+    Fenced, Holder, Place, PoolCapacity, PoolKey, PoolSize, PoolSpec, PoolStatus, Waiter,
+};
 
 /// The places table as `CREATE TABLE <name>`, once for [`POOL_SCHEMA_DDL`] and once for the
 /// version 6 rebuild.
@@ -703,8 +705,8 @@ fn grant_place(
 
 /// Grant `holder`, which has no place in `pool`, one if there is room and its turn has come,
 /// and otherwise put it in line, keeping a waiter row it has. A process's waiter row gets
-/// `lease_until` as its lease. `capacity` was read in the same transaction, and `now` is
-/// truncated.
+/// `lease_until` as its lease. `capacity` (the pool's size) was read in the same
+/// transaction, and `now` is truncated.
 #[allow(clippy::too_many_arguments)]
 fn grant_or_join(
     tx: &Transaction<'_>,
@@ -712,13 +714,13 @@ fn grant_or_join(
     pool: &PoolKey,
     holder: &Holder,
     priority: i64,
-    capacity: u32,
+    capacity: &PoolCapacity,
     has_lease: bool,
     lease_until: DateTime<Utc>,
     now: DateTime<Utc>,
 ) -> Result<Option<Place>, PoolError> {
     let waiters = waiters_in(tx, op, has_lease, pool)?;
-    let free = capacity.saturating_sub(place_count(tx, op, pool)?);
+    let free = spec::free(capacity, place_count(tx, op, pool)?);
     let waiter_lease = spec::waiter_lease(holder, lease_until);
     if spec::must_wait(holder, priority, now, waiter_lease, &waiters, free).is_none() {
         return grant_place(tx, op, pool, holder, lease_until, now).map(Some);
@@ -906,12 +908,9 @@ fn record_defaults(
     };
     for spec in specs {
         let key = spec.key.as_str();
-        let capacity = i64::from(spec.capacity);
+        let (capacity, unlimited, external) = spec::spec_columns(&spec.size);
         let result = if with_unlimited {
-            conn.execute(
-                sql,
-                params![key, capacity, spec.is_unlimited(), spec.external],
-            )
+            conn.execute(sql, params![key, capacity, unlimited, external])
         } else {
             conn.execute(sql, params![key, capacity])
         };
@@ -962,13 +961,13 @@ fn override_from(
     until: Option<String>,
     key: &str,
 ) -> Result<Option<Override>, PoolError> {
-    let Some(capacity) = capacity_from(capacity, key)? else {
+    let Some(places) = capacity_from(capacity, key)? else {
         return Ok(None);
     };
     let until = until
         .map(|t| parse_time(&t, &format!("capacity row of {key}")))
         .transpose()?;
-    Ok(Some(Override { capacity, until }))
+    Ok(Some(Override { places, until }))
 }
 
 /// Every stored capacity row. On a version 2 database not yet migrated, which can't store a
@@ -1016,24 +1015,19 @@ fn read_capacities(
             ))
         },
     )?;
-    let rows = rows
-        .into_iter()
-        .map(|(key, default, override_, until, (unlimited, external))| {
-            let default = capacity_from(default, &key)?;
-            let override_ = match override_from(override_, until, &key) {
-                Err(_) if lenient => override_from(override_, None, &key)?,
-                read => read?,
-            };
-            let entry = Entry {
-                default,
-                override_,
-                unlimited,
-                external,
-            };
-            Ok((key, entry))
-        })
-        .collect::<Result<Vec<_>, PoolError>>()?;
-    Ok(Capacities::from_rows(rows))
+    let mut entries = Vec::with_capacity(rows.len());
+    for (key, default, override_, until, (unlimited, external)) in rows {
+        let default = capacity_from(default, &key)?;
+        let override_ = match override_from(override_, until, &key) {
+            Err(_) if lenient => override_from(override_, None, &key)?,
+            read => read?,
+        };
+        // A row with neither a default nor an override sizes nothing, and is skipped.
+        if let Some(entry) = Entry::from_row(default, override_, unlimited, external) {
+            entries.push((key, entry));
+        }
+    }
+    Ok(Capacities::from_rows(entries))
 }
 
 /// What `status` returns, from the capacities in force and the pools `by_pool` read in
@@ -1294,7 +1288,7 @@ impl SqlitePoolStore {
         }
     }
 
-    /// The capacities in force and the capacity of `pool` at `now`, read inside the caller's
+    /// The capacities in force and the size of `pool` at `now`, read inside the caller's
     /// transaction.
     fn capacity_of(
         &self,
@@ -1303,7 +1297,7 @@ impl SqlitePoolStore {
         schema: Schema,
         pool: &PoolKey,
         now: DateTime<Utc>,
-    ) -> Result<(Capacities, u32), PoolError> {
+    ) -> Result<(Capacities, PoolCapacity), PoolError> {
         let capacities = self.capacities(conn, op, schema)?;
         let capacity = capacities.capacity_for(pool, now)?;
         Ok((capacities, capacity))
@@ -1347,7 +1341,7 @@ impl PoolStore for SqlitePoolStore {
             pool,
             holder,
             priority,
-            capacity,
+            &capacity,
             has_lease,
             lease_until,
             now,
@@ -1375,7 +1369,7 @@ impl PoolStore for SqlitePoolStore {
         let has_lease = refuse_process_before_migration(&tx, &op, schema, holder)?;
 
         if let Some(held) = place_of(&tx, &op, pool, holder)? {
-            if spec::keeps_place(place_count(&tx, &op, pool)?, capacity) {
+            if spec::keeps_place(place_count(&tx, &op, pool)?, &capacity) {
                 if held.holder.part() != holder.part() {
                     tx.execute(
                         "UPDATE runkon_pool_places SET holder_part = ?1 \
@@ -1406,7 +1400,7 @@ impl PoolStore for SqlitePoolStore {
             pool,
             holder,
             priority,
-            capacity,
+            &capacity,
             has_lease,
             lease_until,
             now,
@@ -1690,10 +1684,17 @@ impl PoolStore for SqlitePoolStore {
         let tx = deferred(&conn, &op)?;
         let schema = self.schema(&tx, &op)?;
         let (_, capacity) = self.capacity_of(&tx, &op, schema, pool, now)?;
-        let free = capacity.saturating_sub(place_count(&tx, &op, pool)?) as usize;
+        let free = spec::free(&capacity, place_count(&tx, &op, pool)?);
         let waiters = waiters_in(&tx, &op, schema.waiter_lease(&tx, &op)?, pool)?;
         tx.commit().map_err(db_err(&op, "commit"))?;
-        Ok(waiters.into_iter().take(free).map(|w| w.holder).collect())
+        let holders = waiters.into_iter().map(|w| w.holder);
+        // A pool with no limit never fills, so every waiter is grantable.
+        Ok(match free {
+            Some(free) => holders
+                .take(usize::try_from(free).unwrap_or(usize::MAX))
+                .collect(),
+            None => holders.collect(),
+        })
     }
 
     fn reap_expired(&self, now: DateTime<Utc>) -> Result<Vec<Place>, PoolError> {
@@ -2027,11 +2028,11 @@ mod tests {
         assert!(acquire(&store, "a").unwrap().is_some());
         assert!(acquire(&store, "b").unwrap().is_none());
         let before = store.status(t0()).unwrap();
-        assert_eq!(before[0].capacity, Some(1));
-        assert_eq!(before[0].default_capacity, Some(1));
+        assert_eq!(before[0].size.limit(), Some(1));
+        assert_eq!(before[0].size.default(), Some(1));
         let sizes = store.sizes(t0()).unwrap();
         assert_eq!(sizes.len(), 1);
-        assert_eq!(sizes[0].default_capacity, Some(1));
+        assert_eq!(sizes[0].size.default(), Some(1));
 
         store.migrate().unwrap();
         assert_eq!(wake_counts(&conn), vec![0]);
@@ -2043,7 +2044,7 @@ mod tests {
         let after = store.status(t0()).unwrap();
         assert_eq!(after[0].places, before[0].places, "places are kept");
         assert_eq!(after[0].waiters, before[0].waiters, "waiters are kept");
-        assert_eq!(after[0].capacity, Some(1));
+        assert_eq!(after[0].size.limit(), Some(1));
     }
 
     /// The version 2 pool tables, frozen as 0.20.0-alpha created them, with a default, an
@@ -2122,10 +2123,10 @@ mod tests {
         assert_eq!(spec_columns(&conn).len(), 3);
         let before = store.status(t0()).unwrap();
         assert_eq!(before.len(), 2, "{before:?}");
-        assert_eq!(before[0].capacity, Some(1));
-        assert_eq!(before[0].default_capacity, Some(3));
-        assert_eq!(before[0].override_capacity, Some(1));
-        assert_eq!(before[0].override_until, None);
+        assert_eq!(before[0].size.limit(), Some(1));
+        assert_eq!(before[0].size.default(), Some(3));
+        assert_eq!(before[0].size.live().map(|l| l.places), Some(1));
+        assert_eq!(before[0].size.live().and_then(|l| l.until), None);
         assert_eq!(before[0].places[0].token, "token-a");
         assert_eq!(before[0].waiters[0].holder, Holder::run("b", "step"));
         assert!(store.grantable(&agent, t0()).unwrap().is_empty());
@@ -2165,8 +2166,8 @@ mod tests {
         assert_eq!(spec_columns(&conn), spec_columns(&fresh));
 
         store.set_capacity(&agent, 2, until, t0()).unwrap();
-        assert_eq!(store.status(t0()).unwrap()[0].override_until, until);
-        assert_eq!(store.status(years_on).unwrap()[0].capacity, Some(3));
+        assert_eq!(store.status(t0()).unwrap()[0].size.live().and_then(|l| l.until), until);
+        assert_eq!(store.status(years_on).unwrap()[0].size.limit(), Some(3));
     }
 
     /// The wake counter's rows.
@@ -2232,14 +2233,14 @@ mod tests {
         let status = store.status(t0()).unwrap();
         let agent = &status[0];
         assert_eq!(
-            (agent.capacity, agent.unlimited, agent.external),
+            (agent.size.limit(), agent.size.is_unlimited(), agent.size.is_external()),
             (Some(1), false, false),
             "the override of 1 still counts"
         );
         assert!(!agent.places[0].external);
         assert!(acquire(&store, "c").unwrap().is_none(), "the pool is full");
         let sizes = store.sizes(t0()).unwrap();
-        assert!(sizes.iter().all(|s| !s.unlimited), "{sizes:?}");
+        assert!(sizes.iter().all(|s| !s.size.is_unlimited()), "{sizes:?}");
         let agent_key = PoolKey::new("agent");
         store.set_capacity(&agent_key, 2, None, t0()).unwrap();
         assert!(store.reset_capacity(&agent_key, t0()).unwrap());
@@ -2276,7 +2277,7 @@ mod tests {
         let status = store.status(t0()).unwrap();
         let held = &status[0];
         assert_eq!(
-            (held.capacity, held.unlimited, held.external),
+            (held.size.limit(), held.size.is_unlimited(), held.size.is_external()),
             (None, true, true)
         );
         assert_eq!(held.places, {
@@ -2304,7 +2305,7 @@ mod tests {
         let store = store.reopen(vec![PoolSpec::new("agent", 1)]).unwrap();
         let status = store.status(t0()).unwrap();
         assert_eq!(
-            (status[0].capacity, status[0].unlimited),
+            (status[0].size.limit(), status[0].size.is_unlimited()),
             (Some(1), false),
             "a later open makes it limited again"
         );
@@ -2539,11 +2540,11 @@ mod tests {
 
         let store = SqlitePoolStore::open(&path, vec![PoolSpec::new("agent", 2)]).unwrap();
         let status = store.status(t0()).unwrap();
-        assert_eq!(status[0].capacity, Some(4));
-        assert_eq!(status[0].override_until, Some(until));
+        assert_eq!(status[0].size.limit(), Some(4));
+        assert_eq!(status[0].size.live().and_then(|l| l.until), Some(until));
         let status = store.status(until).unwrap();
-        assert_eq!(status[0].capacity, Some(2));
-        assert_eq!(status[0].override_until, None);
+        assert_eq!(status[0].size.limit(), Some(2));
+        assert_eq!(status[0].size.live().and_then(|l| l.until), None);
     }
 
     #[test]
@@ -2576,8 +2577,8 @@ mod tests {
 
         // A limit with no override, as a version 2 build's reset leaves, means nothing.
         set_until("2031-01-01T01:00:00.000000Z");
-        assert_eq!(store.status(t0()).unwrap()[0].override_until, None);
-        assert_eq!(store.status(t0()).unwrap()[0].capacity, Some(1));
+        assert_eq!(store.status(t0()).unwrap()[0].size.live().and_then(|l| l.until), None);
+        assert_eq!(store.status(t0()).unwrap()[0].size.limit(), Some(1));
     }
 
     #[test]
@@ -2808,11 +2809,11 @@ mod tests {
         let store = SqlitePoolStore::open_checked(impatient(&path), vec![]).unwrap();
         let status = store.status(t0()).unwrap();
         assert_eq!(status.len(), 1);
-        assert_eq!(status[0].capacity, Some(1));
+        assert_eq!(status[0].size.limit(), Some(1));
         assert_eq!(status[0].places.len(), 1, "the delete isn't committed");
         assert_eq!(status[0].waiters.len(), 1);
         assert!(store.grantable(&agent, t0()).unwrap().is_empty());
-        assert_eq!(store.sizes(t0()).unwrap()[0].capacity, Some(1));
+        assert_eq!(store.sizes(t0()).unwrap()[0].size.limit(), Some(1));
         assert!(store.schema_version().unwrap().is_current());
 
         let opened = SqlitePoolStore::open(&path, vec![]).unwrap();
@@ -2891,9 +2892,9 @@ mod tests {
             SqlitePoolStore::open_checked(conn, vec![PoolSpec::new("simulator", 1)]).unwrap();
         let status = store.status(t0()).unwrap();
         let agent = status.iter().find(|s| s.pool.as_str() == "agent").unwrap();
-        assert_eq!(agent.capacity, Some(1));
-        assert_eq!(agent.default_capacity, Some(1));
-        assert_eq!(agent.override_capacity, None);
+        assert_eq!(agent.size.limit(), Some(1));
+        assert_eq!(agent.size.default(), Some(1));
+        assert_eq!(agent.size.live().map(|l| l.places), None);
         assert_eq!(agent.places, before[0].places);
         assert_eq!(agent.waiters, before[0].waiters);
         assert!(
@@ -3071,7 +3072,7 @@ mod tests {
         assert_eq!(sizes, store.sizes(t0()).unwrap());
         let pools: Vec<_> = status
             .iter()
-            .map(|s| (s.pool.as_str(), s.capacity, s.places.len()))
+            .map(|s| (s.pool.as_str(), s.size.limit(), s.places.len()))
             .collect();
         assert_eq!(pools, [("agent", Some(1), 1), ("check", Some(2), 1)]);
         let waiters: Vec<_> = status
@@ -3088,7 +3089,7 @@ mod tests {
         );
         let keys: Vec<_> = sizes
             .iter()
-            .map(|s| (s.key.as_str(), s.capacity, s.unlimited))
+            .map(|s| (s.key.as_str(), s.size.limit(), s.size.is_unlimited()))
             .collect();
         assert_eq!(
             keys,
@@ -3133,11 +3134,11 @@ mod tests {
         assert_eq!(sizes, store.sizes(t0()).unwrap());
         assert_eq!(status.len(), 1, "{status:?}");
         assert_eq!(
-            (status[0].capacity, status[0].default_capacity),
+            (status[0].size.limit(), status[0].size.default()),
             (Some(1), Some(1))
         );
         assert_eq!(status[0].waiters[0].holder, Holder::run("b", "step"));
-        let keys: Vec<_> = sizes.iter().map(|s| (s.key.as_str(), s.capacity)).collect();
+        let keys: Vec<_> = sizes.iter().map(|s| (s.key.as_str(), s.size.limit())).collect();
         assert_eq!(keys, [("agent", Some(1)), ("merge:*", Some(2))]);
         let msg = message(store.set_capacity(&PoolKey::new("agent"), 3, None, t0()));
         assert!(msg.contains("set_capacity of agent: "), "{msg}");
@@ -3174,7 +3175,7 @@ mod tests {
             .into_iter()
             .find(|s| s.key.as_str() == "net:*")
             .expect("the second store's spec");
-        assert!(net.unlimited, "{net:?}");
+        assert!(net.size.is_unlimited(), "{net:?}");
         let (_, sql) = traced(&conn, || first.status(t0()).unwrap());
         assert_eq!(schema_lookups(&sql), Vec::<&str>::new(), "{sql:#?}");
     }
@@ -3284,7 +3285,7 @@ mod tests {
 
         let sized: Vec<(Option<u32>, Option<&str>)> = status
             .iter()
-            .map(|s| (s.capacity, s.sized_by.as_ref().map(PoolKey::as_str)))
+            .map(|s| (s.size.limit(), s.sized_by.as_ref().map(PoolKey::as_str)))
             .collect();
         let merge = (Some(3), Some("merge:*"));
         assert_eq!(
