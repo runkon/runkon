@@ -355,7 +355,11 @@ fn foreach_placeholder_with_text_around_it_becomes_empty() {
 #[test]
 fn a_variable_set_to_empty_text_reaches_the_child_as_empty_text() {
     let runner = DeclaringRunner::new(scope_default_auto());
-    run_call(&runner, &[("scope", "{{review_scope}}")], &[("review_scope", "")]);
+    run_call(
+        &runner,
+        &[("scope", "{{review_scope}}")],
+        &[("review_scope", "")],
+    );
     let seen = runner.only();
     assert_eq!(seen.passed["scope"], "");
     assert!(seen.unset.is_empty(), "{seen:?}");
@@ -363,7 +367,12 @@ fn a_variable_set_to_empty_text_reaches_the_child_as_empty_text() {
     assert_eq!(seen.filled.unwrap()["scope"], "");
 
     let runner = DeclaringRunner::new(scope_default_auto());
-    run_foreach(&runner, &[("scope", "{{item.blank}}")], &[], &[("blank", "")]);
+    run_foreach(
+        &runner,
+        &[("scope", "{{item.blank}}")],
+        &[],
+        &[("blank", "")],
+    );
     let seen = runner.only();
     assert_eq!(seen.passed["scope"], "");
     assert!(seen.unset.is_empty(), "{seen:?}");

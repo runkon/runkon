@@ -803,8 +803,7 @@ pub fn execute_foreach(
                 // An input that is one placeholder without a value (a parent variable or
                 // an `item.*` key) is left out; the child runner applies the child's
                 // declarations to it.
-                let (mut child_inputs, unset_inputs) =
-                    substitute_child_inputs(&base_inputs, &vars);
+                let (mut child_inputs, unset_inputs) = substitute_child_inputs(&base_inputs, &vars);
                 // Keep the raw item.* entries; existing children read them directly.
                 child_inputs.extend(item_vars);
 
