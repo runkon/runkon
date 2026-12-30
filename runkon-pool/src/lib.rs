@@ -81,6 +81,10 @@
 //! # }
 //! ```
 
+#[cfg(feature = "utoipa")]
+#[doc(hidden)]
+#[path = "openapi.rs"]
+pub mod __openapi;
 pub mod error;
 pub mod id;
 pub mod memory;
@@ -107,3 +111,126 @@ pub use types::{
     SpecCapacity, Waiter,
 };
 pub use wake::{WakeCounter, WakeMark, WakeSignal, WakeWatch, Woke};
+
+/// Emits a type unchanged, and its `utoipa` schema in runkon's shapes (see the hidden
+/// `__openapi` module). Hidden: not part of the crate's API.
+///
+/// The definition goes inside the macro, without a `ToSchema` derive and without
+/// `schema(...)` attributes. Under the calling crate's `utoipa` feature, the macro adds a
+/// private copy of the type made from the same tokens, which derives `utoipa::ToSchema`,
+/// and implements `ToSchema` for the type by passing the copy's schema through
+/// `__openapi::normalize`. Directives come first, each ending in `;`:
+/// `omitted("a", "b");` names the serialized fields that are left out of the JSON when they
+/// are `None`, `required("a");` the ones that are `required` although they are an `Option`
+/// (`schema(required)`), and `deprecated("a");` the ones the description marks deprecated.
+///
+/// A type with a type parameter also starts with `derive(::utoipa::ToSchema);`, after the
+/// directives. For a field of the parameter's type, utoipa's derive writes a use of its own
+/// variable with the span of the field's type, which comes from the caller. The variable is
+/// only in scope there when the derive's path comes from the caller too.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __schema_twin {
+    (@dir [$($omit:literal),*] [$($mark:tt),*] omitted($($o:literal),* $(,)?); $($rest:tt)*) => {
+        $crate::__schema_twin!(@dir [$($omit,)* $($o),*] [$($mark),*] $($rest)*);
+    };
+    (@dir [$($omit:literal),*] [$($mark:tt),*] required($($r:literal),* $(,)?); $($rest:tt)*) => {
+        $crate::__schema_twin!(@dir [$($omit),*] [$($mark,)* $(("required", $r)),*] $($rest)*);
+    };
+    (@dir [$($omit:literal),*] [$($mark:tt),*] deprecated($($d:literal),* $(,)?); $($rest:tt)*) => {
+        $crate::__schema_twin!(@dir [$($omit),*] [$($mark,)* $(("deprecated", $d)),*] $($rest)*);
+    };
+    (@dir [$($omit:literal),*] [$($mark:tt),*] $($rest:tt)*) => {
+        $crate::__schema_twin!(@twin [$($omit),*] [$($mark),*] $($rest)*);
+    };
+    (@twin [$($omit:literal),*] [$($mark:tt),*]
+        derive($($derive:tt)*);
+        $(#[$m:meta])* $vis:vis struct $name:ident < $p:ident > { $($body:tt)* }
+    ) => {
+        $(#[$m])*
+        $vis struct $name<$p> { $($body)* }
+
+        #[cfg(feature = "utoipa")]
+        const _: () = {
+            #[derive($($derive)*)]
+            $(#[$m])*
+            #[allow(dead_code, clippy::all)]
+            struct __Twin<$p> { $($body)* }
+
+            $crate::__schema_twin!(
+                @impl [$($omit),*] [$($mark),*]
+                [<$p: ::utoipa::ToSchema>] [$name<$p>] [__Twin<$p>] $name
+            );
+        };
+    };
+    (@twin [$($omit:literal),*] [$($mark:tt),*]
+        $(#[$m:meta])* $vis:vis $kw:ident $name:ident { $($body:tt)* }
+    ) => {
+        $(#[$m])*
+        $vis $kw $name { $($body)* }
+
+        #[cfg(feature = "utoipa")]
+        const _: () = {
+            #[derive(::utoipa::ToSchema)]
+            $(#[$m])*
+            #[allow(dead_code, clippy::all)]
+            $kw __Twin { $($body)* }
+
+            $crate::__schema_twin!(
+                @impl [$($omit),*] [$($mark),*] [] [$name] [__Twin] $name
+            );
+        };
+    };
+    (@impl [$($omit:literal),*] [$($mark:tt),*]
+        [$($g:tt)*] [$($ty:tt)*] [$($twin:tt)*] $name:ident
+    ) => {
+        impl $($g)* ::utoipa::__dev::ComposeSchema for $($ty)* {
+            fn compose(
+                generics: ::std::vec::Vec<
+                    ::utoipa::openapi::RefOr<::utoipa::openapi::schema::Schema>,
+                >,
+            ) -> ::utoipa::openapi::RefOr<::utoipa::openapi::schema::Schema> {
+                $crate::__openapi::normalize(
+                    ::core::stringify!($name),
+                    <$($twin)* as ::utoipa::__dev::ComposeSchema>::compose(generics),
+                    &[$($omit),*],
+                    &[$($mark),*],
+                )
+                .0
+            }
+        }
+
+        impl $($g)* ::utoipa::ToSchema for $($ty)* {
+            fn name() -> ::std::borrow::Cow<'static, str> {
+                $crate::__openapi::name(::core::stringify!($name))
+            }
+
+            fn schemas(schemas: &mut $crate::__openapi::Schemas) {
+                $crate::__openapi::collect(
+                    ::core::stringify!($name),
+                    schemas,
+                    || {
+                        $crate::__openapi::normalize(
+                            ::core::stringify!($name),
+                            <$($twin)* as ::utoipa::PartialSchema>::schema(),
+                            &[$($omit),*],
+                            &[$($mark),*],
+                        )
+                        .1
+                    },
+                    |schemas| <$($twin)* as ::utoipa::ToSchema>::schemas(schemas),
+                );
+            }
+        }
+    };
+    (@$($rest:tt)*) => {
+        ::core::compile_error!(
+            "__schema_twin! takes `omitted(\"field\", ...);`, `required(..);` and \
+             `deprecated(..);`, then one enum or struct without a where clause; a struct \
+             with a type parameter (at most one) needs `derive(::utoipa::ToSchema);` before it"
+        );
+    };
+    ($($rest:tt)*) => {
+        $crate::__schema_twin!(@dir [] [] $($rest)*);
+    };
+}

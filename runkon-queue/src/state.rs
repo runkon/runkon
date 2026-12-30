@@ -17,23 +17,26 @@ use crate::park::{options_without_resume, ParkReason};
 use crate::phase::PhaseName;
 use crate::remember::{PhaseMemo, RememberedOutcome, RememberedResult, StartTries};
 
-/// How far an item got in its current phase.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PhaseStep {
-    /// Waiting to start: for a blocker, an `after` hold, a pool place, the runner or a
-    /// usage hold ([`Wait`](crate::Wait) says which).
-    Waiting,
-    /// The phase's run is going.
-    Running,
-    /// The phase's run waits at a gate a person answers.
-    Gated {
-        /// The gate, when the run reported it. Boxed to keep [`PhaseState`] small.
-        gate: Option<Box<GateWait>>,
-    },
-    /// The phase is done; [`advance`](QueueItem::advance) moves to the next one.
-    Done,
+runkon_pool::__schema_twin! {
+    /// How far an item got in its current phase.
+    ///
+    /// A client must accept a `kind` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    pub enum PhaseStep {
+        /// Waiting to start: for a blocker, an `after` hold, a pool place, the runner or a
+        /// usage hold ([`Wait`](crate::Wait) says which).
+        Waiting,
+        /// The phase's run is going.
+        Running,
+        /// The phase's run waits at a gate a person answers.
+        Gated {
+            /// The gate, when the run reported it. Boxed to keep [`PhaseState`] small.
+            gate: Option<Box<GateWait>>,
+        },
+        /// The phase is done; [`advance`](QueueItem::advance) moves to the next one.
+        Done,
+    }
 }
 
 impl PhaseStep {
@@ -73,36 +76,39 @@ pub(crate) enum StartOutcome {
     Failed,
 }
 
-/// Which phase an item is in, and how far it got.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum PhaseState {
-    /// Enqueued; no phase started yet.
-    Pending,
-    /// In one of its planned phases.
-    InPhase {
-        /// The phase.
-        name: PhaseName,
-        /// How far it got.
-        step: PhaseStep,
-        /// The phase's current (or last) run.
-        run_id: Option<String>,
-        /// When a person chose to resume, the run and step the next start resumes.
-        resume: Option<ResumeFrom>,
-        /// What the queue keeps about the phase: what is
-        /// [remembered](crate::PhaseDef::remembered()) of it, its run's failed starts, and
-        /// the pool the run gives its place back in at gates.
-        #[serde(default, skip_serializing_if = "PhaseMemo::is_empty")]
-        memo: PhaseMemo,
-    },
-    /// Finished its last phase, or closed by a person.
-    Done {
-        /// Whether a person closed it rather than it finishing its phases.
-        closed_by_person: bool,
-        /// When.
-        at: DateTime<Utc>,
-    },
+runkon_pool::__schema_twin! {
+    /// Which phase an item is in, and how far it got.
+    ///
+    /// A client must accept a `state` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "state", rename_all = "snake_case")]
+    pub enum PhaseState {
+        /// Enqueued; no phase started yet.
+        Pending,
+        /// In one of its planned phases.
+        InPhase {
+            /// The phase.
+            name: PhaseName,
+            /// How far it got.
+            step: PhaseStep,
+            /// The phase's current (or last) run.
+            run_id: Option<String>,
+            /// When a person chose to resume, the run and step the next start resumes.
+            resume: Option<ResumeFrom>,
+            /// What the queue keeps about the phase: what is
+            /// [remembered](crate::PhaseDef::remembered()) of it, its run's failed starts,
+            /// and the pool the run gives its place back in at gates.
+            #[serde(default, skip_serializing_if = "PhaseMemo::is_empty")]
+            memo: PhaseMemo,
+        },
+        /// Finished its last phase, or closed by a person.
+        Done {
+            /// Whether a person closed it rather than it finishing its phases.
+            closed_by_person: bool,
+            /// When.
+            at: DateTime<Utc>,
+        },
+    }
 }
 
 impl PhaseState {

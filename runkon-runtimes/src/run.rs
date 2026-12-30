@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 /// applications layering richer states on top (conductor's
 /// `WaitingForFeedback` for paused-for-human-input runs, etc.) keep them in
 /// their own enum and convert at the boundary.
+///
+/// A client must accept a value it doesn't know.
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -382,66 +382,62 @@ pub struct SetCapacity {
     pub until: Option<DateTime<Utc>>,
 }
 
-/// A pool, or a pattern that sizes pools, as a person sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[non_exhaustive]
-pub struct PoolView {
-    /// The id to pass back to an operation. It fits in a URL path.
-    pub id: PoolId,
-    /// The key the host chose, such as `merge:shop/main`.
-    pub key: PoolKey,
-    /// Whether this is a pattern such as `merge:*`. Its size is what each pool it sizes
-    /// gets, and it never has holders or waiters itself.
-    pub is_pattern: bool,
-    /// The pool's size, from the key or pattern in `sized_by`:
-    ///
-    /// - [`Limited`](PoolCapacity::Limited): its places (the size set live while one
-    ///   counts, else the default), its default, and the size set live with its end. There
-    ///   may be more holders than places.
-    /// - [`Unlimited`](PoolCapacity::Unlimited): every holder gets a place at once, and
-    ///   nobody waits. Its size can't be set.
-    /// - [`External`](PoolCapacity::External): unlimited, and its holders wait on an outside
-    ///   source, such as a pull request's checks. A host may label it "Waiting on outside
-    ///   sources".
-    /// - [`NotConfigured`](PoolCapacity::NotConfigured): nothing sizes the pool any more, so
-    ///   it has no places.
-    ///
-    /// A client must accept a `kind` it doesn't know and show such a pool without a size.
-    pub size: PoolCapacity,
-    /// Deprecated, in the JSON only: `size`'s places, 0 when not configured, and `null`
-    /// when unlimited or external. A later release removes it.
-    #[cfg_attr(feature = "utoipa", schema(deprecated))]
-    capacity: Option<u32>,
-    /// Deprecated, in the JSON only: whether `size` is unlimited or external. A later
-    /// release removes it.
-    #[serde(default)]
-    #[cfg_attr(feature = "utoipa", schema(deprecated))]
-    unlimited: bool,
-    /// Deprecated, in the JSON only: whether `size` is external. A later release removes
-    /// it.
-    #[serde(default)]
-    #[cfg_attr(feature = "utoipa", schema(deprecated))]
-    external: bool,
-    /// Deprecated, in the JSON only: `size.default` of a limited pool. A later release
-    /// removes it.
-    #[cfg_attr(feature = "utoipa", schema(deprecated))]
-    default_capacity: Option<u32>,
-    /// Deprecated, in the JSON only: `size.live.places` of a limited pool. A later release
-    /// removes it.
-    #[cfg_attr(feature = "utoipa", schema(deprecated))]
-    override_capacity: Option<u32>,
-    /// Deprecated, in the JSON only: `size.live.until` of a limited pool. A later release
-    /// removes it.
-    #[cfg_attr(feature = "utoipa", schema(deprecated))]
-    override_until: Option<DateTime<Utc>>,
-    /// The key or pattern the size comes from: the one to set or reset to change it for
-    /// every pool it sizes. A pattern names itself. `None` when nothing sizes the pool.
-    pub sized_by: Option<PoolRef>,
-    /// Who has a place, ordered by kind and id.
-    pub holders: Vec<HolderView>,
-    /// Who waits for a place, the next one first.
-    pub waiters: Vec<HolderView>,
+runkon_pool::__schema_twin! {
+    deprecated("capacity", "unlimited", "external", "default_capacity", "override_capacity", "override_until");
+    /// A pool, or a pattern that sizes pools, as a person sees it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub struct PoolView {
+        /// The id to pass back to an operation. It fits in a URL path.
+        pub id: PoolId,
+        /// The key the host chose, such as `merge:shop/main`.
+        pub key: PoolKey,
+        /// Whether this is a pattern such as `merge:*`. Its size is what each pool it sizes
+        /// gets, and it never has holders or waiters itself.
+        pub is_pattern: bool,
+        /// The pool's size, from the key or pattern in `sized_by`:
+        ///
+        /// - [`Limited`](PoolCapacity::Limited): its places (the size set live while one
+        ///   counts, else the default), its default, and the size set live with its end. There
+        ///   may be more holders than places.
+        /// - [`Unlimited`](PoolCapacity::Unlimited): every holder gets a place at once, and
+        ///   nobody waits. Its size can't be set.
+        /// - [`External`](PoolCapacity::External): unlimited, and its holders wait on an outside
+        ///   source, such as a pull request's checks. A host may label it "Waiting on outside
+        ///   sources".
+        /// - [`NotConfigured`](PoolCapacity::NotConfigured): nothing sizes the pool any more, so
+        ///   it has no places.
+        ///
+        /// A client must accept a `kind` it doesn't know and show such a pool without a size.
+        pub size: PoolCapacity,
+        /// Deprecated, in the JSON only: `size`'s places, 0 when not configured, and `null`
+        /// when unlimited or external. A later release removes it.
+        capacity: Option<u32>,
+        /// Deprecated, in the JSON only: whether `size` is unlimited or external. A later
+        /// release removes it.
+        #[serde(default)]
+        unlimited: bool,
+        /// Deprecated, in the JSON only: whether `size` is external. A later release removes
+        /// it.
+        #[serde(default)]
+        external: bool,
+        /// Deprecated, in the JSON only: `size.default` of a limited pool. A later release
+        /// removes it.
+        default_capacity: Option<u32>,
+        /// Deprecated, in the JSON only: `size.live.places` of a limited pool. A later release
+        /// removes it.
+        override_capacity: Option<u32>,
+        /// Deprecated, in the JSON only: `size.live.until` of a limited pool. A later release
+        /// removes it.
+        override_until: Option<DateTime<Utc>>,
+        /// The key or pattern the size comes from: the one to set or reset to change it for
+        /// every pool it sizes. A pattern names itself. `None` when nothing sizes the pool.
+        pub sized_by: Option<PoolRef>,
+        /// Who has a place, ordered by kind and id.
+        pub holders: Vec<HolderView>,
+        /// Who waits for a place, the next one first.
+        pub waiters: Vec<HolderView>,
+    }
 }
 
 impl PoolView {

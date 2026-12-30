@@ -15,7 +15,8 @@ use crate::runs::{RunFingerprint, RunOps};
 /// Something a screen shows, that a [`ChangeWatcher`] can report as changed. Serialized as
 /// its [`as_str`](Self::as_str) text.
 ///
-/// A release may add topics, so ignore one you don't know.
+/// A release may add topics, so ignore one you don't know. A client must accept a value it
+/// doesn't know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]

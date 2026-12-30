@@ -144,7 +144,8 @@ impl fmt::Display for Refusal {
 
 /// The kind of a [`Refusal`]. Serialized as its [`as_str`](Self::as_str) text.
 ///
-/// A release may add codes, so treat one you don't know as a refusal all the same.
+/// A release may add codes, so treat one you don't know as a refusal all the same. A client
+/// must accept a value it doesn't know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -356,7 +357,8 @@ pub struct RefusedId {
     pub id: String,
 }
 
-/// What a [`RefusedId`] names. A release may add kinds.
+/// What a [`RefusedId`] names. A release may add kinds: a client must accept a value it
+/// doesn't know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]

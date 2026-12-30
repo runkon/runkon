@@ -1400,7 +1400,7 @@ impl AnswerGate {
     }
 }
 
-/// Approve or reject a gate.
+/// Approve or reject a gate. A client must accept a value it doesn't know.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "snake_case")]
@@ -1412,42 +1412,43 @@ pub enum GateDecision {
 // ---------------------------------------------------------------------------------------
 // Views and results
 
-/// A workflow run as a person sees it: a chosen set of its fields. Never its lease token,
-/// generation, inputs or definition snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[non_exhaustive]
-pub struct RunView {
-    /// The run's id, to pass back to an operation.
-    pub id: String,
-    pub workflow_name: String,
-    pub workflow_title: Option<String>,
-    /// The host's words for it, by default its workflow title, else its workflow's name.
-    pub label: String,
-    pub status: WorkflowRunStatus,
-    /// The run that started it, if any.
-    pub parent_run_id: Option<String>,
-    /// When it started, as stored (RFC 3339).
-    pub started_at: String,
-    pub ended_at: Option<String>,
-    /// Why it failed, stopped or was cancelled.
-    pub error: Option<String>,
-    pub result_summary: Option<String>,
-    /// What it waits for, its own wait or that of a run under it. A paused run waits on
-    /// [`WaitingOn::Paused`].
-    pub waiting_on: Option<WaitingOn>,
-    /// The pause asked for its tree, on a root run, from the request until the resume. With
-    /// `waiting_on` not [`WaitingOn::Paused`], it hasn't taken effect yet.
-    #[serde(default)]
-    pub pause: Option<PauseRequest>,
-    pub dry_run: bool,
-    pub trigger: String,
-    pub iteration: i64,
-    pub total_duration_ms: Option<i64>,
-    /// Whether it has a definition snapshot, which [`RunOps::definition`] reads.
-    pub has_definition_snapshot: bool,
-    /// Whether an engine holds it now: it has an owner whose lease hasn't run out.
-    pub held: bool,
+runkon_pool::__schema_twin! {
+    /// A workflow run as a person sees it: a chosen set of its fields. Never its lease token,
+    /// generation, inputs or definition snapshot.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub struct RunView {
+        /// The run's id, to pass back to an operation.
+        pub id: String,
+        pub workflow_name: String,
+        pub workflow_title: Option<String>,
+        /// The host's words for it, by default its workflow title, else its workflow's name.
+        pub label: String,
+        pub status: WorkflowRunStatus,
+        /// The run that started it, if any.
+        pub parent_run_id: Option<String>,
+        /// When it started, as stored (RFC 3339).
+        pub started_at: String,
+        pub ended_at: Option<String>,
+        /// Why it failed, stopped or was cancelled.
+        pub error: Option<String>,
+        pub result_summary: Option<String>,
+        /// What it waits for, its own wait or that of a run under it. A paused run waits on
+        /// [`WaitingOn::Paused`].
+        pub waiting_on: Option<WaitingOn>,
+        /// The pause asked for its tree, on a root run, from the request until the resume.
+        /// With `waiting_on` not [`WaitingOn::Paused`], it hasn't taken effect yet.
+        #[serde(default)]
+        pub pause: Option<PauseRequest>,
+        pub dry_run: bool,
+        pub trigger: String,
+        pub iteration: i64,
+        pub total_duration_ms: Option<i64>,
+        /// Whether it has a definition snapshot, which [`RunOps::definition`] reads.
+        pub has_definition_snapshot: bool,
+        /// Whether an engine holds it now: it has an owner whose lease hasn't run out.
+        pub held: bool,
+    }
 }
 
 impl RunView {
@@ -1480,35 +1481,36 @@ fn default_label(title: Option<&str>, name: &str) -> String {
     title.filter(|t| !t.is_empty()).unwrap_or(name).to_string()
 }
 
-/// A step of a run as a person sees it. Leaves out its outputs (`context_out`,
-/// `markers_out`, `structured_output`, `result_text`), which may be large or shaped by the
-/// host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[non_exhaustive]
-pub struct StepView {
-    /// The step row's id: a gate's is the `{step}` to answer it by.
-    pub id: String,
-    pub name: String,
-    pub role: String,
-    pub status: WorkflowStepStatus,
-    pub position: i64,
-    pub iteration: i64,
-    pub retry_count: i64,
-    pub started_at: Option<String>,
-    pub ended_at: Option<String>,
-    /// The run it started, for a step that calls a workflow.
-    pub child_run_id: Option<String>,
-    /// The gate, for a gate step.
-    pub gate: Option<StepGate>,
-    pub step_error: Option<String>,
-    /// How far a running script is, as it reported.
-    pub progress: Option<StepProgress>,
-    pub last_output_at: Option<String>,
-    /// Whether it has an output file.
-    pub has_output_file: bool,
-    /// How far a fan-out is, for a fan-out step.
-    pub fan_out: Option<FanOutView>,
+runkon_pool::__schema_twin! {
+    /// A step of a run as a person sees it. Leaves out its outputs (`context_out`,
+    /// `markers_out`, `structured_output`, `result_text`), which may be large or shaped by the
+    /// host.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub struct StepView {
+        /// The step row's id: a gate's is the `{step}` to answer it by.
+        pub id: String,
+        pub name: String,
+        pub role: String,
+        pub status: WorkflowStepStatus,
+        pub position: i64,
+        pub iteration: i64,
+        pub retry_count: i64,
+        pub started_at: Option<String>,
+        pub ended_at: Option<String>,
+        /// The run it started, for a step that calls a workflow.
+        pub child_run_id: Option<String>,
+        /// The gate, for a gate step.
+        pub gate: Option<StepGate>,
+        pub step_error: Option<String>,
+        /// How far a running script is, as it reported.
+        pub progress: Option<StepProgress>,
+        pub last_output_at: Option<String>,
+        /// Whether it has an output file.
+        pub has_output_file: bool,
+        /// How far a fan-out is, for a fan-out step.
+        pub fan_out: Option<FanOutView>,
+    }
 }
 
 impl StepView {
@@ -1570,30 +1572,31 @@ pub struct FanOutView {
     pub skipped: i64,
 }
 
-/// A gate as a person sees it to answer it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[non_exhaustive]
-pub struct GateView {
-    /// The run the gate is in.
-    pub run_id: String,
-    /// The gate's step row, the `{step}` to answer it by.
-    pub step_id: String,
-    pub step_name: String,
-    pub kind: GateKind,
-    pub prompt: Option<String>,
-    /// The options to select from, in order.
-    pub options: Vec<GateChoice>,
-    /// The gate's time limit, as stored.
-    pub timeout: Option<String>,
-    pub status: WorkflowStepStatus,
-    /// When it began to wait, as stored (RFC 3339).
-    pub since: Option<String>,
-    /// Its answer, once answered.
-    pub answer: Option<GateAnswerView>,
-    /// The answers to earlier rounds of the same gate in the run, oldest first: the
-    /// feedback so far.
-    pub earlier: Vec<GateAnswerView>,
+runkon_pool::__schema_twin! {
+    /// A gate as a person sees it to answer it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[non_exhaustive]
+    pub struct GateView {
+        /// The run the gate is in.
+        pub run_id: String,
+        /// The gate's step row, the `{step}` to answer it by.
+        pub step_id: String,
+        pub step_name: String,
+        pub kind: GateKind,
+        pub prompt: Option<String>,
+        /// The options to select from, in order.
+        pub options: Vec<GateChoice>,
+        /// The gate's time limit, as stored.
+        pub timeout: Option<String>,
+        pub status: WorkflowStepStatus,
+        /// When it began to wait, as stored (RFC 3339).
+        pub since: Option<String>,
+        /// Its answer, once answered.
+        pub answer: Option<GateAnswerView>,
+        /// The answers to earlier rounds of the same gate in the run, oldest first: the
+        /// feedback so far.
+        pub earlier: Vec<GateAnswerView>,
+    }
 }
 
 impl GateView {
@@ -1787,7 +1790,7 @@ pub struct GateAnswered {
     pub next: NextWait,
 }
 
-/// What [`RunOps::resume`] did.
+/// What [`RunOps::resume`] did. A client must accept a `by` it doesn't know.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 #[non_exhaustive]
@@ -1819,29 +1822,32 @@ pub enum RunResumed<D = serde_json::Value> {
     },
 }
 
-/// What a run waits for after a gate was answered.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "for", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum NextWait {
-    /// Another gate of the run's tree waits for a person: answer it too.
-    Gate {
-        /// The run the gate is in.
-        run_id: String,
-        /// The gate's step.
-        step_id: String,
-    },
-    /// The run's tree is paused: it goes on once it is resumed.
-    Paused,
-    /// An engine holds the run, so it goes on now.
-    Engine,
-    /// The run is queued and a runner is live, so the runner resumes it.
-    Runner,
-    /// The run is queued but no runner is live: it goes on once one runs.
-    RunnerStopped,
-    /// No engine holds the run and it isn't queued: the host must resume it.
-    Host,
+runkon_pool::__schema_twin! {
+    /// What a run waits for after a gate was answered.
+    ///
+    /// A client must accept a `for` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "for", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum NextWait {
+        /// Another gate of the run's tree waits for a person: answer it too.
+        Gate {
+            /// The run the gate is in.
+            run_id: String,
+            /// The gate's step.
+            step_id: String,
+        },
+        /// The run's tree is paused: it goes on once it is resumed.
+        Paused,
+        /// An engine holds the run, so it goes on now.
+        Engine,
+        /// The run is queued and a runner is live, so the runner resumes it.
+        Runner,
+        /// The run is queued but no runner is live: it goes on once one runs.
+        RunnerStopped,
+        /// No engine holds the run and it isn't queued: the host must resume it.
+        Host,
+    }
 }
 
 /// What a person must act on, from [`RunOps::needs_person`].
@@ -1934,28 +1940,58 @@ mod schema {
         object.into()
     }
 
+    /// [`RunResumed`]'s schema as a `oneOf` of its variants, inline, with `by` their tag.
+    fn run_resumed<D: ToSchema>() -> RefOr<Schema> {
+        let runner = tagged(
+            "runner",
+            [("changed", reference::<ItemChanged<D>>(), true)],
+            "The run is a queue item's: its parked item was retried, and the runner \
+             resumes it.",
+        );
+        let host = tagged(
+            "host",
+            [("run", reference::<RunView>(), true)],
+            "The host's hook started the resume. `run` is the root of the run's tree, as \
+             read after the hook returned.",
+        );
+        let taken_back = tagged(
+            "pause_taken_back",
+            [("run", reference::<RunView>(), true)],
+            "The run's pause hadn't taken effect yet, so it was taken back: the run goes on. \
+             `run` is the root of the run's tree, with no pause request.",
+        );
+        let unpaused = tagged(
+            "unpaused",
+            [
+                ("run", reference::<RunView>(), true),
+                ("item", <String as utoipa::PartialSchema>::schema(), true),
+            ],
+            "The paused run is a queue item's: its pause request was cleared, and the runner \
+             resumes it from where it paused. `run` is the root of the run's tree, `item` the \
+             item whose run it is.",
+        );
+        OneOfBuilder::new()
+            .description(Some(
+                "What a resume did: the runner resumes a queued run, the host's hook started \
+                 it, or its pause was taken back or cleared. A client must accept a `by` it \
+                 doesn't know.",
+            ))
+            .item(runner)
+            .item(host)
+            .item(taken_back)
+            .item(unpaused)
+            .into()
+    }
+
+    /// [`run_resumed`] as a `oneOf` of `$ref`s to the variants `RunResumed{By}`, with a
+    /// `discriminator` on `by`, and the variants' schemas.
+    fn run_resumed_named<D: ToSchema>() -> (RefOr<Schema>, Schemas) {
+        runkon_pool::__openapi::normalize("RunResumed", run_resumed::<D>(), &[], &[])
+    }
+
     impl<D: ToSchema> utoipa::PartialSchema for RunResumed<D> {
         fn schema() -> RefOr<Schema> {
-            let runner = tagged(
-                "runner",
-                [("changed", reference::<ItemChanged<D>>(), true)],
-                "The run is a queue item's: its parked item was retried, and the runner \
-                 resumes it.",
-            );
-            let host = tagged(
-                "host",
-                [("run", reference::<RunView>(), true)],
-                "The host's hook started the resume. `run` is the root of the run's tree, as \
-                 read after the hook returned.",
-            );
-            OneOfBuilder::new()
-                .description(Some(
-                    "What a resume did: the runner resumes a queued run, or the host's hook \
-                     started it.",
-                ))
-                .item(runner)
-                .item(host)
-                .into()
+            run_resumed_named::<D>().0
         }
     }
 
@@ -1965,6 +2001,7 @@ mod schema {
         }
 
         fn schemas(schemas: &mut Schemas) {
+            schemas.extend(run_resumed_named::<D>().1);
             collect::<ItemChanged<D>>(schemas);
             collect::<RunView>(schemas);
         }

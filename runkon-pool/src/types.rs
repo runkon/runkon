@@ -263,48 +263,48 @@ impl utoipa::ToSchema for PoolSpec {
     }
 }
 
-/// How big a pool is: so many places, no limit, external, or not configured.
-///
-/// Its JSON is an object tagged by `kind`. A limited pool always has `default` and `live`,
-/// either of which may be `null`; the other kinds have no other fields:
-///
-/// ```json
-/// { "kind": "limited", "places": 1, "default": 2, "live": { "places": 1, "until": null } }
-/// { "kind": "unlimited" }
-/// { "kind": "external" }
-/// { "kind": "not_configured" }
-/// ```
-///
-/// A later release may add a kind. A client must accept a `kind` it doesn't know and show
-/// such a pool without a size (not as 0 places, and not as unlimited) rather than fail to
-/// read the list; in Rust, a `match` needs a wildcard arm.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-#[non_exhaustive]
-pub enum PoolCapacity {
-    /// The pool has so many places.
-    Limited {
-        /// The places in force: the live size's while one counts, else the default.
-        places: u32,
-        /// The default the configuration gives (the specs of the latest open that listed
-        /// the key or pattern), or `None` when it gives none and only a live size sizes
-        /// the pool.
-        #[cfg_attr(feature = "utoipa", schema(required))]
-        default: Option<u32>,
-        /// The size set live with [`set_capacity`](crate::PoolStore::set_capacity), or
-        /// `None` when none is set. One whose time limit has passed isn't reported.
-        #[cfg_attr(feature = "utoipa", schema(required))]
-        live: Option<LiveCapacity>,
-    },
-    /// The pool has no limit: every holder gets a place at once, and nobody waits.
-    Unlimited,
-    /// The pool has no limit, and holding a place is a wait for an outside source (CI
-    /// checks, a network service).
-    External,
-    /// No key or pattern sizes the pool, so it has no places: it is listed because it has
-    /// places or waiters left.
-    NotConfigured,
+crate::__schema_twin! {
+    required("default", "live");
+    /// How big a pool is: so many places, no limit, external, or not configured.
+    ///
+    /// Its JSON is an object tagged by `kind`. A limited pool always has `default` and `live`,
+    /// either of which may be `null`; the other kinds have no other fields:
+    ///
+    /// ```json
+    /// { "kind": "limited", "places": 1, "default": 2, "live": { "places": 1, "until": null } }
+    /// { "kind": "unlimited" }
+    /// { "kind": "external" }
+    /// { "kind": "not_configured" }
+    /// ```
+    ///
+    /// A later release may add a kind. A client must accept a `kind` it doesn't know and show
+    /// such a pool without a size (not as 0 places, and not as unlimited) rather than fail to
+    /// read the list; in Rust, a `match` needs a wildcard arm.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum PoolCapacity {
+        /// The pool has so many places.
+        Limited {
+            /// The places in force: the live size's while one counts, else the default.
+            places: u32,
+            /// The default the configuration gives (the specs of the latest open that listed
+            /// the key or pattern), or `None` when it gives none and only a live size sizes
+            /// the pool.
+            default: Option<u32>,
+            /// The size set live with [`set_capacity`](crate::PoolStore::set_capacity), or
+            /// `None` when none is set. One whose time limit has passed isn't reported.
+            live: Option<LiveCapacity>,
+        },
+        /// The pool has no limit: every holder gets a place at once, and nobody waits.
+        Unlimited,
+        /// The pool has no limit, and holding a place is a wait for an outside source (CI
+        /// checks, a network service).
+        External,
+        /// No key or pattern sizes the pool, so it has no places: it is listed because it has
+        /// places or waiters left.
+        NotConfigured,
+    }
 }
 
 /// A size set live with [`set_capacity`](crate::PoolStore::set_capacity), while it counts.
@@ -362,43 +362,46 @@ impl PoolCapacity {
     }
 }
 
-/// Who holds or waits for a place.
-///
-/// A holder's identity is its kind and id (`run` and `run_id`, `queue_item` and `item_id`,
-/// or `process` and its `id`). The step, phase or label is carried with it but is not part
-/// of the identity, so a run holds at most one place in a pool whichever step asks.
-///
-/// A [`Process`](Self::Process) is a process outside any run or queue item, such as a
-/// script that wraps one command. It waits in line with the others, takes its place itself
-/// with [`acquire`](crate::PoolStore::acquire), and lives by its leases: the lease on its
-/// place, and while it waits the lease on its waiter row (see
-/// [`renew_wait`](crate::PoolStore::renew_wait)). The queue runner never grants, drops or
-/// ends it.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Holder {
-    /// A workflow run, at one of its steps.
-    Run {
-        /// The run's id.
-        run_id: String,
-        /// The step that asked for the place, or that uses it now.
-        step: String,
-    },
-    /// A queue item, in one of its phases.
-    QueueItem {
-        /// The queue item's id.
-        item_id: String,
-        /// The phase that asked for the place, or that uses it now.
-        phase: String,
-    },
-    /// A process outside any run or queue item.
-    Process {
-        /// The process's id, chosen by the host (unique among live processes).
-        id: String,
-        /// A label to show for it, such as the command it runs. Not part of its identity.
-        label: String,
-    },
+crate::__schema_twin! {
+    /// Who holds or waits for a place.
+    ///
+    /// A holder's identity is its kind and id (`run` and `run_id`, `queue_item` and `item_id`,
+    /// or `process` and its `id`). The step, phase or label is carried with it but is not part
+    /// of the identity, so a run holds at most one place in a pool whichever step asks.
+    ///
+    /// A [`Process`](Self::Process) is a process outside any run or queue item, such as a
+    /// script that wraps one command. It waits in line with the others, takes its place itself
+    /// with [`acquire`](crate::PoolStore::acquire), and lives by its leases: the lease on its
+    /// place, and while it waits the lease on its waiter row (see
+    /// [`renew_wait`](crate::PoolStore::renew_wait)). The queue runner never grants, drops or
+    /// ends it.
+    ///
+    /// A client must accept a `kind` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    pub enum Holder {
+        /// A workflow run, at one of its steps.
+        Run {
+            /// The run's id.
+            run_id: String,
+            /// The step that asked for the place, or that uses it now.
+            step: String,
+        },
+        /// A queue item, in one of its phases.
+        QueueItem {
+            /// The queue item's id.
+            item_id: String,
+            /// The phase that asked for the place, or that uses it now.
+            phase: String,
+        },
+        /// A process outside any run or queue item.
+        Process {
+            /// The process's id, chosen by the host (unique among live processes).
+            id: String,
+            /// A label to show for it, such as the command it runs. Not part of its identity.
+            label: String,
+        },
+    }
 }
 
 impl Holder {
@@ -540,30 +543,31 @@ pub struct Waiter {
     pub lease_until: Option<DateTime<Utc>>,
 }
 
-/// One pool's size, places and waiters.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct PoolStatus {
-    /// The concrete pool key.
-    pub pool: PoolKey,
-    /// The pool's size, from the key or pattern that sizes it:
-    /// [`NotConfigured`](PoolCapacity::NotConfigured) when nothing does.
-    pub size: PoolCapacity,
-    /// The key or pattern that sizes the pool, whose live size or default is the size in
-    /// force: the one to pass to [`set_capacity`](crate::PoolStore::set_capacity) or
-    /// [`reset_capacity`](crate::PoolStore::reset_capacity) to change it. `None` when
-    /// nothing matches the pool.
-    ///
-    /// An exact key beats a pattern whatever each of them has, so a pool whose exact key
-    /// has only a default is sized by that default even when a matching pattern has an
-    /// override. Among patterns the longest wins. This is the choice
-    /// [`acquire`](crate::PoolStore::acquire) enforces.
-    #[serde(default)]
-    pub sized_by: Option<PoolKey>,
-    /// The places taken, expired ones not yet reaped included, ordered by holder.
-    pub places: Vec<Place>,
-    /// The waiters, in grant order.
-    pub waiters: Vec<Waiter>,
+crate::__schema_twin! {
+    /// One pool's size, places and waiters.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PoolStatus {
+        /// The concrete pool key.
+        pub pool: PoolKey,
+        /// The pool's size, from the key or pattern that sizes it:
+        /// [`NotConfigured`](PoolCapacity::NotConfigured) when nothing does.
+        pub size: PoolCapacity,
+        /// The key or pattern that sizes the pool, whose live size or default is the size in
+        /// force: the one to pass to [`set_capacity`](crate::PoolStore::set_capacity) or
+        /// [`reset_capacity`](crate::PoolStore::reset_capacity) to change it. `None` when
+        /// nothing matches the pool.
+        ///
+        /// An exact key beats a pattern whatever each of them has, so a pool whose exact key
+        /// has only a default is sized by that default even when a matching pattern has an
+        /// override. Among patterns the longest wins. This is the choice
+        /// [`acquire`](crate::PoolStore::acquire) enforces.
+        #[serde(default)]
+        pub sized_by: Option<PoolKey>,
+        /// The places taken, expired ones not yet reaped included, ordered by holder.
+        pub places: Vec<Place>,
+        /// The waiters, in grant order.
+        pub waiters: Vec<Waiter>,
+    }
 }
 
 /// The size stored for one key or pattern, as [`sizes`](crate::PoolStore::sizes) returns it,

@@ -114,12 +114,13 @@ jobs:
       # runkon-queue/sqlite gates the SQLite queue store and its conformance run (#286);
       # runkon-ops/utoipa gates the OpenAPI schemas and their test (#368), as
       # runkon-queue/utoipa and runkon-pool/utoipa do for the queue's and the pool's (#371);
-      # runkon-http/utoipa gates the API description and its test (#369).
+      # runkon-http/utoipa gates the API description and its test (#369), and
+      # runkon-runtimes/utoipa the shape check of the runtimes' schemas (#505).
       #
       # The tests record each distinct SQL statement they run to RUNKON_SQL_RECORD_DIR, for the
       # query plan check below (docs/development.md, "Query plan check").
       - run: mkdir -p "$RUNNER_TEMP/sql-records"
-      - run: cargo test --locked --workspace --features runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa
+      - run: cargo test --locked --workspace --features runkon-flow/test-utils,runkon-flow/sqlite,runkon-http/utoipa,runkon-ops/utoipa,runkon-pool/sqlite,runkon-pool/utoipa,runkon-queue/sqlite,runkon-queue/utoipa,runkon-runtimes/utoipa
         env:
           RUNKON_SQL_RECORD_DIR: ${{ runner.temp }}/sql-records
       # The query plan check of every recorded statement (#440). The whole suite ran, so it is a
