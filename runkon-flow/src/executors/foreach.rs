@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use crate::dsl::{ForEachNode, OnChildFail};
 use crate::engine::{
-    emit_event, record_step_failure, record_step_success, ChildWorkflowContext, ChildWorkflowInput,
-    ExecutionState,
+    emit_event, record_step_failure, record_step_success, substitute_child_inputs,
+    ChildWorkflowContext, ChildWorkflowInput, ExecutionState,
 };
 use crate::engine_error::{EngineError, Result};
 use crate::events::EngineEvent;
-use crate::prompt_builder::{build_variable_map, substitute_variables_keep_literal};
+use crate::prompt_builder::build_variable_map;
 use crate::status::WorkflowStepStatus;
 use crate::traits::item_provider::ProviderInfo;
 use crate::traits::persistence::{FanOutItemStatus, FanOutItemUpdate, StepUpdate};
@@ -800,10 +800,10 @@ pub fn execute_foreach(
                 // Item variables win over parent variables of the same name.
                 let mut vars = parent_vars.clone();
                 vars.extend(item_vars.iter().map(|(k, v)| (k.clone(), v.clone())));
-                let mut child_inputs: HashMap<String, String> = base_inputs
-                    .iter()
-                    .map(|(k, v)| (k.clone(), substitute_variables_keep_literal(v, &vars)))
-                    .collect();
+                // An input that is one placeholder without a value (a parent variable or
+                // an `item.*` key) is left out; the child runner applies the child's
+                // declarations to it.
+                let (mut child_inputs, unset_inputs) = substitute_child_inputs(&base_inputs, &vars);
                 // Keep the raw item.* entries; existing children read them directly.
                 child_inputs.extend(item_vars);
 
@@ -822,6 +822,7 @@ pub fn execute_foreach(
                         &ctx.parent_workflow_ctx,
                         ChildWorkflowInput {
                             inputs,
+                            unset_inputs,
                             iteration,
                             as_identity: None,
                             depth: depth + 1,

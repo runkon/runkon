@@ -2947,6 +2947,7 @@ impl Harness {
                 .with_never_suspend(true);
             let input = ChildWorkflowInput {
                 inputs: HashMap::new(),
+                unset_inputs: Vec::new(),
                 iteration: 0,
                 as_identity: None,
                 depth: 1,
