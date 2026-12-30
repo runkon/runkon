@@ -869,22 +869,26 @@ type PrChecksRun = (
     String,
 );
 
-/// Approves the run's waiting gate as `actor` after `delay`, from another thread.
+/// Approves the run's waiting gate as `actor` from another thread, once the step
+/// is `Waiting` and the resolver has been polled at least once, then after `delay`.
+/// The gate loop reads a recorded manual decision before it polls the resolver, so
+/// approving before the first poll could release the gate with no poll at all.
 fn spawn_approver_when_waiting(
     persistence: &Arc<runkon_flow::persistence_memory::InMemoryWorkflowPersistence>,
     run_id: &str,
     actor: &'static str,
     delay: Duration,
+    polls: Arc<AtomicUsize>,
 ) -> std::thread::JoinHandle<()> {
     let p = Arc::clone(persistence);
     let rid = run_id.to_string();
     std::thread::spawn(move || {
         for _ in 0..5000 {
             let steps = p.get_steps(&rid).unwrap_or_default();
-            if let Some(g) = steps
+            let waiting = steps
                 .iter()
-                .find(|s| s.status == WorkflowStepStatus::Waiting)
-            {
+                .find(|s| s.status == WorkflowStepStatus::Waiting);
+            if let Some(g) = waiting.filter(|_| polls.load(Ordering::SeqCst) >= 1) {
                 std::thread::sleep(delay);
                 // The resolver may have decided first: then the step is no longer
                 // waiting and the answer is NotWaiting, which the tests check through
@@ -896,14 +900,16 @@ fn spawn_approver_when_waiting(
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        panic!("gate never reached Waiting");
+        panic!("gate never reached Waiting with the resolver polled");
     })
 }
 
-/// Run a one-gate `pr_checks` workflow; `approver` optionally approves it by hand.
+/// Run a one-gate `pr_checks` workflow; `approver` optionally approves it by hand,
+/// as `(actor, delay, polls)`: after the resolver's `polls` counter reaches 1, then
+/// after `delay`.
 fn run_pr_checks_with(
     resolver: ScriptedResolver,
-    approver: Option<(&'static str, Duration)>,
+    approver: Option<(&'static str, Duration, Arc<AtomicUsize>)>,
 ) -> PrChecksRun {
     let engine = FlowEngineBuilder::new()
         .gate_resolver(resolver)
@@ -917,8 +923,9 @@ fn run_pr_checks_with(
         ..WorkflowExecConfig::default()
     };
     let run_id = state.workflow_run_id.clone();
-    let handle = approver
-        .map(|(actor, delay)| spawn_approver_when_waiting(&persistence, &run_id, actor, delay));
+    let handle = approver.map(|(actor, delay, polls)| {
+        spawn_approver_when_waiting(&persistence, &run_id, actor, delay, polls)
+    });
     let result = engine.run(&def, &mut state);
     if let Some(h) = handle {
         h.join().unwrap();
@@ -982,8 +989,10 @@ fn resolver_error_keeps_waiting() {
 #[test]
 fn manual_approval_releases_gate_while_resolver_pending() {
     let (resolver, polls) = ScriptedResolver::new(vec![]);
-    let (result, persistence, run_id) =
-        run_pr_checks_with(resolver, Some(("alice", Duration::ZERO)));
+    let (result, persistence, run_id) = run_pr_checks_with(
+        resolver,
+        Some(("alice", Duration::ZERO, Arc::clone(&polls))),
+    );
     assert!(result.expect("run should succeed").all_succeeded);
     assert!(polls.load(Ordering::SeqCst) >= 1);
     let steps = persistence.get_steps(&run_id).unwrap();
@@ -995,8 +1004,10 @@ fn manual_approval_releases_gate_while_resolver_pending() {
 fn resolver_poll_interval_throttles_polls() {
     let (mut resolver, polls) = ScriptedResolver::new(vec![]);
     resolver.interval = Some(Duration::from_secs(3600));
-    let (result, _persistence, _run_id) =
-        run_pr_checks_with(resolver, Some(("bob", Duration::from_millis(50))));
+    let (result, _persistence, _run_id) = run_pr_checks_with(
+        resolver,
+        Some(("bob", Duration::from_millis(50), Arc::clone(&polls))),
+    );
     assert!(result.expect("run should succeed").all_succeeded);
     assert_eq!(polls.load(Ordering::SeqCst), 1);
 }
