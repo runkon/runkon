@@ -18,7 +18,7 @@ use runkon_queue::{
     WaitFacts,
 };
 use runkon_test_support::openapi::{
-    assert_lint_clean, assert_lists_every_type, assert_wire, resolve, schema,
+    assert_lint_clean, assert_lists_every_type, assert_wire, refs, resolve, schema,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -113,22 +113,6 @@ api!(
 
 fn api() -> Value {
     serde_json::to_value(Api::openapi()).unwrap()
-}
-
-/// Every `$ref` in `json`.
-fn refs<'a>(json: &'a Value, found: &mut Vec<&'a str>) {
-    match json {
-        Value::Object(fields) => {
-            for (name, value) in fields {
-                match value.as_str() {
-                    Some(target) if name == "$ref" => found.push(target),
-                    _ => refs(value, found),
-                }
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|item| refs(item, found)),
-        _ => {}
-    }
 }
 
 #[test]

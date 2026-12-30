@@ -18,7 +18,7 @@ use runkon_flow::persistence_memory::InMemoryWorkflowPersistence;
 use runkon_http::{openapi, read_only, with_changes, Actor, Denied, HttpConfig, Ops};
 use runkon_ops::RunOps;
 use runkon_pool::{InMemoryPoolStore, PoolSpec};
-use runkon_test_support::openapi::{assert_lint_clean, check, resolve};
+use runkon_test_support::openapi::{assert_lint_clean, check, refs, resolve};
 use serde_json::{json, Value};
 
 /// An operation, a status, and the `code` if it is an error.
@@ -210,22 +210,6 @@ fn check_reply(api: &Value, operation: &Value, reply: &Reply, id: &str) {
         .unwrap_or_default();
     let has_challenge = reply.headers.contains_key("www-authenticate");
     assert_eq!(described.contains("www-authenticate"), has_challenge);
-}
-
-/// Every `$ref` in `json`.
-fn refs<'a>(json: &'a Value, found: &mut Vec<&'a str>) {
-    match json {
-        Value::Object(fields) => {
-            for (name, value) in fields {
-                match value.as_str() {
-                    Some(target) if name == "$ref" => found.push(target),
-                    _ => refs(value, found),
-                }
-            }
-        }
-        Value::Array(items) => items.iter().for_each(|item| refs(item, found)),
-        _ => {}
-    }
 }
 
 /// The descriptions of the routers over `ops`: the reads, and with the changes.

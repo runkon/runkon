@@ -212,6 +212,22 @@ pub fn schema<'a>(api: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no schema {name}"))
 }
 
+/// Every `$ref` in `json`, pushed on `found`.
+pub fn refs<'a>(json: &'a Value, found: &mut Vec<&'a str>) {
+    match json {
+        Value::Object(fields) => {
+            for (name, value) in fields {
+                match value.as_str() {
+                    Some(target) if name == "$ref" => found.push(target),
+                    _ => refs(value, found),
+                }
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|item| refs(item, found)),
+        _ => {}
+    }
+}
+
 /// Checks that `value` matches `schema`. Panics with what doesn't.
 #[track_caller]
 pub fn check(api: &Value, schema: &Value, value: &Value, at: &str) {
@@ -721,5 +737,18 @@ mod tests {
         );
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         assert_eq!(names, ["Derived", "HandWritten", "Renamed", "Twinned"]);
+    }
+
+    #[test]
+    fn refs_finds_every_ref_however_deep() {
+        let json = serde_json::json!({
+            "a": {"$ref": "#/x"},
+            "b": [{"anyOf": [{"$ref": "#/y"}, {"type": "null"}]}],
+            "$ref": "#/z"
+        });
+        let mut found = Vec::new();
+        refs(&json, &mut found);
+        found.sort_unstable();
+        assert_eq!(found, ["#/x", "#/y", "#/z"]);
     }
 }

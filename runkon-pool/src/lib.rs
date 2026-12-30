@@ -144,38 +144,6 @@ macro_rules! __schema_twin {
         $crate::__schema_twin!(@twin [$($omit),*] [$($mark),*] $($rest)*);
     };
     (@twin [$($omit:literal),*] [$($mark:tt),*]
-        $(#[$m:meta])* $vis:vis enum $name:ident { $($body:tt)* }
-    ) => {
-        $(#[$m])*
-        $vis enum $name { $($body)* }
-
-        #[cfg(feature = "utoipa")]
-        const _: () = {
-            #[derive(::utoipa::ToSchema)]
-            $(#[$m])*
-            #[allow(dead_code, clippy::all)]
-            enum __Twin { $($body)* }
-
-            $crate::__schema_twin!(@impl [$($omit),*] [$($mark),*] $name);
-        };
-    };
-    (@twin [$($omit:literal),*] [$($mark:tt),*]
-        $(#[$m:meta])* $vis:vis struct $name:ident { $($body:tt)* }
-    ) => {
-        $(#[$m])*
-        $vis struct $name { $($body)* }
-
-        #[cfg(feature = "utoipa")]
-        const _: () = {
-            #[derive(::utoipa::ToSchema)]
-            $(#[$m])*
-            #[allow(dead_code, clippy::all)]
-            struct __Twin { $($body)* }
-
-            $crate::__schema_twin!(@impl [$($omit),*] [$($mark),*] $name);
-        };
-    };
-    (@twin [$($omit:literal),*] [$($mark:tt),*]
         derive($($derive:tt)*);
         $(#[$m:meta])* $vis:vis struct $name:ident < $p:ident > { $($body:tt)* }
     ) => {
@@ -189,48 +157,34 @@ macro_rules! __schema_twin {
             #[allow(dead_code, clippy::all)]
             struct __Twin<$p> { $($body)* }
 
-            impl<$p: ::utoipa::ToSchema> ::utoipa::__dev::ComposeSchema for $name<$p> {
-                fn compose(
-                    generics: ::std::vec::Vec<
-                        ::utoipa::openapi::RefOr<::utoipa::openapi::schema::Schema>,
-                    >,
-                ) -> ::utoipa::openapi::RefOr<::utoipa::openapi::schema::Schema> {
-                    $crate::__openapi::normalize(
-                        ::core::stringify!($name),
-                        <__Twin<$p> as ::utoipa::__dev::ComposeSchema>::compose(generics),
-                        &[$($omit),*],
-                        &[$($mark),*],
-                    )
-                    .0
-                }
-            }
-
-            impl<$p: ::utoipa::ToSchema> ::utoipa::ToSchema for $name<$p> {
-                fn name() -> ::std::borrow::Cow<'static, str> {
-                    $crate::__openapi::name(::core::stringify!($name))
-                }
-
-                fn schemas(schemas: &mut $crate::__openapi::Schemas) {
-                    $crate::__openapi::collect(
-                        ::core::stringify!($name),
-                        schemas,
-                        || {
-                            $crate::__openapi::normalize(
-                                ::core::stringify!($name),
-                                <__Twin<$p> as ::utoipa::PartialSchema>::schema(),
-                                &[$($omit),*],
-                        &[$($mark),*],
-                            )
-                            .1
-                        },
-                        |schemas| <__Twin<$p> as ::utoipa::ToSchema>::schemas(schemas),
-                    );
-                }
-            }
+            $crate::__schema_twin!(
+                @impl [$($omit),*] [$($mark),*]
+                [<$p: ::utoipa::ToSchema>] [$name<$p>] [__Twin<$p>] $name
+            );
         };
     };
-    (@impl [$($omit:literal),*] [$($mark:tt),*] $name:ident) => {
-        impl ::utoipa::__dev::ComposeSchema for $name {
+    (@twin [$($omit:literal),*] [$($mark:tt),*]
+        $(#[$m:meta])* $vis:vis $kw:ident $name:ident { $($body:tt)* }
+    ) => {
+        $(#[$m])*
+        $vis $kw $name { $($body)* }
+
+        #[cfg(feature = "utoipa")]
+        const _: () = {
+            #[derive(::utoipa::ToSchema)]
+            $(#[$m])*
+            #[allow(dead_code, clippy::all)]
+            $kw __Twin { $($body)* }
+
+            $crate::__schema_twin!(
+                @impl [$($omit),*] [$($mark),*] [] [$name] [__Twin] $name
+            );
+        };
+    };
+    (@impl [$($omit:literal),*] [$($mark:tt),*]
+        [$($g:tt)*] [$($ty:tt)*] [$($twin:tt)*] $name:ident
+    ) => {
+        impl $($g)* ::utoipa::__dev::ComposeSchema for $($ty)* {
             fn compose(
                 generics: ::std::vec::Vec<
                     ::utoipa::openapi::RefOr<::utoipa::openapi::schema::Schema>,
@@ -238,15 +192,15 @@ macro_rules! __schema_twin {
             ) -> ::utoipa::openapi::RefOr<::utoipa::openapi::schema::Schema> {
                 $crate::__openapi::normalize(
                     ::core::stringify!($name),
-                    <__Twin as ::utoipa::__dev::ComposeSchema>::compose(generics),
+                    <$($twin)* as ::utoipa::__dev::ComposeSchema>::compose(generics),
                     &[$($omit),*],
-                        &[$($mark),*],
+                    &[$($mark),*],
                 )
                 .0
             }
         }
 
-        impl ::utoipa::ToSchema for $name {
+        impl $($g)* ::utoipa::ToSchema for $($ty)* {
             fn name() -> ::std::borrow::Cow<'static, str> {
                 $crate::__openapi::name(::core::stringify!($name))
             }
@@ -258,13 +212,13 @@ macro_rules! __schema_twin {
                     || {
                         $crate::__openapi::normalize(
                             ::core::stringify!($name),
-                            <__Twin as ::utoipa::PartialSchema>::schema(),
+                            <$($twin)* as ::utoipa::PartialSchema>::schema(),
                             &[$($omit),*],
-                        &[$($mark),*],
+                            &[$($mark),*],
                         )
                         .1
                     },
-                    |schemas| <__Twin as ::utoipa::ToSchema>::schemas(schemas),
+                    |schemas| <$($twin)* as ::utoipa::ToSchema>::schemas(schemas),
                 );
             }
         }

@@ -13,7 +13,7 @@ use runkon_ops::{
     SetAfter, SetCapacity, StepGate, StepView, StopAsked, StopCancelled, Topic,
 };
 use runkon_test_support::openapi::{
-    assert_lint_clean, assert_lists_every_type, assert_wire, resolve,
+    assert_lint_clean, assert_lists_every_type, assert_wire, refs, resolve,
 };
 use serde_json::{json, Value};
 use utoipa::openapi::schema::Schema;
@@ -286,22 +286,6 @@ fn an_option_written_as_null_is_any_of_its_schema_or_null() {
         json!([{ "$ref": "#/components/schemas/RetryOption" }, { "type": "null" }]),
         "{option}"
     );
-}
-
-/// Every `$ref` in `json`.
-fn refs<'a>(json: &'a serde_json::Value, found: &mut Vec<&'a str>) {
-    match json {
-        serde_json::Value::Object(fields) => {
-            for (name, value) in fields {
-                match value.as_str() {
-                    Some(target) if name == "$ref" => found.push(target),
-                    _ => refs(value, found),
-                }
-            }
-        }
-        serde_json::Value::Array(items) => items.iter().for_each(|item| refs(item, found)),
-        _ => {}
-    }
 }
 
 #[test]
