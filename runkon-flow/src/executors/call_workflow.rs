@@ -1,8 +1,8 @@
 use crate::dsl::{CallWorkflowNode, OnChildStop};
 use crate::engine::{
     child_failure_message, fetch_child_completion_data, find_run_failure_cause, handle_on_fail,
-    record_step_skipped, record_step_stopped, record_step_success, resolve_child_inputs,
-    restore_call_workflow_step_row, ExecutionState,
+    record_step_skipped, record_step_stopped, record_step_success, restore_call_workflow_step_row,
+    substitute_child_inputs, ExecutionState,
 };
 use crate::engine_error::{EngineError, Result};
 use crate::extensions::{LlmRunMetrics, RunFailureCause, RunStopCause};
@@ -601,47 +601,23 @@ pub fn execute_call_workflow(
 
         // Build inputs for the child workflow via variable substitution
         let vars = build_variable_map(state);
-        let raw_child_inputs = node.inputs.clone();
 
         let effective_bot_name = node
             .as_identity
             .clone()
             .or_else(|| state.default_as_identity.clone());
 
-        // Create a minimal child workflow definition stub for passing inputs.
-        // The child runner (conductor-core adapter) will load the actual def.
-        // For the runkon-flow engine, we use a placeholder approach:
-        // The child_runner.execute_child accepts a pre-loaded WorkflowDef.
-        // Since we can't load files here, we need a different approach.
-        //
-        // SOLUTION: Store the workflow path in worktree_ctx and let the runner handle loading.
-        // We pass an empty WorkflowDef as a placeholder and let the runner resolve it by name.
-        //
-        // Actually, the better approach is: child_runner gets the workflow name via the step
-        // and loads it itself. We'll pass inputs as-is.
-
-        // Resolve child inputs against an empty inputs map (no decls → just pass through substituted vars)
-        let resolved_inputs = match resolve_child_inputs(&raw_child_inputs, &vars, &[]) {
-            Ok(inputs) => inputs,
-            Err(missing) => {
-                let msg = format!(
-                    "Sub-workflow '{}' requires input '{}' but it was not provided",
-                    node.workflow, missing,
-                );
-                tracing::warn!("{msg}");
-                let generation = state.expect_lease_generation();
-                super::finish_step(
-                    state,
-                    super::StepRef {
-                        id: &step_id,
-                        name: &wf_step_name,
-                    },
-                    StepUpdate::failed(generation, msg.clone(), attempt),
-                )?;
-                last_error = msg;
-                continue;
-            }
-        };
+        // The engine never loads the child's definition: the child runner resolves it by
+        // name and applies its input declarations (`ChildWorkflowInput::fill_declared_inputs`),
+        // so an input left out here gets the child's default or fails as required.
+        let (resolved_inputs, unset_inputs) = substitute_child_inputs(&node.inputs, &vars);
+        if !unset_inputs.is_empty() {
+            tracing::debug!(
+                workflow = %node.workflow,
+                unset = ?unset_inputs,
+                "left out child inputs whose variable has no value"
+            );
+        }
 
         // Use the child_runner to execute — it resolves the real def by name
         crate::pools::stop_working(state);
@@ -651,6 +627,7 @@ pub fn execute_call_workflow(
             &state.child_workflow_context(),
             crate::engine::ChildWorkflowInput {
                 inputs: resolved_inputs,
+                unset_inputs,
                 iteration,
                 as_identity: effective_bot_name.clone(),
                 depth: child_depth,
