@@ -105,6 +105,7 @@ fn main() {
     );
     let params = ChildWorkflowInput {
         inputs: HashMap::new(),
+        unset_inputs: Vec::new(),
         iteration: 0,
         as_identity: None,
         depth: 1,

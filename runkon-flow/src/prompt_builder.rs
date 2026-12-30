@@ -231,13 +231,25 @@ pub fn substitute_variables(prompt: &str, vars: &HashMap<String, String>) -> Str
     substitute_variables_impl(prompt, vars, Unresolved::Strip)
 }
 
-/// For data contexts (env vars, sub-workflow inputs): substitutes variables but
-/// preserves any `{{…}}` text that was not a resolvable template variable.
+/// For contexts a person reads (gate prompts) and `resource` keys: substitutes
+/// variables but preserves any `{{…}}` text that was not a resolvable template variable.
+/// Sub-workflow inputs use [`crate::engine::substitute_child_inputs`] instead.
 ///
 /// Follows the same name rule and `{{#if}}` support as [`substitute_variables`]; an
 /// unknown `{{name}}` is kept verbatim, and counts as false in `{{#if name}}`.
 pub fn substitute_variables_keep_literal(template: &str, vars: &HashMap<String, String>) -> String {
     substitute_variables_impl(template, vars, Unresolved::KeepLiteral)
+}
+
+/// The variable name when `template` is exactly one `{{name}}` placeholder, with no
+/// text around it (blanks inside the braces are allowed, as everywhere). Uses the same
+/// placeholder rule as [`substitute_variables`], so `{{...}}`, a lone `{{` and
+/// conditional tags are not placeholders.
+pub(crate) fn sole_placeholder(template: &str) -> Option<&str> {
+    match tokenize(template).as_slice() {
+        [Tok::Tag(Tag::Var(name), _)] => Some(*name),
+        _ => None,
+    }
 }
 
 /// The names of every `{{name}}` variable placeholder in `template`, in order.
@@ -403,6 +415,21 @@ pub fn build_variable_map(state: &ExecutionState) -> HashMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sole_placeholder_is_one_tag_with_no_text_around_it() {
+        assert_eq!(sole_placeholder("{{x}}"), Some("x"));
+        assert_eq!(sole_placeholder("{{ x }}"), Some("x"));
+        assert_eq!(sole_placeholder("{{item.key}}"), Some("item.key"));
+        assert_eq!(sole_placeholder("a{{x}}"), None);
+        assert_eq!(sole_placeholder(" {{x}}"), None);
+        assert_eq!(sole_placeholder("{{...}}"), None);
+        assert_eq!(sole_placeholder("{{"), None);
+        assert_eq!(sole_placeholder("{{#if x}}"), None);
+        assert_eq!(sole_placeholder("{{#if x}}y{{/if}}"), None);
+        assert_eq!(sole_placeholder("{{x}}{{y}}"), None);
+        assert_eq!(sole_placeholder(""), None);
+    }
 
     #[test]
     fn placeholder_names_lists_variables_only() {

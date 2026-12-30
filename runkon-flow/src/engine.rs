@@ -496,9 +496,22 @@ pub struct ExecutionState {
     pub pools: crate::pools::RunPools,
 }
 
+/// An input the parent names whose value is one placeholder without a value.
+///
+/// `scope = "{{review_scope}}"`: input `scope`, variable `review_scope`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsetInput {
+    pub input: String,
+    pub variable: String,
+}
+
 /// Input parameters for child workflow execution.
 pub struct ChildWorkflowInput {
     pub inputs: HashMap<String, String>,
+    /// Inputs the parent names whose variable has no value. They are not in `inputs`, so
+    /// the child's declaration decides (see [`ChildWorkflowInput::fill_declared_inputs`]).
+    /// A host can refuse a child it can't run without one of them.
+    pub unset_inputs: Vec<UnsetInput>,
     pub iteration: u32,
     pub as_identity: Option<String>,
     pub depth: u32,
@@ -507,6 +520,47 @@ pub struct ChildWorkflowInput {
     /// The child runner sets this as the child `ExecutionState.cancellation`
     /// so that cancelling the parent automatically cancels in-progress child runs.
     pub cancellation: CancellationToken,
+}
+
+impl ChildWorkflowInput {
+    /// Apply `child`'s input declarations to [`inputs`](Self::inputs), as a run started
+    /// without those inputs would: a `default`, `false` for a boolean, or no value. A
+    /// missing required input is an error that names the child and the input and, when the
+    /// parent left it out because its variable has no value, that variable:
+    ///
+    /// `child workflow 'review-pr': required input 'scope' has no value: {{review_scope}} is not set in the parent`
+    ///
+    /// The engine never loads the child's definition, so a [`ChildWorkflowRunner`] calls
+    /// this once it has.
+    pub fn fill_declared_inputs(&mut self, child: &WorkflowDef) -> Result<()> {
+        apply_child_declarations(
+            &child.name,
+            &child.inputs,
+            &mut self.inputs,
+            &self.unset_inputs,
+        )
+    }
+}
+
+/// The one place a child's input declarations are applied and the required-input error is
+/// worded; [`ChildWorkflowInput::fill_declared_inputs`] and [`resolve_child_inputs`] both
+/// call it.
+fn apply_child_declarations(
+    child_name: &str,
+    decls: &[crate::dsl::InputDecl],
+    inputs: &mut HashMap<String, String>,
+    unset: &[UnsetInput],
+) -> Result<()> {
+    crate::dsl::fill_declared_inputs(decls, inputs).map_err(|name| {
+        let base = format!("child workflow '{child_name}': required input '{name}' has no value");
+        match unset.iter().find(|u| u.input == name) {
+            Some(u) => EngineError::Workflow(format!(
+                "{base}: {{{{{}}}}} is not set in the parent",
+                u.variable
+            )),
+            None => EngineError::Workflow(base),
+        }
+    })
 }
 
 /// Subset of `ExecutionState` exposed to `ChildWorkflowRunner` implementations.
@@ -1659,21 +1713,50 @@ pub fn record_step_success(
     state.contexts.push(success.into());
 }
 
-/// Resolve child workflow inputs: substitute variables, apply defaults, and
-/// check for missing required inputs.
+/// Substitute the `inputs` a parent gives a child workflow (`call workflow`, `foreach`).
+///
+/// An input whose whole value is one `{{name}}` placeholder (no text around it) without a
+/// value in `vars` is left out of the returned map and listed in the returned
+/// [`UnsetInput`]s, sorted by input name, so the child's declaration decides. Any other
+/// input is substituted as an agent prompt is: an unset placeholder inside other text
+/// becomes empty, a variable set to empty text is a value, text that isn't a placeholder
+/// (`{{...}}`, a lone `{{`) is kept, and substituted values are never scanned again.
+pub fn substitute_child_inputs(
+    raw_inputs: &HashMap<String, String>,
+    vars: &HashMap<String, String>,
+) -> (HashMap<String, String>, Vec<UnsetInput>) {
+    let mut child_inputs = HashMap::new();
+    let mut unset = Vec::new();
+    for (k, v) in raw_inputs {
+        match crate::prompt_builder::sole_placeholder(v) {
+            Some(name) if !vars.contains_key(name) => unset.push(UnsetInput {
+                input: k.clone(),
+                variable: name.to_string(),
+            }),
+            _ => {
+                child_inputs.insert(
+                    k.clone(),
+                    crate::prompt_builder::substitute_variables(v, vars),
+                );
+            }
+        }
+    }
+    unset.sort_by(|a, b| a.input.cmp(&b.input));
+    (child_inputs, unset)
+}
+
+/// Resolve child workflow inputs: substitute variables as [`substitute_child_inputs`]
+/// does (an input that is one unset placeholder is left out), apply `child`'s
+/// declarations, and check for missing required inputs. The error is the one
+/// [`ChildWorkflowInput::fill_declared_inputs`] gives, naming the child, the input and
+/// the parent variable.
 pub fn resolve_child_inputs(
     raw_inputs: &HashMap<String, String>,
     vars: &HashMap<String, String>,
-    input_decls: &[crate::dsl::InputDecl],
-) -> std::result::Result<HashMap<String, String>, String> {
-    let mut child_inputs = HashMap::new();
-    for (k, v) in raw_inputs {
-        child_inputs.insert(
-            k.clone(),
-            crate::prompt_builder::substitute_variables_keep_literal(v, vars),
-        );
-    }
-    crate::dsl::fill_declared_inputs(input_decls, &mut child_inputs).map_err(str::to_string)?;
+    child: &WorkflowDef,
+) -> Result<HashMap<String, String>> {
+    let (mut child_inputs, unset) = substitute_child_inputs(raw_inputs, vars);
+    apply_child_declarations(&child.name, &child.inputs, &mut child_inputs, &unset)?;
     Ok(child_inputs)
 }
 
@@ -2521,6 +2604,116 @@ mod tests {
             always: vec![],
             source_path: String::new(),
         }
+    }
+
+    fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn substitute_child_inputs_leaves_out_a_sole_unset_placeholder() {
+        let raw = map(&[
+            ("scope", "{{review_scope}}"),
+            ("b", "{{ other }}"),
+            ("note", "for {{review_scope}}"),
+            ("empty", "{{blank}}"),
+            ("kept", "{{...}} and {{"),
+        ]);
+        let vars = map(&[("blank", "")]);
+        let (inputs, unset) = substitute_child_inputs(&raw, &vars);
+        assert_eq!(
+            inputs,
+            map(&[("note", "for "), ("empty", ""), ("kept", "{{...}} and {{")])
+        );
+        assert_eq!(
+            unset,
+            vec![
+                UnsetInput {
+                    input: "b".into(),
+                    variable: "other".into()
+                },
+                UnsetInput {
+                    input: "scope".into(),
+                    variable: "review_scope".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_child_inputs_applies_the_default_to_an_unset_input() {
+        let raw = map(&[("scope", "{{review_scope}}")]);
+        let mut child = make_bool_workflow("review-pr", "scope", false, None);
+        child.inputs[0] = InputDecl {
+            name: "scope".into(),
+            input_type: InputType::String,
+            required: false,
+            default: Some("auto".into()),
+            description: None,
+        };
+        let inputs = resolve_child_inputs(&raw, &HashMap::new(), &child).unwrap();
+        assert_eq!(inputs, map(&[("scope", "auto")]));
+    }
+
+    #[test]
+    fn resolve_child_inputs_names_child_input_and_variable_for_a_missing_required_input() {
+        let raw = map(&[("scope", "{{review_scope}}")]);
+        let mut child = make_bool_workflow("review-pr", "scope", true, None);
+        child.inputs[0].input_type = InputType::String;
+        let Err(EngineError::Workflow(msg)) = resolve_child_inputs(&raw, &HashMap::new(), &child)
+        else {
+            panic!("expected a workflow error");
+        };
+        assert_eq!(
+            msg,
+            "child workflow 'review-pr': required input 'scope' has no value: {{review_scope}} is not set in the parent"
+        );
+    }
+
+    fn child_input(unset: Vec<UnsetInput>) -> ChildWorkflowInput {
+        ChildWorkflowInput {
+            inputs: HashMap::new(),
+            unset_inputs: unset,
+            iteration: 0,
+            as_identity: None,
+            depth: 1,
+            parent_step_id: None,
+            cancellation: CancellationToken::new(),
+        }
+    }
+
+    #[test]
+    fn fill_declared_inputs_names_the_parent_variable_of_an_unset_input() {
+        let mut child = make_bool_workflow("review-pr", "scope", true, None);
+        child.inputs[0].input_type = InputType::String;
+        let mut params = child_input(vec![UnsetInput {
+            input: "scope".into(),
+            variable: "review_scope".into(),
+        }]);
+        let Err(EngineError::Workflow(msg)) = params.fill_declared_inputs(&child) else {
+            panic!("expected a workflow error");
+        };
+        assert_eq!(
+            msg,
+            "child workflow 'review-pr': required input 'scope' has no value: {{review_scope}} is not set in the parent"
+        );
+    }
+
+    #[test]
+    fn fill_declared_inputs_without_a_parent_variable_names_child_and_input() {
+        let mut child = make_bool_workflow("review-pr", "scope", true, None);
+        child.inputs[0].input_type = InputType::String;
+        let Err(EngineError::Workflow(msg)) = child_input(vec![]).fill_declared_inputs(&child)
+        else {
+            panic!("expected a workflow error");
+        };
+        assert_eq!(
+            msg,
+            "child workflow 'review-pr': required input 'scope' has no value"
+        );
     }
 
     #[test]

@@ -713,7 +713,7 @@ fn test_foreach_substitutes_item_placeholders_for_worktrees() {
 }
 
 #[test]
-fn test_foreach_input_mixes_parent_variable_and_item_and_keeps_unknown_literal() {
+fn test_foreach_input_mixes_parent_variable_and_item_and_leaves_out_unknown() {
     let items = vec![(
         "ticket".to_string(),
         "t1".to_string(),
@@ -729,7 +729,8 @@ fn test_foreach_input_mixes_parent_variable_and_item_and_keeps_unknown_literal()
     );
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["target"], "acme:T-1");
-    assert_eq!(list[0]["raw"], "{{nope}}");
+    // An input that is one placeholder without a value is left out (#508).
+    assert!(!list[0].contains_key("raw"), "{:?}", list[0]);
     // Raw item.* keys are still passed.
     assert_eq!(list[0]["item.id"], "t1");
     assert_eq!(list[0]["item.ref"], "T-1");
