@@ -1,5 +1,9 @@
 # Changelog — runkon-runtimes
 
+## 0.29.0 — Breaking
+
+- **Changed:** with the `utoipa` feature, the description of the `RunStatus` schema says a client must accept a value it doesn't know. The JSON and the Rust API don't change.
+
 ## 0.28.0 — Breaking
 
 - **Changed (breaking):** `PollError` has a new variant `TurnCapReached { turns, limit }` for an agent stopped at its turn limit (`RuntimeOptions::max_turns`): the turns counted before the stop and the limit in effect. Its text is `turn_cap_reached: N turns`, the text such a stop had as `PollError::Failed` before. Add an arm where you match on `PollError`; code that only reads the text sees no change.

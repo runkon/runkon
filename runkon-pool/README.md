@@ -21,7 +21,7 @@ The crate depends on no other runkon crate. The tables are described in neutral 
 
 ```toml
 [dependencies]
-runkon-pool = "0.28.1-alpha"
+runkon-pool = "0.29.0-alpha"
 ```
 
 Optional features:

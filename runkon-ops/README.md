@@ -133,7 +133,7 @@ The crate has no async runtime and no HTTP. Calls block on the store, so an asyn
 
 ```toml
 [dependencies]
-runkon-ops = "0.28.1-alpha"
+runkon-ops = "0.29.0-alpha"
 ```
 
 Optional features:
