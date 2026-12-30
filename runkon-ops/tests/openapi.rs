@@ -90,6 +90,8 @@ fn every_view_request_result_and_refusal_has_a_schema() {
         "NoAdd",
         "PauseRequest",
         "Paused",
+        "PoolCapacity",
+        "LiveCapacity",
         "PoolRef",
         "PoolView",
         "Refusal",
@@ -196,6 +198,21 @@ fn the_schemas_match_the_json() {
     );
     let required = &schemas["SetCapacity"]["required"];
     assert_eq!(*required, serde_json::json!(["capacity"]));
+
+    // A pool's size is one value; the six fields it replaces are still there, deprecated.
+    let view = &schemas["PoolView"]["properties"];
+    assert_eq!(view["size"]["$ref"], "#/components/schemas/PoolCapacity");
+    assert!(view["size"]["deprecated"].is_null());
+    for old in [
+        "capacity",
+        "unlimited",
+        "external",
+        "default_capacity",
+        "override_capacity",
+        "override_until",
+    ] {
+        assert_eq!(view[old]["deprecated"], true, "PoolView.{old}");
+    }
 
     // A request's optional fields aren't required.
     let required = &schemas["SetAfter"]["required"];

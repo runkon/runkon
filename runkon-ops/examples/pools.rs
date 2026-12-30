@@ -17,7 +17,9 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Local, Utc};
 use runkon_ops::{HolderView, OpError, PoolOps, PoolView, SetCapacity};
-use runkon_pool::{Holder, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore};
+use runkon_pool::{
+    Holder, PoolCapacity, PoolKey, PoolSpec, PoolStore, SchemaStore, SqlitePoolStore,
+};
 
 const USAGE: &str = "usage: pools <database> list | set <pool id> <capacity> [minutes] \
                      | reset <pool id>";
@@ -93,10 +95,13 @@ fn run(pools: &PoolOps, command: &[&str]) -> Result<(), Box<dyn Error>> {
 
 fn print(pools: &[PoolView]) {
     for pool in pools {
-        let capacity = match pool.capacity {
-            Some(capacity) => capacity.to_string(),
-            None if pool.external => "unlimited (external)".to_string(),
-            None => "unlimited".to_string(),
+        let capacity = match &pool.size {
+            PoolCapacity::Limited { places, .. } => places.to_string(),
+            PoolCapacity::External => "unlimited (external)".to_string(),
+            PoolCapacity::Unlimited => "unlimited".to_string(),
+            PoolCapacity::NotConfigured => "not configured".to_string(),
+            // A kind this example doesn't know: show the pool without a size.
+            _ => "?".to_string(),
         };
         let places = if pool.is_pattern {
             format!("{capacity} each")
@@ -107,7 +112,7 @@ fn print(pools: &[PoolView]) {
         if let Some(by) = pool.sized_by.as_ref().filter(|by| by.id != pool.id) {
             line.push_str(&format!(", sized by {}", by.id));
         }
-        if let Some(until) = pool.override_until {
+        if let Some(until) = pool.size.live().and_then(|live| live.until) {
             line.push_str(&format!(", until {}", clock(until)));
         }
         println!("{line}");

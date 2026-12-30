@@ -96,9 +96,9 @@ impl From<String> for PoolKey {
 /// How many places a pool has.
 ///
 /// `key` is a concrete key (`agent`) or a pattern ending in `*` (`merge:*`). A pattern
-/// gives each concrete key it matches its own `capacity` places: `merge:a` and `merge:b`
-/// each get `capacity`, not a share of it. An exact key beats any pattern, and among
-/// patterns the longest wins. A capacity of 0 is allowed: every `acquire` waits.
+/// gives each concrete key it matches its own places: `merge:a` and `merge:b` each get
+/// them all, not a share of them. An exact key beats any pattern, and among patterns the
+/// longest wins. A size of 0 places is allowed: every `acquire` waits.
 ///
 /// Specs are the defaults: each open records the specs it is given as the stored default
 /// of each key or pattern (the last open wins), and never touches an override set live
@@ -107,53 +107,258 @@ impl From<String> for PoolKey {
 /// clears it.
 ///
 /// A spec can instead make its pools [`unlimited`](Self::unlimited): every `acquire` is
-/// granted at once and nobody waits, `capacity` is ignored, and the size can't be set
-/// live. An [`external`](Self::external) pool is unlimited too, and holding one is a wait
-/// for an outside source (CI checks, a network service), which the [`Place`] it grants
-/// says. An open that records a key as unlimited clears its override.
+/// granted at once and nobody waits, and the size can't be set live. An
+/// [`external`](Self::external) pool is unlimited too, and holding one is a wait for an
+/// outside source (CI checks, a network service), which the [`Place`] it grants says. An
+/// open that records a key as unlimited clears its override.
+///
+/// Its JSON is `{"key", "capacity", "unlimited", "external"}`, the two flags optional:
+/// reading resolves them as `external`, else `unlimited`, else `capacity` places, and
+/// writing gives `capacity: 0` for an unlimited or external spec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(from = "PoolSpecJson", into = "PoolSpecJson")]
 pub struct PoolSpec {
     /// A concrete key or a pattern ending in `*`.
     pub key: PoolKey,
-    /// The number of places each matching pool has. Ignored for an unlimited pool.
-    pub capacity: u32,
-    /// The matching pools have no limit: every holder gets a place at once.
-    #[serde(default)]
-    pub unlimited: bool,
-    /// The matching pools are external: unlimited (whatever `unlimited` says), and holding
-    /// one is a wait for an outside source.
-    #[serde(default)]
-    pub external: bool,
+    /// What the spec makes its pools: so many places each, unlimited or external.
+    pub size: SpecCapacity,
 }
 
 impl PoolSpec {
-    /// A spec for `key` with `capacity` places.
-    pub fn new(key: impl Into<PoolKey>, capacity: u32) -> Self {
+    /// A spec for `key` with `places` places.
+    pub fn new(key: impl Into<PoolKey>, places: u32) -> Self {
         Self {
             key: key.into(),
-            capacity,
-            unlimited: false,
-            external: false,
+            size: SpecCapacity::Limited { places },
         }
     }
 
-    /// The spec, making its pools unlimited.
+    /// The spec, making its pools unlimited. An external spec stays external, which is
+    /// unlimited already.
     pub fn unlimited(mut self) -> Self {
-        self.unlimited = true;
+        if self.size != SpecCapacity::External {
+            self.size = SpecCapacity::Unlimited;
+        }
         self
     }
 
     /// The spec, making its pools external, and so unlimited.
     pub fn external(mut self) -> Self {
-        self.unlimited = true;
-        self.external = true;
+        self.size = SpecCapacity::External;
         self
     }
 
     /// Whether the spec's pools are unlimited: it says so, or it is external.
     pub fn is_unlimited(&self) -> bool {
-        self.unlimited || self.external
+        self.size.is_unlimited()
+    }
+}
+
+/// What a [`PoolSpec`] makes its pools.
+///
+/// Non-exhaustive: a later release may add a kind, so a `match` needs a wildcard arm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SpecCapacity {
+    /// Each matching pool has this many places. 0 is allowed: every `acquire` waits.
+    Limited {
+        /// The places of each matching pool.
+        places: u32,
+    },
+    /// The matching pools have no limit: every holder gets a place at once.
+    Unlimited,
+    /// The matching pools have no limit, and holding one is a wait for an outside source.
+    External,
+}
+
+impl SpecCapacity {
+    /// Whether the pools have no limit: unlimited or external.
+    pub fn is_unlimited(&self) -> bool {
+        matches!(self, Self::Unlimited | Self::External)
+    }
+
+    /// Whether the pools are external.
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::External)
+    }
+
+    /// The places of each matching pool, or `None` when they have no limit.
+    pub fn places(&self) -> Option<u32> {
+        match self {
+            Self::Limited { places } => Some(*places),
+            Self::Unlimited | Self::External => None,
+        }
+    }
+}
+
+/// The JSON form of a [`PoolSpec`], which stays the one it had before the spec's size
+/// became one value, so a spec a host keeps as JSON still reads.
+#[derive(Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[cfg_attr(feature = "utoipa", schema(as = PoolSpec))]
+struct PoolSpecJson {
+    /// A concrete key or a pattern ending in `*`.
+    key: PoolKey,
+    /// The number of places each matching pool has. Ignored for an unlimited pool, and
+    /// written as 0 for one.
+    capacity: u32,
+    /// The matching pools have no limit: every holder gets a place at once.
+    #[serde(default)]
+    unlimited: bool,
+    /// The matching pools are external: unlimited (whatever `unlimited` says), and holding
+    /// one is a wait for an outside source.
+    #[serde(default)]
+    external: bool,
+}
+
+impl From<PoolSpecJson> for PoolSpec {
+    fn from(json: PoolSpecJson) -> Self {
+        let size = if json.external {
+            SpecCapacity::External
+        } else if json.unlimited {
+            SpecCapacity::Unlimited
+        } else {
+            SpecCapacity::Limited {
+                places: json.capacity,
+            }
+        };
+        Self {
+            key: json.key,
+            size,
+        }
+    }
+}
+
+impl From<PoolSpec> for PoolSpecJson {
+    fn from(spec: PoolSpec) -> Self {
+        Self {
+            key: spec.key,
+            capacity: spec.size.places().unwrap_or(0),
+            unlimited: spec.size.is_unlimited(),
+            external: spec.size.is_external(),
+        }
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl utoipa::PartialSchema for PoolSpec {
+    fn schema() -> utoipa::openapi::RefOr<utoipa::openapi::schema::Schema> {
+        <PoolSpecJson as utoipa::PartialSchema>::schema()
+    }
+}
+
+#[cfg(feature = "utoipa")]
+impl utoipa::ToSchema for PoolSpec {
+    fn name() -> std::borrow::Cow<'static, str> {
+        std::borrow::Cow::Borrowed("PoolSpec")
+    }
+
+    fn schemas(
+        schemas: &mut Vec<(
+            String,
+            utoipa::openapi::RefOr<utoipa::openapi::schema::Schema>,
+        )>,
+    ) {
+        <PoolSpecJson as utoipa::ToSchema>::schemas(schemas);
+    }
+}
+
+/// How big a pool is: so many places, no limit, external, or not configured.
+///
+/// Its JSON is an object tagged by `kind`. A limited pool always has `default` and `live`,
+/// either of which may be `null`; the other kinds have no other fields:
+///
+/// ```json
+/// { "kind": "limited", "places": 1, "default": 2, "live": { "places": 1, "until": null } }
+/// { "kind": "unlimited" }
+/// { "kind": "external" }
+/// { "kind": "not_configured" }
+/// ```
+///
+/// A later release may add a kind. A client must accept a `kind` it doesn't know and show
+/// such a pool without a size (not as 0 places, and not as unlimited) rather than fail to
+/// read the list; in Rust, a `match` needs a wildcard arm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum PoolCapacity {
+    /// The pool has so many places.
+    Limited {
+        /// The places in force: the live size's while one counts, else the default.
+        places: u32,
+        /// The default the configuration gives (the specs of the latest open that listed
+        /// the key or pattern), or `None` when it gives none and only a live size sizes
+        /// the pool.
+        #[cfg_attr(feature = "utoipa", schema(required))]
+        default: Option<u32>,
+        /// The size set live with [`set_capacity`](crate::PoolStore::set_capacity), or
+        /// `None` when none is set. One whose time limit has passed isn't reported.
+        #[cfg_attr(feature = "utoipa", schema(required))]
+        live: Option<LiveCapacity>,
+    },
+    /// The pool has no limit: every holder gets a place at once, and nobody waits.
+    Unlimited,
+    /// The pool has no limit, and holding a place is a wait for an outside source (CI
+    /// checks, a network service).
+    External,
+    /// No key or pattern sizes the pool, so it has no places: it is listed because it has
+    /// places or waiters left.
+    NotConfigured,
+}
+
+/// A size set live with [`set_capacity`](crate::PoolStore::set_capacity), while it counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct LiveCapacity {
+    /// The places it sets.
+    pub places: u32,
+    /// When it stops counting, or `None` when it stays until it is reset.
+    #[cfg_attr(feature = "utoipa", schema(required))]
+    pub until: Option<DateTime<Utc>>,
+}
+
+impl PoolCapacity {
+    /// How many holders the pool lets hold a place at once: the places when limited, 0
+    /// when not configured, and `None` when it has no limit (unlimited or external).
+    pub fn limit(&self) -> Option<u32> {
+        match self {
+            Self::Limited { places, .. } => Some(*places),
+            Self::NotConfigured => Some(0),
+            Self::Unlimited | Self::External => None,
+        }
+    }
+
+    /// Whether the pool has no limit: unlimited or external.
+    pub fn is_unlimited(&self) -> bool {
+        matches!(self, Self::Unlimited | Self::External)
+    }
+
+    /// Whether the pool is external.
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::External)
+    }
+
+    /// The default the configuration gives a limited pool, or `None`.
+    pub fn default(&self) -> Option<u32> {
+        match self {
+            Self::Limited { default, .. } => *default,
+            _ => None,
+        }
+    }
+
+    /// The size set live on a limited pool, or `None`.
+    pub fn live(&self) -> Option<&LiveCapacity> {
+        match self {
+            Self::Limited { live, .. } => live.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// Whether `taken` places fill the pool, so the next holder waits. Never for a pool
+    /// with no limit.
+    pub fn is_full(&self, taken: u32) -> bool {
+        self.limit().is_some_and(|limit| limit <= taken)
     }
 }
 
@@ -335,38 +540,17 @@ pub struct Waiter {
     pub lease_until: Option<DateTime<Utc>>,
 }
 
-/// One pool's capacity, places and waiters.
+/// One pool's size, places and waiters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct PoolStatus {
     /// The concrete pool key.
     pub pool: PoolKey,
-    /// The capacity in force: the override of the key or pattern that sizes the pool if
-    /// it has one, else its default. 0 when nothing matches the pool, and `None` for an
-    /// unlimited pool.
-    pub capacity: Option<u32>,
-    /// The pool has no limit: every holder gets a place at once, and nobody waits.
-    #[serde(default)]
-    pub unlimited: bool,
-    /// The pool is external (and so unlimited): its holders wait on an outside source.
-    #[serde(default)]
-    pub external: bool,
-    /// The stored default of the key or pattern that sizes the pool (from the specs of
-    /// the latest open that listed it), or `None` when it has none or the pool is
-    /// unlimited.
-    #[serde(default)]
-    pub default_capacity: Option<u32>,
-    /// The override set with [`set_capacity`](crate::PoolStore::set_capacity) on the key
-    /// or pattern that sizes the pool, or `None` when the default applies. An override
-    /// whose time limit has passed isn't reported.
-    #[serde(default)]
-    pub override_capacity: Option<u32>,
-    /// When the override stops counting, or `None` when there is no override or it has no
-    /// time limit.
-    #[serde(default)]
-    pub override_until: Option<DateTime<Utc>>,
-    /// The key or pattern that sizes the pool, whose override or default is the capacity
-    /// in force: the one to pass to [`set_capacity`](crate::PoolStore::set_capacity) or
+    /// The pool's size, from the key or pattern that sizes it:
+    /// [`NotConfigured`](PoolCapacity::NotConfigured) when nothing does.
+    pub size: PoolCapacity,
+    /// The key or pattern that sizes the pool, whose live size or default is the size in
+    /// force: the one to pass to [`set_capacity`](crate::PoolStore::set_capacity) or
     /// [`reset_capacity`](crate::PoolStore::reset_capacity) to change it. `None` when
     /// nothing matches the pool.
     ///
@@ -389,27 +573,9 @@ pub struct PoolStatus {
 pub struct PoolSize {
     /// The concrete key or the pattern the size is stored under.
     pub key: PoolKey,
-    /// The capacity in force: the override if there is one, else the default. A pattern
-    /// gives each concrete key it sizes this many places. `None` when the key is unlimited.
-    pub capacity: Option<u32>,
-    /// The key's pools have no limit.
-    #[serde(default)]
-    pub unlimited: bool,
-    /// The key's pools are external (and so unlimited).
-    #[serde(default)]
-    pub external: bool,
-    /// The stored default, from the specs of the latest open that listed the key, or `None`
-    /// when only an override was set or the key is unlimited.
-    #[serde(default)]
-    pub default_capacity: Option<u32>,
-    /// The override set with [`set_capacity`](crate::PoolStore::set_capacity), or `None`
-    /// when the default applies. An override whose time limit has passed isn't reported.
-    #[serde(default)]
-    pub override_capacity: Option<u32>,
-    /// When the override stops counting, or `None` when there is no override or it has no
-    /// time limit.
-    #[serde(default)]
-    pub override_until: Option<DateTime<Utc>>,
+    /// The size in force: a pattern gives each concrete key it sizes this size. Never
+    /// [`NotConfigured`](PoolCapacity::NotConfigured).
+    pub size: PoolCapacity,
 }
 
 impl PoolSize {
@@ -573,12 +739,11 @@ mod tests {
     fn sizing_finds_the_exact_key_then_the_longest_pattern() {
         let sizes = ["agent", "merge:*", "merge:main", "merge:repo/*"].map(|key| PoolSize {
             key: PoolKey::new(key),
-            capacity: Some(1),
-            unlimited: false,
-            external: false,
-            default_capacity: Some(1),
-            override_capacity: None,
-            override_until: None,
+            size: PoolCapacity::Limited {
+                places: 1,
+                default: Some(1),
+                live: None,
+            },
         });
         for (pool, expected) in [
             ("agent", Some("agent")),
@@ -603,11 +768,16 @@ mod tests {
         let spec = PoolSpec::new("ci", 0);
         assert!(!spec.is_unlimited());
         let unlimited = spec.clone().unlimited();
-        assert!(unlimited.is_unlimited() && !unlimited.external);
+        assert!(unlimited.is_unlimited() && !unlimited.size.is_external());
         let external = spec.clone().external();
-        assert!(external.unlimited && external.external);
+        assert!(external.is_unlimited() && external.size.is_external());
+        assert_eq!(
+            external.clone().unlimited(),
+            external,
+            "an external spec stays external"
+        );
         let literal = PoolSpec {
-            external: true,
+            size: SpecCapacity::External,
             ..spec
         };
         assert!(literal.is_unlimited(), "external alone is unlimited too");
@@ -617,6 +787,117 @@ mod tests {
     fn older_json_reads_as_limited() {
         let spec: PoolSpec = serde_json::from_str(r#"{"key":"agent","capacity":2}"#).unwrap();
         assert_eq!(spec, PoolSpec::new("agent", 2));
+    }
+
+    #[test]
+    fn spec_json_keeps_its_form_for_each_kind() {
+        use serde_json::json;
+        for (spec, expected) in [
+            (
+                PoolSpec::new("agent", 2),
+                json!({"key": "agent", "capacity": 2, "unlimited": false, "external": false}),
+            ),
+            (
+                PoolSpec::new("net:*", 0).unlimited(),
+                json!({"key": "net:*", "capacity": 0, "unlimited": true, "external": false}),
+            ),
+            (
+                PoolSpec::new("ci", 0).external(),
+                json!({"key": "ci", "capacity": 0, "unlimited": true, "external": true}),
+            ),
+        ] {
+            let written = serde_json::to_value(&spec).unwrap();
+            assert_eq!(written, expected);
+            assert_eq!(serde_json::from_value::<PoolSpec>(written).unwrap(), spec);
+        }
+        let contradictory: PoolSpec =
+            serde_json::from_str(r#"{"key":"ci","capacity":3,"external":true}"#).unwrap();
+        assert_eq!(contradictory.size, SpecCapacity::External, "external wins");
+        let unlimited: PoolSpec =
+            serde_json::from_str(r#"{"key":"net","capacity":3,"unlimited":true}"#).unwrap();
+        assert_eq!(unlimited.size, SpecCapacity::Unlimited);
+    }
+
+    fn until() -> DateTime<Utc> {
+        use chrono::TimeZone;
+        Utc.with_ymd_and_hms(2031, 1, 1, 12, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn capacity_json_for_each_kind() {
+        use serde_json::json;
+        let limited = |places, default, live| PoolCapacity::Limited {
+            places,
+            default,
+            live,
+        };
+        let live = |places, until| Some(LiveCapacity { places, until });
+        for (size, expected) in [
+            (
+                limited(1, Some(2), live(1, None)),
+                json!({"kind": "limited", "places": 1, "default": 2,
+                       "live": {"places": 1, "until": null}}),
+            ),
+            (
+                limited(3, Some(2), live(3, Some(until()))),
+                json!({"kind": "limited", "places": 3, "default": 2,
+                       "live": {"places": 3, "until": "2031-01-01T12:00:00Z"}}),
+            ),
+            (
+                limited(2, Some(2), None),
+                json!({"kind": "limited", "places": 2, "default": 2, "live": null}),
+            ),
+            (
+                limited(4, None, live(4, None)),
+                json!({"kind": "limited", "places": 4, "default": null,
+                       "live": {"places": 4, "until": null}}),
+            ),
+            (PoolCapacity::Unlimited, json!({"kind": "unlimited"})),
+            (PoolCapacity::External, json!({"kind": "external"})),
+            (
+                PoolCapacity::NotConfigured,
+                json!({"kind": "not_configured"}),
+            ),
+        ] {
+            let written = serde_json::to_value(&size).unwrap();
+            assert_eq!(written, expected);
+            assert_eq!(
+                serde_json::from_value::<PoolCapacity>(written).unwrap(),
+                size
+            );
+        }
+    }
+
+    #[test]
+    fn zero_places_not_configured_and_unlimited_are_three_values() {
+        let zero = PoolCapacity::Limited {
+            places: 0,
+            default: Some(0),
+            live: None,
+        };
+        let kinds = [
+            zero.clone(),
+            PoolCapacity::NotConfigured,
+            PoolCapacity::Unlimited,
+        ];
+        let json: Vec<_> = kinds
+            .iter()
+            .map(|k| serde_json::to_value(k).unwrap())
+            .collect();
+        for i in 0..kinds.len() {
+            for j in (i + 1)..kinds.len() {
+                assert_ne!(kinds[i], kinds[j]);
+                assert_ne!(json[i], json[j]);
+            }
+        }
+        assert_eq!(zero.limit(), Some(0));
+        assert_eq!(zero.default(), Some(0));
+        assert_eq!(PoolCapacity::NotConfigured.limit(), Some(0));
+        assert_eq!(PoolCapacity::NotConfigured.default(), None);
+        assert_eq!(PoolCapacity::Unlimited.limit(), None);
+        assert!(zero.is_full(0) && PoolCapacity::NotConfigured.is_full(0));
+        assert!(!PoolCapacity::Unlimited.is_full(u32::MAX));
+        assert!(!PoolCapacity::External.is_full(u32::MAX));
     }
 
     #[test]

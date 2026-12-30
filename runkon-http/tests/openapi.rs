@@ -225,7 +225,7 @@ fn matches(api: &Value, schema: &Value, value: &Value, at: &str) -> Result<(), S
     let known = schema.as_object().expect("a schema is an object");
     for (keyword, rule) in known {
         match keyword.as_str() {
-            "title" | "description" | "example" | "examples" | "default" => {}
+            "title" | "description" | "example" | "examples" | "default" | "deprecated" => {}
             "$ref" => matches(api, resolve(api, rule.as_str().unwrap()), value, at)?,
             "type" => {
                 let types = match rule {

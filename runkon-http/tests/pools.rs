@@ -59,10 +59,7 @@ async fn the_pools_are_listed() {
         assert_eq!(list.pools[2].holders[0].label, "run r1");
         assert_eq!(list.pools[2].waiters[0].label, "queue_item i2");
         let checks = &list.pools[4];
-        assert_eq!(
-            (checks.capacity, checks.unlimited, checks.external),
-            (None, true, true)
-        );
+        assert_eq!(checks.size, runkon_pool::PoolCapacity::External);
         assert_eq!(checks.holders[0].label, "run r3");
     }
 }
@@ -138,8 +135,8 @@ async fn a_size_is_set_and_reset() {
     assert_eq!(reply.status, 200);
     let set: CapacitySet = read(reply.body);
     assert_eq!(keys(&set.pools), ["merge:*", "merge:shop/main"]);
-    assert!(set.pools.iter().all(|pool| pool.capacity == Some(2)));
-    assert!(set.pools[0].override_until.is_some());
+    assert!(set.pools.iter().all(|pool| pool.size.limit() == Some(2)));
+    assert!(set.pools[0].size.live().and_then(|l| l.until).is_some());
 
     for had_override in [true, false] {
         let reset = empty(request("DELETE", "/pools/merge:*/capacity"));
@@ -147,7 +144,7 @@ async fn a_size_is_set_and_reset() {
         assert_eq!(reply.status, 200);
         let reset: CapacityReset = read(reply.body);
         assert_eq!(reset.had_override, had_override);
-        assert!(reset.pools.iter().all(|pool| pool.capacity == Some(1)));
+        assert!(reset.pools.iter().all(|pool| pool.size.limit() == Some(1)));
     }
 }
 
@@ -156,6 +153,8 @@ async fn an_unlimited_pool_has_a_null_capacity_and_no_size_to_set() {
     let router = api();
     let reply = send(&router, get("/pools/wait:ci")).await;
     assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["size"], json!({ "kind": "external" }));
+    // The deprecated fields keep their values.
     assert_eq!(reply.body["capacity"], Value::Null);
     assert_eq!(reply.body["unlimited"], true);
     assert_eq!(reply.body["external"], true);

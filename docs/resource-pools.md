@@ -129,12 +129,14 @@ store.reset_capacity(&PoolKey::new("merge:*"), Utc::now())?;
   wins.
 - `set_capacity` on a key with no default makes it known. `reset_capacity`, or the end of its
   time limit, makes such a key unknown again unless a pattern matches it.
-- `status(now)` reports, per pool, `capacity` (in force), `default_capacity`,
-  `override_capacity` and `override_until`, so it says which applies and how long. `sized_by`
-  is the key or pattern they come from, and so the one to pass to `set_capacity` or
+- `status(now)` reports, per pool, its `size`, one `PoolCapacity`: `Limited` with the
+  `places` in force, the `default` and the `live` size with its `until`, so it says which
+  applies and how long; `Unlimited`; `External`; or `NotConfigured` when nothing sizes the
+  pool. `sized_by` is the key or pattern the size comes from, and so the one to pass to
+  `set_capacity` or
   `reset_capacity`: for the pool `merge:a` it may be `merge:*`, and changing that resizes
   every pool it sizes. It is `None` when nothing matches the pool.
-- `sizes(now)` reports every stored key and pattern with the same four numbers, also when no
+- `sizes(now)` reports every stored key and pattern with the same `size`, also when no
   pool uses it. `status` shows a pattern only through the pools in use, so use `sizes` to show
   or find `merge:*` while nothing merges. `PoolSize::sizing` picks the entry that sizes a pool.
 - A `Place` has `granted_at`, when its holder got it. A renewal keeps it, and a `transfer` sets
@@ -175,8 +177,9 @@ let specs = vec![
   waits, and a holder keeps its place however many others hold one. The pool still lists its
   holders, so `status` shows each one, its step and since when it holds (`granted_at`).
   `grantable` names every waiter left in line, as from when the pool was limited.
-- **Statuses say so.** `PoolStatus` and `PoolSize` report `capacity: None`, `unlimited: true`
-  and `external` for an external pool, with no default or override. A host can label an
+- **Statuses say so.** `PoolStatus` and `PoolSize` report a `size` of kind
+  `PoolCapacity::Unlimited`, or `PoolCapacity::External` for an external pool, which has no
+  places, default or live size. A host can label an
   external pool's card "Waiting on outside sources". Every `Place` a store returns has
   `external` set, from the specs in force.
 - **Its size can't be set.** `set_capacity` and `reset_capacity` refuse a key or pattern
@@ -186,8 +189,9 @@ let specs = vec![
   refuses the same as `pool_unlimited`.
 - **The spec decides.** The last open wins here too: an open that records a key as unlimited
   clears the override it had, which could neither count nor be reset there, and a later open
-  that lists it as limited makes it limited again, with no override. `capacity` is ignored for
-  an unlimited spec; pass 0.
+  that lists it as limited makes it limited again, with no override. A spec's `size` is one
+  `SpecCapacity` (limited with its places, unlimited or external); `PoolSpec::new(key, 0)` then
+  `.unlimited()` or `.external()` builds one, and the places given to `new` are dropped.
 - **SQLite needs `migrate`** to pool schema version 5, which adds the `unlimited` and
   `external` columns to `runkon_pool_specs`. Until then every pool there is limited, an
   unlimited or external spec included.
