@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::dsl::GateKind;
@@ -746,6 +747,12 @@ runkon_pool::__schema_twin! {
         /// failure and for a row that didn't fail. Written with the failed status; a row
         /// reopened on resume starts without one, and the rows of earlier attempts keep theirs.
         pub failure_cause: Option<StepFailureCause>,
+        /// What a running script step says it waits for, from the events it writes to its
+        /// events file (`RUNKON_EVENTS_FILE`). Written with `progress` while the step runs.
+        /// A notice only: the step stays `running`, and no condition, output or retry reads
+        /// it. `None` for every step that isn't a running script step: a starting update
+        /// (a retry's row, a row reopened on resume) and a terminal update clear it.
+        pub script_wait: Option<ScriptWait>,
     }
 }
 
@@ -791,6 +798,91 @@ impl StepFailureCause {
 
     /// Reads the stored JSON text. Text that doesn't parse, or a cause this build
     /// doesn't know, reads as `None`.
+    pub fn from_json(text: &str) -> Option<Self> {
+        serde_json::from_str(text).ok()
+    }
+}
+
+runkon_pool::__schema_twin! {
+    /// What a running script says it waits for.
+    ///
+    /// Stored as JSON on the running step row ([`WorkflowRunStep::script_wait`]), for example
+    /// `{"kind":"person","message":"Allow access in the dialog on this Mac","since_at":"2026-12-31T18:02:11Z"}`.
+    /// `since_at` is the time the script stamped on the first event of the wait: the same
+    /// wait sent again keeps it. New kinds may be added, so match with a wildcard arm.
+    ///
+    /// A client must accept a `kind` it doesn't know.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case")]
+    #[non_exhaustive]
+    pub enum ScriptWait {
+        /// A person has to do something before it can go on.
+        Person {
+            /// What the person has to do.
+            message: String,
+            /// When the wait started.
+            since_at: DateTime<Utc>,
+        },
+        /// It expects to be quiet. `until` is the latest end it expects; `None` when it
+        /// doesn't know.
+        Quiet {
+            /// What it waits for.
+            message: String,
+            /// When the wait started.
+            since_at: DateTime<Utc>,
+            /// The latest time it expects the wait to end, if it knows. Written as `null`
+            /// when it doesn't.
+            until: Option<DateTime<Utc>>,
+        },
+    }
+}
+
+impl ScriptWait {
+    /// What the wait is for.
+    pub fn message(&self) -> &str {
+        match self {
+            ScriptWait::Person { message, .. } | ScriptWait::Quiet { message, .. } => message,
+        }
+    }
+
+    /// When the wait started.
+    pub fn since_at(&self) -> DateTime<Utc> {
+        match self {
+            ScriptWait::Person { since_at, .. } | ScriptWait::Quiet { since_at, .. } => *since_at,
+        }
+    }
+
+    /// Whether `other` is the same wait: the same kind, message and `until`, whatever its
+    /// `since_at`.
+    pub fn same_wait(&self, other: &ScriptWait) -> bool {
+        match (self, other) {
+            (ScriptWait::Person { message: a, .. }, ScriptWait::Person { message: b, .. }) => {
+                a == b
+            }
+            (
+                ScriptWait::Quiet {
+                    message: a,
+                    until: ua,
+                    ..
+                },
+                ScriptWait::Quiet {
+                    message: b,
+                    until: ub,
+                    ..
+                },
+            ) => a == b && ua == ub,
+            _ => false,
+        }
+    }
+
+    /// The JSON text stored in the `script_wait` column.
+    pub fn to_json(&self) -> String {
+        // Serializing a tagged enum of strings and times can't fail.
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Reads the stored JSON text. Text that doesn't parse, or a kind this build doesn't
+    /// know, reads as `None`.
     pub fn from_json(text: &str) -> Option<Self> {
         serde_json::from_str(text).ok()
     }
@@ -1437,6 +1529,55 @@ mod tests {
         let json = cause.to_json();
         assert_eq!(json, r#"{"kind":"turn_limit","turns":40,"limit":40}"#);
         assert_eq!(super::StepFailureCause::from_json(&json), Some(cause));
+    }
+
+    #[test]
+    fn a_script_wait_round_trips_through_its_stored_json() {
+        let at = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        };
+        let person = super::ScriptWait::Person {
+            message: "Allow access".into(),
+            since_at: at("2026-12-31T18:02:11Z"),
+        };
+        assert_eq!(
+            person.to_json(),
+            r#"{"kind":"person","message":"Allow access","since_at":"2026-12-31T18:02:11Z"}"#
+        );
+        assert_eq!(super::ScriptWait::from_json(&person.to_json()), Some(person));
+        let quiet = super::ScriptWait::Quiet {
+            message: "CI checks".into(),
+            since_at: at("2026-12-31T18:02:11Z"),
+            until: None,
+        };
+        assert_eq!(
+            quiet.to_json(),
+            r#"{"kind":"quiet","message":"CI checks","since_at":"2026-12-31T18:02:11Z","until":null}"#
+        );
+        assert_eq!(super::ScriptWait::from_json(&quiet.to_json()), Some(quiet));
+        assert_eq!(super::ScriptWait::from_json("not json"), None);
+        assert_eq!(super::ScriptWait::from_json(r#"{"kind":"later"}"#), None);
+    }
+
+    #[test]
+    fn the_same_wait_ignores_since_at_only() {
+        let at = |secs| chrono::DateTime::from_timestamp(secs, 0).unwrap();
+        let person = |m: &str, s| super::ScriptWait::Person {
+            message: m.into(),
+            since_at: at(s),
+        };
+        let quiet = |m: &str, s, u: Option<i64>| super::ScriptWait::Quiet {
+            message: m.into(),
+            since_at: at(s),
+            until: u.map(at),
+        };
+        assert!(person("a", 1).same_wait(&person("a", 2)));
+        assert!(!person("a", 1).same_wait(&person("b", 1)));
+        assert!(!person("a", 1).same_wait(&quiet("a", 1, None)));
+        assert!(quiet("a", 1, Some(5)).same_wait(&quiet("a", 2, Some(5))));
+        assert!(!quiet("a", 1, Some(5)).same_wait(&quiet("a", 1, None)));
     }
 
     #[test]

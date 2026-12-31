@@ -7,7 +7,9 @@ use crate::engine::{handle_on_fail, record_step_stopped, record_step_success, Ex
 use crate::engine_error::Result;
 use crate::prompt_builder::build_variable_map;
 use crate::traits::persistence::{ScriptSource, StepProgressUpdate, StepUpdate};
+use crate::types::ScriptWait;
 
+use super::script_events::{EventsFollower, StepEventsDir};
 use super::script_live::{LiveOutput, LiveSnapshot, StreamFilter, StreamKind};
 use crate::cancellation_reason::CancellationReason;
 use std::process::{Child, ExitStatus};
@@ -18,6 +20,13 @@ use std::time::{Duration, Instant};
 /// ([`RunContext::script_extensions`](crate::traits::run_context::RunContext::script_extensions)),
 /// space-separated and defaults first. A step's own `env` may set it.
 const SCRIPT_EXTENSIONS_ENV: &str = "RUNKON_SCRIPT_EXTENSIONS";
+
+/// The variables of a script step's events channel. The engine sets them on every
+/// attempt, after everything else, so a step's `env` can't set them.
+const EVENTS_CHANNEL_VARS: [&str; 2] = [
+    runkon_events::EVENTS_FILE_VAR,
+    runkon_events::EVENTS_FORMAT_VAR,
+];
 
 /// Variables that neither workflow inputs nor the `env = { ... }` block may
 /// set: overriding them would change what the script loads or who it acts as.
@@ -68,7 +77,11 @@ pub fn check_script_env(
     keys.sort();
     let mut out = Vec::new();
     for key in keys {
-        if key.contains('=') || key.contains('\0') || SENSITIVE_ENV_VARS.contains(&key.as_str()) {
+        if key.contains('=')
+            || key.contains('\0')
+            || SENSITIVE_ENV_VARS.contains(&key.as_str())
+            || EVENTS_CHANNEL_VARS.contains(&key.as_str())
+        {
             continue;
         }
         for name in crate::prompt_builder::placeholder_names(&node.env[key]) {
@@ -141,6 +154,8 @@ struct CapturedOutput {
     stray_stdout: String,
     /// Bytes of stdout dropped by the capture cap.
     stdout_dropped: u64,
+    /// The line that says which events of `RUNKON_EVENTS_FILE` were left out, if any.
+    events_note: Option<String>,
 }
 
 /// How one run of the script ended.
@@ -171,6 +186,20 @@ enum ScriptAttempt {
         result_text: String,
         output: Option<CapturedOutput>,
     },
+}
+
+impl ScriptAttempt {
+    /// What the script printed, when it ran.
+    fn output_mut(&mut self) -> Option<&mut CapturedOutput> {
+        match self {
+            ScriptAttempt::Succeeded { output, .. } | ScriptAttempt::Stopped { output, .. } => {
+                Some(output)
+            }
+            ScriptAttempt::Failed { output, .. } | ScriptAttempt::Cancelled { output, .. } => {
+                output.as_mut()
+            }
+        }
+    }
 }
 
 /// The stop reason a script gave, if the last non-empty line of its stderr starts
@@ -404,6 +433,7 @@ fn join_output(
         stderr_dropped,
         stray_stdout: crate::helpers::strip_flow_output_block(&stdout),
         stdout_dropped,
+        events_note: None,
     };
     (stdout, output)
 }
@@ -453,7 +483,7 @@ fn log_section(header: &str, text: &str, reader_dropped: u64, budget: usize) -> 
 fn write_script_log(path: &Path, out: &CapturedOutput) -> std::io::Result<bool> {
     let has_stderr = !out.stderr.trim().is_empty() || out.stderr_dropped > 0;
     let has_stdout = !out.stray_stdout.trim().is_empty() || out.stdout_dropped > 0;
-    if !has_stderr && !has_stdout {
+    if !has_stderr && !has_stdout && out.events_note.is_none() {
         return Ok(false);
     }
     let stderr_len = out.stderr.len();
@@ -481,6 +511,10 @@ fn write_script_log(path: &Path, out: &CapturedOutput) -> std::io::Result<bool> 
             out.stdout_dropped,
             stdout_budget,
         ));
+    }
+    if let Some(note) = &out.events_note {
+        log.push_str(note);
+        log.push('\n');
     }
     // The log holds raw script output, which can contain tokens (`set -x`
     // traces, error text), so create it owner-only on unix.
@@ -587,10 +621,12 @@ fn progress_interval() -> Duration {
     crate::constants::PROGRESS_INTERVAL
 }
 
-/// Writes a running attempt's live state (log path, progress, last output time) to its
-/// step row with [`StepStore::set_step_progress`](crate::traits::persistence::StepStore::set_step_progress),
-/// at most once per [`progress_interval`], and emits `EngineEvent::StepProgress` after a
-/// write that carries new progress. A failed write is logged and never fails the step.
+/// Writes a running attempt's live state (log path, progress, wait, last output time) to
+/// its step row with [`StepStore::set_step_progress`](crate::traits::persistence::StepStore::set_step_progress),
+/// at most once per [`progress_interval`], and emits `EngineEvent::StepProgress` and
+/// `EngineEvent::StepWaitChanged` after a write that carries new progress or another wait.
+/// A new wait for a person is written at once. A failed write is logged and never fails
+/// the step.
 struct LiveReporter<'a> {
     state: &'a ExecutionState,
     step_id: &'a str,
@@ -602,7 +638,12 @@ struct LiveReporter<'a> {
     last_write: Option<Instant>,
     written_output_seq: u64,
     written_progress_seq: u64,
+    written_wait_seq: u64,
+    /// The wait of the last write that reached the store.
+    written_wait: Option<ScriptWait>,
     emitted_progress_seq: u64,
+    /// The wait of the last `StepWaitChanged`; `None` before the first.
+    emitted_wait: Option<ScriptWait>,
     /// Whether any write reached the store.
     wrote: bool,
     /// Set when the lease was lost: later writes would fail the same way.
@@ -626,7 +667,10 @@ impl<'a> LiveReporter<'a> {
             last_write: None,
             written_output_seq: 0,
             written_progress_seq: 0,
+            written_wait_seq: 0,
+            written_wait: None,
             emitted_progress_seq: 0,
+            emitted_wait: None,
             wrote: false,
             lease_lost: false,
         }
@@ -640,28 +684,45 @@ impl<'a> LiveReporter<'a> {
     }
 
     /// Write the live state when it changed and the interval has passed since the last
-    /// write.
+    /// write, or at once when the script started to wait for a person.
     fn tick(&mut self, snap: &LiveSnapshot) {
         let changed = snap.output_seq != self.written_output_seq
-            || snap.progress_seq != self.written_progress_seq;
+            || snap.progress_seq != self.written_progress_seq
+            || snap.wait_seq != self.written_wait_seq;
         let due = self
             .last_write
             .is_none_or(|at| at.elapsed() >= self.interval);
-        if changed && due {
+        let person_waits = matches!(snap.wait, Some(ScriptWait::Person { .. }))
+            && snap.wait != self.written_wait;
+        if changed && (due || person_waits) {
             self.write(snap);
             self.last_write = Some(Instant::now());
         }
     }
 
-    /// The last write of the attempt, whatever the interval, with the final log path.
+    /// The last write of the attempt, whatever the interval, with the final log path. The
+    /// attempt has ended, so it waits for nothing: the write clears the wait, and when a
+    /// wait was sent, `StepWaitChanged` with `None` follows, before the step's
+    /// `StepCompleted`.
     fn finish(mut self, snap: &LiveSnapshot, output_file: Option<String>) {
         let nothing_to_write = !self.wrote
             && output_file.is_none()
             && snap.last_output_at.is_none()
             && snap.progress.is_none();
         self.output_file = output_file;
+        let ended = LiveSnapshot {
+            wait: None,
+            wait_seq: snap.wait_seq + 1,
+            wait_change: u64::MAX,
+            ..snap.clone()
+        };
         if !nothing_to_write {
-            self.write(snap);
+            self.write(&ended);
+        }
+        // Also when the write failed: the attempt is over, and a host must not keep
+        // telling a person that the step needs them.
+        if self.emitted_wait.is_some() {
+            self.emit_wait(None);
         }
     }
 
@@ -674,6 +735,7 @@ impl<'a> LiveReporter<'a> {
             output_file: self.output_file.clone(),
             progress: snap.progress.clone(),
             last_output_at: snap.last_output_at,
+            script_wait: snap.wait.clone(),
         };
         match self
             .state
@@ -684,16 +746,23 @@ impl<'a> LiveReporter<'a> {
                 self.wrote = true;
                 self.written_output_seq = snap.output_seq;
                 self.written_progress_seq = snap.progress_seq;
-                if snap.progress_seq != self.emitted_progress_seq {
-                    self.emitted_progress_seq = snap.progress_seq;
-                    if let Some(progress) = &snap.progress {
-                        crate::engine::emit_event(
-                            self.state,
-                            crate::events::EngineEvent::StepProgress {
-                                step_name: self.step_name.to_string(),
-                                progress: progress.clone(),
-                            },
-                        );
+                self.written_wait_seq = snap.wait_seq;
+                self.written_wait = snap.wait.clone();
+                let progress = if snap.progress_seq != self.emitted_progress_seq {
+                    snap.progress.as_ref()
+                } else {
+                    None
+                };
+                self.emitted_progress_seq = snap.progress_seq;
+                let wait_changed = snap.wait != self.emitted_wait;
+                // In the order they changed, so a host sees what the script did.
+                if wait_changed && snap.wait_change < snap.progress_change {
+                    self.emit_wait(snap.wait.clone());
+                    self.emit_progress(progress);
+                } else {
+                    self.emit_progress(progress);
+                    if wait_changed {
+                        self.emit_wait(snap.wait.clone());
                     }
                 }
             }
@@ -710,6 +779,29 @@ impl<'a> LiveReporter<'a> {
                 );
             }
         }
+    }
+
+    fn emit_progress(&self, progress: Option<&crate::types::StepProgress>) {
+        if let Some(progress) = progress {
+            crate::engine::emit_event(
+                self.state,
+                crate::events::EngineEvent::StepProgress {
+                    step_name: self.step_name.to_string(),
+                    progress: progress.clone(),
+                },
+            );
+        }
+    }
+
+    fn emit_wait(&mut self, wait: Option<ScriptWait>) {
+        self.emitted_wait = wait.clone();
+        crate::engine::emit_event(
+            self.state,
+            crate::events::EngineEvent::StepWaitChanged {
+                step_name: self.step_name.to_string(),
+                wait,
+            },
+        );
     }
 }
 
@@ -828,9 +920,10 @@ fn wait_logged(child: &mut Child) -> Option<ExitStatus> {
         .ok()
 }
 
-/// Run the script once. Its output goes to `live` as it is read; `reporter` writes the
-/// live state to the step row while the script runs, and `watch` stops it on a run cancel.
-/// Leaves `step_results` alone.
+/// Run the script once. Its output goes to `live` as it is read, and so do the events
+/// `follower` reads from its events file; `reporter` writes the live state to the step row
+/// while the script runs, and `watch` stops it on a run cancel. Leaves `step_results` alone.
+#[allow(clippy::too_many_arguments)]
 fn run_script_once(
     node: &ScriptNode,
     script_cmd: &str,
@@ -839,12 +932,27 @@ fn run_script_once(
     live: &Arc<LiveOutput>,
     reporter: &mut LiveReporter<'_>,
     watch: &mut CancelWatch<'_>,
+    mut follower: Option<&mut EventsFollower>,
 ) -> ScriptAttempt {
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c").arg(script_cmd);
     cmd.current_dir(working_dir);
     for (k, v) in env_vars {
         cmd.env(k, v);
+    }
+    // The events channel is set last, so nothing a step sets can redirect it. Without a
+    // channel, a value the engine's own process inherited is not passed on.
+    match follower.as_deref() {
+        Some(f) => {
+            for (k, v) in f.channel_vars() {
+                cmd.env(k, v);
+            }
+        }
+        None => {
+            for k in EVENTS_CHANNEL_VARS {
+                cmd.env_remove(k);
+            }
+        }
     }
     // The host's stdin may carry a protocol stream; a step must never read it.
     cmd.stdin(std::process::Stdio::null());
@@ -952,6 +1060,9 @@ fn run_script_once(
             live.wait(wait);
         }
         live.flush_log();
+        if let Some(f) = follower.as_deref_mut() {
+            f.poll(live);
+        }
         reporter.tick(&live.snapshot());
     };
     let duration_ms = start.elapsed().as_millis() as i64;
@@ -964,6 +1075,9 @@ fn run_script_once(
         }
         live.wait(MONITOR_POLL);
         live.flush_log();
+        if let Some(f) = follower.as_deref_mut() {
+            f.poll(live);
+        }
     }
     let (stdout, output) = join_output(stdout_handle, stderr_handle, live, None);
 
@@ -1342,6 +1456,15 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             );
             continue;
         }
+        if EVENTS_CHANNEL_VARS.contains(&k.as_str()) {
+            tracing::warn!(
+                "script '{}': env block sets {:?}, which the engine sets for the step's \
+                 events — skipping",
+                node.name,
+                k
+            );
+            continue;
+        }
         let resolved = crate::prompt_builder::substitute_variables(v, &vars);
         env_vars.insert(k.clone(), resolved);
     }
@@ -1372,6 +1495,10 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
     };
 
     let working_dir = state.run_ctx.working_dir_str();
+
+    // The private directory of the step's events files, one per attempt, removed when the
+    // step ends. Without it the step runs without the channel; it never fails for it.
+    let events_dir = StepEventsDir::new(&node.name);
 
     // One step row per attempt, as `call` records its retries. Retries are
     // immediate: `call` has no backoff either.
@@ -1411,7 +1538,10 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         reporter.record_start();
         let live = Arc::new(LiveOutput::new(log_path.clone(), 2));
         let mut watch = CancelWatch::new(state);
-        let attempt_result = run_script_once(
+        let mut follower = events_dir
+            .as_ref()
+            .and_then(|dir| EventsFollower::new(dir, &node.name, attempt));
+        let mut attempt_result = run_script_once(
             node,
             &script_cmd,
             &env_vars,
@@ -1419,7 +1549,15 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             &live,
             &mut reporter,
             &mut watch,
+            follower.as_mut(),
         );
+        // The last events, before the final write; the file is removed here.
+        if let Some(note) = follower.and_then(|f| f.finish(&live)) {
+            match attempt_result.output_mut() {
+                Some(output) if log_path.is_some() => output.events_note = Some(note),
+                _ => tracing::warn!("script '{}': {note}", node.name),
+            }
+        }
 
         // A run cancel stops a running script: the monitor kills its process group and
         // the attempt ends `Cancelled`. An attempt that ended on its own just before or
@@ -1605,6 +1743,7 @@ mod tests {
             stderr_dropped: 0,
             stray_stdout: String::new(),
             stdout_dropped: 0,
+            events_note: None,
         };
         assert!(write_script_log(&path, &out).unwrap());
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
@@ -1625,6 +1764,7 @@ mod tests {
             stderr_dropped: 0,
             stray_stdout: String::new(),
             stdout_dropped: 0,
+            events_note: None,
         };
         assert!(write_script_log(&path, &out).unwrap());
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -4275,5 +4415,642 @@ mod tests {
             "",
             "BIG_FILE must be unset"
         );
+    }
+
+
+    // ---- The events channel (#482) ----
+
+    /// The time `2026-12-31T18:02:<secs>Z`.
+    fn ev_at(secs: u32) -> String {
+        format!("2026-12-31T18:02:{secs:02}Z")
+    }
+
+    fn ev_time(secs: u32) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(&ev_at(secs))
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    /// A shell command that appends the line `json` to the step's events file.
+    fn emit(json: &str) -> String {
+        format!(r#"printf '%s\n' '{json}' >> "$RUNKON_EVENTS_FILE""#)
+    }
+
+    fn ev_progress(doing: &str) -> String {
+        format!(
+            r#"{{"at":"{}","kind":"progress","doing":"{doing}","done":null,"total":null}}"#,
+            ev_at(0)
+        )
+    }
+
+    fn ev_person(message: &str, secs: u32) -> String {
+        format!(
+            r#"{{"at":"{}","kind":"wait_person","message":"{message}"}}"#,
+            ev_at(secs)
+        )
+    }
+
+    fn ev_quiet(message: &str, secs: u32, until: Option<u32>) -> String {
+        let until = until.map_or("null".to_string(), |u| format!("\"{}\"", ev_at(u)));
+        format!(
+            r#"{{"at":"{}","kind":"wait_quiet","message":"{message}","until":{until}}}"#,
+            ev_at(secs)
+        )
+    }
+
+    fn ev_clear() -> String {
+        format!(r#"{{"at":"{}","kind":"wait_clear"}}"#, ev_at(0))
+    }
+
+    fn person(message: &str, secs: u32) -> ScriptWait {
+        ScriptWait::Person {
+            message: message.to_string(),
+            since_at: ev_time(secs),
+        }
+    }
+
+    fn quiet(message: &str, secs: u32, until: Option<u32>) -> ScriptWait {
+        ScriptWait::Quiet {
+            message: message.to_string(),
+            since_at: ev_time(secs),
+            until: until.map(ev_time),
+        }
+    }
+
+    /// The `StepWaitChanged` events of the sink, in order.
+    fn wait_events(sink: &crate::test_helpers::VecSink) -> Vec<Option<ScriptWait>> {
+        sink.collected()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                crate::events::EngineEvent::StepWaitChanged { wait, .. } => Some(wait),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The progress, wait and completion events of the sink, in order, as text.
+    fn live_events(sink: &crate::test_helpers::VecSink) -> Vec<String> {
+        use crate::events::EngineEvent as E;
+        sink.collected()
+            .into_iter()
+            .filter_map(|e| match e.event {
+                E::StepProgress { progress, .. } => Some(format!("progress {}", progress.doing)),
+                E::StepWaitChanged { wait: None, .. } => Some("wait none".to_string()),
+                E::StepWaitChanged { wait: Some(w), .. } => {
+                    Some(format!("wait {}", w.message()))
+                }
+                E::StepCompleted { .. } => Some("completed".to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Run `script` as step `name` with a 100 ms progress interval on a counting store
+    /// with a log directory, calling `watch` on the step's rows every 20 ms while it runs.
+    /// Returns the store, the run, the sink, whether `watch` ever returned true, and the
+    /// step's result.
+    fn run_watched(
+        name: &str,
+        script: &str,
+        watch: impl Fn(&[crate::types::WorkflowRunStep]) -> bool + Send + 'static,
+    ) -> (
+        Arc<crate::test_helpers::CountingPersistence>,
+        String,
+        Arc<crate::test_helpers::VecSink>,
+        bool,
+        Result<()>,
+        tempfile::TempDir,
+    ) {
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(Some(Duration::from_millis(100))));
+        let dir = tempfile::tempdir().unwrap();
+        let (cp, run_id, mut state, sink) = counting_state(&dir);
+        let poller = {
+            let (cp, run_id) = (Arc::clone(&cp), run_id.clone());
+            Poller::spawn(move || watch(&cp.get_steps(&run_id).unwrap()))
+        };
+        let mut node = make_node(name, script);
+        node.timeout = Some(30);
+        let result = execute_script(&mut state, &node, 0);
+        let seen = poller.stop();
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(None));
+        (cp, run_id, sink, seen, result, dir)
+    }
+
+    #[test]
+    fn progress_and_waits_reach_the_host_in_order_while_the_step_runs() {
+        let script = [
+            emit(&ev_progress("a")),
+            "sleep 0.4".to_string(),
+            emit(&ev_person("look", 1)),
+            "sleep 0.4".to_string(),
+            emit(&ev_progress("b")),
+            "sleep 0.4".to_string(),
+            emit(&ev_clear()),
+            "sleep 0.4".to_string(),
+        ]
+        .join("; ");
+        let (cp, run_id, sink, seen, result, _dir) = run_watched("ordered", &script, |steps| {
+            steps.iter().any(|s| {
+                s.status == WorkflowStepStatus::Running
+                    && s.script_wait == Some(person("look", 1))
+            })
+        });
+        result.unwrap();
+        assert!(seen, "the wait was on the running row");
+        assert_eq!(
+            live_events(&sink),
+            [
+                "progress a",
+                "wait look",
+                "progress b",
+                "wait none",
+                "completed"
+            ]
+        );
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.progress, Some(progress("b", None, None)));
+        assert_eq!(step.script_wait, None);
+    }
+
+    #[test]
+    fn a_person_wait_keeps_the_step_running() {
+        let script = format!("{}; sleep 1", emit(&ev_person("look", 1)));
+        let (cp, run_id, sink, seen, result, _dir) = run_watched("waits", &script, |steps| {
+            steps.iter().any(|s| {
+                s.status == WorkflowStepStatus::Running
+                    && s.script_wait == Some(person("look", 1))
+            })
+        });
+        result.unwrap();
+        assert!(seen, "the step stayed running with its wait");
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.status, WorkflowStepStatus::Completed);
+        assert_eq!(wait_events(&sink), [Some(person("look", 1)), None]);
+    }
+
+    #[test]
+    fn the_wait_is_gone_after_the_script_clears_it() {
+        let script = format!(
+            "{}; sleep 0.4; {}; sleep 0.6",
+            emit(&ev_person("look", 1)),
+            emit(&ev_clear())
+        );
+        let saw_wait = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw = Arc::clone(&saw_wait);
+        let (_cp, _run_id, sink, seen, result, _dir) = run_watched("clears", &script, move |steps| {
+            let running = steps
+                .iter()
+                .find(|s| s.status == WorkflowStepStatus::Running);
+            match running {
+                Some(s) if s.script_wait.is_some() => {
+                    saw.store(true, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }
+                // Cleared while the step still runs.
+                Some(_) => saw.load(std::sync::atomic::Ordering::Relaxed),
+                None => false,
+            }
+        });
+        result.unwrap();
+        assert!(seen, "the running row lost its wait once the script cleared it");
+        assert_eq!(wait_events(&sink), [Some(person("look", 1)), None]);
+    }
+
+    #[test]
+    fn the_wait_is_gone_after_the_step_ends() {
+        for (exit, status) in [
+            ("exit 0", WorkflowStepStatus::Completed),
+            ("exit 1", WorkflowStepStatus::Failed),
+        ] {
+            let script = format!("{}; sleep 0.4; {exit}", emit(&ev_person("look", 1)));
+            let (cp, run_id, sink, _, _, _dir) = run_watched("ends", &script, |_| false);
+            let step = &cp.get_steps(&run_id).unwrap()[0];
+            assert_eq!(step.status, status);
+            assert_eq!(step.script_wait, None);
+            assert_eq!(wait_events(&sink), [Some(person("look", 1)), None]);
+            let events = live_events(&sink);
+            let none = events.iter().position(|e| e == "wait none").unwrap();
+            let completed = events.iter().position(|e| e == "completed").unwrap();
+            assert!(none < completed, "{events:?}");
+            let last_write = cp.progress_writes().pop().unwrap();
+            assert_eq!(last_write.script_wait, None, "the last write clears it");
+        }
+    }
+
+    #[test]
+    fn a_retry_starts_without_a_wait() {
+        let marker = marker_path("wait");
+        let _ = std::fs::remove_file(&marker);
+        let script = format!(
+            "if [ -f '{marker}' ]; then sleep 0.6; else touch '{marker}'; {}; sleep 0.4; exit 1; fi",
+            emit(&ev_person("look", 1))
+        );
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(Some(Duration::from_millis(100))));
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        let poller = {
+            let (p, run_id) = (Arc::clone(&persistence), run_id.clone());
+            Poller::spawn(move || {
+                p.get_steps(&run_id).unwrap().iter().any(|s| {
+                    s.retry_count == 1
+                        && s.status == WorkflowStepStatus::Running
+                        && s.script_wait.is_some()
+                })
+            })
+        };
+        let mut node = make_node("again", &script);
+        node.retries = 1;
+        execute_script(&mut state, &node, 0).unwrap();
+        let retry_had_a_wait = poller.stop();
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(None));
+        let _ = std::fs::remove_file(&marker);
+
+        assert!(!retry_had_a_wait, "the retry's row never had a wait");
+        let steps = attempts(&persistence, &run_id);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed);
+        assert_eq!(steps[1].status, WorkflowStepStatus::Completed);
+        assert!(steps.iter().all(|s| s.script_wait.is_none()));
+    }
+
+    #[test]
+    fn progress_after_a_wait_leaves_the_wait() {
+        let script = format!(
+            "{}; sleep 0.3; {}; sleep 0.8",
+            emit(&ev_person("look", 1)),
+            emit(&ev_progress("still running"))
+        );
+        let (cp, _run_id, sink, seen, result, _dir) = run_watched("busy", &script, |steps| {
+            steps.iter().any(|s| {
+                s.status == WorkflowStepStatus::Running
+                    && s.progress == Some(progress("still running", None, None))
+                    && s.script_wait == Some(person("look", 1))
+            })
+        });
+        result.unwrap();
+        assert!(seen, "the row had the new progress and the same wait");
+        assert_eq!(wait_events(&sink), [Some(person("look", 1)), None]);
+        let writes = cp.progress_writes();
+        let with_progress = writes
+            .iter()
+            .find(|w| w.progress == Some(progress("still running", None, None)))
+            .unwrap();
+        assert_eq!(with_progress.script_wait, Some(person("look", 1)));
+    }
+
+    #[test]
+    fn the_same_wait_ten_times_is_one_change() {
+        let mut parts: Vec<String> = (0..10)
+            .map(|i| format!("{}; sleep 0.05", emit(&ev_person("look", i))))
+            .collect();
+        parts.push("sleep 0.3".to_string());
+        parts.push(emit(&ev_person("look again", 20)));
+        parts.push("sleep 0.3".to_string());
+        let (cp, run_id, sink, _, result, _dir) =
+            run_watched("repeats", &parts.join("; "), |_| false);
+        result.unwrap();
+        assert_eq!(
+            wait_events(&sink),
+            [Some(person("look", 0)), Some(person("look again", 20)), None],
+            "since_at is the first event's time"
+        );
+        // Every write of the first wait kept its first `since_at`.
+        assert!(cp
+            .progress_writes()
+            .iter()
+            .filter_map(|w| w.script_wait.as_ref())
+            .filter(|w| w.message() == "look")
+            .all(|w| w.since_at() == ev_time(0)));
+        assert_eq!(cp.get_steps(&run_id).unwrap()[0].script_wait, None);
+    }
+
+    #[test]
+    fn a_quiet_wait_with_and_without_until() {
+        let script = format!(
+            "{}; sleep 0.4; {}; sleep 0.4",
+            emit(&ev_quiet("CI checks", 1, Some(30))),
+            emit(&ev_quiet("CI checks", 2, None))
+        );
+        let seen_with = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let with = Arc::clone(&seen_with);
+        let (_cp, _run_id, sink, seen_without, result, _dir) =
+            run_watched("quiet", &script, move |steps| {
+                let wait = steps
+                    .iter()
+                    .find(|s| s.status == WorkflowStepStatus::Running)
+                    .and_then(|s| s.script_wait.clone());
+                if wait == Some(quiet("CI checks", 1, Some(30))) {
+                    with.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                wait == Some(quiet("CI checks", 2, None))
+            });
+        result.unwrap();
+        assert!(seen_with.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(seen_without, "a new until is a new wait");
+        assert_eq!(
+            wait_events(&sink),
+            [
+                Some(quiet("CI checks", 1, Some(30))),
+                Some(quiet("CI checks", 2, None)),
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn events_never_reach_the_log_and_stdout_events_are_log_text() {
+        let on_stdout = ev_person("on stdout", 1);
+        let on_stderr = ev_person("on stderr", 1);
+        let script = format!(
+            "printf '%s\\n' '{on_stdout}'; printf '%s\\n' '{on_stderr}' >&2; {}; {}; sleep 0.3",
+            emit(&ev_progress("in the file")),
+            emit(&ev_person("in the file", 1)),
+        );
+        let (cp, run_id, sink, _, result, dir) = run_watched("logged", &script, |_| false);
+        result.unwrap();
+        let log = logs_in(dir.path());
+        assert!(log.contains(&on_stdout), "{log}");
+        assert!(log.contains(&on_stderr), "{log}");
+        assert!(!log.contains("in the file"), "{log}");
+        assert_eq!(wait_events(&sink), [Some(person("in the file", 1)), None]);
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.progress, Some(progress("in the file", None, None)));
+        assert!(step.context_out.as_deref().unwrap().contains("on stdout"));
+    }
+
+    #[test]
+    fn malformed_oversized_and_unfinished_events_never_fail_the_step() {
+        let script = format!(
+            r#"{}; {}; printf '{{"at":"{}","kind":"progress","doing":"%s"}}\n' "$(head -c 5000 /dev/zero | tr '\0' a)" >> "$RUNKON_EVENTS_FILE"; {}; printf '{{"at":"' >> "$RUNKON_EVENTS_FILE""#,
+            emit("not an event"),
+            emit(&ev_progress("valid")),
+            ev_at(0),
+            emit(&ev_progress("last valid")),
+        );
+        let (cp, run_id, _sink, _, result, _dir) = run_watched("odd", &script, |_| false);
+        result.unwrap();
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.status, WorkflowStepStatus::Completed);
+        assert_eq!(step.progress, Some(progress("last valid", None, None)));
+        let log = std::fs::read_to_string(step.output_file.as_ref().unwrap()).unwrap();
+        let notes: Vec<&str> = log.lines().filter(|l| l.contains("left out")).collect();
+        assert_eq!(notes.len(), 1, "one line: {log}");
+        // The malformed, the oversized and the unfinished event. Should the shell write the
+        // oversized line in two parts and a read fall between them, its second part is left
+        // out as well.
+        let rest = notes[0]
+            .strip_prefix("[runkon] left out ")
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(
+            rest.starts_with("3 events ") || rest.starts_with("4 events "),
+            "{log}"
+        );
+        assert!(
+            rest.contains(
+                " events from RUNKON_EVENTS_FILE; the first, at byte 0, was malformed: not JSON"
+            ),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn ten_thousand_progress_events_cause_few_writes() {
+        // An hour: only the first change, the person wait and the end write.
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(Some(Duration::from_secs(3600))));
+        let dir = tempfile::tempdir().unwrap();
+        let (cp, run_id, mut state, sink) = counting_state(&dir);
+        let script = r#"awk 'BEGIN { for (i = 1; i <= 10000; i++) { printf "{\"at\":\"2026-12-31T18:02:11Z\",\"kind\":\"progress\",\"doing\":\"step %d\",\"done\":%d,\"total\":10000}\n", i, i; if (i == 5000) printf "{\"at\":\"2026-12-31T18:02:11Z\",\"kind\":\"wait_person\",\"message\":\"look\"}\n" } }' >> "$RUNKON_EVENTS_FILE"; sleep 0.3"#;
+        let started = Instant::now();
+        execute_script(&mut state, &make_node("burst", script), 0).unwrap();
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(None));
+        assert!(started.elapsed() < Duration::from_secs(10));
+
+        let last = progress("step 10000", Some(10000), Some(10000));
+        let writes: Vec<_> = cp
+            .progress_writes()
+            .into_iter()
+            .filter(|w| w.progress.is_some())
+            .collect();
+        assert!(writes.len() <= 4, "{} progress writes", writes.len());
+        let look = ScriptWait::Person {
+            message: "look".to_string(),
+            since_at: chrono::DateTime::parse_from_rfc3339("2026-12-31T18:02:11Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        };
+        assert!(
+            writes.iter().any(|w| w.script_wait.as_ref() == Some(&look)),
+            "the wait among them was stored"
+        );
+        assert_eq!(writes.last().unwrap().progress.as_ref(), Some(&last));
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.progress.as_ref(), Some(&last));
+        assert_eq!(progress_events(&sink).last(), Some(&last));
+        assert_eq!(wait_events(&sink), [Some(look), None]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn endless_events_keep_the_files_under_a_fixed_size() {
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        super::super::script_events::tests::TEST_EVENTS_FILE_CAP
+            .with(|c| c.set(Some(64 * 1024)));
+        let dir = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        let (cp, run_id, mut state, _sink) = counting_state(&dir);
+        let largest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rotated = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poller = {
+            let (largest, rotated) = (Arc::clone(&largest), Arc::clone(&rotated));
+            let dir_file = out.path().join("dir");
+            Poller::spawn(move || {
+                let Ok(events_dir) = std::fs::read_to_string(&dir_file) else {
+                    return false;
+                };
+                let mut total = 0;
+                for e in std::fs::read_dir(events_dir.trim()).into_iter().flatten().flatten() {
+                    if e.file_name().to_string_lossy().ends_with(".1") {
+                        rotated.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    total += e.metadata().map(|m| m.len()).unwrap_or(0);
+                }
+                largest.fetch_max(total, std::sync::atomic::Ordering::Relaxed);
+                false
+            })
+        };
+        let script = format!(
+            r#"OUT='{out}'; dirname "$RUNKON_EVENTS_FILE" > "$OUT/dir.tmp"; mv "$OUT/dir.tmp" "$OUT/dir"; {}; i=0; while :; do i=$((i+1)); printf '{{"at":"2026-12-31T18:02:11Z","kind":"progress","doing":"n","done":%d}}\n' "$i" >> "$RUNKON_EVENTS_FILE"; echo "$i" > "$OUT/last"; done"#,
+            emit(&ev_person("look", 1)),
+            out = out.path().display(),
+        );
+        let mut node = make_node("endless", &script);
+        node.timeout = Some(3);
+        node.on_fail = Some(crate::dsl::OnFail::Continue);
+        let _ = execute_script(&mut state, &node, 0);
+        poller.stop();
+        super::super::script_events::tests::TEST_EVENTS_FILE_CAP.with(|c| c.set(None));
+
+        let largest = largest.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(largest > 0, "the files were measured while the script ran");
+        assert!(largest < LIMIT, "the events files reached {largest} bytes");
+        assert!(
+            rotated.load(std::sync::atomic::Ordering::Relaxed),
+            "the file was rotated"
+        );
+        let events_dir = std::fs::read_to_string(out.path().join("dir")).unwrap();
+        assert!(!Path::new(events_dir.trim()).exists(), "the files are gone");
+        // The newest progress is stored: the event of the last count the script wrote
+        // down, or of the one after, should the timeout have come between the two.
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        let done = step.progress.as_ref().and_then(|p| p.done).unwrap();
+        // A timeout between the truncation and the write of `last` leaves it empty.
+        let last = std::fs::read_to_string(out.path().join("last"))
+            .ok()
+            .and_then(|t| t.trim().parse::<u64>().ok());
+        if let Some(last) = last {
+            assert!(done == last || done == last + 1, "stored {done}, wrote {last}");
+        }
+        assert!(done > 0);
+        assert!(
+            cp.progress_writes()
+                .iter()
+                .any(|w| w.script_wait == Some(person("look", 1))),
+            "the wait was stored"
+        );
+    }
+
+    /// Run a step that reports its events file's path and modes to `$OUT` and then runs
+    /// `tail`, or is cancelled once it reported, and check that the file and its directory
+    /// are gone once the step has ended. Returns the step's result.
+    #[cfg(target_os = "linux")]
+    fn events_file_is_removed_after(tail: &str, cancel: bool) -> Result<()> {
+        let (work, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (_p, _run_id, mut state) = state_in(work.path());
+        let run = format!(
+            r#"stat -c '%a' "$RUNKON_EVENTS_FILE" "$(dirname "$RUNKON_EVENTS_FILE")" | tr '\n' ' ' > "$OUT/modes"; printf %s "$RUNKON_EVENTS_FILE" > "$OUT/path.tmp"; mv "$OUT/path.tmp" "$OUT/path"; {tail}"#
+        );
+        let mut node = node_with_env("private", &run, &[("OUT", &out_str(out.path()))]);
+        node.timeout = Some(60);
+        let checker = cancel.then(|| {
+            let token = state.cancellation.clone();
+            let out = out.path().to_path_buf();
+            std::thread::spawn(move || {
+                let file = wait_for_path(&out);
+                assert_eq!(mode_of(file.parent().unwrap()), 0o700);
+                assert_eq!(mode_of(&file), 0o600);
+                token.cancel(crate::cancellation_reason::CancellationReason::Timeout);
+            })
+        });
+        let result = execute_script(&mut state, &node, 0);
+        if let Some(checker) = checker {
+            checker.join().unwrap();
+        }
+        let file = wait_for_path(out.path());
+        let dir = file.parent().unwrap().to_path_buf();
+        assert!(!file.starts_with(work.path()), "{}", file.display());
+        assert!(!file.exists(), "the file is removed: {}", file.display());
+        assert!(!dir.exists(), "its directory is removed: {}", dir.display());
+        let modes = std::fs::read_to_string(out.path().join("modes")).unwrap();
+        assert_eq!(modes.trim(), "600 700");
+        result
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_events_file_is_private_and_removed_when_the_attempt_ends() {
+        events_file_is_removed_after("exit 0", false).unwrap();
+        assert!(events_file_is_removed_after("exit 1", false).is_err());
+        let result = events_file_is_removed_after("sleep 600", true);
+        assert!(
+            matches!(result, Err(EngineError::Cancelled(_))),
+            "expected a cancel, got {result:?}"
+        );
+    }
+
+    /// A test-only format, `kv-test-1`: the line `wait_person <message>` is a wait.
+    struct KvReader;
+
+    impl runkon_events::EventReader for KvReader {
+        fn read(&self, bytes: &[u8]) -> runkon_events::ReadEvents {
+            let mut out = runkon_events::ReadEvents::default();
+            let mut pos = 0;
+            while let Some(end) = bytes[pos..].iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&bytes[pos..pos + end]).into_owned();
+                if let Some(message) = line.strip_prefix("wait_person ") {
+                    out.events.push(runkon_events::StampedEvent::new(
+                        ev_time(5),
+                        runkon_events::ScriptEvent::WaitPerson {
+                            message: message.to_string(),
+                        },
+                    ));
+                }
+                pos += end + 1;
+            }
+            out.consumed = pos;
+            out
+        }
+    }
+
+    fn kv_format() -> super::super::script_events::EventsFormat {
+        super::super::script_events::EventsFormat {
+            name: "kv-test-1".to_string(),
+            reader: Box::new(KvReader),
+        }
+    }
+
+    #[test]
+    fn a_second_format_needs_no_engine_change() {
+        super::super::script_events::tests::TEST_EVENTS_FORMAT
+            .with(|c| c.set(Some(kv_format as fn() -> _)));
+        let script = r#"[ "$RUNKON_EVENTS_FORMAT" = kv-test-1 ] || exit 3; echo 'wait_person in kv' >> "$RUNKON_EVENTS_FILE"; sleep 0.4"#;
+        let (_cp, _run_id, sink, _, result, _dir) = run_watched("kv", script, |_| false);
+        super::super::script_events::tests::TEST_EVENTS_FORMAT.with(|c| c.set(None));
+        result.unwrap();
+        assert_eq!(wait_events(&sink), [Some(person("in kv", 5)), None]);
+    }
+
+    #[test]
+    fn a_step_env_cannot_redirect_the_events_file() {
+        let out = tempfile::tempdir().unwrap();
+        let elsewhere = out.path().join("elsewhere");
+        let script = format!(
+            r#"[ "$RUNKON_EVENTS_FILE" != '{}' ] || exit 3; [ "$RUNKON_EVENTS_FORMAT" = jsonl-1 ] || exit 4; {}; sleep 0.3"#,
+            elsewhere.display(),
+            emit(&ev_person("look", 1))
+        );
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(Some(Duration::from_millis(100))));
+        let dir = tempfile::tempdir().unwrap();
+        let (cp, run_id, mut state, sink) = counting_state(&dir);
+        let node = node_with_env(
+            "redirect",
+            &script,
+            &[
+                ("RUNKON_EVENTS_FILE", &elsewhere.to_string_lossy()),
+                ("RUNKON_EVENTS_FORMAT", "jsonl-2"),
+            ],
+        );
+        let result = execute_script(&mut state, &node, 0);
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(None));
+        result.unwrap();
+        assert_eq!(
+            cp.get_steps(&run_id).unwrap()[0].status,
+            WorkflowStepStatus::Completed
+        );
+        assert!(!elsewhere.exists(), "nothing was written elsewhere");
+        assert_eq!(wait_events(&sink), [Some(person("look", 1)), None]);
+        // The env check doesn't report the variables, which the step can't set.
+        let node = env_node(&[("RUNKON_EVENTS_FILE", "{{missing}}")]);
+        let decls = [decl("missing", true, None, InputType::String)];
+        assert!(check_script_env(&node, &decls, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_script_without_events_writes_no_wait_and_no_note() {
+        let (cp, _run_id, sink, _, result, dir) = run_watched("plain", "echo hi", |_| false);
+        result.unwrap();
+        assert!(wait_events(&sink).is_empty());
+        assert!(cp.progress_writes().iter().all(|w| w.script_wait.is_none()));
+        let log = logs_in(dir.path());
+        assert!(!log.contains("left out"), "{log}");
     }
 }

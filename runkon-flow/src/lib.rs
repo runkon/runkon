@@ -62,5 +62,6 @@ pub use traits::script_env_provider::{
 };
 pub use traits::workflow_resolver::WorkflowResolver;
 pub use types::StepFailureCause;
+pub use types::ScriptWait;
 pub use workflow_resolver_directory::DirectoryWorkflowResolver;
 pub use workflow_resolver_memory::InMemoryWorkflowResolver;

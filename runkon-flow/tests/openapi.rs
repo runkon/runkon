@@ -7,8 +7,8 @@ use runkon_flow::dsl::GateKind;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::types::{
     FanOutItemRow, GatePlace, GateWait, PauseRequest, RunSummary, RunSuspension, RunWaitKind,
-    RunWaitRow, StepFailureCause, StepProgress, StepUsage, StepUsageRow, SuspensionKind,
-    UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
+    RunWaitRow, ScriptWait, StepFailureCause, StepProgress, StepUsage, StepUsageRow,
+    SuspensionKind, UsageTotals, WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 use runkon_pool::PoolKey;
 use runkon_test_support::openapi::{
@@ -28,6 +28,7 @@ use utoipa::OpenApi;
     RunSuspension,
     RunWaitKind,
     RunWaitRow,
+    ScriptWait,
     StepFailureCause,
     StepProgress,
     StepUsage,
@@ -98,6 +99,12 @@ fn the_tagged_enums_are_named_variants_with_a_discriminator() {
         "StepFailureCause",
         "kind",
         &[("turn_limit", "StepFailureCauseTurnLimit")],
+    );
+    assert_named_variants(
+        &api,
+        "ScriptWait",
+        "kind",
+        &[("person", "ScriptWaitPerson"), ("quiet", "ScriptWaitQuiet")],
     );
     assert_named_variants(
         &api,
@@ -208,6 +215,59 @@ fn the_json_of_every_step_failure_cause_is_as_before() {
 }
 
 #[test]
+fn the_json_of_every_script_wait_is_as_the_ticket_shows() {
+    let api = api();
+    let at = |s: &str| {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    assert_wire(
+        &api,
+        "ScriptWait",
+        &ScriptWait::Person {
+            message: "Allow access in the dialog on this Mac".into(),
+            since_at: at("2026-12-31T18:02:11Z"),
+        },
+        json!({
+            "kind": "person",
+            "message": "Allow access in the dialog on this Mac",
+            "since_at": "2026-12-31T18:02:11Z",
+        }),
+    );
+    assert_wire(
+        &api,
+        "ScriptWait",
+        &ScriptWait::Quiet {
+            message: "CI checks".into(),
+            since_at: at("2026-12-31T18:02:11Z"),
+            until: Some(at("2026-12-31T18:22:11Z")),
+        },
+        json!({
+            "kind": "quiet",
+            "message": "CI checks",
+            "since_at": "2026-12-31T18:02:11Z",
+            "until": "2026-12-31T18:22:11Z",
+        }),
+    );
+    assert_wire(
+        &api,
+        "ScriptWait",
+        &ScriptWait::Quiet {
+            message: "CI checks".into(),
+            since_at: at("2026-12-31T18:02:11Z"),
+            until: None,
+        },
+        json!({
+            "kind": "quiet",
+            "message": "CI checks",
+            "since_at": "2026-12-31T18:02:11Z",
+            "until": null,
+        }),
+    );
+}
+
+#[test]
 fn the_json_of_every_suspension_kind_is_as_before() {
     let api = api();
     assert_wire(
@@ -236,6 +296,7 @@ fn an_optional_enum_field_is_any_of_it_or_null_and_null_on_the_wire() {
     for (field, target) in [
         ("failure_cause", "StepFailureCause"),
         ("progress", "StepProgress"),
+        ("script_wait", "ScriptWait"),
     ] {
         assert_eq!(
             step["properties"][field]["anyOf"],
@@ -256,6 +317,7 @@ fn an_optional_enum_field_is_any_of_it_or_null_and_null_on_the_wire() {
     let wire = serde_json::to_value(WorkflowRunStep::default()).unwrap();
     assert_eq!(wire["failure_cause"], Value::Null);
     assert_eq!(wire["progress"], Value::Null);
+    assert_eq!(wire["script_wait"], Value::Null);
     check(&api, &step_schema, &wire, "a step");
     let failed = WorkflowRunStep {
         status: WorkflowStepStatus::Failed,

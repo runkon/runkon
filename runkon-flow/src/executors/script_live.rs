@@ -14,7 +14,7 @@ use chrono::{DateTime, Utc};
 
 use super::script::{create_private_dir_all, LOG_CAP};
 use crate::constants::{PROGRESS_DOING_MAX_CHARS, PROGRESS_LINE_MAX_BYTES, PROGRESS_MARKER};
-use crate::types::StepProgress;
+use crate::types::{ScriptWait, StepProgress};
 
 const FLOW_OUTPUT_START: &[u8] = b"<<<FLOW_OUTPUT>>>";
 const FLOW_OUTPUT_END: &[u8] = b"<<<END_FLOW_OUTPUT>>>";
@@ -447,7 +447,19 @@ struct LiveState {
     open_streams: usize,
     /// Set when a stream closes, cleared by the monitor's wait.
     changed: bool,
+    /// Counts changes of progress and of the wait together, so the reporter can tell
+    /// which of the two changed last.
+    changes: u64,
     log: LiveLog,
+}
+
+impl LiveState {
+    fn progress_changed(&mut self, progress: StepProgress) {
+        self.changes += 1;
+        self.seen.progress = Some(progress);
+        self.seen.progress_seq += 1;
+        self.seen.progress_change = self.changes;
+    }
 }
 
 /// A copy of the live state at one moment.
@@ -457,8 +469,17 @@ pub(super) struct LiveSnapshot {
     /// Counts chunks with output, so the monitor can tell that something changed.
     pub output_seq: u64,
     pub progress: Option<StepProgress>,
-    /// Counts progress lines, so the monitor can tell new progress from old.
+    /// Counts progress lines and progress events, so the monitor can tell new progress
+    /// from old.
     pub progress_seq: u64,
+    /// What the script says it waits for, from its events file.
+    pub wait: Option<ScriptWait>,
+    /// Counts changes of the wait, so the monitor can tell a new wait from an old one.
+    pub wait_seq: u64,
+    /// The place of the last progress change among all changes of progress and the wait.
+    pub progress_change: u64,
+    /// The place of the last wait change among all changes of progress and the wait.
+    pub wait_change: u64,
 }
 
 /// The live state of one attempt, shared by both pipe readers and the monitor.
@@ -474,6 +495,7 @@ impl LiveOutput {
                 seen: LiveSnapshot::default(),
                 open_streams: streams,
                 changed: false,
+                changes: 0,
                 log: LiveLog::new(log_path),
             }),
             changed: Condvar::new(),
@@ -494,10 +516,35 @@ impl LiveOutput {
             s.seen.output_seq += 1;
         }
         if let Some(progress) = filtered.progress {
-            s.seen.progress = Some(progress);
-            s.seen.progress_seq += 1;
+            s.progress_changed(progress);
         }
         s.log.append(stream, &filtered.log);
+    }
+
+    /// Record progress the script reported with an event. It replaces the progress of a
+    /// `<<<PROGRESS>>>` line as a newer line does: the newest the engine sees wins.
+    pub(super) fn record_progress(&self, progress: StepProgress) {
+        self.lock().progress_changed(progress);
+    }
+
+    /// Record what the script says it waits for; `None` ends the wait. The same wait
+    /// again ([`ScriptWait::same_wait`]) changes nothing, so its `since_at` stays, and so
+    /// does `None` when no wait is open. Returns whether the wait changed.
+    pub(super) fn set_wait(&self, wait: Option<ScriptWait>) -> bool {
+        let mut s = self.lock();
+        let same = match (&s.seen.wait, &wait) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old.same_wait(new),
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        s.changes += 1;
+        s.seen.wait = wait;
+        s.seen.wait_seq += 1;
+        s.seen.wait_change = s.changes;
+        true
     }
 
     /// A reader reached the end of its stream.
@@ -877,5 +924,56 @@ mod tests {
         live.wait(Duration::from_secs(5));
         live.stream_closed();
         assert!(live.streams_closed());
+    }
+
+    fn person(message: &str, secs: i64) -> ScriptWait {
+        ScriptWait::Person {
+            message: message.to_string(),
+            since_at: chrono::DateTime::from_timestamp(secs, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn the_same_wait_again_changes_nothing_and_keeps_since_at() {
+        let live = LiveOutput::new(None, 2);
+        assert!(!live.set_wait(None), "no wait to end");
+        assert!(live.set_wait(Some(person("a", 1))));
+        assert!(!live.set_wait(Some(person("a", 2))));
+        let snap = live.snapshot();
+        assert_eq!(snap.wait, Some(person("a", 1)));
+        assert_eq!(snap.wait_seq, 1);
+        assert!(live.set_wait(Some(person("b", 3))));
+        assert!(live.set_wait(None));
+        let snap = live.snapshot();
+        assert_eq!(snap.wait, None);
+        assert_eq!(snap.wait_seq, 3);
+    }
+
+    #[test]
+    fn progress_from_events_and_lines_shares_one_newest_and_leaves_the_wait() {
+        let live = LiveOutput::new(None, 2);
+        live.set_wait(Some(person("a", 1)));
+        live.record_progress(progress("event", None, None));
+        live.record(
+            StreamKind::Stdout,
+            true,
+            Filtered {
+                progress: Some(progress("line", None, None)),
+                ..Filtered::default()
+            },
+        );
+        let snap = live.snapshot();
+        assert_eq!(snap.progress, Some(progress("line", None, None)));
+        assert_eq!(snap.progress_seq, 2);
+        assert_eq!(snap.wait, Some(person("a", 1)), "progress doesn't end a wait");
+        assert!(snap.wait_change < snap.progress_change);
+        live.record_progress(progress("event 2", None, None));
+        assert_eq!(
+            live.snapshot().progress,
+            Some(progress("event 2", None, None))
+        );
+        live.set_wait(None);
+        let snap = live.snapshot();
+        assert!(snap.progress_change < snap.wait_change);
     }
 }

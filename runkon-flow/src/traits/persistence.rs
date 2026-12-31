@@ -1173,9 +1173,10 @@ pub trait StepStore: Send + Sync {
     /// A missing run is an error, not `LeaseLost`.
     fn insert_step(&self, new_step: NewStep, now: DateTime<Utc>) -> Result<String, EngineError>;
     /// Update a step, fenced by lease generation like [`insert_step`](Self::insert_step).
-    /// A `running` or `waiting` update sets `started_at = now` and clears `progress` and
-    /// `last_output_at`, so a resumed step starts without progress; a terminal one sets
-    /// `ended_at = now` and keeps both.
+    /// A `running` or `waiting` update sets `started_at = now` and clears `progress`,
+    /// `last_output_at` and `script_wait`, so a resumed step starts without progress or a
+    /// wait; a terminal one sets `ended_at = now`, keeps `progress` and `last_output_at`,
+    /// and clears `script_wait`, since an ended step waits for nothing.
     fn update_step(
         &self,
         step_id: &str,
@@ -1196,12 +1197,12 @@ pub trait StepStore: Send + Sync {
         }
         Ok(out)
     }
-    /// Write a running step's live state: its log path, its newest progress and the time
-    /// of its last output. The script executor calls it when an attempt starts, then at
+    /// Write a running step's live state: its log path, its newest progress, what the
+    /// script says it waits for and the time of its last output. The script executor calls it when an attempt starts, then at
     /// most once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the
     /// script runs, and once more before the attempt's terminal update.
     ///
-    /// - **Replace:** the three values are stored as given; `None` clears a column (unlike
+    /// - **Replace:** the four values are stored as given; `None` clears a column (unlike
     ///   [`StepUpdate::output_file`], which keeps the stored value on `None`).
     /// - **Fenced:** compare-and-set on the run's generation, like
     ///   [`update_step`](Self::update_step); a stale `update.generation` changes nothing and
@@ -1209,7 +1210,8 @@ pub trait StepStore: Send + Sync {
     /// - **Running steps only:** on a step whose status isn't `running` it changes nothing
     ///   and returns `Ok(())`, so a late write never touches a terminal row.
     ///
-    /// A missing step is an error. `last_output_at` is stored as RFC 3339.
+    /// A missing step is an error. `last_output_at` is stored as RFC 3339, and
+    /// `script_wait` as the JSON of [`ScriptWait`](crate::types::ScriptWait).
     fn set_step_progress(
         &self,
         step_id: &str,
@@ -1291,6 +1293,9 @@ pub struct StepProgressUpdate {
     pub progress: Option<StepProgress>,
     /// When the step last printed anything; `None` clears it.
     pub last_output_at: Option<DateTime<Utc>>,
+    /// What the running script says it waits for; `None` clears it. Stored like
+    /// `progress`, and also cleared by a terminal [`StepUpdate`].
+    pub script_wait: Option<crate::types::ScriptWait>,
 }
 
 /// Fan-out item rows: the items a `foreach` step dispatches.

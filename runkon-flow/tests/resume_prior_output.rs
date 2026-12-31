@@ -268,3 +268,95 @@ fn parallel_branch_gets_prior_attempt_on_resume() {
         vec![Some("agent-run-b".to_string())]
     );
 }
+
+/// A script step's attempt left `running` with a wait (an engine that stopped while the
+/// script waited for a person): the resumed run's attempt of the step starts without a
+/// wait, shows none while it runs, and ends with none.
+#[test]
+fn a_resumed_script_step_starts_without_a_wait() {
+    use runkon_flow::dsl::ScriptNode;
+    use runkon_flow::traits::persistence::StepProgressUpdate;
+    use runkon_flow::ScriptWait;
+
+    let p = make_persistence();
+    let run_id = new_run(&p, "wf");
+    let old = p
+        .insert_step(
+            NewStep {
+                generation: 0,
+                workflow_run_id: run_id.clone(),
+                step_name: "waits".to_string(),
+                role: runkon_flow::constants::STEP_ROLE_SCRIPT.to_string(),
+                can_commit: false,
+                position: 0,
+                iteration: 0,
+                retry_count: Some(0),
+                gate: None,
+                script: None,
+            },
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    p.set_step_progress(
+        &old,
+        StepProgressUpdate {
+            generation: 0,
+            output_file: None,
+            progress: None,
+            last_output_at: None,
+            script_wait: Some(ScriptWait::Person {
+                message: "Unlock the keychain".to_string(),
+                since_at: chrono::Utc::now(),
+            }),
+        },
+    )
+    .unwrap();
+    assert!(p.get_steps(&run_id).unwrap()[0].script_wait.is_some());
+
+    let def = make_def(
+        "wf",
+        vec![WorkflowNode::Script(ScriptNode {
+            name: "waits".to_string(),
+            run: "sleep 0.5".to_string(),
+            env: std::collections::HashMap::new(),
+            timeout: Some(30),
+            retries: 0,
+            on_fail: None,
+            as_identity: None,
+            resource: None,
+        })],
+    );
+    // Watch the resumed attempt's row while it runs.
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watcher = {
+        let (p, run_id, old, stop) = (Arc::clone(&p), run_id.clone(), old.clone(), Arc::clone(&stop));
+        std::thread::spawn(move || {
+            let (mut seen_running, mut seen_wait) = (false, false);
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                for s in p.get_steps(&run_id).unwrap() {
+                    if s.id != old && s.status == WorkflowStepStatus::Running {
+                        seen_running = true;
+                        seen_wait |= s.script_wait.is_some();
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            (seen_running, seen_wait)
+        })
+    };
+    let result = resume(&p, &run_id, &def, vec![]);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let (seen_running, seen_wait) = watcher.join().unwrap();
+    assert!(result.all_succeeded);
+    assert!(seen_running, "the resumed attempt was seen running");
+    assert!(!seen_wait, "the resumed attempt never showed a wait");
+    let resumed: Vec<_> = p
+        .get_steps(&run_id)
+        .unwrap()
+        .into_iter()
+        .filter(|s| s.id != old)
+        .collect();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0].status, WorkflowStepStatus::Completed);
+    assert_eq!(resumed[0].script_wait, None);
+}

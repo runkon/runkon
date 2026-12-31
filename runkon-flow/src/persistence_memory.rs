@@ -1065,6 +1065,7 @@ impl StepStore for InMemoryWorkflowPersistence {
             script_file,
             script_layer,
             failure_cause: None,
+            script_wait: None,
         };
         // Check the generation and insert under one lock so a takeover cannot slip between.
         let mut store = self.lock()?;
@@ -1122,8 +1123,11 @@ impl StepStore for InMemoryWorkflowPersistence {
             step.last_output_at = None;
             // ...and without the cause of its earlier failure, like SQLite.
             step.failure_cause = None;
+            step.script_wait = None;
         } else if is_terminal {
             step.ended_at = Some(now);
+            // An ended step waits for nothing.
+            step.script_wait = None;
             step.result_text = update.result_text;
             step.context_out = update.context_out;
             step.markers_out = update.markers_out;
@@ -1204,6 +1208,7 @@ impl StepStore for InMemoryWorkflowPersistence {
         step.output_file = update.output_file;
         step.progress = update.progress;
         step.last_output_at = update.last_output_at.map(|t| t.to_rfc3339());
+        step.script_wait = update.script_wait;
         Ok(())
     }
 

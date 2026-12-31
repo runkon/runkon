@@ -113,6 +113,16 @@ pub enum EngineEvent {
         step_name: String,
         progress: crate::types::StepProgress,
     },
+    /// What a running script step says it waits for changed: it started waiting, its wait
+    /// changed, or the wait ended (`None`). Emitted after the value is written to the
+    /// step's row, at most once per change of the wait. The same wait sent again emits
+    /// nothing. Waits that came and went between two writes aren't emitted, but the last
+    /// wait of a burst always arrives, and `None` comes before the step's `StepCompleted`
+    /// when a wait was open. For display and notification only.
+    StepWaitChanged {
+        step_name: String,
+        wait: Option<crate::types::ScriptWait>,
+    },
     // Gate
     GateWaiting {
         gate_name: String,
