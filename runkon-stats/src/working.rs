@@ -264,9 +264,6 @@ pub(crate) struct Timeline {
     pub waits: BTreeMap<WaitKind, Vec<Interval>>,
     /// The union of every kind in `waits`.
     pub all_waits: Vec<Interval>,
-    /// When a step of a working role worked, its own waits cut out: what `waits` leaves
-    /// out.
-    pub active: Vec<Interval>,
     /// The pool waits by pool key. Each wait loses the time its pool was held for a usage
     /// limit; per pool, `longest_ms` is the longest of what is left, and `waits` is the
     /// union of what is left minus `active`. A pool gets an entry when one of its waits
@@ -371,7 +368,6 @@ impl Timeline {
             running,
             waits,
             all_waits: interval::union(all),
-            active,
             pool_waits,
         }
     }
