@@ -5,8 +5,8 @@
 use std::process::Command;
 
 use runkon_events::{
-    EventReader, JsonlReader, ScriptEvent, StampedEvent, EVENTS_FILE_VAR,
-    EVENTS_FORMAT_VAR, JSONL_1, TEXT_MAX_CHARS,
+    EventReader, JsonlReader, ScriptEvent, StampedEvent, EVENTS_FILE_VAR, EVENTS_FORMAT_VAR,
+    JSONL_1, TEXT_MAX_CHARS,
 };
 
 /// Which child a process is, `a` or `b`. Unset in the parent and in a normal test run.
