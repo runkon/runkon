@@ -27,6 +27,8 @@ ulid = "1"
 # that run every answer on both stores.
 runkon-flow = { workspace = true, features = ["sqlite", "test-utils"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+# The test that JSON written before `RunSetTimes::pool_waits` reads back.
+serde_json = "1"
 tempfile = "3"
 
 [[test]]

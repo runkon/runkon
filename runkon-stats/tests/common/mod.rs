@@ -225,6 +225,14 @@ pub fn wait(kind: RunWaitKind, start: i64, end: i64) -> WaitSpec {
     }
 }
 
+/// A wait for a place in the pool `pool`.
+pub fn pool_wait(pool: &str, start: i64, end: i64) -> WaitSpec {
+    WaitSpec {
+        detail: pool.to_string(),
+        ..wait(RunWaitKind::Pool, start, end)
+    }
+}
+
 impl WaitSpec {
     pub fn in_step(mut self, index: usize) -> Self {
         self.step = Some(index);
@@ -601,5 +609,42 @@ impl<S: HistorySource> HistorySource for Counting<S> {
     }
     fn records_usage_holds(&self) -> bool {
         self.inner.records_usage_holds()
+    }
+}
+
+/// A source that doesn't record waits: it reads runs, rows and costs through `S` and keeps
+/// the trait's defaults for waits and usage holds.
+pub struct NoWaits<S>(pub S);
+
+impl<S: HistorySource> HistorySource for NoWaits<S> {
+    fn ended_runs(&self, q: &HistoryQuery) -> Result<EndedRuns, StatsError> {
+        self.0.ended_runs(q)
+    }
+    fn run(&self, run_id: &str) -> Result<Option<RunSummary>, StatsError> {
+        self.0.run(run_id)
+    }
+    fn runs(&self, run_ids: &[String]) -> Result<HashMap<String, RunSummary>, StatsError> {
+        self.0.runs(run_ids)
+    }
+    fn steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, StatsError> {
+        self.0.steps(run_id)
+    }
+    fn steps_of(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<WorkflowRunStep>>, StatsError> {
+        self.0.steps_of(run_ids)
+    }
+    fn children(&self, run_id: &str) -> Result<Vec<RunSummary>, StatsError> {
+        self.0.children(run_id)
+    }
+    fn children_of(
+        &self,
+        run_ids: &[String],
+    ) -> Result<HashMap<String, Vec<RunSummary>>, StatsError> {
+        self.0.children_of(run_ids)
+    }
+    fn costs(&self, run_ids: &[String]) -> Result<HashMap<String, f64>, StatsError> {
+        self.0.costs(run_ids)
     }
 }
