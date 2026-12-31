@@ -57,7 +57,7 @@ fn time(text: &str) -> Result<DateTime<Utc>, String> {
 fn count(text: &str) -> Result<Option<u64>, String> {
     match text {
         "-" => Ok(None),
-        n => n.parse().map(Some).map_err(|e| e.to_string()),
+        n => n.parse::<u64>().map(Some).map_err(|e| e.to_string()),
     }
 }
 

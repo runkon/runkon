@@ -5,7 +5,7 @@
 use std::process::Command;
 
 use runkon_events::{
-    EventReader, EventWriter, JsonlReader, ScriptEvent, StampedEvent, EVENTS_FILE_VAR,
+    EventReader, JsonlReader, ScriptEvent, StampedEvent, EVENTS_FILE_VAR,
     EVENTS_FORMAT_VAR, JSONL_1, TEXT_MAX_CHARS,
 };
 
