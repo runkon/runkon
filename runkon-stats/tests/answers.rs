@@ -770,6 +770,148 @@ macro_rules! stats_cases {
                 );
             }
 
+            // ---- pool waits by pool --------------------------------------------------
+
+            #[test]
+            fn pool_waits_give_an_entry_for_each_pool() {
+                let fx = fx();
+                let a = fx.write(
+                    run(0, 50)
+                        .step(agent("a", 40, 50))
+                        .wait(pool_wait("build", 0, 30)),
+                );
+                let b = fx.write(
+                    run(0, 50)
+                        .step(agent("a", 40, 50))
+                        .wait(pool_wait("agents", 10, 40)),
+                );
+                let t = run_set_times(&fx.src(), &[a, b], &opts(), fx.now()).unwrap();
+                assert_eq!(
+                    t.wait_ms[&WaitKind::Pool],
+                    min(40),
+                    "the overlap counts once"
+                );
+                assert_eq!(t.pool_waits.len(), 2);
+                let build = &t.pool_waits["build"];
+                assert_eq!(build.waits, vec![iv(&fx, 0, 30)]);
+                assert_eq!((build.wait_ms, build.longest_ms), (min(30), min(30)));
+                let agents = &t.pool_waits["agents"];
+                assert_eq!(agents.waits, vec![iv(&fx, 10, 40)]);
+                assert_eq!((agents.wait_ms, agents.longest_ms), (min(30), min(30)));
+                assert_eq!(build.wait_ms + agents.wait_ms, min(60));
+            }
+
+            #[test]
+            fn overlapping_waits_for_one_pool_count_once() {
+                let fx = fx();
+                let a = fx.write(
+                    run(0, 60)
+                        .step(agent("a", 50, 60))
+                        .wait(pool_wait("build", 0, 30)),
+                );
+                let b = fx.write(
+                    run(0, 60)
+                        .step(agent("a", 50, 60))
+                        .wait(pool_wait("build", 10, 50)),
+                );
+                let t = run_set_times(&fx.src(), &[a, b], &opts(), fx.now()).unwrap();
+                let build = &t.pool_waits["build"];
+                assert_eq!(build.waits, vec![iv(&fx, 0, 50)]);
+                assert_eq!(build.wait_ms, min(50));
+                assert_eq!(build.longest_ms, min(40), "the longer of the two waits");
+                assert_eq!(t.wait_ms[&WaitKind::Pool], min(50));
+            }
+
+            #[test]
+            fn a_wait_while_another_run_works_is_off_wait_ms_not_longest() {
+                let fx = fx();
+                let a = fx.write(
+                    run(0, 40)
+                        .step(agent("a", 30, 40))
+                        .wait(pool_wait("build", 0, 30)),
+                );
+                let b = fx.write(run(0, 30).step(agent("a", 10, 20)));
+                let t = run_set_times(&fx.src(), &[a, b], &opts(), fx.now()).unwrap();
+                let build = &t.pool_waits["build"];
+                assert_eq!(build.waits, vec![iv(&fx, 0, 10), iv(&fx, 20, 30)]);
+                assert_eq!(build.wait_ms, min(20));
+                assert_eq!(build.longest_ms, min(30));
+            }
+
+            #[test]
+            fn a_usage_hold_is_in_neither() {
+                let fx = fx();
+                let r = fx.write(
+                    run(0, 40)
+                        .step(agent("a", 30, 40))
+                        .wait(pool_wait("build", 0, 30)),
+                );
+                let hold = iv(&fx, 10, 20);
+                let holds =
+                    move |pool: &PoolKey, span: Interval| -> Result<Vec<Interval>, StatsError> {
+                        assert_eq!(pool.as_str(), "build");
+                        Ok(span.intersection(&hold).into_iter().collect())
+                    };
+                let src = fx.src().with_usage_holds(Arc::new(holds));
+                let t = run_set_times(&src, &[r], &opts(), fx.now()).unwrap();
+                let build = &t.pool_waits["build"];
+                assert_eq!(build.waits, vec![iv(&fx, 0, 10), iv(&fx, 20, 30)]);
+                assert_eq!(build.wait_ms, min(20));
+                assert_eq!(build.longest_ms, min(20));
+                assert_eq!(t.waits[&WaitKind::UsageHold], vec![iv(&fx, 10, 20)]);
+                assert_eq!(t.wait_ms[&WaitKind::UsageHold], min(10));
+                assert_eq!(t.waits[&WaitKind::Pool], vec![iv(&fx, 0, 30)]);
+            }
+
+            #[test]
+            fn an_open_pool_wait_lasts_until_now() {
+                let fx = fx();
+                let r = fx.write(run(0, 0).running().wait(pool_wait("build", 0, 0).open()));
+                let t = run_set_times(&fx.src(), &[r], &opts(), fx.now()).unwrap();
+                let build = &t.pool_waits["build"];
+                assert_eq!(build.waits, vec![Interval::new(fx.at(0), fx.now())]);
+                assert_eq!(build.wait_ms, min(24 * 60));
+                assert_eq!(build.longest_ms, min(24 * 60));
+            }
+
+            #[test]
+            fn a_source_without_waits_gives_no_pool_waits() {
+                let fx = fx();
+                let r = fx.write(
+                    run(0, 40)
+                        .step(agent("a", 30, 40))
+                        .wait(pool_wait("build", 0, 30)),
+                );
+                let t = run_set_times(
+                    &Counting::new(fx.src()).without_waits(),
+                    &[r],
+                    &opts(),
+                    fx.now(),
+                )
+                .unwrap();
+                assert!(t.pool_waits.is_empty());
+                assert!(t.unrecorded.contains(&WaitKind::Pool));
+            }
+
+            #[test]
+            fn json_without_pool_waits_reads_an_empty_map() {
+                let fx = fx();
+                let r = fx.write(
+                    run(0, 40)
+                        .step(agent("a", 30, 40))
+                        .wait(pool_wait("build", 0, 30)),
+                );
+                let t = run_set_times(&fx.src(), &[r], &opts(), fx.now()).unwrap();
+                assert!(!t.pool_waits.is_empty());
+                let mut json = serde_json::to_value(&t).unwrap();
+                assert!(json.as_object_mut().unwrap().remove("pool_waits").is_some());
+                let read: RunSetTimes = serde_json::from_value(json).unwrap();
+                assert!(read.pool_waits.is_empty());
+                let mut expected = t.clone();
+                expected.pool_waits.clear();
+                assert_eq!(read, expected);
+            }
+
             // ---- every answer, every case --------------------------------------------
 
             /// A history shape: the sample runs it writes and what each answer should make

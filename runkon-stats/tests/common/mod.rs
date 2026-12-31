@@ -225,6 +225,14 @@ pub fn wait(kind: RunWaitKind, start: i64, end: i64) -> WaitSpec {
     }
 }
 
+/// A wait for a place in the pool `pool`.
+pub fn pool_wait(pool: &str, start: i64, end: i64) -> WaitSpec {
+    WaitSpec {
+        detail: pool.to_string(),
+        ..wait(RunWaitKind::Pool, start, end)
+    }
+}
+
 impl WaitSpec {
     pub fn in_step(mut self, index: usize) -> Self {
         self.step = Some(index);
@@ -527,6 +535,8 @@ pub struct Counting<S> {
     pub children: AtomicUsize,
     pub waits: AtomicUsize,
     pub costs: AtomicUsize,
+    /// Whether the source records waits and usage holds; `false` keeps the trait's defaults.
+    records_waits: bool,
 }
 
 impl<S> Counting<S> {
@@ -541,7 +551,15 @@ impl<S> Counting<S> {
             children: AtomicUsize::new(0),
             waits: AtomicUsize::new(0),
             costs: AtomicUsize::new(0),
+            records_waits: true,
         }
+    }
+
+    /// A source that doesn't record waits or usage holds: it reads runs, rows and costs
+    /// through `S` and keeps the trait's defaults for the rest.
+    pub fn without_waits(mut self) -> Self {
+        self.records_waits = false;
+        self
     }
 
     pub fn get(counter: &AtomicUsize) -> usize {
@@ -587,19 +605,25 @@ impl<S: HistorySource> HistorySource for Counting<S> {
     }
     fn waits(&self, run_ids: &[String]) -> Result<Vec<WaitRecord>, StatsError> {
         self.waits.fetch_add(1, Ordering::SeqCst);
+        if !self.records_waits {
+            return Ok(Vec::new());
+        }
         self.inner.waits(run_ids)
     }
     fn records_waits(&self) -> bool {
-        self.inner.records_waits()
+        self.records_waits && self.inner.records_waits()
     }
     fn costs(&self, run_ids: &[String]) -> Result<HashMap<String, f64>, StatsError> {
         self.costs.fetch_add(1, Ordering::SeqCst);
         self.inner.costs(run_ids)
     }
     fn usage_holds(&self, pool: &PoolKey, span: Interval) -> Result<Vec<Interval>, StatsError> {
+        if !self.records_waits {
+            return Ok(Vec::new());
+        }
         self.inner.usage_holds(pool, span)
     }
     fn records_usage_holds(&self) -> bool {
-        self.inner.records_usage_holds()
+        self.records_waits && self.inner.records_usage_holds()
     }
 }

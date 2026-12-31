@@ -22,7 +22,9 @@ pub struct RunSetTimes {
     pub running: Vec<Interval>,
     pub running_ms: i64,
     /// Each kind's waits, counted once, minus the time any run's step worked: a wait in
-    /// one run doesn't count while another works.
+    /// one run doesn't count while another works. Every pool's waits are together under
+    /// `WaitKind::Pool`, their usage-hold time included; [`pool_waits`](Self::pool_waits)
+    /// splits them by pool.
     pub waits: BTreeMap<WaitKind, Vec<Interval>>,
     pub wait_ms: BTreeMap<WaitKind, i64>,
     /// Running time minus every wait.
@@ -38,6 +40,26 @@ pub struct RunSetTimes {
     pub unrecorded: Vec<WaitKind>,
     /// How many runs were read, roots and descendants.
     pub runs: usize,
+    /// The pool waits by pool key. A pool nobody waited for has no entry, and the map is
+    /// empty when the history doesn't record waits (`unrecorded` has `WaitKind::Pool` then).
+    /// Different pools can be waited for at the same time, so these can add up to more
+    /// than `wait_ms[&WaitKind::Pool]`; they leave out the time a pool was held for a usage
+    /// limit, which `wait_ms[&WaitKind::Pool]` keeps, so they can also add up to less.
+    #[serde(default)]
+    pub pool_waits: BTreeMap<String, PoolWait>,
+}
+
+/// How long the runs waited for one pool.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoolWait {
+    /// When any of the runs waited for it, by the rules of `RunSetTimes::waits`: overlaps
+    /// count once, not while a step of one of the runs worked, and without the time the
+    /// pool was held for a usage limit.
+    pub waits: Vec<Interval>,
+    pub wait_ms: i64,
+    /// The longest single wait of one run, less the time the pool was held for a usage
+    /// limit. A step that worked beside it takes nothing off.
+    pub longest_ms: i64,
 }
 
 /// When the runs `run_ids` and their descendants were running, waiting by kind, working
@@ -133,6 +155,11 @@ fn times_of_roots(
     if !src.records_usage_holds() {
         unrecorded.push(WaitKind::UsageHold);
     }
+    let pool_waits = if src.records_waits() {
+        timeline.pool_waits.clone()
+    } else {
+        BTreeMap::new()
+    };
     let wait_ms = timeline
         .waits
         .iter()
@@ -149,5 +176,6 @@ fn times_of_roots(
         idle,
         unrecorded,
         runs: facts.runs.len(),
+        pool_waits,
     })
 }
