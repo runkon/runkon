@@ -637,7 +637,10 @@ mod command {
     #[test]
     fn without_an_events_file_it_does_nothing_and_exits_0() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(run(&["progress", "UI tests", "43", "74"], None, None), (0, String::new()));
+        assert_eq!(
+            run(&["progress", "UI tests", "43", "74"], None, None),
+            (0, String::new())
+        );
         assert_eq!(
             run(&["wait", "clear"], None, Some("jsonl-1")),
             (0, String::new())

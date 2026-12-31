@@ -5313,7 +5313,10 @@ sleep 0.4
 
         let step = &cp.get_steps(&run_id).unwrap()[0];
         assert_eq!(step.status, WorkflowStepStatus::Completed);
-        assert_eq!(step.progress, Some(progress("UI tests", Some(43), Some(74))));
+        assert_eq!(
+            step.progress,
+            Some(progress("UI tests", Some(43), Some(74)))
+        );
         assert_eq!(
             live_events(&sink),
             [

@@ -298,7 +298,11 @@ fn the_command_does_nothing_and_exits_0_without_runkon_events_file() {
         .unwrap()
         .map(|e| e.unwrap().file_name())
         .collect();
-    assert_eq!(left, vec![OsString::from("runkon-event")], "no file is made");
+    assert_eq!(
+        left,
+        vec![OsString::from("runkon-event")],
+        "no file is made"
+    );
 }
 
 #[test]
@@ -364,7 +368,10 @@ fn a_wrong_use_exits_2_through_the_shell() {
         .unwrap();
     assert_ok(&out);
     assert_eq!(
-        host.events().into_iter().map(|e| e.event).collect::<Vec<_>>(),
+        host.events()
+            .into_iter()
+            .map(|e| e.event)
+            .collect::<Vec<_>>(),
         vec![ScriptEvent::WaitPerson {
             message: "caf\u{fffd}".into()
         }]
