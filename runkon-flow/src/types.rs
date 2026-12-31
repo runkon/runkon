@@ -1546,7 +1546,10 @@ mod tests {
             person.to_json(),
             r#"{"kind":"person","message":"Allow access","since_at":"2026-12-31T18:02:11Z"}"#
         );
-        assert_eq!(super::ScriptWait::from_json(&person.to_json()), Some(person));
+        assert_eq!(
+            super::ScriptWait::from_json(&person.to_json()),
+            Some(person)
+        );
         let quiet = super::ScriptWait::Quiet {
             message: "CI checks".into(),
             since_at: at("2026-12-31T18:02:11Z"),

@@ -692,8 +692,8 @@ impl<'a> LiveReporter<'a> {
         let due = self
             .last_write
             .is_none_or(|at| at.elapsed() >= self.interval);
-        let person_waits = matches!(snap.wait, Some(ScriptWait::Person { .. }))
-            && snap.wait != self.written_wait;
+        let person_waits =
+            matches!(snap.wait, Some(ScriptWait::Person { .. })) && snap.wait != self.written_wait;
         if changed && (due || person_waits) {
             self.write(snap);
             self.last_write = Some(Instant::now());
@@ -4417,7 +4417,6 @@ mod tests {
         );
     }
 
-
     // ---- The events channel (#482) ----
 
     /// The time `2026-12-31T18:02:<secs>Z`.
@@ -4496,9 +4495,7 @@ mod tests {
             .filter_map(|e| match e.event {
                 E::StepProgress { progress, .. } => Some(format!("progress {}", progress.doing)),
                 E::StepWaitChanged { wait: None, .. } => Some("wait none".to_string()),
-                E::StepWaitChanged { wait: Some(w), .. } => {
-                    Some(format!("wait {}", w.message()))
-                }
+                E::StepWaitChanged { wait: Some(w), .. } => Some(format!("wait {}", w.message())),
                 E::StepCompleted { .. } => Some("completed".to_string()),
                 _ => None,
             })
@@ -4551,8 +4548,7 @@ mod tests {
         .join("; ");
         let (cp, run_id, sink, seen, result, _dir) = run_watched("ordered", &script, |steps| {
             steps.iter().any(|s| {
-                s.status == WorkflowStepStatus::Running
-                    && s.script_wait == Some(person("look", 1))
+                s.status == WorkflowStepStatus::Running && s.script_wait == Some(person("look", 1))
             })
         });
         result.unwrap();
@@ -4577,8 +4573,7 @@ mod tests {
         let script = format!("{}; sleep 1", emit(&ev_person("look", 1)));
         let (cp, run_id, sink, seen, result, _dir) = run_watched("waits", &script, |steps| {
             steps.iter().any(|s| {
-                s.status == WorkflowStepStatus::Running
-                    && s.script_wait == Some(person("look", 1))
+                s.status == WorkflowStepStatus::Running && s.script_wait == Some(person("look", 1))
             })
         });
         result.unwrap();
@@ -4597,22 +4592,26 @@ mod tests {
         );
         let saw_wait = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let saw = Arc::clone(&saw_wait);
-        let (_cp, _run_id, sink, seen, result, _dir) = run_watched("clears", &script, move |steps| {
-            let running = steps
-                .iter()
-                .find(|s| s.status == WorkflowStepStatus::Running);
-            match running {
-                Some(s) if s.script_wait.is_some() => {
-                    saw.store(true, std::sync::atomic::Ordering::Relaxed);
-                    false
+        let (_cp, _run_id, sink, seen, result, _dir) =
+            run_watched("clears", &script, move |steps| {
+                let running = steps
+                    .iter()
+                    .find(|s| s.status == WorkflowStepStatus::Running);
+                match running {
+                    Some(s) if s.script_wait.is_some() => {
+                        saw.store(true, std::sync::atomic::Ordering::Relaxed);
+                        false
+                    }
+                    // Cleared while the step still runs.
+                    Some(_) => saw.load(std::sync::atomic::Ordering::Relaxed),
+                    None => false,
                 }
-                // Cleared while the step still runs.
-                Some(_) => saw.load(std::sync::atomic::Ordering::Relaxed),
-                None => false,
-            }
-        });
+            });
         result.unwrap();
-        assert!(seen, "the running row lost its wait once the script cleared it");
+        assert!(
+            seen,
+            "the running row lost its wait once the script cleared it"
+        );
         assert_eq!(wait_events(&sink), [Some(person("look", 1)), None]);
     }
 
@@ -4711,7 +4710,11 @@ mod tests {
         result.unwrap();
         assert_eq!(
             wait_events(&sink),
-            [Some(person("look", 0)), Some(person("look again", 20)), None],
+            [
+                Some(person("look", 0)),
+                Some(person("look again", 20)),
+                None
+            ],
             "since_at is the first event's time"
         );
         // Every write of the first wait kept its first `since_at`.
@@ -4853,8 +4856,7 @@ mod tests {
     #[test]
     fn endless_events_keep_the_files_under_a_fixed_size() {
         const LIMIT: u64 = 4 * 1024 * 1024;
-        super::super::script_events::tests::TEST_EVENTS_FILE_CAP
-            .with(|c| c.set(Some(64 * 1024)));
+        super::super::script_events::tests::TEST_EVENTS_FILE_CAP.with(|c| c.set(Some(64 * 1024)));
         let dir = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
         let (cp, run_id, mut state, _sink) = counting_state(&dir);
@@ -4868,7 +4870,11 @@ mod tests {
                     return false;
                 };
                 let mut total = 0;
-                for e in std::fs::read_dir(events_dir.trim()).into_iter().flatten().flatten() {
+                for e in std::fs::read_dir(events_dir.trim())
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
                     if e.file_name().to_string_lossy().ends_with(".1") {
                         rotated.store(true, std::sync::atomic::Ordering::Relaxed);
                     }
@@ -4908,7 +4914,10 @@ mod tests {
             .ok()
             .and_then(|t| t.trim().parse::<u64>().ok());
         if let Some(last) = last {
-            assert!(done == last || done == last + 1, "stored {done}, wrote {last}");
+            assert!(
+                done == last || done == last + 1,
+                "stored {done}, wrote {last}"
+            );
         }
         assert!(done > 0);
         assert!(

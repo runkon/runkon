@@ -329,7 +329,12 @@ fn a_resumed_script_step_starts_without_a_wait() {
     // Watch the resumed attempt's row while it runs.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watcher = {
-        let (p, run_id, old, stop) = (Arc::clone(&p), run_id.clone(), old.clone(), Arc::clone(&stop));
+        let (p, run_id, old, stop) = (
+            Arc::clone(&p),
+            run_id.clone(),
+            old.clone(),
+            Arc::clone(&stop),
+        );
         std::thread::spawn(move || {
             let (mut seen_running, mut seen_wait) = (false, false);
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {

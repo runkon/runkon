@@ -965,7 +965,11 @@ mod tests {
         let snap = live.snapshot();
         assert_eq!(snap.progress, Some(progress("line", None, None)));
         assert_eq!(snap.progress_seq, 2);
-        assert_eq!(snap.wait, Some(person("a", 1)), "progress doesn't end a wait");
+        assert_eq!(
+            snap.wait,
+            Some(person("a", 1)),
+            "progress doesn't end a wait"
+        );
         assert!(snap.wait_change < snap.progress_change);
         live.record_progress(progress("event 2", None, None));
         assert_eq!(
