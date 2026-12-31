@@ -786,7 +786,11 @@ macro_rules! stats_cases {
                         .wait(pool_wait("agents", 10, 40)),
                 );
                 let t = run_set_times(&fx.src(), &[a, b], &opts(), fx.now()).unwrap();
-                assert_eq!(t.wait_ms[&WaitKind::Pool], min(40), "the overlap counts once");
+                assert_eq!(
+                    t.wait_ms[&WaitKind::Pool],
+                    min(40),
+                    "the overlap counts once"
+                );
                 assert_eq!(t.pool_waits.len(), 2);
                 let build = &t.pool_waits["build"];
                 assert_eq!(build.waits, vec![iv(&fx, 0, 30)]);
@@ -894,11 +898,7 @@ macro_rules! stats_cases {
                 let t = run_set_times(&fx.src(), &[r], &opts(), fx.now()).unwrap();
                 assert!(!t.pool_waits.is_empty());
                 let mut json = serde_json::to_value(&t).unwrap();
-                assert!(json
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("pool_waits")
-                    .is_some());
+                assert!(json.as_object_mut().unwrap().remove("pool_waits").is_some());
                 let read: RunSetTimes = serde_json::from_value(json).unwrap();
                 assert!(read.pool_waits.is_empty());
                 let mut expected = t.clone();
