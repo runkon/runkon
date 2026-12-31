@@ -78,14 +78,48 @@
 //! several processes of one script can write to it at the same time, on macOS and Linux.
 //! The engine side builds a [`Channel`], sets its [`Channel::vars`] on the step's process,
 //! and reads the file with [`reader`].
+//!
+//! # The command
+//!
+//! [`command::run`] is the `runkon-event` command, so that scripts in any language report
+//! events without writing a format themselves. The host supplies it, as its own binary
+//! called through a link named `runkon-event`, so there is no program of runkon's own to
+//! install and the command always matches the engine it talks to. The engine gives its
+//! path to a script step in `RUNKON_EVENT` ([`EVENT_COMMAND_VAR`]).
+//!
+//! ```no_run
+//! # fn called_as(_: &str) -> bool { true }
+//! // The host's binary, called through a link named `runkon-event`:
+//! if called_as("runkon-event") {
+//!     std::process::exit(runkon_events::command::run(std::env::args_os().skip(1)));
+//! }
+//! ```
+//!
+//! A script calls it through a function that runs `true` outside a script step:
+//!
+//! ```sh
+//! event() { "${RUNKON_EVENT:-true}" "$@"; }
+//!
+//! event progress "UI tests" 43 74
+//! event wait person "Allow access in the dialog on this Mac"
+//! event wait quiet "CI checks" --until 20m
+//! event wait clear
+//! ```
+//!
+//! It prints nothing on stdout, exits 0 when the event is sent, outside a script step and
+//! when the event is lost (it then says why on stderr), and 2 on wrong use.
 
 mod channel;
+pub mod command;
 mod error;
 mod format;
 mod jsonl;
 mod model;
 
-pub use channel::{formats, reader, writer_from_env, Channel, EVENTS_FILE_VAR, EVENTS_FORMAT_VAR};
+pub use channel::{
+    formats, reader, writer_from_env, Channel, EVENTS_FILE_VAR, EVENTS_FORMAT_VAR,
+    EVENT_COMMAND_VAR,
+};
 pub use error::EventError;
 pub use format::{
     EventReader, EventWriter, ReadEvents, RejectReason, RejectedEvent, EVENT_MAX_BYTES,

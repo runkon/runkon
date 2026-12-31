@@ -173,10 +173,54 @@ events, on a channel apart from stdout and stderr. Two variables name it:
 | `RUNKON_EVENTS_FILE` | the absolute path of the attempt's events file |
 | `RUNKON_EVENTS_FORMAT` | the format the engine reads, `jsonl-1` |
 
-In `jsonl-1` each event is one JSON object on a line of its own, with `at` (an RFC 3339
-time in UTC), `kind` and the kind's fields
-([runkon-events](../runkon-events/README.md) has the format, and a writer for Rust
-programs). Append each event with a single write:
+#### The command
+
+When the host gives one, a script sends its events through the event command, whose path
+is in `RUNKON_EVENT`, and doesn't write the format itself. It works the same from any
+language:
+
+```sh
+event() { "${RUNKON_EVENT:-true}" "$@"; }
+
+event progress "UI tests" 43 74
+event wait person "Allow access in the dialog on this Mac"
+event wait quiet "CI checks" --until 20m
+event wait clear
+```
+
+| Command | Meaning |
+|---|---|
+| `progress <doing> [<done> [<total>]]` | How far the script is |
+| `wait person <message>` | It can't go on until a person does something |
+| `wait quiet <message> [--until <end>]` | It expects to be quiet. `<end>` is a duration from now (`20m`, `1h`) or a time (RFC 3339) |
+| `wait clear` | The wait is over |
+
+- **`RUNKON_EVENT`** is the path of the command. The engine sets it for script steps when
+  the host has one.
+- **Outside a script step** the variable isn't set, so the function above runs `true`. The
+  command itself, called without `RUNKON_EVENTS_FILE`, does nothing and exits 0 too. So
+  one script works in both.
+- It prints nothing on stdout.
+- A duration is one or more whole numbers, each with a unit: `s`, `m`, `h` or `d`
+  (`90s`, `20m`, `1h30m`, `2d`). A time is RFC 3339, such as `2026-12-31T18:22:11Z` or
+  `2026-12-31T19:22:11+01:00`.
+- A text with spaces is one argument, so quote it. `<doing>` and `<message>` lose their
+  control characters, new lines included, and are cut to 200 characters, as every event
+  is.
+
+| Exit code | When |
+|---|---|
+| 0 | Sent, not in a script step, or **the event was lost**: a file that can't be written, or a format it doesn't know. It then says so on stderr. A script with `set -e` never stops because an event was lost |
+| 2 | Wrong use: an unknown command, a missing or empty text, a count that isn't a number, an end it can't read, or an argument too many. It says on stderr what is right |
+
+The arguments are checked first, so a wrong use exits 2 outside a script step too.
+
+#### Writing the file yourself
+
+When the host gives no command, a script writes the format itself. In `jsonl-1` each
+event is one JSON object on a line of its own, with `at` (an RFC 3339 time in UTC),
+`kind` and the kind's fields ([runkon-events](../runkon-events/README.md) has the format,
+and a writer for Rust programs). Append each event with a single write:
 
 ```sh
 ev() { printf '%s\n' "$1" >> "$RUNKON_EVENTS_FILE"; }
@@ -186,6 +230,8 @@ ev '{"at":"'"$now"'","kind":"wait_person","message":"Allow access in the dialog 
 ev '{"at":"'"$now"'","kind":"wait_quiet","message":"CI checks","until":"2026-12-31T18:22:11Z"}'
 ev '{"at":"'"$now"'","kind":"wait_clear"}'
 ```
+
+#### What the events mean
 
 - **Progress** (`progress`) does what a `<<<PROGRESS>>>` line does. The newest progress
   the engine sees, from either, wins.
@@ -235,8 +281,10 @@ A script gets the host's environment, then the variables of the host's env provi
 as `PATH` and `GH_TOKEN`), the workflow inputs as `FLOW_<INPUT>` (or the provider's
 prefix), `RUNKON_SCRIPT_EXTENSIONS` and the step's own `env`, each over the ones before.
 Inputs and `env` can't set the protected variables (`PATH`, `LD_PRELOAD`, `GH_TOKEN` and
-a few others). `RUNKON_EVENTS_FILE` and `RUNKON_EVENTS_FORMAT` are set last, over all of
-these: a step's `env` can't redirect its events.
+a few others). `RUNKON_EVENTS_FILE`, `RUNKON_EVENTS_FORMAT` and `RUNKON_EVENT` (the event
+command, when the host gives one) are set last, over all of these: neither a step's `env`,
+the inputs nor the env provider can set them, so a step can't redirect its events. Without
+an event command, `RUNKON_EVENT` is unset, even when the host's own environment has it.
 
 **A value too large for one variable arrives in a file.** Linux limits each single
 environment string, `NAME=value` and its terminating NUL, to 32 pages (131,072 bytes with
@@ -466,6 +514,34 @@ match event {
 
 Whether a quiet wait past its `until` is a stall, and whom to tell, is the host's
 decision.
+
+### The event command
+
+The host supplies the command that scripts call to report events
+([The command](#the-command)), so there is no program of runkon's own to install, and the
+command always matches the engine it talks to. Give its path in `RunContext`:
+
+```rust
+/// `RunContext`: the executable that scripts call to report events. `None`, the default,
+/// leaves `RUNKON_EVENT` unset.
+fn event_command(&self) -> Option<PathBuf> { None }
+```
+
+`runkon-events` has the command as a function, which a host's own binary calls:
+
+```rust
+// The host's binary, called through a link named `runkon-event`:
+if called_as("runkon-event") {
+    std::process::exit(runkon_events::command::run(std::env::args_os().skip(1)));
+}
+```
+
+`event_command` is one path without arguments, since scripts call it as one word. The
+engine sets it in `RUNKON_EVENT` on every attempt of every script step, after everything
+else, so a step's `env`, the workflow's inputs and the env provider can't set
+`RUNKON_EVENT`, `RUNKON_EVENTS_FILE` or `RUNKON_EVENTS_FORMAT`. A host that gives no
+command, and a script that doesn't call it, see no change. In tests,
+`NoopRunContext::with_event_command` sets it.
 
 ### Custom stores
 

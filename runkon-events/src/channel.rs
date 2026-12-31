@@ -14,6 +14,10 @@ pub const EVENTS_FILE_VAR: &str = "RUNKON_EVENTS_FILE";
 /// The variable that holds the format's name, such as `jsonl-1`.
 pub const EVENTS_FORMAT_VAR: &str = "RUNKON_EVENTS_FORMAT";
 
+/// The variable that holds the path of the command scripts call to report events, the
+/// host's [`command::run`](crate::command::run).
+pub const EVENT_COMMAND_VAR: &str = "RUNKON_EVENT";
+
 type BoxedWriter = Box<dyn EventWriter + Send + Sync>;
 type BoxedReader = Box<dyn EventReader + Send + Sync>;
 

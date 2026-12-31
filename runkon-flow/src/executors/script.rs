@@ -22,10 +22,19 @@ use std::time::{Duration, Instant};
 const SCRIPT_EXTENSIONS_ENV: &str = "RUNKON_SCRIPT_EXTENSIONS";
 
 /// The variables of a script step's events channel. The engine sets them on every
-/// attempt, after everything else, so a step's `env` can't set them.
+/// attempt, after everything else, or removes them when the step has no channel.
 const EVENTS_CHANNEL_VARS: [&str; 2] = [
     runkon_events::EVENTS_FILE_VAR,
     runkon_events::EVENTS_FORMAT_VAR,
+];
+
+/// The variables the engine sets for a script step's events: the channel and the event
+/// command (`RUNKON_EVENT`). It sets them on every attempt, after everything else, so
+/// neither a step's `env`, the workflow inputs nor the env provider can set them.
+const ENGINE_EVENT_VARS: [&str; 3] = [
+    runkon_events::EVENTS_FILE_VAR,
+    runkon_events::EVENTS_FORMAT_VAR,
+    runkon_events::EVENT_COMMAND_VAR,
 ];
 
 /// Variables that neither workflow inputs nor the `env = { ... }` block may
@@ -80,7 +89,7 @@ pub fn check_script_env(
         if key.contains('=')
             || key.contains('\0')
             || SENSITIVE_ENV_VARS.contains(&key.as_str())
-            || EVENTS_CHANNEL_VARS.contains(&key.as_str())
+            || ENGINE_EVENT_VARS.contains(&key.as_str())
         {
             continue;
         }
@@ -922,7 +931,8 @@ fn wait_logged(child: &mut Child) -> Option<ExitStatus> {
 
 /// Run the script once. Its output goes to `live` as it is read, and so do the events
 /// `follower` reads from its events file; `reporter` writes the live state to the step row
-/// while the script runs, and `watch` stops it on a run cancel. Leaves `step_results` alone.
+/// while the script runs, and `watch` stops it on a run cancel. `event_command` is the
+/// host's event command, given to the script in `RUNKON_EVENT`. Leaves `step_results` alone.
 #[allow(clippy::too_many_arguments)]
 fn run_script_once(
     node: &ScriptNode,
@@ -933,6 +943,7 @@ fn run_script_once(
     reporter: &mut LiveReporter<'_>,
     watch: &mut CancelWatch<'_>,
     mut follower: Option<&mut EventsFollower>,
+    event_command: Option<&std::path::Path>,
 ) -> ScriptAttempt {
     let mut cmd = std::process::Command::new("sh");
     cmd.arg("-c").arg(script_cmd);
@@ -952,6 +963,17 @@ fn run_script_once(
             for k in EVENTS_CHANNEL_VARS {
                 cmd.env_remove(k);
             }
+        }
+    }
+    // The event command too, whether or not there is a channel: without one, the command
+    // does nothing. Without a command, neither an inherited value nor one a step set is
+    // passed on.
+    match event_command {
+        Some(path) => {
+            cmd.env(runkon_events::EVENT_COMMAND_VAR, path);
+        }
+        None => {
+            cmd.env_remove(runkon_events::EVENT_COMMAND_VAR);
         }
     }
     // The host's stdin may carry a protocol stream; a step must never read it.
@@ -1398,7 +1420,12 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         let provider_env = state
             .script_env_provider
             .env(state.run_ctx.as_ref(), effective_bot);
-        env_vars.extend(provider_env);
+        // The engine sets the event variables itself, at spawn.
+        env_vars.extend(
+            provider_env
+                .into_iter()
+                .filter(|(k, _)| !ENGINE_EVENT_VARS.contains(&k.as_str())),
+        );
     }
 
     // Inject all current workflow inputs as env vars, prefixed with the
@@ -1418,6 +1445,16 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         if SENSITIVE_ENV_VARS.contains(&name.as_str()) {
             tracing::warn!(
                 "script '{}': input {:?} would set security-sensitive variable {:?} — skipping",
+                node.name,
+                k,
+                name
+            );
+            continue;
+        }
+        if ENGINE_EVENT_VARS.contains(&name.as_str()) {
+            tracing::warn!(
+                "script '{}': input {:?} would set {:?}, which the engine sets for the \
+                 step's events — skipping",
                 node.name,
                 k,
                 name
@@ -1456,7 +1493,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             );
             continue;
         }
-        if EVENTS_CHANNEL_VARS.contains(&k.as_str()) {
+        if ENGINE_EVENT_VARS.contains(&k.as_str()) {
             tracing::warn!(
                 "script '{}': env block sets {:?}, which the engine sets for the step's \
                  events — skipping",
@@ -1499,6 +1536,8 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
     // The private directory of the step's events files, one per attempt, removed when the
     // step ends. Without it the step runs without the channel; it never fails for it.
     let events_dir = StepEventsDir::new(&node.name);
+    // The host's event command, the same on every attempt.
+    let event_command = state.run_ctx.event_command();
 
     // One step row per attempt, as `call` records its retries. Retries are
     // immediate: `call` has no backoff either.
@@ -1550,6 +1589,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             &mut reporter,
             &mut watch,
             follower.as_mut(),
+            event_command.as_deref(),
         );
         // The last events, before the final write; the file is removed here.
         if let Some(note) = follower.and_then(|f| f.finish(&live)) {
@@ -5061,5 +5101,245 @@ mod tests {
         assert!(cp.progress_writes().iter().all(|w| w.script_wait.is_none()));
         let log = logs_in(dir.path());
         assert!(!log.contains("left out"), "{log}");
+    }
+
+    // ---- The event command (#483) ----
+
+    /// The variable that tells the lib test binary it plays the event command: the file
+    /// that holds the command's arguments. Unset in a normal test run.
+    const EVENT_ARGS_VAR: &str = "RUNKON_FLOW_TEST_EVENT_ARGS";
+
+    /// The host's event command, played by this test binary. Outside a child it returns
+    /// at once.
+    #[cfg(unix)]
+    #[test]
+    fn event_command_child() {
+        use std::os::unix::ffi::OsStringExt;
+        let Some(args_file) = std::env::var_os(EVENT_ARGS_VAR) else {
+            return;
+        };
+        let bytes = std::fs::read(&args_file).expect("the wrapper saved the arguments");
+        let _ = std::fs::remove_file(&args_file);
+        // Each argument ends in a NUL, so the last piece of the split is the empty rest.
+        let mut args: Vec<std::ffi::OsString> = bytes
+            .split(|b| *b == 0)
+            .map(|a| std::ffi::OsString::from_vec(a.to_vec()))
+            .collect();
+        args.pop();
+        std::process::exit(runkon_events::command::run(args));
+    }
+
+    /// Writes a `runkon-event` wrapper into `dir` that runs [`event_command_child`] with
+    /// its arguments, and gives its path. The child's stdout, where libtest writes, goes to
+    /// /dev/null.
+    #[cfg(unix)]
+    fn event_command_in(dir: &Path) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let quoted = |p: &Path| {
+            let s = p.to_str().expect("a UTF-8 path");
+            assert!(!s.contains('\''), "a path without a single quote: {s}");
+            format!("'{s}'")
+        };
+        let wrapper = format!(
+            "#!/bin/sh\n\
+             args=$(mktemp {dir}/args.XXXXXX) || exit 99\n\
+             if [ $# -gt 0 ]; then printf '%s\\0' \"$@\" > \"$args\"; else : > \"$args\"; fi\n\
+             exec env {EVENT_ARGS_VAR}=\"$args\" {exe} --exact \
+             executors::script::tests::event_command_child --nocapture --test-threads=1 \
+             >/dev/null\n",
+            dir = quoted(dir),
+            exe = quoted(&std::env::current_exe().unwrap()),
+        );
+        let command = dir.join("runkon-event");
+        std::fs::write(&command, wrapper).unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        command
+    }
+
+    /// A provider that sets the three event variables itself, as a host might by mistake.
+    struct EventVarsProvider;
+
+    impl crate::traits::script_env_provider::ScriptEnvProvider for EventVarsProvider {
+        fn env(
+            &self,
+            _ctx: &dyn crate::traits::run_context::RunContext,
+            _as_identity: Option<&str>,
+        ) -> HashMap<String, String> {
+            HashMap::from([
+                ("RUNKON_EVENT".to_string(), "/from/provider".to_string()),
+                (
+                    "RUNKON_EVENTS_FILE".to_string(),
+                    "/from/provider/events".to_string(),
+                ),
+                ("RUNKON_EVENTS_FORMAT".to_string(), "jsonl-2".to_string()),
+            ])
+        }
+    }
+
+    /// Prints the three event variables, as `event=… file=… format=…`.
+    const PRINT_EVENT_VARS: &str = r#"echo "event=${RUNKON_EVENT-unset} file=${RUNKON_EVENTS_FILE-unset} format=${RUNKON_EVENTS_FORMAT-unset}""#;
+
+    /// Runs `node` with `command` as the host's event command, and gives the step's
+    /// context and the values it printed for the three event variables.
+    fn event_vars_of(
+        mut state: ExecutionState,
+        run_id: &str,
+        node: &ScriptNode,
+        command: Option<&str>,
+    ) -> (String, String, String) {
+        let mut ctx = NoopRunContext::default().with_working_dir(std::env::temp_dir());
+        if let Some(command) = command {
+            ctx = ctx.with_event_command(command);
+        }
+        state.run_ctx = Arc::new(ctx) as Arc<dyn crate::traits::run_context::RunContext>;
+        execute_script(&mut state, node, 0).unwrap();
+        let steps = state.persistence.get_steps(run_id).unwrap();
+        assert_eq!(steps[0].status, WorkflowStepStatus::Completed);
+        let out = steps[0].context_out.clone().unwrap_or_default();
+        let field = |name: &str| {
+            out.split_whitespace()
+                .find_map(|w| w.strip_prefix(&format!("{name}=")))
+                .unwrap_or_else(|| panic!("{name} in {out:?}"))
+                .to_string()
+        };
+        (field("event"), field("file"), field("format"))
+    }
+
+    #[test]
+    fn runkon_event_is_the_hosts_command_and_unset_without_one() {
+        for (command, expected) in [
+            (Some("/host/bin/runkon-event"), "/host/bin/runkon-event"),
+            (None, "unset"),
+        ] {
+            let (persistence, run_id) = make_persistence();
+            let mut state = make_state(persistence, run_id.clone());
+            // The provider sets all three; none of its values reaches the script.
+            state.script_env_provider = Arc::new(EventVarsProvider);
+            let node = make_node("event_var", PRINT_EVENT_VARS);
+            let (event, file, format) = event_vars_of(state, &run_id, &node, command);
+            assert_eq!(event, expected, "{command:?}");
+            assert!(file.starts_with('/'), "{file}");
+            assert_ne!(file, "/from/provider/events");
+            assert_eq!(format, "jsonl-1");
+        }
+    }
+
+    #[test]
+    fn a_step_env_cannot_set_the_event_variables() {
+        for (command, expected) in [
+            (Some("/host/bin/runkon-event"), "/host/bin/runkon-event"),
+            (None, "unset"),
+        ] {
+            let (persistence, run_id) = make_persistence();
+            let state = make_state(persistence, run_id.clone());
+            let node = node_with_env(
+                "event_env",
+                PRINT_EVENT_VARS,
+                &[
+                    ("RUNKON_EVENT", "/from/env"),
+                    ("RUNKON_EVENTS_FILE", "/from/env/events"),
+                    ("RUNKON_EVENTS_FORMAT", "jsonl-2"),
+                ],
+            );
+            let (event, file, format) = event_vars_of(state, &run_id, &node, command);
+            assert_eq!(event, expected, "{command:?}");
+            assert!(file.starts_with('/'), "{file}");
+            assert_ne!(file, "/from/env/events");
+            assert_eq!(format, "jsonl-1");
+        }
+        // The env check doesn't report RUNKON_EVENT, which the step can't set.
+        let node = env_node(&[("RUNKON_EVENT", "{{missing}}")]);
+        let decls = [decl("missing", true, None, InputType::String)];
+        assert!(check_script_env(&node, &decls, &HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn inputs_cannot_set_the_event_variables() {
+        for (command, expected) in [
+            (Some("/host/bin/runkon-event"), "/host/bin/runkon-event"),
+            (None, "unset"),
+        ] {
+            let (persistence, run_id) = make_persistence();
+            let mut state = make_state(persistence, run_id.clone());
+            // No prefix, so the input `runkon_event` would be `RUNKON_EVENT`.
+            state.script_env_provider = Arc::new(PrefixProvider(""));
+            for (k, v) in [
+                ("runkon_event", "/from/input"),
+                ("runkon_events_file", "/from/input/events"),
+                ("runkon_events_format", "jsonl-2"),
+            ] {
+                state.inputs.insert(k.to_string(), v.to_string());
+            }
+            let node = make_node("event_input", PRINT_EVENT_VARS);
+            let (event, file, format) = event_vars_of(state, &run_id, &node, command);
+            assert_eq!(event, expected, "{command:?}");
+            assert!(file.starts_with('/'), "{file}");
+            assert_ne!(file, "/from/input/events");
+            assert_eq!(format, "jsonl-1");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_script_sends_every_kind_of_event_through_the_command() {
+        let host = tempfile::tempdir().unwrap();
+        let command = event_command_in(host.path());
+        let script = r#"event() { "${RUNKON_EVENT:-true}" "$@"; }
+set -e
+event progress "UI tests" 43 74
+sleep 0.4
+event wait person "Allow access in the dialog on this Mac"
+sleep 0.4
+event wait quiet "CI checks" --until 20m
+sleep 0.4
+event wait clear
+sleep 0.4
+"#;
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(Some(Duration::from_millis(100))));
+        let dir = tempfile::tempdir().unwrap();
+        let (cp, run_id, mut state, sink) = counting_state(&dir);
+        state.run_ctx = Arc::new(
+            NoopRunContext::default()
+                .with_working_dir(std::env::temp_dir())
+                .with_event_command(&command),
+        ) as Arc<dyn crate::traits::run_context::RunContext>;
+        let mut node = make_node("command", script);
+        node.timeout = Some(60);
+        let before = chrono::Utc::now();
+        let result = execute_script(&mut state, &node, 0);
+        let after = chrono::Utc::now();
+        TEST_PROGRESS_INTERVAL.with(|c| c.set(None));
+        result.unwrap();
+
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.status, WorkflowStepStatus::Completed);
+        assert_eq!(step.progress, Some(progress("UI tests", Some(43), Some(74))));
+        assert_eq!(
+            live_events(&sink),
+            [
+                "progress UI tests",
+                "wait Allow access in the dialog on this Mac",
+                "wait CI checks",
+                "wait none",
+                "completed"
+            ]
+        );
+        let waits = wait_events(&sink);
+        let [Some(ScriptWait::Person { message, .. }), Some(ScriptWait::Quiet {
+            message: quiet,
+            until: Some(until),
+            ..
+        }), None] = waits.as_slice()
+        else {
+            panic!("a person wait, a quiet wait with an end, then none: {waits:?}");
+        };
+        assert_eq!(message, "Allow access in the dialog on this Mac");
+        assert_eq!(quiet, "CI checks");
+        let twenty = chrono::TimeDelta::minutes(20);
+        let second = chrono::TimeDelta::seconds(1);
+        assert!(
+            *until >= before + twenty - second && *until <= after + twenty + second,
+            "until {until} is 20 minutes after the call"
+        );
     }
 }
