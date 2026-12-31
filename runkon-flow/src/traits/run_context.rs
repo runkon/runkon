@@ -1,9 +1,7 @@
 use crate::dsl::ScriptExtensions;
 use crate::lookup::FallbackRoots;
 use std::collections::HashMap;
-use std::path::Path;
-#[cfg(any(test, feature = "test-utils"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{atomic::AtomicBool, Arc};
 
 /// Abstraction over the per-run context consumed by executors and prompt builders.
@@ -84,6 +82,17 @@ pub trait RunContext: Send + Sync {
     fn script_extensions(&self) -> &ScriptExtensions {
         &crate::dsl::DEFAULT_SCRIPT_EXTENSIONS
     }
+
+    /// The executable that scripts call to report events. `None`, the default,
+    /// leaves `RUNKON_EVENT` unset.
+    ///
+    /// It is one path without arguments, since scripts call it as one word: typically the
+    /// host's own binary, through a link named `runkon-event`, which calls
+    /// [`runkon_events::command::run`]. Every script step's attempt gets it in
+    /// `RUNKON_EVENT`; a step's `env`, the inputs and the env provider can't change it.
+    fn event_command(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// No-op `RunContext` implementation for tests.
@@ -103,6 +112,7 @@ pub struct NoopRunContext {
     repo_path: Option<PathBuf>,
     config_dir: Option<PathBuf>,
     script_extensions: ScriptExtensions,
+    event_command: Option<PathBuf>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -117,6 +127,7 @@ impl Default for NoopRunContext {
             repo_path: None,
             config_dir: None,
             script_extensions: ScriptExtensions::default(),
+            event_command: None,
         }
     }
 }
@@ -159,6 +170,12 @@ impl NoopRunContext {
     /// [`SCRIPT_ENDINGS`](crate::dsl::SCRIPT_ENDINGS)).
     pub fn with_script_extensions(mut self, exts: ScriptExtensions) -> Self {
         self.script_extensions = exts;
+        self
+    }
+
+    /// Set the path returned by `event_command()` (defaults to `None`).
+    pub fn with_event_command(mut self, path: impl Into<PathBuf>) -> Self {
+        self.event_command = Some(path.into());
         self
     }
 
@@ -227,5 +244,9 @@ impl RunContext for NoopRunContext {
 
     fn script_extensions(&self) -> &ScriptExtensions {
         &self.script_extensions
+    }
+
+    fn event_command(&self) -> Option<PathBuf> {
+        self.event_command.clone()
     }
 }

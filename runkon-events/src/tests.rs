@@ -423,3 +423,267 @@ fn an_io_error_names_the_events_file() {
         "{err}"
     );
 }
+
+// ---- The command (#483) ----
+
+mod command {
+    use std::ffi::OsString;
+
+    use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+
+    use crate::command::{parse, parse_end, run_with};
+    use crate::{EventReader, JsonlReader, ScriptEvent};
+
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
+    }
+
+    /// Runs the command with `list` and the channel's two values, and gives the exit code
+    /// and stderr.
+    fn run(list: &[&str], file: Option<&std::path::Path>, format: Option<&str>) -> (i32, String) {
+        let mut stderr = Vec::new();
+        let code = run_with(
+            args(list),
+            file.map(|f| f.as_os_str().to_owned()),
+            format.map(OsString::from),
+            &mut stderr,
+        );
+        (code, String::from_utf8(stderr).unwrap())
+    }
+
+    fn now() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 31, 18, 2, 11).unwrap()
+    }
+
+    #[test]
+    fn each_wrong_use_exits_2_and_says_what_is_right() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("events.jsonl");
+        let wrong: &[&[&str]] = &[
+            // No command, an unknown command, an unknown wait.
+            &[],
+            &["foo"],
+            &["wait"],
+            &["wait", "bogus"],
+            // A missing or empty text.
+            &["progress"],
+            &["progress", ""],
+            &["progress", "   "],
+            &["progress", "\u{7}\t\n"],
+            &["wait", "person"],
+            &["wait", "person", ""],
+            &["wait", "quiet"],
+            &["wait", "quiet", " "],
+            // A count that isn't a number.
+            &["progress", "UI tests", "many"],
+            &["progress", "UI tests", "-1"],
+            &["progress", "UI tests", "4.5"],
+            &["progress", "UI tests", "43", "lots"],
+            // An end it can't read, or none.
+            &["wait", "quiet", "CI checks", "--until"],
+            &["wait", "quiet", "CI checks", "--until", "soon"],
+            &["wait", "quiet", "CI checks", "--until", "20"],
+            // Extra or unknown arguments.
+            &["progress", "UI tests", "1", "2", "3"],
+            &["wait", "person", "Allow", "access"],
+            &["wait", "quiet", "CI checks", "--for", "20m"],
+            &["wait", "quiet", "CI checks", "--until", "20m", "more"],
+            &["wait", "clear", "now"],
+        ];
+        for list in wrong {
+            let (code, stderr) = run(list, Some(&file), None);
+            assert_eq!(code, 2, "{list:?}: {stderr}");
+            assert!(stderr.starts_with("runkon-event: "), "{list:?}: {stderr}");
+            assert!(
+                stderr.contains("runkon-event wait quiet <message> [--until <end>]"),
+                "{list:?} names the right forms: {stderr}"
+            );
+            // Outside a script step it is still wrong use.
+            assert_eq!(run(list, None, None).0, 2, "{list:?} outside a step");
+        }
+        assert!(!file.exists(), "a wrong use writes no event");
+    }
+
+    #[test]
+    fn until_takes_a_duration_from_now() {
+        let cases = [
+            ("20m", TimeDelta::minutes(20)),
+            ("1h", TimeDelta::hours(1)),
+            ("90s", TimeDelta::seconds(90)),
+            ("2d", TimeDelta::days(2)),
+            ("1h30m", TimeDelta::minutes(90)),
+            ("0s", TimeDelta::zero()),
+        ];
+        for (end, after) in cases {
+            assert_eq!(parse_end(end, now()), Ok(now() + after), "{end}");
+        }
+    }
+
+    #[test]
+    fn until_takes_an_rfc_3339_time() {
+        let utc = Utc.with_ymd_and_hms(2026, 12, 31, 17, 22, 11).unwrap();
+        assert_eq!(parse_end("2026-12-31T18:22:11+01:00", now()), Ok(utc));
+        assert_eq!(parse_end("2026-12-31T17:22:11Z", now()), Ok(utc));
+    }
+
+    #[test]
+    fn until_refuses_anything_else() {
+        for end in [
+            "",
+            "20",
+            "m",
+            "-5m",
+            "1.5h",
+            "20 minutes",
+            "20M",
+            "1w",
+            "2026-12-31",
+            "18:22:11",
+            "tomorrow",
+            "99999999999999999999s",
+            "9223372036854775807d",
+        ] {
+            assert!(parse_end(end, now()).is_err(), "{end:?} is refused");
+            let (code, stderr) = run(&["wait", "quiet", "CI checks", "--until", end], None, None);
+            assert_eq!(code, 2, "{end:?}: {stderr}");
+            assert!(stderr.contains("RFC 3339"), "{end:?}: {stderr}");
+        }
+    }
+
+    #[test]
+    fn the_arguments_give_each_kind() {
+        let cases: Vec<(&[&str], ScriptEvent)> = vec![
+            (
+                &["progress", "UI tests", "43", "74"],
+                ScriptEvent::Progress {
+                    doing: "UI tests".into(),
+                    done: Some(43),
+                    total: Some(74),
+                },
+            ),
+            (
+                &["progress", "UI tests", "43"],
+                ScriptEvent::Progress {
+                    doing: "UI tests".into(),
+                    done: Some(43),
+                    total: None,
+                },
+            ),
+            (
+                &["progress", "Building"],
+                ScriptEvent::Progress {
+                    doing: "Building".into(),
+                    done: None,
+                    total: None,
+                },
+            ),
+            (
+                &["wait", "person", "Allow access"],
+                ScriptEvent::WaitPerson {
+                    message: "Allow access".into(),
+                },
+            ),
+            (
+                &["wait", "quiet", "CI checks"],
+                ScriptEvent::WaitQuiet {
+                    message: "CI checks".into(),
+                    until: None,
+                },
+            ),
+            (
+                &["wait", "quiet", "CI checks", "--until", "20m"],
+                ScriptEvent::WaitQuiet {
+                    message: "CI checks".into(),
+                    until: Some(now() + TimeDelta::minutes(20)),
+                },
+            ),
+            (&["wait", "clear"], ScriptEvent::WaitClear),
+        ];
+        for (list, event) in cases {
+            assert_eq!(parse(&args(list), now()), Ok(event), "{list:?}");
+        }
+    }
+
+    #[test]
+    fn a_sent_event_reaches_the_file_with_until_near_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("events.jsonl");
+        let before = Utc::now();
+        let (code, stderr) = run(
+            &["wait", "quiet", "CI checks", "--until", "20m"],
+            Some(&file),
+            Some("jsonl-1"),
+        );
+        let after = Utc::now();
+        assert_eq!((code, stderr.as_str()), (0, ""));
+        let read = JsonlReader::new().read(&std::fs::read(&file).unwrap());
+        assert!(read.rejected.is_empty(), "{:?}", read.rejected);
+        let [event] = read.events.as_slice() else {
+            panic!("one event: {:?}", read.events);
+        };
+        let ScriptEvent::WaitQuiet {
+            until: Some(until), ..
+        } = &event.event
+        else {
+            panic!("{event:?}");
+        };
+        let until = *until;
+        // jsonl-1 keeps the time to the second or finer, so allow a second each way.
+        let twenty = TimeDelta::minutes(20);
+        assert!(until >= before + twenty - TimeDelta::seconds(1), "{until}");
+        assert!(until <= after + twenty + TimeDelta::seconds(1), "{until}");
+    }
+
+    #[test]
+    fn without_an_events_file_it_does_nothing_and_exits_0() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            run(&["progress", "UI tests", "43", "74"], None, None),
+            (0, String::new())
+        );
+        assert_eq!(
+            run(&["wait", "clear"], None, Some("jsonl-1")),
+            (0, String::new())
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "no file is made"
+        );
+    }
+
+    #[test]
+    fn a_file_it_cant_write_exits_0_and_says_the_event_was_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("removed").join("events.jsonl");
+        for file in [missing.as_path(), dir.path()] {
+            let (code, stderr) = run(&["wait", "clear"], Some(file), Some("jsonl-1"));
+            assert_eq!(code, 0, "{file:?}: {stderr}");
+            assert!(
+                stderr.starts_with("runkon-event: the event was lost: "),
+                "{file:?}: {stderr}"
+            );
+            assert!(stderr.contains(&file.display().to_string()), "{stderr}");
+        }
+        // A relative file is lost too.
+        let (code, stderr) = run(
+            &["wait", "clear"],
+            Some(std::path::Path::new("events.jsonl")),
+            None,
+        );
+        assert_eq!(code, 0);
+        assert!(stderr.contains("the event was lost"), "{stderr}");
+    }
+
+    #[test]
+    fn an_unknown_format_exits_0_and_names_both_formats() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("events.jsonl");
+        let (code, stderr) = run(&["wait", "clear"], Some(&file), Some("jsonl-2"));
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stderr.contains("the event was lost"), "{stderr}");
+        assert!(stderr.contains("jsonl-1"), "{stderr}");
+        assert!(stderr.contains("jsonl-2"), "{stderr}");
+        assert!(!file.exists());
+    }
+}
