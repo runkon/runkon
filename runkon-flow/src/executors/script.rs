@@ -1450,7 +1450,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             );
             continue;
         }
-        if is_engine_event_var(name) {
+        if is_engine_event_var(&name) {
             tracing::warn!(
                 "script '{}': input {:?} would set {:?}, which the engine sets for the \
                  step's events — skipping",
