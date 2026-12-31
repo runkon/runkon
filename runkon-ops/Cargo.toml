@@ -30,8 +30,9 @@ runkon-test-support = { path = "../runkon-test-support" }
 # The SQLite store, for the tests that run on every store and for the example.
 runkon-pool = { workspace = true, features = ["sqlite"] }
 runkon-queue = { workspace = true, features = ["sqlite"] }
-# The SQLite workflow store, for the runs' tests on every store.
-runkon-flow = { workspace = true, features = ["sqlite"] }
+# The SQLite workflow store, for the runs' tests on every store, and the engine's test
+# helpers, for a test that runs a script step.
+runkon-flow = { workspace = true, features = ["sqlite", "test-utils"] }
 rusqlite = { version = "0.32", features = ["bundled", "trace"] }
 tempfile = "3"
 

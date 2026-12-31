@@ -948,6 +948,7 @@ version = "0.29.0-alpha"
 dependencies = [
  "chrono",
  "libc",
+ "runkon-events",
  "runkon-pool",
  "runkon-test-support",
  "rusqlite",

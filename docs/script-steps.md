@@ -1,9 +1,9 @@
-# Script steps: finding the script, live log and progress
+# Script steps: finding the script, live log, progress and events
 
 A `script` step runs a shell command or a script file. A file can be named without its
 ending, so an override can be written in another language. While the step runs, its
 output reaches the step's log as it comes, and the script can say how far it is with
-progress lines. The first part of this page is for people who write scripts; the second
+progress lines, and what it waits for with events. The first part of this page is for people who write scripts; the second
 is for hosts that embed runkon-flow.
 
 ## For script authors
@@ -163,13 +163,80 @@ done < tests.txt
 Quote `doing` as JSON: a name with a `"` or `\` in it makes the line invalid, and it is
 then logged as ordinary output.
 
+### Events
+
+Besides its output, each attempt of a script step gets a file of its own for typed
+events, on a channel apart from stdout and stderr. Two variables name it:
+
+| Variable | Value |
+|---|---|
+| `RUNKON_EVENTS_FILE` | the absolute path of the attempt's events file |
+| `RUNKON_EVENTS_FORMAT` | the format the engine reads, `jsonl-1` |
+
+In `jsonl-1` each event is one JSON object on a line of its own, with `at` (an RFC 3339
+time in UTC), `kind` and the kind's fields
+([runkon-events](../runkon-events/README.md) has the format, and a writer for Rust
+programs). Append each event with a single write:
+
+```sh
+ev() { printf '%s\n' "$1" >> "$RUNKON_EVENTS_FILE"; }
+now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+ev '{"at":"'"$now"'","kind":"progress","doing":"UI tests","done":43,"total":74}'
+ev '{"at":"'"$now"'","kind":"wait_person","message":"Allow access in the dialog on this Mac"}'
+ev '{"at":"'"$now"'","kind":"wait_quiet","message":"CI checks","until":"2026-12-31T18:22:11Z"}'
+ev '{"at":"'"$now"'","kind":"wait_clear"}'
+```
+
+- **Progress** (`progress`) does what a `<<<PROGRESS>>>` line does. The newest progress
+  the engine sees, from either, wins.
+- **A wait for a person** (`wait_person`) says the script can't go on until a person does
+  what `message` says, such as allowing access in a dialog. The host can tell someone.
+- **A quiet wait** (`wait_quiet`) says the script expects to print nothing for a while,
+  for `message`, and until `until` at the latest when it knows (`null` or left out when it
+  doesn't).
+- **`wait_clear`** ends the wait.
+
+A wait is a notice, nothing more: the step stays `running`, nothing is approved or
+paused, and no condition, output or retry reads it.
+
+- A wait ends when the script clears it, when another wait replaces it, and when the
+  attempt ends. A retry, and a run resumed at the step, start without one.
+- Progress doesn't end a wait, so a background job that prints "still running" can't hide
+  that a person is needed.
+- The same wait sent again (the same kind, `message` and `until`) changes nothing: the
+  wait keeps the `at` of its first event as `since_at`. Another message, kind or `until`
+  is a new wait.
+- After `until` the wait stays until one of the ends above.
+
+What the script writes to the file never reaches the log, and stdout and stderr stay the
+log: an event printed on stdout or stderr is only log text. `<<<PROGRESS>>>`,
+`<<<FLOW_OUTPUT>>>` and `FLOW_STOP` work as before, and a script that writes no events
+gives the same result as before.
+
+An event that isn't valid never fails the step: a malformed line, one over 4096 bytes
+(its line ending included), or an unfinished last line with no line end. The step's log
+gets one line at its end that says how many were left out, and why the first was:
+
+```
+[runkon] left out 3 events from RUNKON_EVENTS_FILE; the first, at byte 0, was malformed: not JSON: expected value at line 1 column 1
+```
+
+The file is mode 0600, in a directory made for the step (mode 0700) in the system temp
+directory, and is removed when the attempt ends. A script that writes events without end
+can't fill the disk: once the engine has read 1 MiB of the file, it renames it, makes a
+new one at the same path, and removes the old one once it has read it to its end. No
+complete event is lost. This holds for writers that open the file for each event, as
+`>>` in a shell and the `runkon-events` writer do; a process that keeps the file open
+goes on writing to the renamed file, which the engine reads for as long as it grows.
+
 ### The environment
 
 A script gets the host's environment, then the variables of the host's env provider (such
 as `PATH` and `GH_TOKEN`), the workflow inputs as `FLOW_<INPUT>` (or the provider's
 prefix), `RUNKON_SCRIPT_EXTENSIONS` and the step's own `env`, each over the ones before.
 Inputs and `env` can't set the protected variables (`PATH`, `LD_PRELOAD`, `GH_TOKEN` and
-a few others).
+a few others). `RUNKON_EVENTS_FILE` and `RUNKON_EVENTS_FORMAT` are set last, over all of
+these: a step's `env` can't redirect its events.
 
 **A value too large for one variable arrives in a file.** Linux limits each single
 environment string, `NAME=value` and its terminating NUL, to 32 pages (131,072 bytes with
@@ -351,23 +418,74 @@ update. A failed write is logged and never fails the step.
 
 `EngineEvent::StepProgress { step_name, progress }` is emitted after a write that carries
 new progress, so at most once per interval per step, and the last progress always before
-the step's `StepCompleted`.
+the step's `StepCompleted`. Progress events from the script's events file count as
+progress lines do.
+
+### What a script waits for
+
+`WorkflowRunStep::script_wait` (`Option<ScriptWait>`), and `StepView::script_wait` of
+`runkon-ops`, say what a running script waits for:
+
+```rust
+/// What a running script says it waits for.
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScriptWait {
+    /// A person has to do something before it can go on.
+    Person { message: String, since_at: DateTime<Utc> },
+    /// It expects to be quiet. `until` is the latest end it expects; `None` when it doesn't know.
+    Quiet { message: String, since_at: DateTime<Utc>, until: Option<DateTime<Utc>> },
+}
+```
+
+```json
+{ "script_wait": { "kind": "person", "message": "Allow access in the dialog on this Mac", "since_at": "2026-12-31T18:02:11Z" } }
+{ "script_wait": { "kind": "quiet", "message": "CI checks", "since_at": "2026-12-31T18:02:11Z", "until": "2026-12-31T18:22:11Z" } }
+{ "script_wait": { "kind": "quiet", "message": "CI checks", "since_at": "2026-12-31T18:02:11Z", "until": null } }
+{ "script_wait": null }
+```
+
+It is `null` for a script that doesn't wait, for every other kind of step, and for a step
+that ended. The step's status stays `running` while it waits. Match `ScriptWait` with a
+wildcard arm: more kinds may come.
+
+The wait is written with the progress, in the same `set_step_progress` write and under the
+same interval, so a script that sends many events causes few writes. A new wait for a
+person is written at once, outside the interval. The last wait of a burst always arrives.
+After the write, `EngineEvent::StepWaitChanged { step_name, wait }` is emitted, once per
+change of the wait, in the order the script changed progress and wait. When a wait was
+sent, `StepWaitChanged` with `None` follows before the step's `StepCompleted`:
+
+```rust
+match event {
+    EngineEvent::StepWaitChanged { step_name, wait: Some(ScriptWait::Person { message, .. }) } =>
+        notify(format!("{step_name} needs you: {message}")),
+    _ => {}
+}
+```
+
+Whether a quiet wait past its `until` is a stall, and whom to tell, is the host's
+decision.
 
 ### Custom stores
 
 `StepStore::set_step_progress(step_id, StepProgressUpdate { generation, output_file,
-progress, last_output_at })` is a required method. A store that implements it must:
+progress, last_output_at, script_wait })` is a required method. A store that implements
+it must:
 
-- **replace** the three columns with the values given (`None` clears a column, unlike
-  `StepUpdate::output_file`);
+- **replace** the four columns with the values given (`None` clears a column, unlike
+  `StepUpdate::output_file`); `script_wait` is stored as the JSON of `ScriptWait`
+  (`ScriptWait::to_json`, read back with `ScriptWait::from_json`);
 - **fence** the write by the run's generation, as `update_step` does, and return
   `EngineError::Cancelled(CancellationReason::LeaseLost)` on a stale one;
 - change the row **only while its status is `running`**, and return `Ok(())` without a
   change otherwise, so a late write never touches an ended step;
 - return an error for a missing step.
 
-Its `update_step` must clear `progress` and `last_output_at` on an update to `running` or
-`waiting`, and keep them on a terminal update.
+Its `update_step` must clear `progress`, `last_output_at` and `script_wait` on an update
+to `running` or `waiting`. A terminal update keeps `progress` and `last_output_at`, and
+clears `script_wait`: an ended step waits for nothing. Any other write that ends a step
+row, such as a recovery, clears `script_wait` too.
 
 ### Schema version 4
 
@@ -383,3 +501,16 @@ ALTER TABLE workflow_run_steps ADD COLUMN last_output_at TEXT;
 
 `runkon_flow::constants::STEP_COLUMNS` names both columns, so a query built from it needs
 them too. The tables are described in [`storage/workflow-tables.md`](storage/workflow-tables.md).
+
+### Schema version 12
+
+The SQLite store's schema version 12 adds one nullable column to `workflow_run_steps`,
+`script_wait`, with the JSON of `ScriptWait`. `SchemaStore::migrate` adds it, only when
+the table lacks it. A host that owns the workflow tables and runs its own migrations adds
+it itself before running this build:
+
+```sql
+ALTER TABLE workflow_run_steps ADD COLUMN script_wait TEXT;
+```
+
+`runkon_flow::constants::STEP_COLUMNS` names it, so a query built from it needs it too.

@@ -12,7 +12,7 @@ use runkon_flow::traits::persistence::{
     GateAnswer, PauseWrite, RunFilter, RunStatusWrite, WorkflowPersistence, LIST_RUNS_LIMIT,
 };
 use runkon_flow::types::{
-    PauseRequest, RunSummary, StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep,
+    PauseRequest, RunSummary, ScriptWait, StepProgress, WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 use runkon_pool::PoolStore;
 use runkon_queue::cancel::{
@@ -1510,6 +1510,10 @@ runkon_pool::__schema_twin! {
         pub has_output_file: bool,
         /// How far a fan-out is, for a fan-out step.
         pub fan_out: Option<FanOutView>,
+        /// What a running script says it waits for: a person, or a time it expects to be
+        /// quiet. `null` for a script that doesn't wait, for every other step, and for a
+        /// step that ended. The step's status stays `running`.
+        pub script_wait: Option<ScriptWait>,
     }
 }
 
@@ -1543,6 +1547,7 @@ impl StepView {
                 failed: step.fan_out_failed,
                 skipped: step.fan_out_skipped,
             }),
+            script_wait: step.script_wait.clone(),
         }
     }
 }

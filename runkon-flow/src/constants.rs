@@ -44,9 +44,11 @@ pub const STOP_MARKER: &str = "FLOW_STOP:";
 /// ordinary output and never fails the step. Progress is for display only.
 pub const PROGRESS_MARKER: &str = "<<<PROGRESS>>>";
 
-/// The most often a running script step's progress, last output time and log path are
-/// written to its row, and `EngineEvent::StepProgress` is emitted. The last values are
-/// always written before the step's terminal update, however recent the previous write.
+/// The most often a running script step's progress, wait, last output time and log path
+/// are written to its row, and `EngineEvent::StepProgress` and
+/// `EngineEvent::StepWaitChanged` are emitted. A new wait for a person is written at once.
+/// The last values are always written before the step's terminal update, however recent
+/// the previous write.
 pub const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How many characters of a progress line's `doing` are kept (the first).
@@ -76,7 +78,7 @@ pub const STEP_COLUMNS: &str =
      gate_type, gate_prompt, gate_timeout, gate_approved_by, gate_approved_at, gate_feedback, \
      structured_output, output_file, gate_options, gate_selections, \
      fan_out_total, fan_out_completed, fan_out_failed, fan_out_skipped, step_error, \
-     progress, last_output_at, script_file, script_layer, failure_cause";
+     progress, last_output_at, script_file, script_layer, failure_cause, script_wait";
 
 /// Canonical metadata key strings for the agent metric fields (cost, turns, duration,
 /// tokens and the model asked for) and the other keys executors set.
