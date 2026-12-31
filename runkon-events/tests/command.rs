@@ -23,6 +23,8 @@ const EVENT_FN: &str = r#"event() { "${RUNKON_EVENT:-true}" "$@"; }"#;
 
 /// What the wrapper runs. Outside a child it returns at once.
 #[test]
+// The wrapper and this decoder are mirrored by `event_command_child` in
+// runkon-flow/src/executors/script.rs (this crate takes no runkon dev-dependency): keep them alike.
 fn command_child() {
     let Some(args_file) = std::env::var_os(ARGS_VAR) else {
         return;

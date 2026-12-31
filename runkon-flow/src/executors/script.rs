@@ -28,14 +28,13 @@ const EVENTS_CHANNEL_VARS: [&str; 2] = [
     runkon_events::EVENTS_FORMAT_VAR,
 ];
 
-/// The variables the engine sets for a script step's events: the channel and the event
-/// command (`RUNKON_EVENT`). It sets them on every attempt, after everything else, so
-/// neither a step's `env`, the workflow inputs nor the env provider can set them.
-const ENGINE_EVENT_VARS: [&str; 3] = [
-    runkon_events::EVENTS_FILE_VAR,
-    runkon_events::EVENTS_FORMAT_VAR,
-    runkon_events::EVENT_COMMAND_VAR,
-];
+/// Whether the engine sets `name` for a script step's events: the channel variables
+/// ([`EVENTS_CHANNEL_VARS`]) and the event command (`RUNKON_EVENT`). It sets them on every
+/// attempt, after everything else, so neither a step's `env`, the workflow inputs nor the
+/// env provider can set them.
+fn is_engine_event_var(name: &str) -> bool {
+    EVENTS_CHANNEL_VARS.contains(&name) || name == runkon_events::EVENT_COMMAND_VAR
+}
 
 /// Variables that neither workflow inputs nor the `env = { ... }` block may
 /// set: overriding them would change what the script loads or who it acts as.
@@ -89,7 +88,7 @@ pub fn check_script_env(
         if key.contains('=')
             || key.contains('\0')
             || SENSITIVE_ENV_VARS.contains(&key.as_str())
-            || ENGINE_EVENT_VARS.contains(&key.as_str())
+            || is_engine_event_var(key)
         {
             continue;
         }
@@ -1424,7 +1423,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         env_vars.extend(
             provider_env
                 .into_iter()
-                .filter(|(k, _)| !ENGINE_EVENT_VARS.contains(&k.as_str())),
+                .filter(|(k, _)| !is_engine_event_var(k)),
         );
     }
 
@@ -1451,7 +1450,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             );
             continue;
         }
-        if ENGINE_EVENT_VARS.contains(&name.as_str()) {
+        if is_engine_event_var(name) {
             tracing::warn!(
                 "script '{}': input {:?} would set {:?}, which the engine sets for the \
                  step's events — skipping",
@@ -1493,7 +1492,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             );
             continue;
         }
-        if ENGINE_EVENT_VARS.contains(&k.as_str()) {
+        if is_engine_event_var(k) {
             tracing::warn!(
                 "script '{}': env block sets {:?}, which the engine sets for the step's \
                  events — skipping",
@@ -5113,6 +5112,8 @@ mod tests {
     /// at once.
     #[cfg(unix)]
     #[test]
+    // The wrapper and this decoder mirror `command_child` and `Host::new` in
+    // runkon-events/tests/command.rs (that crate takes no runkon dev-dependency): keep them alike.
     fn event_command_child() {
         use std::os::unix::ffi::OsStringExt;
         let Some(args_file) = std::env::var_os(EVENT_ARGS_VAR) else {
