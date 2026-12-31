@@ -407,6 +407,7 @@ impl Fx {
                         output_file: None,
                         progress: None,
                         last_output_at: Some(self.at(last)),
+                        script_wait: None,
                     },
                 )
                 .expect("set_step_progress");

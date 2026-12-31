@@ -48,8 +48,8 @@ use crate::traits::persistence::{
 use crate::traits::schema::{newer_schema_error, SchemaStore, SchemaVersions, FLOW_SCHEMA_VERSION};
 use crate::types::{
     extract_workflow_title, GateWait, NewRunWait, PauseRequest, RunSummary, RunWaitKind,
-    RunWaitRow, StepFailureCause, StepProgress, StepUsage, StepUsageRow, UsageTotals, WaitingOn,
-    WorkflowRun, WorkflowRunStep,
+    RunWaitRow, ScriptWait, StepFailureCause, StepProgress, StepUsage, StepUsageRow, UsageTotals,
+    WaitingOn, WorkflowRun, WorkflowRunStep,
 };
 
 /// A caller's `now` in SQLite's own text form, `YYYY-MM-DD HH:MM:SS` (UTC), for
@@ -227,7 +227,7 @@ static SQL_UPDATE_TERMINAL: std::sync::LazyLock<String> = std::sync::LazyLock::n
          markers_out = :markers_out, \
          retry_count = COALESCE(:retry_count, retry_count), \
          structured_output = :structured_output, step_error = :step_error, \
-         failure_cause = :failure_cause, \
+         failure_cause = :failure_cause, script_wait = NULL, \
          output_file = COALESCE(:output_file, output_file) \
          WHERE id = :id \
          AND {GENERATION_FENCE_SQL} \
@@ -252,12 +252,12 @@ static SQL_CHECK_TERMINAL: std::sync::LazyLock<String> = std::sync::LazyLock::ne
     )
 });
 
-/// Precomputed SQL for `set_step_progress`: replaces the three live columns of a running
+/// Precomputed SQL for `set_step_progress`: replaces the four live columns of a running
 /// step, fenced by generation.
 static SQL_SET_STEP_PROGRESS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     format!(
         "UPDATE workflow_run_steps SET output_file = :output_file, progress = :progress, \
-         last_output_at = :last_output_at \
+         last_output_at = :last_output_at, script_wait = :script_wait \
          WHERE id = :id AND status = 'running' AND {GENERATION_FENCE_SQL}"
     )
 });
@@ -478,6 +478,7 @@ fn row_to_step(row: &rusqlite::Row) -> rusqlite::Result<WorkflowRunStep> {
             "failure_cause",
             StepFailureCause::from_json,
         )?,
+        script_wait: read_json_column(row, "script_wait", "script_wait", ScriptWait::from_json)?,
     })
 }
 
@@ -669,7 +670,8 @@ CREATE TABLE IF NOT EXISTS workflow_run_steps (
     last_output_at    TEXT,
     script_file       TEXT,
     script_layer      TEXT,
-    failure_cause     TEXT
+    failure_cause     TEXT,
+    script_wait       TEXT
 );
 
 CREATE TABLE IF NOT EXISTS workflow_run_step_fan_out_items (
@@ -859,7 +861,8 @@ pub fn create_canonical_schema(conn: &Connection) -> Result<(), EngineError> {
     migrate_v8_add_step_usage_table(conn)?;
     migrate_v9_add_run_waits_table(conn)?;
     migrate_v10_add_run_pause_columns(conn)?;
-    migrate_v11_add_step_failure_cause_column(conn)
+    migrate_v11_add_step_failure_cause_column(conn)?;
+    migrate_v12_add_step_script_wait_column(conn)
 }
 
 fn record_version(conn: &Connection, version: i64, description: &str) -> Result<(), EngineError> {
@@ -979,6 +982,19 @@ const V11_STEP_COLUMNS: [(&str, &str); 1] = [("failure_cause", "TEXT")];
 fn migrate_v11_add_step_failure_cause_column(conn: &Connection) -> Result<(), EngineError> {
     add_missing_step_columns(conn, &V11_STEP_COLUMNS)?;
     record_version(conn, 11, V11_DESCRIPTION)
+}
+
+const V12_DESCRIPTION: &str =
+    "add workflow_run_steps.script_wait, what a running script waits for (#482)";
+
+/// The nullable column v12 adds to `workflow_run_steps`, with its type.
+const V12_STEP_COLUMNS: [(&str, &str); 1] = [("script_wait", "TEXT")];
+
+/// v12: add `workflow_run_steps.script_wait` (#482), the JSON of what a running script
+/// says it waits for ([`ScriptWait`]), only when the table lacks it, as v11 does.
+fn migrate_v12_add_step_script_wait_column(conn: &Connection) -> Result<(), EngineError> {
+    add_missing_step_columns(conn, &V12_STEP_COLUMNS)?;
+    record_version(conn, 12, V12_DESCRIPTION)
 }
 
 /// Whether `conn` has the table `name`.
@@ -1858,7 +1874,8 @@ impl SqliteWorkflowPersistence {
                      markers_out = NULL, \
                      structured_output = NULL, \
                      step_error  = NULL, \
-                     failure_cause = NULL \
+                     failure_cause = NULL, \
+                     script_wait = NULL \
                  WHERE id IN ({in_placeholders}) \
                  AND status NOT IN ({TERMINAL_STATUSES_SQL})"
             );
@@ -3020,7 +3037,7 @@ impl StepStore for SqliteWorkflowPersistence {
             tx.execute(
                 "UPDATE workflow_run_steps SET status = :status, child_run_id = :child_run_id, \
                  started_at = :started_at, progress = NULL, last_output_at = NULL, \
-                 failure_cause = NULL WHERE id = :id \
+                 failure_cause = NULL, script_wait = NULL WHERE id = :id \
                  AND (SELECT generation FROM workflow_runs \
                       WHERE id = workflow_run_steps.workflow_run_id) = :generation",
                 named_params![
@@ -3189,6 +3206,7 @@ impl StepStore for SqliteWorkflowPersistence {
                     ":output_file": update.output_file,
                     ":progress": progress,
                     ":last_output_at": update.last_output_at.map(|t| t.to_rfc3339()),
+                    ":script_wait": update.script_wait.as_ref().map(ScriptWait::to_json),
                     ":id": step_id,
                     ":generation": update.generation,
                 ],
@@ -3768,7 +3786,7 @@ mod tests {
         names_column, record_version, SqliteWorkflowPersistence, CANONICAL_SCHEMA_DDL,
         LEGACY_ROLE_CHECK, LEGACY_RUN_STATUS_CHECK, LEGACY_STEP_STATUS_CHECK, PRE_257_ROLE_CHECK,
         ROLE_CHECK, RUN_STATUS_CHECK, SCHEMA_HISTORY_DDL, STEP_STATUS_CHECK, USAGE_ID_CHUNK,
-        V10_RUN_COLUMNS, V11_STEP_COLUMNS, V4_STEP_COLUMNS, V6_STEP_COLUMNS,
+        V10_RUN_COLUMNS, V11_STEP_COLUMNS, V12_STEP_COLUMNS, V4_STEP_COLUMNS, V6_STEP_COLUMNS,
     };
     use crate::engine_error::EngineError;
     use crate::traits::persistence::prelude::*;
@@ -5105,7 +5123,8 @@ mod tests {
                 last_output_at TEXT,
                 script_file TEXT,
                 script_layer TEXT,
-                failure_cause TEXT
+                failure_cause TEXT,
+                script_wait TEXT
             );
             INSERT INTO workflow_runs (id, generation) VALUES ('run-1', 1);
             INSERT INTO workflow_run_steps (id, workflow_run_id, status) VALUES ('step-1', 'run-1', 'running');",
@@ -6982,14 +7001,137 @@ mod tests {
         assert_eq!(steps[0].failure_cause, None);
     }
 
-    /// The canonical DDL as v10 left it: `workflow_run_steps` without `failure_cause`.
+    /// The canonical DDL as v10 left it: `workflow_run_steps` without `failure_cause` and
+    /// `script_wait`.
     fn v10_ddl() -> String {
         let v11_column = ",\n    failure_cause     TEXT\n);";
+        let v11 = v11_ddl();
+        assert!(v11.contains(v11_column), "the DDL has the v11 column");
+        v11.replacen(v11_column, "\n);", 1)
+    }
+
+    /// The canonical DDL as v11 left it: `workflow_run_steps` without `script_wait`.
+    fn v11_ddl() -> String {
+        let v12_column = ",\n    script_wait       TEXT\n);";
         assert!(
-            CANONICAL_SCHEMA_DDL.contains(v11_column),
-            "the DDL has the v11 column"
+            CANONICAL_SCHEMA_DDL.contains(v12_column),
+            "the DDL has the v12 column"
         );
-        CANONICAL_SCHEMA_DDL.replacen(v11_column, "\n);", 1)
+        CANONICAL_SCHEMA_DDL.replacen(v12_column, "\n);", 1)
+    }
+
+    /// A stored script wait that doesn't parse reads as none instead of failing.
+    #[test]
+    fn unreadable_stored_script_wait_reads_as_none() {
+        let (p, run_id) = make_run_db();
+        p.lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status, \
+                 script_wait) VALUES ('s1', ?1, 'x', 'script', 'running', '{not json')",
+                [&run_id],
+            )
+            .unwrap();
+        let steps = p.get_steps(&run_id).unwrap();
+        assert_eq!(steps[0].script_wait, None);
+    }
+
+    /// A v11 database with a running step row (the last release's schema): migrating adds
+    /// the nullable `script_wait` column without rebuilding the table, keeps the row with
+    /// no wait, and records v12; a second migrate changes nothing. A progress write with a
+    /// wait then reads back with it.
+    #[test]
+    fn migrate_from_v11_adds_the_script_wait_column() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(&v11_ddl()).unwrap();
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        runkon_pool::create_wake_table(&conn).unwrap();
+        for v in 1..=11 {
+            record_version(&conn, v, "earlier").unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO workflow_runs (id, workflow_name, parent_run_id, status) \
+                 VALUES ('r1', 'wf', '', 'running');
+             INSERT INTO workflow_run_steps (id, workflow_run_id, step_name, role, status) \
+                 VALUES ('s1', 'r1', 'old', 'script', 'running');",
+        )
+        .unwrap();
+        assert!(!step_columns(&conn).contains(&"script_wait".to_string()));
+        let steps_sql_before = steps_sql(&conn);
+        assert!(steps_sql_before.contains("CHECK"));
+
+        let conn = shared(conn);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        assert_eq!(p.schema_version().unwrap().stored, Some(11));
+        p.migrate().unwrap();
+        let (columns, sql) = {
+            let c = conn.lock().unwrap();
+            let columns = step_columns(&c);
+            assert!(columns.contains(&"script_wait".to_string()));
+            assert_eq!(history_versions(&c), all_versions());
+            (columns, steps_sql(&c))
+        };
+        assert!(sql.contains("CHECK"), "the table is not rebuilt: {sql}");
+        let steps = p.get_steps("r1").unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].step_name, "old");
+        assert_eq!(steps[0].script_wait, None);
+
+        p.migrate().unwrap();
+        {
+            let c = conn.lock().unwrap();
+            assert_eq!(step_columns(&c), columns);
+            assert_eq!(steps_sql(&c), sql);
+            assert_eq!(history_versions(&c), all_versions());
+        }
+
+        let wait = crate::types::ScriptWait::Person {
+            message: "Unlock the keychain".to_string(),
+            since_at: chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap(),
+        };
+        p.set_step_progress(
+            "s1",
+            crate::traits::persistence::StepProgressUpdate {
+                generation: 0,
+                output_file: None,
+                progress: None,
+                last_output_at: None,
+                script_wait: Some(wait.clone()),
+            },
+        )
+        .unwrap();
+        assert_eq!(p.get_steps("r1").unwrap()[0].script_wait, Some(wait));
+    }
+
+    /// A host table that already has `script_wait` (the host added it with its own
+    /// migration): migrating adds nothing and records v12.
+    #[test]
+    fn migrate_leaves_a_host_table_that_has_the_script_wait_column() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(CANONICAL_SCHEMA_DDL).unwrap();
+        conn.execute_batch(SCHEMA_HISTORY_DDL).unwrap();
+        runkon_pool::create_wake_table(&conn).unwrap();
+        for v in 1..=11 {
+            record_version(&conn, v, "earlier").unwrap();
+        }
+        let columns_before = step_columns(&conn);
+        assert!(columns_before.contains(&"script_wait".to_string()));
+        let sql_before = steps_sql(&conn);
+
+        let conn = shared(conn);
+        let p = SqliteWorkflowPersistence::open_checked(conn.clone()).unwrap();
+        let (migrated, statements) = runkon_test_support::sql::traced(&conn, || p.migrate());
+        migrated.unwrap();
+        assert!(
+            !statements
+                .iter()
+                .any(|s| s.to_ascii_uppercase().contains("ALTER TABLE")),
+            "no column is added: {statements:?}"
+        );
+        let c = conn.lock().unwrap();
+        assert_eq!(step_columns(&c), columns_before);
+        assert_eq!(steps_sql(&c), sql_before);
+        assert_eq!(history_versions(&c), all_versions());
     }
 
     /// A v10 database with a step row (the last release's schema): migrating adds the
@@ -7714,6 +7856,7 @@ mod tests {
             &V4_STEP_COLUMNS[..],
             &V6_STEP_COLUMNS[..],
             &V11_STEP_COLUMNS[..],
+            &V12_STEP_COLUMNS[..],
         ]
         .concat();
         for (table, added) in [
@@ -7764,7 +7907,10 @@ mod tests {
                 ",\n    script_file       TEXT,\n    script_layer      TEXT",
                 "",
             ),
-            (",\n    failure_cause     TEXT\n);", "\n);"),
+            (
+                ",\n    failure_cause     TEXT,\n    script_wait       TEXT\n);",
+                "\n);",
+            ),
             (
                 "    generation                        INTEGER NOT NULL DEFAULT 0,\n    \
                  pause_requested_by                TEXT,\n    \
@@ -7825,6 +7971,7 @@ mod tests {
             ("workflow_run_steps", &V6_STEP_COLUMNS[..]),
             ("workflow_runs", &V10_RUN_COLUMNS[..]),
             ("workflow_run_steps", &V11_STEP_COLUMNS[..]),
+            ("workflow_run_steps", &V12_STEP_COLUMNS[..]),
         ] {
             add_missing_columns(&c, table, columns).unwrap();
         }

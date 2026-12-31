@@ -2610,6 +2610,7 @@ mod tests {
                 EngineEvent::StepCompleted { .. } => "StepCompleted",
                 EngineEvent::StepRetrying { .. } => "StepRetrying",
                 EngineEvent::StepProgress { .. } => "StepProgress",
+                EngineEvent::StepWaitChanged { .. } => "StepWaitChanged",
                 EngineEvent::GateWaiting { .. } => "GateWaiting",
                 EngineEvent::GateResolved { .. } => "GateResolved",
                 EngineEvent::FanOutItemsCollected { .. } => "FanOutItemsCollected",

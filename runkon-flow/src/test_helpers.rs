@@ -1927,6 +1927,22 @@ macro_rules! step_progress_contract_tests {
             fn terminal_update_keeps_progress() {
                 c::terminal_update_keeps_progress(&$fresh);
             }
+            #[test]
+            fn script_wait_reads_back_while_running() {
+                c::script_wait_reads_back_while_running(&$fresh);
+            }
+            #[test]
+            fn newest_script_wait_replaces_the_previous() {
+                c::newest_script_wait_replaces_the_previous(&$fresh);
+            }
+            #[test]
+            fn starting_update_clears_script_wait() {
+                c::starting_update_clears_script_wait(&$fresh);
+            }
+            #[test]
+            fn terminal_update_clears_script_wait() {
+                c::terminal_update_clears_script_wait(&$fresh);
+            }
         }
     };
 }
@@ -1944,7 +1960,7 @@ pub(crate) mod step_progress_contract {
     use crate::traits::persistence::{
         NewStep, StepProgressUpdate, StepUpdate, WorkflowPersistence,
     };
-    use crate::types::{StepProgress, WorkflowRunStep};
+    use crate::types::{ScriptWait, StepProgress, WorkflowRunStep};
 
     /// A leased run with one running step; returns (run id, step id, generation).
     fn running_step(p: &dyn WorkflowPersistence) -> (String, String, i64) {
@@ -1995,6 +2011,29 @@ pub(crate) mod step_progress_contract {
             output_file: Some(format!("/logs/{doing}.log")),
             progress: Some(progress(doing, done)),
             last_output_at: Some(at(secs)),
+            script_wait: None,
+        }
+    }
+
+    fn person(message: &str, secs: i64) -> ScriptWait {
+        ScriptWait::Person {
+            message: message.to_string(),
+            since_at: at(secs),
+        }
+    }
+
+    fn quiet(message: &str, secs: i64, until: Option<i64>) -> ScriptWait {
+        ScriptWait::Quiet {
+            message: message.to_string(),
+            since_at: at(secs),
+            until: until.map(at),
+        }
+    }
+
+    fn with_wait(gen: i64, wait: Option<ScriptWait>) -> StepProgressUpdate {
+        StepProgressUpdate {
+            script_wait: wait,
+            ..update(gen, "build", 3, 1)
         }
     }
 
@@ -2040,6 +2079,7 @@ pub(crate) mod step_progress_contract {
                 output_file: None,
                 progress: None,
                 last_output_at: None,
+                script_wait: None,
             },
         )
         .unwrap();
@@ -2115,5 +2155,68 @@ pub(crate) mod step_progress_contract {
         assert_eq!(row.status, WorkflowStepStatus::Completed);
         assert_eq!(row.progress, Some(progress("build", 3)));
         assert_eq!(stored_time(&row), Some(at(1)));
+    }
+
+    pub(crate) fn script_wait_reads_back_while_running(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        assert_eq!(step(p, &run_id, &step_id).script_wait, None);
+        for wait in [
+            person("Allow access", 1),
+            quiet("CI checks", 2, Some(600)),
+            quiet("CI checks", 3, None),
+        ] {
+            p.set_step_progress(&step_id, with_wait(gen, Some(wait.clone())))
+                .unwrap();
+            let row = step(p, &run_id, &step_id);
+            assert_eq!(row.status, WorkflowStepStatus::Running);
+            assert_eq!(row.script_wait, Some(wait));
+            assert_eq!(row.progress, Some(progress("build", 3)));
+        }
+    }
+
+    pub(crate) fn newest_script_wait_replaces_the_previous(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        p.set_step_progress(&step_id, with_wait(gen, Some(person("a", 1))))
+            .unwrap();
+        p.set_step_progress(&step_id, with_wait(gen, Some(quiet("b", 2, None))))
+            .unwrap();
+        assert_eq!(
+            step(p, &run_id, &step_id).script_wait,
+            Some(quiet("b", 2, None))
+        );
+        // `None` clears it.
+        p.set_step_progress(&step_id, with_wait(gen, None)).unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(row.script_wait, None);
+        assert_eq!(row.progress, Some(progress("build", 3)));
+    }
+
+    pub(crate) fn starting_update_clears_script_wait(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        p.set_step_progress(&step_id, with_wait(gen, Some(person("a", 1))))
+            .unwrap();
+        p.update_step(
+            &step_id,
+            status_update(gen, WorkflowStepStatus::Running),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        assert_eq!(step(p, &run_id, &step_id).script_wait, None);
+    }
+
+    pub(crate) fn terminal_update_clears_script_wait(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        p.set_step_progress(&step_id, with_wait(gen, Some(person("a", 1))))
+            .unwrap();
+        p.update_step(
+            &step_id,
+            status_update(gen, WorkflowStepStatus::Completed),
+            chrono::Utc::now(),
+        )
+        .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(row.status, WorkflowStepStatus::Completed);
+        assert_eq!(row.script_wait, None);
+        assert_eq!(row.progress, Some(progress("build", 3)), "progress stays");
     }
 }

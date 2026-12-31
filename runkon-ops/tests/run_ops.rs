@@ -14,7 +14,7 @@ use runkon_flow::persistence_sqlite::SqliteWorkflowPersistence;
 use runkon_flow::status::{WorkflowRunStatus, WorkflowStepStatus};
 use runkon_flow::traits::persistence::{GateStepInfo, WorkflowPersistence};
 use runkon_flow::traits::{GateAnswer, GateApprovalState};
-use runkon_flow::types::{GateWait, WaitingOn, WorkflowRun, WorkflowRunStep};
+use runkon_flow::types::{GateWait, ScriptWait, WaitingOn, WorkflowRun, WorkflowRunStep};
 use runkon_ops::{
     AnswerGate, GateDecision, ItemFilter, ItemText, NextWait, NoAdd, OpError, OpsHost,
     PlannedResume, QueueOps, Refusal, RefusalCode, ResolverGateAnswers, ResumeRun, RunOps,
@@ -374,6 +374,8 @@ on_every_store!(
     a_paused_run_outside_the_queue_resumes_through_the_hook,
     a_cancel_ends_a_paused_run,
     a_paused_queued_run_is_left_to_the_runner,
+    the_json_of_a_step_view_has_what_a_script_waits_for,
+    a_script_that_waits_for_a_person_is_seen_while_it_runs,
 );
 
 // ---------------------------------------------------------------------------------------
@@ -1858,6 +1860,221 @@ fn get_has_the_steps_and_the_child_runs(open: Open) {
         refusal(ops.get("01ARZ3NDEKTSV4RRFFQ69G5FAV", now())).code,
         RefusalCode::RunNotFound
     );
+}
+
+// ---------------------------------------------------------------------------------------
+// What a running script waits for (#482)
+
+impl Setup {
+    /// A running script step of `run` named `name`.
+    fn running_script_step(&self, run: &str, name: &str) -> String {
+        let step = run_fixtures::insert_step_with_role(
+            self.runs.as_ref(),
+            run,
+            name,
+            runkon_flow::constants::STEP_ROLE_SCRIPT,
+            None,
+            now(),
+        );
+        // A new step is pending, and the store writes a wait only on a running step.
+        self.runs
+            .update_step(
+                &step,
+                runkon_flow::traits::persistence::StepUpdate::new(
+                    run_fixtures::generation(self.runs.as_ref(), run),
+                    WorkflowStepStatus::Running,
+                ),
+                now(),
+            )
+            .expect("update_step");
+        step
+    }
+
+    /// Write `wait` on the running step `step` of `run`, as the script executor does.
+    fn set_script_wait(&self, run: &str, step: &str, wait: Option<ScriptWait>) {
+        self.runs
+            .set_step_progress(
+                step,
+                runkon_flow::traits::persistence::StepProgressUpdate {
+                    generation: run_fixtures::generation(self.runs.as_ref(), run),
+                    output_file: None,
+                    progress: None,
+                    last_output_at: None,
+                    script_wait: wait,
+                },
+            )
+            .expect("set_step_progress");
+    }
+}
+
+fn at(text: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(text)
+        .expect("an RFC 3339 time")
+        .with_timezone(&Utc)
+}
+
+/// The `script_wait` of each step view's JSON is as the ticket shows it: a person; quiet,
+/// with an end and without; and `null` for a script that doesn't wait, an agent step, a
+/// gate and a step that ended.
+fn the_json_of_a_step_view_has_what_a_script_waits_for(open: Open) {
+    let s = open();
+    let run = s.run();
+    let since = at("2026-12-31T18:02:11Z");
+    let person = s.running_script_step(&run, "person");
+    s.set_script_wait(
+        &run,
+        &person,
+        Some(ScriptWait::Person {
+            message: "Allow access in the dialog on this Mac".into(),
+            since_at: since,
+        }),
+    );
+    let quiet_until = s.running_script_step(&run, "quiet_until");
+    s.set_script_wait(
+        &run,
+        &quiet_until,
+        Some(ScriptWait::Quiet {
+            message: "CI checks".into(),
+            since_at: since,
+            until: Some(at("2026-12-31T18:22:11Z")),
+        }),
+    );
+    let quiet = s.running_script_step(&run, "quiet");
+    s.set_script_wait(
+        &run,
+        &quiet,
+        Some(ScriptWait::Quiet {
+            message: "CI checks".into(),
+            since_at: since,
+            until: None,
+        }),
+    );
+    let no_wait = s.running_script_step(&run, "no_wait");
+    s.set_script_wait(&run, &no_wait, None);
+    let agent = s.insert_step(&run, "agent");
+    let gate = s.gate(&run);
+    let ended = s.running_script_step(&run, "ended");
+    s.set_script_wait(
+        &run,
+        &ended,
+        Some(ScriptWait::Person {
+            message: "Allow access in the dialog on this Mac".into(),
+            since_at: since,
+        }),
+    );
+    s.runs
+        .update_step(
+            &ended,
+            runkon_flow::traits::persistence::StepUpdate::new(
+                run_fixtures::generation(s.runs.as_ref(), &run),
+                WorkflowStepStatus::Completed,
+            ),
+            now(),
+        )
+        .expect("update_step");
+
+    let detail = s.ops().get(&run, now()).expect("get");
+    let json_of = |id: &str| {
+        let view = detail
+            .steps
+            .iter()
+            .find(|v| v.id == id)
+            .expect("the step's view");
+        serde_json::to_value(view).expect("JSON")["script_wait"].clone()
+    };
+    assert_eq!(
+        json_of(&person),
+        serde_json::json!({ "kind": "person", "message": "Allow access in the dialog on this Mac", "since_at": "2026-12-31T18:02:11Z" })
+    );
+    assert_eq!(
+        json_of(&quiet_until),
+        serde_json::json!({ "kind": "quiet", "message": "CI checks", "since_at": "2026-12-31T18:02:11Z", "until": "2026-12-31T18:22:11Z" })
+    );
+    assert_eq!(
+        json_of(&quiet),
+        serde_json::json!({ "kind": "quiet", "message": "CI checks", "since_at": "2026-12-31T18:02:11Z", "until": null })
+    );
+    for step in [&no_wait, &agent, &gate, &ended] {
+        assert_eq!(json_of(step), serde_json::Value::Null, "{step}");
+    }
+    // The key is there, as `null`, and the view reads back from its JSON.
+    let view = detail.steps.iter().find(|v| v.id == agent).unwrap();
+    let json = serde_json::to_value(view).unwrap();
+    assert!(json.as_object().unwrap().contains_key("script_wait"));
+    let back: runkon_ops::StepView = serde_json::from_value(json).unwrap();
+    assert_eq!(&back, view);
+}
+
+/// A real run of a script step that waits for a person: while the script runs, `RunOps`
+/// shows the step `running` with the wait; once it ended, without one.
+fn a_script_that_waits_for_a_person_is_seen_while_it_runs(open: Open) {
+    use runkon_flow::dsl::{ScriptNode, WorkflowNode};
+
+    let s = open();
+    let run = s.run();
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let go = dir.path().join("go");
+    let script = format!(
+        r#"printf '%s\n' '{{"at":"2026-12-31T18:02:11Z","kind":"wait_person","message":"Allow access in the dialog on this Mac"}}' >> "$RUNKON_EVENTS_FILE"; i=0; while [ ! -f '{}' ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done"#,
+        go.display()
+    );
+    let def = runkon_flow::test_helpers::make_def(
+        "ticket-to-pr",
+        vec![WorkflowNode::Script(ScriptNode {
+            name: "unlock".to_string(),
+            run: script,
+            env: std::collections::HashMap::new(),
+            timeout: Some(60),
+            retries: 0,
+            on_fail: None,
+            as_identity: None,
+            resource: None,
+        })],
+    );
+    let engine = {
+        let (runs, run) = (Arc::clone(&s.runs), run.clone());
+        std::thread::spawn(move || {
+            let mut state = runkon_flow::test_helpers::make_test_execution_state(runs, run);
+            state.workflow_name = def.name.clone();
+            runkon_flow::FlowEngineBuilder::new()
+                .build()
+                .expect("an engine")
+                .run(&def, &mut state)
+        })
+    };
+    let ops = s.ops();
+    let view_of_unlock = || {
+        ops.get(&run, now())
+            .expect("get")
+            .steps
+            .into_iter()
+            .find(|v| v.name == "unlock")
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let waiting = loop {
+        if let Some(view) = view_of_unlock().filter(|v| v.script_wait.is_some()) {
+            break view;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the wait never showed"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(waiting.status, WorkflowStepStatus::Running);
+    assert_eq!(
+        waiting.script_wait,
+        Some(ScriptWait::Person {
+            message: "Allow access in the dialog on this Mac".into(),
+            since_at: at("2026-12-31T18:02:11Z"),
+        })
+    );
+    std::fs::write(&go, "").expect("the go file");
+    let result = engine.join().expect("the engine's thread");
+    assert!(result.expect("the run").all_succeeded);
+    let ended = view_of_unlock().expect("the step");
+    assert_eq!(ended.status, WorkflowStepStatus::Completed);
+    assert_eq!(ended.script_wait, None);
 }
 
 fn no_result_has_the_lease_token(open: Open) {
