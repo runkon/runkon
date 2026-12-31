@@ -126,11 +126,24 @@ macro_rules! run_fixtures {
                 gate: Option<GateStepInfo>,
                 now: DateTime<Utc>,
             ) -> String {
+                let role = if gate.is_some() { "gate" } else { "actor" };
+                insert_step_with_role(runs, run, name, role, gate, now)
+            }
+
+            /// A pending step of `run` named `name` with the given `role`.
+            pub fn insert_step_with_role(
+                runs: &dyn WorkflowPersistence,
+                run: &str,
+                name: &str,
+                role: &str,
+                gate: Option<GateStepInfo>,
+                now: DateTime<Utc>,
+            ) -> String {
                 let new = NewStep {
                     generation: generation(runs, run),
                     workflow_run_id: run.to_string(),
                     step_name: name.to_string(),
-                    role: if gate.is_some() { "gate" } else { "actor" }.to_string(),
+                    role: role.to_string(),
                     can_commit: false,
                     position: 0,
                     iteration: 0,

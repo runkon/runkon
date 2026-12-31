@@ -307,6 +307,8 @@ pub(super) struct EventsFollower {
     /// Bytes of the attempt's files before `current`.
     base: u64,
     cap: u64,
+    /// Set when a rotation failed: it is not tried again, so its warning is logged once.
+    rotation_failed: bool,
 }
 
 impl EventsFollower {
@@ -335,6 +337,7 @@ impl EventsFollower {
                 rotated: None,
                 base: 0,
                 cap: events_file_cap(),
+                rotation_failed: false,
             }),
             Err(e) => {
                 tracing::warn!(
@@ -388,7 +391,7 @@ impl EventsFollower {
         }
         self.current = Some(current);
         let full = self.current.as_ref().is_some_and(|c| c.read >= self.cap);
-        if full && self.rotated.is_none() {
+        if full && self.rotated.is_none() && !self.rotation_failed {
             self.rotate();
         }
     }
@@ -396,8 +399,10 @@ impl EventsFollower {
     /// Rename the current file to `<file>.1` and make a new one at the same path.
     fn rotate(&mut self) {
         if let Err(e) = std::fs::rename(&self.path, &self.rotated_path) {
+            self.rotation_failed = true;
             tracing::warn!(
-                "script '{}': could not rotate its events file {}: {e}",
+                "script '{}': could not rotate its events file {}, so its size is no longer \
+                 capped: {e}",
                 self.step,
                 self.path.display()
             );
@@ -523,6 +528,31 @@ pub(super) mod tests {
         );
         assert_eq!(live.snapshot().progress.unwrap().doing, "a");
         assert!(!path.exists(), "the file is removed");
+    }
+
+    #[test]
+    fn a_failed_rotation_is_not_tried_again_and_events_are_still_read() {
+        TEST_EVENTS_FILE_CAP.with(|c| c.set(Some(1024)));
+        let dir = StepEventsDir::new("s").unwrap();
+        let mut f = EventsFollower::new(&dir, "s", 0).unwrap();
+        TEST_EVENTS_FILE_CAP.with(|c| c.set(None));
+        let path = f.path().to_path_buf();
+        // A non-empty directory in the way makes the rename fail.
+        let rotated = dir.path().join("attempt-0.events.1");
+        std::fs::remove_file(&rotated).ok();
+        std::fs::create_dir(&rotated).unwrap();
+        std::fs::write(rotated.join("x"), b"x").unwrap();
+        let live = LiveOutput::new(None, 2);
+        for _ in 0..20 {
+            append(&path, PROGRESS_A);
+        }
+        f.poll(&live);
+        assert!(f.rotation_failed);
+        assert!(f.rotated.is_none());
+        append(&path, PROGRESS_A);
+        f.poll(&live);
+        assert_eq!(live.snapshot().progress_seq, 21);
+        std::fs::remove_dir_all(&rotated).unwrap();
     }
 
     #[test]

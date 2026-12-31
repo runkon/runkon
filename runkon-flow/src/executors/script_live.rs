@@ -460,6 +460,13 @@ impl LiveState {
         self.seen.progress_seq += 1;
         self.seen.progress_change = self.changes;
     }
+
+    fn wait_changed(&mut self, wait: Option<ScriptWait>) {
+        self.changes += 1;
+        self.seen.wait = wait;
+        self.seen.wait_seq += 1;
+        self.seen.wait_change = self.changes;
+    }
 }
 
 /// A copy of the live state at one moment.
@@ -540,10 +547,7 @@ impl LiveOutput {
         if same {
             return false;
         }
-        s.changes += 1;
-        s.seen.wait = wait;
-        s.seen.wait_seq += 1;
-        s.seen.wait_change = s.changes;
+        s.wait_changed(wait);
         true
     }
 
