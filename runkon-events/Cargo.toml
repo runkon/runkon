@@ -1,0 +1,22 @@
+[package]
+name = "runkon-events"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Typed events a running script step reports to runkon: progress and waits, with a replaceable writer and reader and the jsonl-1 format"
+readme = "README.md"
+keywords = ["workflow", "events", "script", "jsonl", "runkon"]
+categories = ["development-tools"]
+
+# No runkon crate, not even as a dev-dependency: a script's helper command uses this crate
+# without pulling in the engine.
+[dependencies]
+# No serde feature: the event model knows nothing of a format.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

@@ -46,6 +46,7 @@ Crates published to crates.io:
 - [runkon-queue ${version}](https://crates.io/crates/runkon-queue/${version})
 - [runkon-sql-check ${version}](https://crates.io/crates/runkon-sql-check/${version})
 - [runkon-stats ${version}](https://crates.io/crates/runkon-stats/${version})
+- [runkon-events ${version}](https://crates.io/crates/runkon-events/${version})
 
 Per-crate tags pointing at this release commit:
 - \`runkon-flow-v${version}\`
@@ -60,6 +61,7 @@ Per-crate tags pointing at this release commit:
 - \`runkon-queue-v${version}\`
 - \`runkon-sql-check-v${version}\`
 - \`runkon-stats-v${version}\`
+- \`runkon-events-v${version}\`
 
 EOF
 

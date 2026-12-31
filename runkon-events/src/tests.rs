@@ -1,0 +1,392 @@
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use chrono::{DateTime, TimeZone, Utc};
+
+use crate::{
+    clean_text, writer_from_env, Channel, EventError, EventReader, EventWriter, JsonlReader,
+    JsonlWriter, ReadEvents, RejectReason, ScriptEvent, StampedEvent, EVENT_MAX_BYTES, JSONL_1,
+};
+
+fn at() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 31, 18, 2, 11).unwrap()
+}
+
+fn until() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 31, 18, 22, 11).unwrap()
+}
+
+/// Every kind, with and without its optional fields.
+fn every_kind() -> Vec<StampedEvent> {
+    vec![
+        StampedEvent::new(
+            at(),
+            ScriptEvent::Progress {
+                doing: "UI tests".into(),
+                done: Some(43),
+                total: Some(74),
+            },
+        ),
+        StampedEvent::new(
+            at(),
+            ScriptEvent::Progress {
+                doing: "UI tests".into(),
+                done: Some(43),
+                total: None,
+            },
+        ),
+        StampedEvent::new(
+            at(),
+            ScriptEvent::Progress {
+                doing: "Building".into(),
+                done: None,
+                total: None,
+            },
+        ),
+        StampedEvent::new(
+            at(),
+            ScriptEvent::WaitPerson {
+                message: "Allow access in the dialog on this Mac".into(),
+            },
+        ),
+        StampedEvent::new(
+            at(),
+            ScriptEvent::WaitQuiet {
+                message: "CI checks".into(),
+                until: Some(until()),
+            },
+        ),
+        StampedEvent::new(
+            at(),
+            ScriptEvent::WaitQuiet {
+                message: "CI checks".into(),
+                until: None,
+            },
+        ),
+        StampedEvent::new(at(), ScriptEvent::WaitClear),
+    ]
+}
+
+/// Writes `events` with a `JsonlWriter` to a new file and gives the file's text.
+fn written(events: &[StampedEvent]) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let writer = JsonlWriter::new(&path);
+    for event in events {
+        writer.write(event).unwrap();
+    }
+    std::fs::read_to_string(&path).unwrap()
+}
+
+fn read(text: &str) -> ReadEvents {
+    JsonlReader::new().read(text.as_bytes())
+}
+
+#[test]
+fn every_kind_survives_a_write_and_a_read() {
+    let events = every_kind();
+    let text = written(&events);
+    let read = read(&text);
+    assert_eq!(read.events, events);
+    assert!(read.rejected.is_empty(), "{:?}", read.rejected);
+    assert_eq!(read.consumed, text.len());
+}
+
+#[test]
+fn a_time_with_fractional_seconds_survives_a_write_and_a_read() {
+    let at = Utc.timestamp_opt(1_798_740_131, 123_456_789).unwrap();
+    let events = vec![StampedEvent::new(at, ScriptEvent::WaitClear)];
+    assert_eq!(read(&written(&events)).events, events);
+}
+
+#[test]
+fn the_lines_are_as_the_format_shows_them() {
+    let text = written(&[
+        every_kind()[0].clone(),
+        every_kind()[3].clone(),
+        every_kind()[4].clone(),
+        every_kind()[6].clone(),
+    ]);
+    assert_eq!(
+        text,
+        concat!(
+            r#"{"at":"2026-12-31T18:02:11Z","kind":"progress","doing":"UI tests","done":43,"total":74}"#,
+            "\n",
+            r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_person","message":"Allow access in the dialog on this Mac"}"#,
+            "\n",
+            r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_quiet","message":"CI checks","until":"2026-12-31T18:22:11Z"}"#,
+            "\n",
+            r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_clear"}"#,
+            "\n",
+        )
+    );
+}
+
+#[test]
+fn an_unknown_optional_field_is_written_as_null() {
+    let text = written(&[every_kind()[2].clone(), every_kind()[5].clone()]);
+    assert_eq!(
+        text,
+        concat!(
+            r#"{"at":"2026-12-31T18:02:11Z","kind":"progress","doing":"Building","done":null,"total":null}"#,
+            "\n",
+            r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_quiet","message":"CI checks","until":null}"#,
+            "\n",
+        )
+    );
+}
+
+#[test]
+fn a_missing_optional_field_reads_as_none() {
+    let read = read(concat!(
+        r#"{"at":"2026-12-31T18:02:11Z","kind":"progress","doing":"Building"}"#,
+        "\n",
+        r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_quiet","message":"CI checks"}"#,
+        "\n",
+    ));
+    assert_eq!(read.events, vec![every_kind()[2].clone(), every_kind()[5].clone()]);
+    assert!(read.rejected.is_empty());
+}
+
+#[test]
+fn malformed_and_oversized_events_are_rejected_and_the_events_after_them_are_read() {
+    let good = r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_clear"}"#;
+    let big = format!(
+        r#"{{"at":"2026-12-31T18:02:11Z","kind":"wait_person","message":"{}"}}"#,
+        "x".repeat(EVENT_MAX_BYTES)
+    );
+    let bad = [
+        "not json",
+        r#"["an", "array"]"#,
+        r#"{"at":"2026-12-31T18:02:11Z"}"#,
+        r#"{"at":"2026-12-31T18:02:11Z","kind":7}"#,
+        r#"{"at":"2026-12-31T18:02:11Z","kind":"progress","doing":"x","done":"many"}"#,
+        r#"{"at":"2026-12-31T18:02:11Z","kind":"progress","doing":"x","done":-1}"#,
+        r#"{"at":"yesterday","kind":"wait_clear"}"#,
+        r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_person"}"#,
+        r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_quiet","message":"x","until":"soon"}"#,
+    ];
+    let mut text = String::new();
+    let mut starts = Vec::new();
+    for line in bad.iter().copied().chain([big.as_str()]) {
+        text.push_str(good);
+        text.push('\n');
+        starts.push(text.len());
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(good);
+    text.push('\n');
+
+    let read = read(&text);
+    assert_eq!(read.events.len(), bad.len() + 2);
+    assert!(read
+        .events
+        .iter()
+        .all(|e| e.event == ScriptEvent::WaitClear));
+    assert_eq!(read.consumed, text.len());
+    assert_eq!(read.rejected.len(), bad.len() + 1);
+    for (rejected, start) in read.rejected.iter().zip(&starts) {
+        assert_eq!(rejected.at_byte, *start);
+    }
+    for rejected in &read.rejected[..bad.len()] {
+        assert!(
+            matches!(rejected.reason, RejectReason::Malformed { .. }),
+            "{rejected:?}"
+        );
+    }
+    assert_eq!(
+        read.rejected[bad.len()].reason,
+        RejectReason::TooLarge {
+            bytes: big.len() + 1
+        }
+    );
+}
+
+#[test]
+fn an_event_of_exactly_the_limit_is_read() {
+    let head = r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_clear","pad":""#;
+    let tail = "\"}\n";
+    let line = format!(
+        "{head}{}{tail}",
+        "x".repeat(EVENT_MAX_BYTES - head.len() - tail.len())
+    );
+    assert_eq!(line.len(), EVENT_MAX_BYTES);
+    let read = read(&line);
+    assert_eq!(read.events.len(), 1);
+    assert!(read.rejected.is_empty());
+}
+
+#[test]
+fn an_unfinished_last_event_is_left_and_read_once_it_is_finished() {
+    let first = "{\"at\":\"2026-12-31T18:02:11Z\",\"kind\":\"wait_clear\"}\n";
+    let second = "{\"at\":\"2026-12-31T18:02:11Z\",\"kind\":\"wait_person\",\"message\":\"Unlock the keychain\"}\n";
+    let cut = second.len() / 2;
+
+    let mut buffer = format!("{first}{}", &second[..cut]);
+    let read_one = read(&buffer);
+    assert_eq!(read_one.events, vec![StampedEvent::new(at(), ScriptEvent::WaitClear)]);
+    assert!(read_one.rejected.is_empty());
+    assert_eq!(read_one.consumed, first.len());
+
+    buffer.drain(..read_one.consumed);
+    buffer.push_str(&second[cut..]);
+    let read_two = read(&buffer);
+    assert_eq!(
+        read_two.events,
+        vec![StampedEvent::new(
+            at(),
+            ScriptEvent::WaitPerson {
+                message: "Unlock the keychain".into()
+            }
+        )]
+    );
+    assert!(read_two.rejected.is_empty());
+    assert_eq!(read_two.consumed, buffer.len());
+}
+
+#[test]
+fn an_unfinished_event_already_over_the_limit_is_rejected() {
+    let tail = format!(
+        r#"{{"at":"2026-12-31T18:02:11Z","kind":"wait_person","message":"{}"#,
+        "x".repeat(EVENT_MAX_BYTES)
+    );
+    let read = read(&tail);
+    assert!(read.events.is_empty());
+    assert_eq!(read.consumed, tail.len());
+    assert_eq!(
+        read.rejected[0].reason,
+        RejectReason::TooLarge { bytes: tail.len() }
+    );
+}
+
+#[test]
+fn a_reader_skips_an_unknown_kind_and_an_unknown_field() {
+    let read = read(concat!(
+        r#"{"at":"2026-12-31T18:02:11Z","kind":"stage","name":"Build"}"#,
+        "\n",
+        r#"{"at":"2026-12-31T18:02:11Z","kind":"progress","doing":"UI tests","done":43,"total":74,"unit":"tests"}"#,
+        "\n",
+        r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_clear","why":{"nested":[1,2]}}"#,
+        "\n",
+    ));
+    assert_eq!(
+        read.events,
+        vec![
+            every_kind()[0].clone(),
+            StampedEvent::new(at(), ScriptEvent::WaitClear)
+        ]
+    );
+    assert!(read.rejected.is_empty(), "{:?}", read.rejected);
+}
+
+#[test]
+fn a_blank_line_and_a_crlf_ending_are_accepted() {
+    let read = read("\n  \r\n{\"at\":\"2026-12-31T18:02:11Z\",\"kind\":\"wait_clear\"}\r\n");
+    assert_eq!(read.events, vec![StampedEvent::new(at(), ScriptEvent::WaitClear)]);
+    assert!(read.rejected.is_empty());
+}
+
+#[test]
+fn a_time_with_an_offset_reads_as_utc() {
+    let read = read("{\"at\":\"2026-12-31T19:02:11+01:00\",\"kind\":\"wait_clear\"}\n");
+    assert_eq!(read.events, vec![StampedEvent::new(at(), ScriptEvent::WaitClear)]);
+}
+
+#[test]
+fn text_loses_control_characters_and_is_cut_to_200_characters() {
+    assert_eq!(clean_text("a\tb\u{1b}[31mc\nd"), "ab[31mcd");
+    let long = "é".repeat(250);
+    assert_eq!(clean_text(&long).chars().count(), 200);
+
+    // On write.
+    let text = written(&[StampedEvent::new(
+        at(),
+        ScriptEvent::WaitPerson {
+            message: format!("one\ntwo\u{7}{long}"),
+        },
+    )]);
+    let read_back = read(&text);
+    let expected = clean_text(&format!("onetwo{long}"));
+    assert_eq!(
+        read_back.events[0].event,
+        ScriptEvent::WaitPerson {
+            message: expected.clone()
+        }
+    );
+    assert!(!text.contains("\\n") && !text.contains("\\u0007"));
+
+    // On read, for a script that writes the file itself.
+    let line = format!(
+        "{{\"at\":\"2026-12-31T18:02:11Z\",\"kind\":\"progress\",\"doing\":\"one\\ntwo\\u0007{long}\"}}\n"
+    );
+    assert_eq!(
+        read(&line).events[0].event,
+        ScriptEvent::Progress {
+            doing: expected,
+            done: None,
+            total: None
+        }
+    );
+}
+
+#[test]
+fn a_writer_and_a_channel_with_different_formats_give_an_error_that_names_both() {
+    let channel = Channel::new("/tmp/events.jsonl", "jsonl-2");
+    let err = channel.writer().err().expect("jsonl-2 is unknown");
+    assert!(matches!(err, EventError::UnknownFormat { .. }), "{err:?}");
+    assert_eq!(
+        err.to_string(),
+        "this program writes jsonl-1, and the engine asks for jsonl-2"
+    );
+
+    let from_vars = Channel::from_vars(
+        Some(OsString::from("/tmp/events.jsonl")),
+        Some(OsString::from("jsonl-2")),
+    )
+    .expect("the file is set");
+    assert_eq!(
+        from_vars.writer().err().map(|e| e.to_string()).as_deref(),
+        Some("this program writes jsonl-1, and the engine asks for jsonl-2")
+    );
+    assert!(crate::reader("jsonl-2").is_err());
+}
+
+#[test]
+fn the_channel_gives_no_writer_without_a_file_and_refuses_a_relative_one() {
+    assert!(Channel::from_vars(None, Some(OsString::from(JSONL_1))).is_none());
+    assert!(Channel::from_vars(Some(OsString::new()), None).is_none());
+
+    let relative = Channel::from_vars(Some(OsString::from("events.jsonl")), None).unwrap();
+    assert!(matches!(
+        relative.writer().err(),
+        Some(EventError::NotAbsolute(path)) if path == PathBuf::from("events.jsonl")
+    ));
+}
+
+#[test]
+fn a_channel_without_a_format_is_jsonl_1_and_its_vars_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("events.jsonl");
+    let channel = Channel::from_vars(Some(path.clone().into_os_string()), None).unwrap();
+    assert_eq!(channel, Channel::new(&path, JSONL_1));
+
+    let vars = channel.vars();
+    let again = Channel::from_vars(Some(vars[0].1.clone()), Some(vars[1].1.clone())).unwrap();
+    assert_eq!(again, channel);
+    assert_eq!(vars[0].0, "RUNKON_EVENTS_FILE");
+    assert_eq!(vars[1].0, "RUNKON_EVENTS_FORMAT");
+
+    let event = StampedEvent::new(at(), ScriptEvent::WaitClear);
+    channel.writer().unwrap().write(&event).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(crate::reader(JSONL_1).unwrap().read(&bytes).events, vec![event]);
+}
+
+#[test]
+fn writer_from_env_gives_none_outside_a_script_step() {
+    // The tests of this binary never set the variable.
+    if std::env::var_os("RUNKON_EVENTS_FILE").is_none() {
+        assert!(writer_from_env().unwrap().is_none());
+    }
+}
