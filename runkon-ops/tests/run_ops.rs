@@ -1868,14 +1868,26 @@ fn get_has_the_steps_and_the_child_runs(open: Open) {
 impl Setup {
     /// A running script step of `run` named `name`.
     fn running_script_step(&self, run: &str, name: &str) -> String {
-        run_fixtures::insert_step_with_role(
+        let step = run_fixtures::insert_step_with_role(
             self.runs.as_ref(),
             run,
             name,
             runkon_flow::constants::STEP_ROLE_SCRIPT,
             None,
             now(),
-        )
+        );
+        // A new step is pending, and the store writes a wait only on a running step.
+        self.runs
+            .update_step(
+                &step,
+                runkon_flow::traits::persistence::StepUpdate::new(
+                    run_fixtures::generation(self.runs.as_ref(), run),
+                    WorkflowStepStatus::Running,
+                ),
+                now(),
+            )
+            .expect("update_step");
+        step
     }
 
     /// Write `wait` on the running step `step` of `run`, as the script executor does.
