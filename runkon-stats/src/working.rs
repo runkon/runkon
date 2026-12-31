@@ -267,6 +267,11 @@ pub(crate) struct Timeline {
     /// When a step of a working role worked, its own waits cut out: what `waits` leaves
     /// out.
     pub active: Vec<Interval>,
+    /// The pool waits by pool key. Each wait loses the time its pool was held for a usage
+    /// limit; per pool, `longest_ms` is the longest of what is left, and `waits` is the
+    /// union of what is left minus `active`. A pool gets an entry when one of its waits
+    /// has time outside a usage hold, even if steps worked through all of it.
+    pub pool_waits: BTreeMap<String, PoolWait>,
 }
 
 impl Timeline {
@@ -284,6 +289,7 @@ impl Timeline {
 
         let mut raw: BTreeMap<WaitKind, Vec<Interval>> = BTreeMap::new();
         let mut row_waits: HashMap<&str, Vec<Interval>> = HashMap::new();
+        let mut pools: BTreeMap<&str, (Vec<Interval>, Duration)> = BTreeMap::new();
         for wait in &facts.waits {
             let span = wait_interval(wait, &run_ends, now);
             if span.is_empty() {
@@ -294,9 +300,17 @@ impl Timeline {
                 row_waits.entry(step_id).or_default().push(span);
             }
             if wait.kind == WaitKind::Pool {
-                raw.entry(WaitKind::UsageHold)
-                    .or_default()
-                    .extend(holds.within(&wait.detail, span));
+                let held = holds.within(&wait.detail, span);
+                let free = interval::subtract(&[span], &held);
+                raw.entry(WaitKind::UsageHold).or_default().extend(held);
+                let length = interval::total(&free);
+                if length > Duration::zero() {
+                    let (pieces, longest) = pools
+                        .entry(wait.detail.as_str())
+                        .or_insert_with(|| (Vec::new(), Duration::zero()));
+                    pieces.extend(free);
+                    *longest = (*longest).max(length);
+                }
             }
         }
 
@@ -341,46 +355,10 @@ impl Timeline {
             all.extend(net.iter().copied());
             waits.insert(kind, net);
         }
-        Self {
-            running,
-            waits,
-            all_waits: interval::union(all),
-            active,
-        }
-    }
-
-    /// The pool waits of `facts` by pool key. Each wait loses the time its pool was held
-    /// for a usage limit; per pool, `longest_ms` is the longest of what is left, and `waits`
-    /// is the union of what is left minus `active`. A pool gets an entry when one of its
-    /// waits has time outside a usage hold, even if steps worked through all of it.
-    pub(crate) fn pool_waits(
-        &self,
-        facts: &Facts,
-        holds: &Holds,
-        now: DateTime<Utc>,
-    ) -> BTreeMap<String, PoolWait> {
-        let ends = run_ends(facts, now);
-        let mut pools: BTreeMap<&str, (Vec<Interval>, Duration)> = BTreeMap::new();
-        for wait in facts.waits.iter().filter(|w| w.kind == WaitKind::Pool) {
-            let span = wait_interval(wait, &ends, now);
-            if span.is_empty() {
-                continue;
-            }
-            let free = interval::subtract(&[span], &holds.within(&wait.detail, span));
-            let length = interval::total(&free);
-            if length <= Duration::zero() {
-                continue;
-            }
-            let (pieces, longest) = pools
-                .entry(wait.detail.as_str())
-                .or_insert_with(|| (Vec::new(), Duration::zero()));
-            pieces.extend(free);
-            *longest = (*longest).max(length);
-        }
-        pools
+        let pool_waits = pools
             .into_iter()
             .map(|(pool, (pieces, longest))| {
-                let waits = interval::subtract(&pieces, &self.active);
+                let waits = interval::subtract(&pieces, &active);
                 let wait = PoolWait {
                     wait_ms: millis(interval::total(&waits)),
                     waits,
@@ -388,7 +366,14 @@ impl Timeline {
                 };
                 (pool.to_string(), wait)
             })
-            .collect()
+            .collect();
+        Self {
+            running,
+            waits,
+            all_waits: interval::union(all),
+            active,
+            pool_waits,
+        }
     }
 
     /// The working intervals: running time minus every wait.

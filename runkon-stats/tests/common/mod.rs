@@ -535,6 +535,8 @@ pub struct Counting<S> {
     pub children: AtomicUsize,
     pub waits: AtomicUsize,
     pub costs: AtomicUsize,
+    /// Whether the source records waits and usage holds; `false` keeps the trait's defaults.
+    records_waits: bool,
 }
 
 impl<S> Counting<S> {
@@ -549,7 +551,15 @@ impl<S> Counting<S> {
             children: AtomicUsize::new(0),
             waits: AtomicUsize::new(0),
             costs: AtomicUsize::new(0),
+            records_waits: true,
         }
+    }
+
+    /// A source that doesn't record waits or usage holds: it reads runs, rows and costs
+    /// through `S` and keeps the trait's defaults for the rest.
+    pub fn without_waits(mut self) -> Self {
+        self.records_waits = false;
+        self
     }
 
     pub fn get(counter: &AtomicUsize) -> usize {
@@ -595,56 +605,25 @@ impl<S: HistorySource> HistorySource for Counting<S> {
     }
     fn waits(&self, run_ids: &[String]) -> Result<Vec<WaitRecord>, StatsError> {
         self.waits.fetch_add(1, Ordering::SeqCst);
+        if !self.records_waits {
+            return Ok(Vec::new());
+        }
         self.inner.waits(run_ids)
     }
     fn records_waits(&self) -> bool {
-        self.inner.records_waits()
+        self.records_waits && self.inner.records_waits()
     }
     fn costs(&self, run_ids: &[String]) -> Result<HashMap<String, f64>, StatsError> {
         self.costs.fetch_add(1, Ordering::SeqCst);
         self.inner.costs(run_ids)
     }
     fn usage_holds(&self, pool: &PoolKey, span: Interval) -> Result<Vec<Interval>, StatsError> {
+        if !self.records_waits {
+            return Ok(Vec::new());
+        }
         self.inner.usage_holds(pool, span)
     }
     fn records_usage_holds(&self) -> bool {
-        self.inner.records_usage_holds()
-    }
-}
-
-/// A source that doesn't record waits: it reads runs, rows and costs through `S` and keeps
-/// the trait's defaults for waits and usage holds.
-pub struct NoWaits<S>(pub S);
-
-impl<S: HistorySource> HistorySource for NoWaits<S> {
-    fn ended_runs(&self, q: &HistoryQuery) -> Result<EndedRuns, StatsError> {
-        self.0.ended_runs(q)
-    }
-    fn run(&self, run_id: &str) -> Result<Option<RunSummary>, StatsError> {
-        self.0.run(run_id)
-    }
-    fn runs(&self, run_ids: &[String]) -> Result<HashMap<String, RunSummary>, StatsError> {
-        self.0.runs(run_ids)
-    }
-    fn steps(&self, run_id: &str) -> Result<Vec<WorkflowRunStep>, StatsError> {
-        self.0.steps(run_id)
-    }
-    fn steps_of(
-        &self,
-        run_ids: &[String],
-    ) -> Result<HashMap<String, Vec<WorkflowRunStep>>, StatsError> {
-        self.0.steps_of(run_ids)
-    }
-    fn children(&self, run_id: &str) -> Result<Vec<RunSummary>, StatsError> {
-        self.0.children(run_id)
-    }
-    fn children_of(
-        &self,
-        run_ids: &[String],
-    ) -> Result<HashMap<String, Vec<RunSummary>>, StatsError> {
-        self.0.children_of(run_ids)
-    }
-    fn costs(&self, run_ids: &[String]) -> Result<HashMap<String, f64>, StatsError> {
-        self.0.costs(run_ids)
+        self.records_waits && self.inner.records_usage_holds()
     }
 }

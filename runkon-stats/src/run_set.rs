@@ -156,7 +156,7 @@ fn times_of_roots(
         unrecorded.push(WaitKind::UsageHold);
     }
     let pool_waits = if src.records_waits() {
-        timeline.pool_waits(&facts, &holds, now)
+        timeline.pool_waits.clone()
     } else {
         BTreeMap::new()
     };

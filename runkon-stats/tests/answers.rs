@@ -882,7 +882,13 @@ macro_rules! stats_cases {
                         .step(agent("a", 30, 40))
                         .wait(pool_wait("build", 0, 30)),
                 );
-                let t = run_set_times(&NoWaits(fx.src()), &[r], &opts(), fx.now()).unwrap();
+                let t = run_set_times(
+                    &Counting::new(fx.src()).without_waits(),
+                    &[r],
+                    &opts(),
+                    fx.now(),
+                )
+                .unwrap();
                 assert!(t.pool_waits.is_empty());
                 assert!(t.unrecorded.contains(&WaitKind::Pool));
             }
