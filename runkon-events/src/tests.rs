@@ -405,3 +405,21 @@ fn writer_from_env_gives_none_outside_a_script_step() {
         assert!(writer_from_env().unwrap().is_none());
     }
 }
+
+#[test]
+fn an_io_error_names_the_events_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("removed").join("events.jsonl");
+    let writer = Channel::new(&path, "jsonl-1").writer().unwrap();
+    let err = writer
+        .write(&StampedEvent::now(ScriptEvent::WaitClear))
+        .expect_err("the directory isn't there");
+    assert!(
+        matches!(&err, EventError::Io { path: p, .. } if p == &path),
+        "{err:?}"
+    );
+    assert!(
+        err.to_string().contains(&path.display().to_string()),
+        "{err}"
+    );
+}

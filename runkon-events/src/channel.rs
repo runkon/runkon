@@ -2,7 +2,7 @@
 //! step where to write its events, and in which format.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::EventError;
 use crate::format::{EventReader, EventWriter};
@@ -14,8 +14,37 @@ pub const EVENTS_FILE_VAR: &str = "RUNKON_EVENTS_FILE";
 /// The variable that holds the format's name, such as `jsonl-1`.
 pub const EVENTS_FORMAT_VAR: &str = "RUNKON_EVENTS_FORMAT";
 
-/// The formats this crate writes and reads.
-pub const FORMATS: &[&str] = &[JSONL_1];
+type BoxedWriter = Box<dyn EventWriter + Send + Sync>;
+type BoxedReader = Box<dyn EventReader + Send + Sync>;
+
+/// A format this crate writes and reads: its name, and how to make its writer and reader.
+struct Format {
+    name: &'static str,
+    writer: fn(&Path) -> BoxedWriter,
+    reader: fn() -> BoxedReader,
+}
+
+/// The one table of the formats. A new format is added here and nowhere else.
+const TABLE: &[Format] = &[Format {
+    name: JSONL_1,
+    writer: |path| Box::new(JsonlWriter::new(path)),
+    reader: || Box::new(JsonlReader::new()),
+}];
+
+/// The names of the formats this crate writes and reads.
+pub fn formats() -> impl Iterator<Item = &'static str> {
+    TABLE.iter().map(|f| f.name)
+}
+
+fn find(name: &str) -> Result<&'static Format, EventError> {
+    TABLE
+        .iter()
+        .find(|f| f.name == name)
+        .ok_or_else(|| EventError::UnknownFormat {
+            writes: formats().collect::<Vec<_>>().join(", "),
+            asked: name.to_string(),
+        })
+}
 
 /// Where a script step writes its events, and in which format.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,23 +98,17 @@ impl Channel {
     ///
     /// A relative file is [`EventError::NotAbsolute`], and a format this crate doesn't
     /// write is [`EventError::UnknownFormat`], which names both.
-    pub fn writer(&self) -> Result<Box<dyn EventWriter + Send + Sync>, EventError> {
+    pub fn writer(&self) -> Result<BoxedWriter, EventError> {
         if !self.file.is_absolute() {
             return Err(EventError::NotAbsolute(self.file.clone()));
         }
-        match self.format.as_str() {
-            JSONL_1 => Ok(Box::new(JsonlWriter::new(&self.file))),
-            other => Err(unknown_format(other)),
-        }
+        Ok((find(&self.format)?.writer)(&self.file))
     }
 }
 
 /// A reader of `format`, for the engine, or [`EventError::UnknownFormat`].
-pub fn reader(format: &str) -> Result<Box<dyn EventReader + Send + Sync>, EventError> {
-    match format {
-        JSONL_1 => Ok(Box::new(JsonlReader::new())),
-        other => Err(unknown_format(other)),
-    }
+pub fn reader(format: &str) -> Result<BoxedReader, EventError> {
+    Ok((find(format)?.reader)())
 }
 
 /// The writer of the channel this process's environment gives, or `None` when
@@ -103,13 +126,6 @@ pub fn reader(format: &str) -> Result<Box<dyn EventReader + Send + Sync>, EventE
 /// # Ok(())
 /// # }
 /// ```
-pub fn writer_from_env() -> Result<Option<Box<dyn EventWriter + Send + Sync>>, EventError> {
+pub fn writer_from_env() -> Result<Option<BoxedWriter>, EventError> {
     Channel::from_env().map(|c| c.writer()).transpose()
-}
-
-fn unknown_format(asked: &str) -> EventError {
-    EventError::UnknownFormat {
-        writes: FORMATS.join(", "),
-        asked: asked.to_string(),
-    }
 }

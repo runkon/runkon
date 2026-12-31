@@ -35,6 +35,11 @@ pub enum EventError {
         len: usize,
     },
     /// The events file couldn't be opened or written.
-    #[error("the events file: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("failed to write to the events file {}: {source}", .path.display())]
+    Io {
+        /// The events file.
+        path: PathBuf,
+        /// The system's error.
+        source: std::io::Error,
+    },
 }

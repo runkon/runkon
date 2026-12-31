@@ -163,15 +163,20 @@ impl EventWriter for JsonlWriter {
         if line.len() > EVENT_MAX_BYTES {
             return Err(EventError::TooLarge { bytes: line.len() });
         }
+        let io = |source| EventError::Io {
+            path: self.path.clone(),
+            source,
+        };
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.path)?;
+            .open(&self.path)
+            .map_err(io)?;
         let written = loop {
             match file.write(&line) {
                 // An interrupted write wrote nothing, so it is safe to try again.
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                other => break other?,
+                other => break other.map_err(io)?,
             }
         };
         if written != line.len() {
