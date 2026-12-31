@@ -144,7 +144,10 @@ fn a_missing_optional_field_reads_as_none() {
         r#"{"at":"2026-12-31T18:02:11Z","kind":"wait_quiet","message":"CI checks"}"#,
         "\n",
     ));
-    assert_eq!(read.events, vec![every_kind()[2].clone(), every_kind()[5].clone()]);
+    assert_eq!(
+        read.events,
+        vec![every_kind()[2].clone(), every_kind()[5].clone()]
+    );
     assert!(read.rejected.is_empty());
 }
 
@@ -225,7 +228,10 @@ fn an_unfinished_last_event_is_left_and_read_once_it_is_finished() {
 
     let mut buffer = format!("{first}{}", &second[..cut]);
     let read_one = read(&buffer);
-    assert_eq!(read_one.events, vec![StampedEvent::new(at(), ScriptEvent::WaitClear)]);
+    assert_eq!(
+        read_one.events,
+        vec![StampedEvent::new(at(), ScriptEvent::WaitClear)]
+    );
     assert!(read_one.rejected.is_empty());
     assert_eq!(read_one.consumed, first.len());
 
@@ -283,14 +289,20 @@ fn a_reader_skips_an_unknown_kind_and_an_unknown_field() {
 #[test]
 fn a_blank_line_and_a_crlf_ending_are_accepted() {
     let read = read("\n  \r\n{\"at\":\"2026-12-31T18:02:11Z\",\"kind\":\"wait_clear\"}\r\n");
-    assert_eq!(read.events, vec![StampedEvent::new(at(), ScriptEvent::WaitClear)]);
+    assert_eq!(
+        read.events,
+        vec![StampedEvent::new(at(), ScriptEvent::WaitClear)]
+    );
     assert!(read.rejected.is_empty());
 }
 
 #[test]
 fn a_time_with_an_offset_reads_as_utc() {
     let read = read("{\"at\":\"2026-12-31T19:02:11+01:00\",\"kind\":\"wait_clear\"}\n");
-    assert_eq!(read.events, vec![StampedEvent::new(at(), ScriptEvent::WaitClear)]);
+    assert_eq!(
+        read.events,
+        vec![StampedEvent::new(at(), ScriptEvent::WaitClear)]
+    );
 }
 
 #[test]
@@ -380,7 +392,10 @@ fn a_channel_without_a_format_is_jsonl_1_and_its_vars_round_trip() {
     let event = StampedEvent::new(at(), ScriptEvent::WaitClear);
     channel.writer().unwrap().write(&event).unwrap();
     let bytes = std::fs::read(&path).unwrap();
-    assert_eq!(crate::reader(JSONL_1).unwrap().read(&bytes).events, vec![event]);
+    assert_eq!(
+        crate::reader(JSONL_1).unwrap().read(&bytes).events,
+        vec![event]
+    );
 }
 
 #[test]

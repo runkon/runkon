@@ -18,7 +18,10 @@ pub enum EventError {
     #[error("the events file must be an absolute path, not {}", .0.display())]
     NotAbsolute(PathBuf),
     /// The event is over [`EVENT_MAX_BYTES`](crate::EVENT_MAX_BYTES) as written.
-    #[error("the event takes {bytes} bytes, over the limit of {} bytes", crate::EVENT_MAX_BYTES)]
+    #[error(
+        "the event takes {bytes} bytes, over the limit of {} bytes",
+        crate::EVENT_MAX_BYTES
+    )]
     TooLarge {
         /// Its size as written.
         bytes: usize,

@@ -85,9 +85,7 @@ mod format;
 mod jsonl;
 mod model;
 
-pub use channel::{
-    reader, writer_from_env, Channel, EVENTS_FILE_VAR, EVENTS_FORMAT_VAR, FORMATS,
-};
+pub use channel::{reader, writer_from_env, Channel, EVENTS_FILE_VAR, EVENTS_FORMAT_VAR, FORMATS};
 pub use error::EventError;
 pub use format::{
     EventReader, EventWriter, ReadEvents, RejectReason, RejectedEvent, EVENT_MAX_BYTES,
