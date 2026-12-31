@@ -1,5 +1,5 @@
 [workspace]
-members = ["runkon-anthropic", "runkon-flow", "runkon-flow-executors", "runkon-google", "runkon-http", "runkon-notify", "runkon-ops", "runkon-pool", "runkon-queue", "runkon-query-plans", "runkon-runtimes", "runkon-sql-check", "runkon-stats", "runkon-test-support"]
+members = ["runkon-anthropic", "runkon-events", "runkon-flow", "runkon-flow-executors", "runkon-google", "runkon-http", "runkon-notify", "runkon-ops", "runkon-pool", "runkon-queue", "runkon-query-plans", "runkon-runtimes", "runkon-sql-check", "runkon-stats", "runkon-test-support"]
 resolver = "2"
 
 [workspace.package]
@@ -11,6 +11,7 @@ repository = "https://github.com/runkon/runkon"
 # Internal crates, declared once so a release bumps the version here and in
 # [workspace.package] only. Members use `<crate> = { workspace = true }`.
 [workspace.dependencies]
+runkon-events = { path = "runkon-events", version = "0.29.0-alpha" }
 runkon-flow = { path = "runkon-flow", version = "0.29.0-alpha" }
 runkon-flow-executors = { path = "runkon-flow-executors", version = "0.29.0-alpha" }
 runkon-http = { path = "runkon-http", version = "0.29.0-alpha" }

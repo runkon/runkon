@@ -50,6 +50,7 @@ run = "scripts/check-query-plans.sh"
 [path_crates]
 "rust-toolchain.toml" = [
   "runkon-anthropic",
+  "runkon-events",
   "runkon-flow",
   "runkon-flow-executors",
   "runkon-google",
