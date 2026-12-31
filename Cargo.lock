@@ -932,6 +932,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "runkon-events"
+version = "0.29.0-alpha"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "runkon-flow"
 version = "0.29.0-alpha"
 dependencies = [
