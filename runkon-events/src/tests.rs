@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::Path;
 
 use chrono::{DateTime, TimeZone, Utc};
 
@@ -372,7 +372,7 @@ fn the_channel_gives_no_writer_without_a_file_and_refuses_a_relative_one() {
     let relative = Channel::from_vars(Some(OsString::from("events.jsonl")), None).unwrap();
     assert!(matches!(
         relative.writer().err(),
-        Some(EventError::NotAbsolute(path)) if path == PathBuf::from("events.jsonl")
+        Some(EventError::NotAbsolute(path)) if path.as_path() == Path::new("events.jsonl")
     ));
 }
 
