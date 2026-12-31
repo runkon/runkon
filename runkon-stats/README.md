@@ -17,7 +17,7 @@ Every figure is computed when asked for, over a bounded window of history, and n
 | `time_left` | over the runs that reached the current step, the working time from that step to the end, minus the time spent since; or the host's own estimate with too little history |
 | `slow_steps`, `run_pace` | a step or run past `max(p95 × 1.5, 5 min)` of its usual working time, and a running step with no sign of progress for 10 minutes |
 | `rank_run` | where a run's working time and cost lie among the last 50 runs, as a percent |
-| `run_set_times` | for a set of runs the host chooses, and their child runs: when any was running, the waits by kind, the working time and the idle stretches, as intervals and totals |
+| `run_set_times` | for a set of runs the host chooses, and their child runs: when any was running, the waits by kind and the pool waits by pool, the working time and the idle stretches, as intervals and totals |
 
 - **Working time** is the time a run was running minus the time it waited: on a gate a person answers, on an outside source (an automatic gate, an external pool), for a place in a pool, on a usage hold, or failed or stopped until it was resumed. A wait in one parallel branch doesn't count while a sibling works, and each moment counts once. The interval helpers it is built from (`union`, `subtract`, `intersect`, `clip`, `total`) are public.
 - **Samples** are completed runs that aren't dry runs, at most the last 50 ended runs of the workflow and no older than 30 days, optionally of one scope: the runs whose input, such as `project`, has a value. Below 5 samples there is no figure.

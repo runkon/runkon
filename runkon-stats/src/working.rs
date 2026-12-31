@@ -28,6 +28,7 @@ use crate::error::StatsError;
 use crate::history::{HistoryQuery, HistorySource, Scope, WaitKind, WaitRecord};
 use crate::interval::{self, Interval};
 use crate::options::StatsOptions;
+use crate::run_set::PoolWait;
 
 /// Parse a stored time.
 pub(crate) fn parse_time(value: &str) -> Option<DateTime<Utc>> {
@@ -263,6 +264,11 @@ pub(crate) struct Timeline {
     pub waits: BTreeMap<WaitKind, Vec<Interval>>,
     /// The union of every kind in `waits`.
     pub all_waits: Vec<Interval>,
+    /// The pool waits by pool key. Each wait loses the time its pool was held for a usage
+    /// limit; per pool, `longest_ms` is the longest of what is left, and `waits` is the
+    /// union of what is left minus `active`. A pool gets an entry when one of its waits
+    /// has time outside a usage hold, even if steps worked through all of it.
+    pub pool_waits: BTreeMap<String, PoolWait>,
 }
 
 impl Timeline {
@@ -280,6 +286,7 @@ impl Timeline {
 
         let mut raw: BTreeMap<WaitKind, Vec<Interval>> = BTreeMap::new();
         let mut row_waits: HashMap<&str, Vec<Interval>> = HashMap::new();
+        let mut pools: BTreeMap<&str, (Vec<Interval>, Duration)> = BTreeMap::new();
         for wait in &facts.waits {
             let span = wait_interval(wait, &run_ends, now);
             if span.is_empty() {
@@ -290,9 +297,17 @@ impl Timeline {
                 row_waits.entry(step_id).or_default().push(span);
             }
             if wait.kind == WaitKind::Pool {
-                raw.entry(WaitKind::UsageHold)
-                    .or_default()
-                    .extend(holds.within(&wait.detail, span));
+                let held = holds.within(&wait.detail, span);
+                let free = interval::subtract(&[span], &held);
+                raw.entry(WaitKind::UsageHold).or_default().extend(held);
+                let length = interval::total(&free);
+                if length > Duration::zero() {
+                    let (pieces, longest) = pools
+                        .entry(wait.detail.as_str())
+                        .or_insert_with(|| (Vec::new(), Duration::zero()));
+                    pieces.extend(free);
+                    *longest = (*longest).max(length);
+                }
             }
         }
 
@@ -337,10 +352,23 @@ impl Timeline {
             all.extend(net.iter().copied());
             waits.insert(kind, net);
         }
+        let pool_waits = pools
+            .into_iter()
+            .map(|(pool, (pieces, longest))| {
+                let waits = interval::subtract(&pieces, &active);
+                let wait = PoolWait {
+                    wait_ms: millis(interval::total(&waits)),
+                    waits,
+                    longest_ms: millis(longest),
+                };
+                (pool.to_string(), wait)
+            })
+            .collect();
         Self {
             running,
             waits,
             all_waits: interval::union(all),
+            pool_waits,
         }
     }
 
