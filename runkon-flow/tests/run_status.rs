@@ -245,10 +245,35 @@ impl GateResolver for ManualOnly {
     }
 }
 
+/// Like `ManualOnly`, and sends on its channel at each poll. An engine polls its gate
+/// resolver only after it has set the run waiting at the gate, so the first message says
+/// that this engine's own wait is on the run.
+struct SignalsPoll(Mutex<Sender<()>>);
+
+impl GateResolver for SignalsPoll {
+    fn gate_kind(&self) -> runkon_flow::dsl::GateKind {
+        runkon_flow::dsl::GateKind::parse("human_approval")
+    }
+    fn poll(
+        &self,
+        _run_id: &str,
+        _params: &GateParams,
+        _ctx: &dyn RunContext,
+    ) -> Result<GatePoll, EngineError> {
+        // The test stops listening after the first poll; later sends may fail.
+        let _ = self.0.lock().unwrap().send(());
+        Ok(GatePoll::Pending)
+    }
+}
+
 fn engine() -> Arc<FlowEngine> {
+    engine_with(ManualOnly)
+}
+
+fn engine_with(resolver: impl GateResolver + 'static) -> Arc<FlowEngine> {
     Arc::new(
         FlowEngineBuilder::new()
-            .gate_resolver(ManualOnly)
+            .gate_resolver(resolver)
             .build()
             .expect("engine build failed"),
     )
@@ -884,16 +909,23 @@ fn a_takeover_at_a_gate_leaves_one_gate_row(b: Backend) {
         vec![Box::new(Counting(Arc::clone(&count)))],
         fast(),
     );
-    let handle_b = spawn(&engine(), gate_then_after(), state_b, true);
-    wait_until("engine B to wait at the gate", || {
-        let run = b.p.get_run(&run_id).unwrap().unwrap();
-        run.generation != gen_a && run.status == WorkflowRunStatus::Waiting
-    });
+    let (polled_tx, polled_rx) = mpsc::channel();
+    let engine_b = engine_with(SignalsPoll(Mutex::new(polled_tx)));
+    let handle_b = spawn(&engine_b, gate_then_after(), state_b, true);
+    // Wait for B's first poll of its resolver: B polls only after it has set the run
+    // waiting itself. A's earlier wait names the same step and stays on the run until B
+    // sets it running, so the run's status and `waiting_on` can't tell the two waits apart.
+    polled_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("engine B polls its gate");
     let gate = rows(&b, &run_id, "approval");
     assert_eq!(gate.len(), 1, "B reuses the waiting row: {gate:?}");
     assert_eq!(gate[0].id, gate_id);
     assert_eq!(gate[0].status, WorkflowStepStatus::Waiting);
-    let wait = b.p.get_run(&run_id).unwrap().unwrap().waiting_on;
+    let run = b.p.get_run(&run_id).unwrap().unwrap();
+    assert_eq!(run.status, WorkflowRunStatus::Waiting);
+    assert_ne!(run.generation, gen_a, "B holds the lease");
+    let wait = run.waiting_on;
     assert!(
         matches!(&wait, Some(WaitingOn::Person(w)) if w.step_id.as_ref() == Some(&gate_id)),
         "the wait names the same row: {wait:?}"
