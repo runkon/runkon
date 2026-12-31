@@ -12,6 +12,7 @@ Typed events a running script step reports to runkon: how far it is, and that it
 - **The model.** `ScriptEvent` is `Progress { doing, done, total }`, `WaitPerson { message }`, `WaitQuiet { message, until }` or `WaitClear`, and `StampedEvent` adds the time the script reported it. `doing` and `message` lose control characters and are cut to 200 characters. The model has no serde and knows nothing of a format.
 - **The format.** A format is a pair of an `EventWriter` and an `EventReader`, so it can be replaced without a change to the model. The first one is `jsonl-1`.
 - **The channel.** The engine tells a script step where to write through two environment variables, and `writer_from_env()` opens a writer from them.
+- **The command.** `command::run` is the `runkon-event` command, which a host's own binary calls, so scripts in any language send events (`event progress "UI tests" 43 74`, `event wait person …`, `event wait quiet … --until 20m`, `event wait clear`) without writing the format.
 
 The crate depends on no other runkon crate, so a script's helper program can write events without pulling in the engine.
 
@@ -39,6 +40,29 @@ fn main() -> Result<(), runkon_events::EventError> {
 ```
 
 `writer_from_env` gives `None` when `RUNKON_EVENTS_FILE` isn't set, since the program then doesn't run in a script step. The writer opens the file for each event and appends it with a single write, so several processes of one script can write at the same time, on macOS and Linux.
+
+## The command
+
+The host's binary, called through a link named `runkon-event`, runs the command; the engine gives a script step its path in `RUNKON_EVENT`:
+
+```rust,ignore
+if called_as("runkon-event") {
+    std::process::exit(runkon_events::command::run(std::env::args_os().skip(1)));
+}
+```
+
+A script calls it through a function that runs `true` outside a script step:
+
+```sh
+event() { "${RUNKON_EVENT:-true}" "$@"; }
+
+event progress "UI tests" 43 74
+event wait person "Allow access in the dialog on this Mac"
+event wait quiet "CI checks" --until 20m
+event wait clear
+```
+
+It prints nothing on stdout. It exits 0 when the event is sent, outside a script step (no `RUNKON_EVENTS_FILE`), where it does nothing, and when the event is lost (a file it can't write, a format it doesn't know), which it then says on stderr; so `set -e` never stops a script for an event. It exits 2 on wrong use, with the right forms on stderr. `<end>` is a duration from now (`20m`, `1h`, `1h30m`; units `s`, `m`, `h`, `d`) or an RFC 3339 time.
 
 ## The channel
 
