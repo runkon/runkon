@@ -376,6 +376,7 @@ on_every_store!(
     a_paused_queued_run_is_left_to_the_runner,
     the_json_of_a_step_view_has_what_a_script_waits_for,
     a_script_that_waits_for_a_person_is_seen_while_it_runs,
+    the_json_of_a_step_view_says_when_the_progress_last_changed,
 );
 
 // ---------------------------------------------------------------------------------------
@@ -1899,8 +1900,34 @@ impl Setup {
                     generation: run_fixtures::generation(self.runs.as_ref(), run),
                     output_file: None,
                     progress: None,
+                    progress_at: None,
                     last_output_at: None,
                     script_wait: wait,
+                },
+            )
+            .expect("set_step_progress");
+    }
+
+    /// Write `progress`, changed at `progress_at`, and output at `last_output_at` on the
+    /// running step `step` of `run`, as the script executor does.
+    fn set_progress(
+        &self,
+        run: &str,
+        step: &str,
+        progress: Option<runkon_flow::types::StepProgress>,
+        progress_at: Option<DateTime<Utc>>,
+        last_output_at: Option<DateTime<Utc>>,
+    ) {
+        self.runs
+            .set_step_progress(
+                step,
+                runkon_flow::traits::persistence::StepProgressUpdate {
+                    generation: run_fixtures::generation(self.runs.as_ref(), run),
+                    output_file: None,
+                    progress,
+                    progress_at,
+                    last_output_at,
+                    script_wait: None,
                 },
             )
             .expect("set_step_progress");
@@ -2003,6 +2030,63 @@ fn the_json_of_a_step_view_has_what_a_script_waits_for(open: Open) {
     assert!(json.as_object().unwrap().contains_key("script_wait"));
     let back: runkon_ops::StepView = serde_json::from_value(json).unwrap();
     assert_eq!(&back, view);
+}
+
+/// The `progress_at` of a step view's JSON (#525): the time of the last change of a
+/// script's progress, beside a later `last_output_at`; `null` for a script that reported no
+/// progress and for a step that isn't a script. The view reads back from its JSON.
+fn the_json_of_a_step_view_says_when_the_progress_last_changed(open: Open) {
+    let s = open();
+    let run = s.run();
+    let reported = s.running_script_step(&run, "reported");
+    s.set_progress(
+        &run,
+        &reported,
+        Some(runkon_flow::types::StepProgress {
+            doing: "UI tests".into(),
+            done: Some(43),
+            total: Some(74),
+        }),
+        Some(at("2026-12-31T18:02:11Z")),
+        Some(at("2026-12-31T18:09:40Z")),
+    );
+    let silent = s.running_script_step(&run, "silent");
+    s.set_progress(&run, &silent, None, None, Some(at("2026-12-31T18:09:40Z")));
+    let agent = s.insert_step(&run, "agent");
+
+    let detail = s.ops().get(&run, now()).expect("get");
+    let json_of = |id: &str| {
+        let view = detail
+            .steps
+            .iter()
+            .find(|v| v.id == id)
+            .expect("the step's view");
+        serde_json::to_value(view).expect("JSON")
+    };
+    let json = json_of(&reported);
+    assert_eq!(
+        json["progress"],
+        serde_json::json!({ "doing": "UI tests", "done": 43, "total": 74 })
+    );
+    let progress_at = json["progress_at"].as_str().expect("progress_at is a time");
+    assert_eq!(at(progress_at), at("2026-12-31T18:02:11Z"));
+    let last_output_at = json["last_output_at"].as_str().expect("a time");
+    assert_eq!(at(last_output_at), at("2026-12-31T18:09:40Z"));
+
+    let json = json_of(&silent);
+    assert_eq!(json["progress"], serde_json::Value::Null);
+    assert_eq!(json["progress_at"], serde_json::Value::Null);
+    assert!(json.as_object().unwrap().contains_key("progress_at"));
+    let json = json_of(&agent);
+    assert_eq!(json["progress_at"], serde_json::Value::Null);
+    assert!(json.as_object().unwrap().contains_key("progress_at"));
+
+    for step in [&reported, &silent, &agent] {
+        let view = detail.steps.iter().find(|v| &v.id == step).unwrap();
+        let back: runkon_ops::StepView =
+            serde_json::from_value(serde_json::to_value(view).unwrap()).unwrap();
+        assert_eq!(&back, view);
+    }
 }
 
 /// A real run of a script step that waits for a person: while the script runs, `RunOps`

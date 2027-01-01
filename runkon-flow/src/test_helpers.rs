@@ -1943,6 +1943,22 @@ macro_rules! step_progress_contract_tests {
             fn terminal_update_clears_script_wait() {
                 c::terminal_update_clears_script_wait(&$fresh);
             }
+            #[test]
+            fn progress_at_reads_back_while_running() {
+                c::progress_at_reads_back_while_running(&$fresh);
+            }
+            #[test]
+            fn progress_at_none_clears_it() {
+                c::progress_at_none_clears_it(&$fresh);
+            }
+            #[test]
+            fn starting_update_clears_progress_at() {
+                c::starting_update_clears_progress_at(&$fresh);
+            }
+            #[test]
+            fn terminal_update_keeps_progress_at() {
+                c::terminal_update_keeps_progress_at(&$fresh);
+            }
         }
     };
 }
@@ -2005,11 +2021,18 @@ pub(crate) mod step_progress_contract {
         chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
     }
 
+    /// The `progress_at` that [`update`] writes with output at `secs`: a time of its own,
+    /// so a store that mixed it up with `last_output_at` is seen.
+    fn changed_at(secs: i64) -> chrono::DateTime<chrono::Utc> {
+        at(secs - 1_000)
+    }
+
     fn update(gen: i64, doing: &str, done: u64, secs: i64) -> StepProgressUpdate {
         StepProgressUpdate {
             generation: gen,
             output_file: Some(format!("/logs/{doing}.log")),
             progress: Some(progress(doing, done)),
+            progress_at: Some(changed_at(secs)),
             last_output_at: Some(at(secs)),
             script_wait: None,
         }
@@ -2049,6 +2072,14 @@ pub(crate) mod step_progress_contract {
         })
     }
 
+    fn stored_progress_at(row: &WorkflowRunStep) -> Option<chrono::DateTime<chrono::Utc>> {
+        row.progress_at.as_deref().map(|t| {
+            chrono::DateTime::parse_from_rfc3339(t)
+                .unwrap()
+                .with_timezone(&chrono::Utc)
+        })
+    }
+
     pub(crate) fn progress_reads_back_while_running(p: &dyn WorkflowPersistence) {
         let (run_id, step_id, gen) = running_step(p);
         assert_eq!(step(p, &run_id, &step_id).progress, None);
@@ -2078,6 +2109,7 @@ pub(crate) mod step_progress_contract {
                 generation: gen,
                 output_file: None,
                 progress: None,
+                progress_at: None,
                 last_output_at: None,
                 script_wait: None,
             },
@@ -2085,6 +2117,7 @@ pub(crate) mod step_progress_contract {
         .unwrap();
         let row = step(p, &run_id, &step_id);
         assert_eq!(row.progress, None);
+        assert_eq!(row.progress_at, None);
         assert_eq!(row.last_output_at, None);
         assert_eq!(row.output_file, None);
     }
@@ -2138,6 +2171,7 @@ pub(crate) mod step_progress_contract {
         .unwrap();
         let row = step(p, &run_id, &step_id);
         assert_eq!(row.progress, None);
+        assert_eq!(row.progress_at, None);
         assert_eq!(row.last_output_at, None);
     }
 
@@ -2154,6 +2188,7 @@ pub(crate) mod step_progress_contract {
         let row = step(p, &run_id, &step_id);
         assert_eq!(row.status, WorkflowStepStatus::Completed);
         assert_eq!(row.progress, Some(progress("build", 3)));
+        assert_eq!(stored_progress_at(&row), Some(changed_at(1)));
         assert_eq!(stored_time(&row), Some(at(1)));
     }
 
@@ -2218,5 +2253,83 @@ pub(crate) mod step_progress_contract {
         assert_eq!(row.status, WorkflowStepStatus::Completed);
         assert_eq!(row.script_wait, None);
         assert_eq!(row.progress, Some(progress("build", 3)), "progress stays");
+    }
+
+    pub(crate) fn progress_at_reads_back_while_running(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        assert_eq!(step(p, &run_id, &step_id).progress_at, None);
+        p.set_step_progress(&step_id, update(gen, "build", 3, 1))
+            .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(stored_progress_at(&row), Some(changed_at(1)));
+        assert_eq!(stored_time(&row), Some(at(1)), "a column of its own");
+        p.set_step_progress(&step_id, update(gen, "test", 7, 2))
+            .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(stored_progress_at(&row), Some(changed_at(2)), "replaced");
+    }
+
+    pub(crate) fn progress_at_none_clears_it(p: &dyn WorkflowPersistence) {
+        let (run_id, step_id, gen) = running_step(p);
+        p.set_step_progress(&step_id, update(gen, "build", 3, 1))
+            .unwrap();
+        p.set_step_progress(
+            &step_id,
+            StepProgressUpdate {
+                progress_at: None,
+                ..update(gen, "build", 3, 2)
+            },
+        )
+        .unwrap();
+        let row = step(p, &run_id, &step_id);
+        assert_eq!(row.progress_at, None);
+        assert_eq!(row.progress, Some(progress("build", 3)));
+        assert_eq!(stored_time(&row), Some(at(2)));
+    }
+
+    /// A retry's attempt and a resumed step start with an update to `running` (or
+    /// `waiting`, for a gate): either clears `progress_at`.
+    pub(crate) fn starting_update_clears_progress_at(p: &dyn WorkflowPersistence) {
+        for status in [WorkflowStepStatus::Running, WorkflowStepStatus::Waiting] {
+            let (run_id, step_id, gen) = running_step(p);
+            p.set_step_progress(&step_id, update(gen, "build", 3, 1))
+                .unwrap();
+            assert!(step(p, &run_id, &step_id).progress_at.is_some());
+            p.update_step(
+                &step_id,
+                status_update(gen, status.clone()),
+                chrono::Utc::now(),
+            )
+            .unwrap();
+            let row = step(p, &run_id, &step_id);
+            assert_eq!(row.status, status);
+            assert_eq!(row.progress_at, None, "{status:?}");
+        }
+    }
+
+    /// A step that ended keeps the `progress_at` of its last progress.
+    pub(crate) fn terminal_update_keeps_progress_at(p: &dyn WorkflowPersistence) {
+        for status in [
+            WorkflowStepStatus::Completed,
+            WorkflowStepStatus::Failed,
+            WorkflowStepStatus::TimedOut,
+        ] {
+            let (run_id, step_id, gen) = running_step(p);
+            p.set_step_progress(&step_id, update(gen, "build", 3, 1))
+                .unwrap();
+            p.update_step(
+                &step_id,
+                status_update(gen, status.clone()),
+                chrono::Utc::now(),
+            )
+            .unwrap();
+            let row = step(p, &run_id, &step_id);
+            assert_eq!(row.status, status);
+            assert_eq!(
+                stored_progress_at(&row),
+                Some(changed_at(1)),
+                "{status:?}"
+            );
+        }
     }
 }

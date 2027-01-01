@@ -454,8 +454,14 @@ struct LiveState {
 }
 
 impl LiveState {
-    fn progress_changed(&mut self, progress: StepProgress) {
+    /// Take in `progress`, which the engine got at `now`. `progress_at` moves to `now` only
+    /// when it differs from the progress before in `doing`, `done` or `total`; the counters
+    /// count every one, the same progress again included.
+    fn progress_changed(&mut self, progress: StepProgress, now: DateTime<Utc>) {
         self.changes += 1;
+        if self.seen.progress.as_ref() != Some(&progress) {
+            self.seen.progress_at = Some(now);
+        }
         self.seen.progress = Some(progress);
         self.seen.progress_seq += 1;
         self.seen.progress_change = self.changes;
@@ -476,6 +482,9 @@ pub(super) struct LiveSnapshot {
     /// Counts chunks with output, so the monitor can tell that something changed.
     pub output_seq: u64,
     pub progress: Option<StepProgress>,
+    /// When `progress` last changed, by the engine's clock: the same progress again leaves
+    /// it, and the `at` of a progress event is never read.
+    pub progress_at: Option<DateTime<Utc>>,
     /// Counts progress lines and progress events, so the monitor can tell new progress
     /// from old.
     pub progress_seq: u64,
@@ -517,21 +526,39 @@ impl LiveOutput {
     /// Record what a reader got from one read: `had_output` when the read returned bytes.
     /// Doesn't wake the monitor or touch the file: the monitor picks it up on its next tick.
     pub(super) fn record(&self, stream: StreamKind, had_output: bool, filtered: Filtered) {
+        self.record_at(stream, had_output, filtered, Utc::now());
+    }
+
+    /// [`record`](Self::record) at `now`: a progress line and the output it came with get
+    /// the same instant.
+    fn record_at(
+        &self,
+        stream: StreamKind,
+        had_output: bool,
+        filtered: Filtered,
+        now: DateTime<Utc>,
+    ) {
         let mut s = self.lock();
         if had_output {
-            s.seen.last_output_at = Some(Utc::now());
+            s.seen.last_output_at = Some(now);
             s.seen.output_seq += 1;
         }
         if let Some(progress) = filtered.progress {
-            s.progress_changed(progress);
+            s.progress_changed(progress, now);
         }
         s.log.append(stream, &filtered.log);
     }
 
     /// Record progress the script reported with an event. It replaces the progress of a
-    /// `<<<PROGRESS>>>` line as a newer line does: the newest the engine sees wins.
+    /// `<<<PROGRESS>>>` line as a newer line does: the newest the engine sees wins. The
+    /// time is the engine's, never the event's own `at`.
     pub(super) fn record_progress(&self, progress: StepProgress) {
-        self.lock().progress_changed(progress);
+        self.record_progress_at(progress, Utc::now());
+    }
+
+    /// [`record_progress`](Self::record_progress) at `now`.
+    fn record_progress_at(&self, progress: StepProgress, now: DateTime<Utc>) {
+        self.lock().progress_changed(progress, now);
     }
 
     /// Record what the script says it waits for; `None` ends the wait. The same wait
@@ -983,5 +1010,124 @@ mod tests {
         live.set_wait(None);
         let snap = live.snapshot();
         assert!(snap.progress_change < snap.wait_change);
+    }
+
+    fn t(secs: i64) -> DateTime<Utc> {
+        chrono::DateTime::from_timestamp(1_800_000_000 + secs, 0).unwrap()
+    }
+
+    /// One read of a progress line, at `secs`.
+    fn line_at(live: &LiveOutput, p: StepProgress, secs: i64) {
+        live.record_at(
+            StreamKind::Stdout,
+            true,
+            Filtered {
+                progress: Some(p),
+                ..Filtered::default()
+            },
+            t(secs),
+        );
+    }
+
+    /// One read of ordinary output, at `secs`.
+    fn output_at(live: &LiveOutput, secs: i64) {
+        live.record_at(
+            StreamKind::Stdout,
+            true,
+            Filtered {
+                log: b"still running\n".to_vec(),
+                tail: b"still running\n".to_vec(),
+                ..Filtered::default()
+            },
+            t(secs),
+        );
+    }
+
+    #[test]
+    fn a_progress_line_gives_progress_at_the_time_of_its_read() {
+        let live = LiveOutput::new(None, 2);
+        line_at(&live, progress("UI tests", Some(43), Some(74)), 1);
+        let snap = live.snapshot();
+        assert_eq!(snap.progress_at, Some(t(1)));
+        assert_eq!(snap.last_output_at, Some(t(1)), "the same instant");
+    }
+
+    #[test]
+    fn output_alone_moves_last_output_at_and_leaves_progress_at() {
+        let live = LiveOutput::new(None, 2);
+        line_at(&live, progress("UI tests", Some(43), Some(74)), 1);
+        output_at(&live, 5);
+        output_at(&live, 9);
+        let snap = live.snapshot();
+        assert_eq!(snap.last_output_at, Some(t(9)));
+        assert_eq!(snap.progress_at, Some(t(1)));
+        assert_eq!(snap.progress, Some(progress("UI tests", Some(43), Some(74))));
+    }
+
+    #[test]
+    fn the_same_progress_line_again_leaves_progress_at() {
+        let live = LiveOutput::new(None, 2);
+        line_at(&live, progress("UI tests", Some(43), Some(74)), 1);
+        line_at(&live, progress("UI tests", Some(43), Some(74)), 5);
+        let snap = live.snapshot();
+        assert_eq!(snap.progress_at, Some(t(1)));
+        assert_eq!(snap.last_output_at, Some(t(5)));
+        assert_eq!(snap.progress_seq, 2, "each line is still counted");
+    }
+
+    #[test]
+    fn the_same_progress_event_again_leaves_progress_at() {
+        let live = LiveOutput::new(None, 2);
+        live.record_progress_at(progress("UI tests", Some(43), Some(74)), t(1));
+        live.record_progress_at(progress("UI tests", Some(43), Some(74)), t(5));
+        assert_eq!(live.snapshot().progress_at, Some(t(1)));
+        // An event with the progress of the line before it changes nothing either.
+        line_at(&live, progress("build", None, None), 7);
+        live.record_progress_at(progress("build", None, None), t(9));
+        assert_eq!(live.snapshot().progress_at, Some(t(7)));
+    }
+
+    #[test]
+    fn a_change_of_only_doing_done_or_total_moves_progress_at() {
+        let base = progress("UI tests", Some(43), Some(74));
+        let changes = [
+            progress("lint", Some(43), Some(74)),
+            progress("UI tests", Some(44), Some(74)),
+            progress("UI tests", Some(43), Some(75)),
+            progress("UI tests", None, Some(74)),
+            progress("UI tests", Some(43), None),
+        ];
+        for changed in changes {
+            // As a line.
+            let live = LiveOutput::new(None, 2);
+            line_at(&live, base.clone(), 1);
+            line_at(&live, changed.clone(), 5);
+            assert_eq!(live.snapshot().progress_at, Some(t(5)), "line {changed:?}");
+            // As an event.
+            let live = LiveOutput::new(None, 2);
+            live.record_progress_at(base.clone(), t(1));
+            live.record_progress_at(changed.clone(), t(5));
+            assert_eq!(live.snapshot().progress_at, Some(t(5)), "event {changed:?}");
+        }
+    }
+
+    #[test]
+    fn a_progress_event_gets_the_engines_time() {
+        let live = LiveOutput::new(None, 2);
+        let before = Utc::now();
+        live.record_progress(progress("UI tests", Some(1), Some(2)));
+        let after = Utc::now();
+        let at = live.snapshot().progress_at.expect("a time");
+        assert!(before <= at && at <= after, "{before} <= {at} <= {after}");
+    }
+
+    #[test]
+    fn without_progress_progress_at_is_none() {
+        let live = LiveOutput::new(None, 2);
+        assert_eq!(live.snapshot().progress_at, None);
+        output_at(&live, 1);
+        let snap = live.snapshot();
+        assert_eq!(snap.progress_at, None);
+        assert_eq!(snap.last_output_at, Some(t(1)));
     }
 }

@@ -731,6 +731,13 @@ runkon_pool::__schema_twin! {
         /// Display only: no condition, marker, output or retry reads it. A retry's row, and a
         /// row reopened on resume, start without one; a step that ended keeps its last value.
         pub progress: Option<StepProgress>,
+        /// When `progress` last changed, RFC 3339. `None` for a script that reported none.
+        /// The engine's time when it took in a progress that differs from the one before in
+        /// `doing`, `done` or `total`, from a progress line or a progress event; the same
+        /// progress again leaves it, and an event's own `at` is never read. Written with
+        /// `progress` and cleared like it: a retry's row, and a row reopened on resume, start
+        /// without one; a step that ended keeps its last value.
+        pub progress_at: Option<String>,
         /// When a script step last printed anything (RFC 3339), written with `progress` at
         /// most once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the
         /// step runs. Cleared like `progress`.

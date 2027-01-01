@@ -406,6 +406,7 @@ impl Fx {
                         generation,
                         output_file: None,
                         progress: None,
+                        progress_at: None,
                         last_output_at: Some(self.at(last)),
                         script_wait: None,
                     },
