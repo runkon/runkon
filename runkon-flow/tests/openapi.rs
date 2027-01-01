@@ -98,7 +98,10 @@ fn the_tagged_enums_are_named_variants_with_a_discriminator() {
         &api,
         "StepFailureCause",
         "kind",
-        &[("turn_limit", "StepFailureCauseTurnLimit")],
+        &[
+            ("turn_limit", "StepFailureCauseTurnLimit"),
+            ("signal", "StepFailureCauseSignal"),
+        ],
     );
     assert_named_variants(
         &api,
@@ -211,6 +214,12 @@ fn the_json_of_every_step_failure_cause_is_as_before() {
             limit: 40,
         },
         json!({ "kind": "turn_limit", "turns": 40, "limit": 40 }),
+    );
+    assert_wire(
+        &api(),
+        "StepFailureCause",
+        &StepFailureCause::Signal { signal: 15 },
+        json!({ "kind": "signal", "signal": 15 }),
     );
 }
 

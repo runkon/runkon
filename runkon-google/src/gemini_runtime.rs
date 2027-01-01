@@ -18,7 +18,9 @@ use runkon_runtimes::headless::{
 use runkon_runtimes::permission::PermissionMode;
 use runkon_runtimes::process_utils;
 use runkon_runtimes::run::RunHandle;
-use runkon_runtimes::runtime::{fail_turn_cap, AgentRuntime, PollError, RuntimeRequest};
+use runkon_runtimes::runtime::{
+    fail_turn_cap, signalled_no_result, AgentRuntime, PollError, RuntimeRequest,
+};
 use runkon_runtimes::tracker::{RunEventSink, RunTracker, RuntimeEvent};
 
 /// Per-spawn data passed to the injected argv builder.
@@ -398,13 +400,13 @@ fn poll_unix(
 
     let stall_threshold = rt.options.stall_threshold;
     let max_turns = rt.options.max_turns;
-    let (stderr_pipe, stdout_pipe, finish) = handle.into_stderr_drain_parts();
+    let (stderr_pipe, stdout_pipe, mut exit) = handle.into_status_drain_parts();
 
     let run_id_owned = run_id.to_string();
     let capture = Arc::new(TerminalEventCapture::new(event_sink.clone()));
     let capture_for_drain = capture.clone();
     let log_path_for_resolve = log_path.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<DrainOutcome>();
+    let (tx, rx) = std::sync::mpsc::channel::<(DrainOutcome, Option<i32>)>();
 
     let stderr_run_id = run_id.to_string();
     std::thread::spawn(move || {
@@ -433,9 +435,11 @@ fn poll_unix(
             max_turns,
             GeminiLineEventParser::default(),
         );
-        let _ = tx.send(outcome);
-        process_utils::cancel_subprocess(pid);
-        finish();
+        // An end with no result: read how the agent exited before its group is killed,
+        // or every end would look like the SIGTERM sent below.
+        let signal = runkon_runtimes::headless::no_result_signal(outcome, &mut exit);
+        let _ = tx.send((outcome, signal));
+        exit.finish();
     });
 
     let abort_poll = |reason: &str| {
@@ -446,9 +450,9 @@ fn poll_unix(
     };
 
     let start = std::time::Instant::now();
-    let drain_outcome = loop {
+    let (drain_outcome, signal) = loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(outcome) => break outcome,
+            Ok(received) => break received,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(flag) = shutdown {
                     if flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -458,15 +462,27 @@ fn poll_unix(
                 }
                 if start.elapsed() > step_timeout {
                     abort_poll("step timeout reached");
-                    break DrainOutcome::NoResult;
+                    break (DrainOutcome::NoResult, None);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 tracing::warn!("GeminiRuntime: drain thread disconnected for run {run_id}");
-                break DrainOutcome::NoResult;
+                break (DrainOutcome::NoResult, None);
             }
         }
     };
+
+    // The agent's process died of a signal a shutdown sends, before any result.
+    if let Some(err) = signalled_no_result(
+        drain_outcome,
+        signal,
+        tracker.as_ref(),
+        event_sink.as_ref(),
+        run_id,
+        "GeminiRuntime",
+    ) {
+        return Err(err);
+    }
 
     match drain_outcome {
         DrainOutcome::Completed => resolve_completed_run(
@@ -1052,6 +1068,29 @@ mod tests {
             "expected TurnCapReached {{ turns: 3, limit: 3 }}, got: {err:?}"
         );
         assert_eq!(err.to_string(), "turn_cap_reached: 3 turns");
+    }
+
+    /// An agent whose process dies of SIGTERM before a result is reported as ended by
+    /// the signal, not as an ordinary end without a result.
+    #[cfg(unix)]
+    #[test]
+    fn poll_returns_signalled_when_sigterm_ends_the_agent() {
+        let runtime = make_runtime(None, None);
+        let handle = runkon_runtimes::test_support::spawn_sh_headless(
+            r#"echo '{"type":"init"}'; kill -TERM $$"#,
+        );
+        *runtime.handle.lock().unwrap() = Some(handle);
+        *runtime.tracker.lock().unwrap() = Some(Arc::new(NoopTracker));
+        *runtime.event_sink.lock().unwrap() = Some(Arc::new(NoopEventSink));
+        *runtime.runtime_name.lock().unwrap() = Some("gemini".to_string());
+
+        let result = runtime.poll("sigterm-run", None, Duration::from_secs(30));
+        let err = result.expect_err("a signal end is an error");
+        assert!(
+            // 15 is SIGTERM on Linux and macOS.
+            matches!(err, PollError::Signalled { signal: 15 }),
+            "expected Signalled(SIGTERM), got: {err:?}"
+        );
     }
 
     /// Verify --resume <id> appears in spawned argv.

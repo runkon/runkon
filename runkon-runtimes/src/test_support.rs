@@ -84,3 +84,21 @@ pub fn drain_with_cap<L: AsRef<str>>(
     let _ = std::fs::remove_file(&log_file);
     (outcome, sink)
 }
+
+/// A headless agent handle over `sh -c body`, in a process group of its own as a real
+/// agent has, with piped stdout and stderr. For a runtime's test of how its poll treats
+/// the way the agent's process ends, such as `kill -TERM $$` after a line of output.
+#[cfg(unix)]
+pub fn spawn_sh_headless(body: &str) -> crate::headless::HeadlessHandle {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let child = std::process::Command::new("sh")
+        .args(["-c", body])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("sh must be available");
+    crate::headless::HeadlessHandle::from_child(child).expect("HeadlessHandle from_child failed")
+}

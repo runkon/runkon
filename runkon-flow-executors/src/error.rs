@@ -65,9 +65,22 @@ pub enum AgentError {
         /// The turn limit in effect.
         limit: u32,
     },
+    /// The agent's process was ended by SIGTERM, SIGINT or SIGHUP without a result: the
+    /// runtime returned `PollError::Signalled`, for the run or for an output correction
+    /// run. Maybe a shutdown that stops the host too, so the engine waits before it
+    /// records the step ([`StepFailureCause::Signal`]).
+    #[error("agent was ended by signal {signal} ({}) without result", signal_name(*signal))]
+    Signal {
+        /// The signal number (15 for SIGTERM).
+        signal: i32,
+    },
     /// Any other failure: spawn, poll, runtime, API call, a failed correction run.
     #[error("{0}")]
     Other(String),
+}
+
+fn signal_name(signal: i32) -> &'static str {
+    runkon_runtimes::process_utils::signal_name(signal)
 }
 
 fn correction_suffix(attempts: u32) -> String {
@@ -83,29 +96,33 @@ impl AgentError {
     pub fn output_error(&self) -> Option<&OutputError> {
         match self {
             AgentError::Output { error, .. } => Some(error),
-            AgentError::TurnLimit { .. } | AgentError::Other(_) => None,
+            AgentError::TurnLimit { .. } | AgentError::Signal { .. } | AgentError::Other(_) => None,
         }
     }
 
     /// The structured cause the engine stores with the failed step, when this failure has
-    /// one: [`StepFailureCause::TurnLimit`] for [`AgentError::TurnLimit`].
+    /// one: [`StepFailureCause::TurnLimit`] for [`AgentError::TurnLimit`], and
+    /// [`StepFailureCause::Signal`] for [`AgentError::Signal`].
     pub fn failure_cause(&self) -> Option<StepFailureCause> {
         match self {
             AgentError::TurnLimit { turns, limit } => Some(StepFailureCause::TurnLimit {
                 turns: *turns,
                 limit: *limit,
             }),
+            AgentError::Signal { signal } => Some(StepFailureCause::Signal { signal: *signal }),
             AgentError::Output { .. } | AgentError::Other(_) => None,
         }
     }
 }
 
-/// Map a `poll` error to the executor's error: a stop at the turn limit keeps its cause,
-/// a shutdown and every other error become [`AgentError::Other`] with their text.
+/// Map a `poll` error to the executor's error: a stop at the turn limit and an end by a
+/// signal keep their cause, a shutdown and every other error become [`AgentError::Other`]
+/// with their text.
 impl From<PollError> for AgentError {
     fn from(e: PollError) -> Self {
         match e {
             PollError::TurnCapReached { turns, limit } => AgentError::TurnLimit { turns, limit },
+            PollError::Signalled { signal } => AgentError::Signal { signal },
             other => AgentError::Other(other.to_string()),
         }
     }
@@ -116,7 +133,9 @@ impl From<PollError> for AgentError {
 ///
 /// [`AgentError::TurnLimit`] becomes [`EngineError::StepFailed`] with its text and
 /// [`StepFailureCause::TurnLimit`], so the engine stores the cause on the failed step and
-/// retries the stop once in a row at most. Every other variant becomes
+/// retries the stop once in a row at most. [`AgentError::Signal`] becomes
+/// [`EngineError::StepFailed`] with [`StepFailureCause::Signal`], which the engine waits
+/// for before it records the step. Every other variant becomes
 /// [`EngineError::Workflow`] with the error's text, an ordinary failure.
 impl From<AgentError> for EngineError {
     fn from(e: AgentError) -> Self {
@@ -236,6 +255,31 @@ mod tests {
             AgentError::from(PollError::Failed("stall_timeout: no events for 5s".into())),
             AgentError::Other("stall_timeout: no events for 5s".into())
         );
+    }
+
+    #[test]
+    fn a_poll_signal_end_becomes_a_step_failure_with_its_cause() {
+        let e = AgentError::from(PollError::Signalled { signal: 15 });
+        assert_eq!(e, AgentError::Signal { signal: 15 });
+        assert!(e.output_error().is_none());
+        assert_eq!(
+            e.failure_cause(),
+            Some(StepFailureCause::Signal { signal: 15 })
+        );
+        let err = EngineError::from(e);
+        match err {
+            EngineError::StepFailed {
+                ref message,
+                ref cause,
+            } => {
+                assert_eq!(
+                    message,
+                    "agent was ended by signal 15 (SIGTERM) without result"
+                );
+                assert_eq!(cause, &StepFailureCause::Signal { signal: 15 });
+            }
+            ref other => panic!("expected StepFailed, got {other:?}"),
+        }
     }
 
     #[test]
