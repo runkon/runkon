@@ -788,6 +788,18 @@ runkon_pool::__schema_twin! {
             /// so the cause keeps its shape if a runtime counts differently.
             limit: u32,
         },
+        /// The agent's process was ended by SIGTERM, SIGINT or SIGHUP without a result, as
+        /// far as its runtime can tell, for example `{"kind":"signal","signal":15}`.
+        ///
+        /// Such an end may come from a shutdown that stops the engine too, so the engine
+        /// waits 10 seconds before it records the step. An engine stopped in that time
+        /// leaves the step `running`, and the run is resumed from it; an engine still
+        /// there records the step as failed with this cause. A cancel of the run is not
+        /// waited for.
+        Signal {
+            /// The signal number, as the operating system gives it (15 for SIGTERM).
+            signal: i32,
+        },
     }
 }
 
@@ -941,6 +953,11 @@ pub struct WorkflowExecConfig {
     /// Such a run ends cancelled with `CancellationReason::EngineShutdown`, which is final:
     /// it can't be resumed. To resume a run at its gate after a restart, don't set the flag
     /// for that run. A script step that runs doesn't see the flag.
+    ///
+    /// A step whose process a signal ended (SIGTERM, SIGINT or SIGHUP, a script's exit 143,
+    /// 130 or 129, or [`StepFailureCause::Signal`] from an agent) is recorded only after a
+    /// 10-second wait that doesn't read this flag, so an engine whose process the same
+    /// shutdown stops leaves the step `running` for a resume.
     ///
     /// The engine only reads the flag, so runs may share it. To stop an executor when a run
     /// is cancelled or loses its lease, the engine calls `ActionExecutor::cancel`.

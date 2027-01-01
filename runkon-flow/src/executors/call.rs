@@ -372,6 +372,18 @@ fn execute_call_inner(
             }
         }
 
+        // An agent a signal ended may have been stopped by a shutdown that stops the engine
+        // too: wait before recording anything, so an engine stopped in that time leaves the
+        // step running for a resume. A run already cancelled is recorded at once below, as
+        // is a cancel that comes during the wait.
+        super::wait_after_signal_end_of(
+            &state.cancellation,
+            state.persistence.as_ref(),
+            &state.workflow_run_id,
+            &format!("Step '{agent_label}'"),
+            &dispatch_result,
+        );
+
         // A cancelled run starts no retry and no `on_fail`, and an attempt that finished
         // after the cancel isn't recorded `completed`. The store is read here with no
         // throttle: a host's cancel reaches the engine through it, and the agent it killed

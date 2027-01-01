@@ -72,6 +72,31 @@ impl HeadlessHandle {
         (stdout, finish)
     }
 
+    /// Like [`into_stderr_drain_parts`](Self::into_stderr_drain_parts), but the child comes
+    /// back as a [`HeadlessExit`], which can read its exit status before its process group
+    /// is stopped. A runtime uses it to tell an agent that a signal ended from one that
+    /// exited on its own ([`crate::process_utils::shutdown_signal`]).
+    pub fn into_status_drain_parts(
+        mut self,
+    ) -> (
+        std::process::ChildStderr,
+        std::process::ChildStdout,
+        HeadlessExit,
+    ) {
+        let stderr = self.stderr.take().expect("stderr already taken");
+        let stdout = self.stdout.take().expect("stdout already taken");
+        let child = self.child.take().expect("child already taken");
+        (
+            stderr,
+            stdout,
+            HeadlessExit {
+                pid: self.pid,
+                child: Some(child),
+                status: None,
+            },
+        )
+    }
+
     pub fn abort(mut self) {
         self.cleanup();
     }
@@ -89,6 +114,79 @@ impl HeadlessHandle {
 
 #[cfg(unix)]
 impl Drop for HeadlessHandle {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// A headless agent's process while its output is drained, from
+/// [`HeadlessHandle::into_status_drain_parts`]. [`status_within`](Self::status_within)
+/// reads how it ended without killing it; [`finish`](Self::finish) (or a drop) then stops
+/// its whole process group and reaps it.
+#[cfg(unix)]
+pub struct HeadlessExit {
+    pid: u32,
+    child: Option<std::process::Child>,
+    status: Option<std::process::ExitStatus>,
+}
+
+#[cfg(unix)]
+impl HeadlessExit {
+    /// The process's exit status, waiting up to `bound` for it to exit. `None` when it is
+    /// still running then, or its status can't be read. Reaps the process once it exited;
+    /// the processes it left in its group are stopped by [`finish`](Self::finish).
+    pub fn status_within(
+        &mut self,
+        bound: std::time::Duration,
+    ) -> Option<std::process::ExitStatus> {
+        if self.status.is_some() {
+            return self.status;
+        }
+        let child = self.child.as_mut()?;
+        let deadline = std::time::Instant::now() + bound;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.status = Some(status);
+                    return self.status;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        "headless: failed to read the exit status of {}: {e}",
+                        self.pid
+                    );
+                    return None;
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Stop the process's whole group (SIGTERM, then SIGKILL after a grace) and reap it.
+    pub fn finish(mut self) {
+        self.cleanup();
+    }
+
+    fn cleanup(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        if self.status.is_some() {
+            // Already reaped: stop what it left behind in its group.
+            crate::process_utils::stop_process_group(self.pid, std::time::Duration::from_secs(5));
+        } else {
+            crate::process_utils::cancel_subprocess(self.pid);
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HeadlessExit {
     fn drop(&mut self) {
         self.cleanup();
     }
@@ -138,6 +236,25 @@ pub enum DrainOutcome {
     /// cap n, the number of whole turns the agent was given.
     /// The subprocess was NOT killed here; the caller is responsible.
     TurnCapReached(u32),
+}
+
+/// How long a runtime waits for an agent's exit status once its output ended with no
+/// result ([`no_result_signal`]). The agent usually exits as its stdout closes.
+pub const NO_RESULT_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The signal a shutdown sends (SIGTERM, SIGINT or SIGHUP) that ended the agent, when its
+/// drain ended with [`DrainOutcome::NoResult`]: read from its exit status, waiting up to
+/// [`NO_RESULT_EXIT_WAIT`] for it. `None` for any other outcome, which reads nothing, and
+/// for an agent that exited with a code or is still running. Call it before the agent's
+/// group is stopped, or the stop's own SIGTERM is what it reads.
+#[cfg(unix)]
+pub fn no_result_signal(outcome: DrainOutcome, exit: &mut HeadlessExit) -> Option<i32> {
+    if outcome != DrainOutcome::NoResult {
+        return None;
+    }
+    exit.status_within(NO_RESULT_EXIT_WAIT)
+        .as_ref()
+        .and_then(crate::process_utils::shutdown_signal)
 }
 
 /// Classifies a parsed JSON line from a headless agent's stdout stream into a
@@ -615,6 +732,42 @@ mod tests {
         finish();
         assert_eq!(output, "[]");
         assert_stdin_untouched_and_report();
+    }
+
+    /// Spawn `/bin/sh -c script`, drain its stdout to EOF, and return the signal a
+    /// shutdown sends that its exit status reports, if any.
+    #[cfg(unix)]
+    fn shutdown_signal_of(script: &'static str) -> Option<i32> {
+        use std::io::Read;
+        let args: Vec<std::borrow::Cow<'static, str>> = vec![
+            std::borrow::Cow::Borrowed("-c"),
+            std::borrow::Cow::Borrowed(script),
+        ];
+        let handle = super::spawn_headless(
+            &args,
+            std::path::Path::new("/tmp"),
+            "/bin/sh",
+            &std::collections::HashMap::new(),
+        )
+        .unwrap();
+        let (_stderr, mut stdout, mut exit) = handle.into_status_drain_parts();
+        let mut output = String::new();
+        stdout.read_to_string(&mut output).unwrap();
+        let status = exit.status_within(std::time::Duration::from_secs(10));
+        exit.finish();
+        status
+            .as_ref()
+            .and_then(crate::process_utils::shutdown_signal)
+    }
+
+    /// The exit status read before the group is stopped says the agent died of SIGTERM,
+    /// and an agent that exits on its own isn't reported as signalled.
+    #[cfg(unix)]
+    #[test]
+    fn status_drain_parts_read_a_sigterm_end_before_stopping_the_group() {
+        assert_eq!(shutdown_signal_of("kill -TERM $$"), Some(libc::SIGTERM));
+        assert_eq!(shutdown_signal_of("exit 1"), None);
+        assert_eq!(shutdown_signal_of("echo done"), None);
     }
 
     /// Env var injected via the `env` map must be visible in the child process.

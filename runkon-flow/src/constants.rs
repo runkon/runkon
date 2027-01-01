@@ -51,6 +51,11 @@ pub const PROGRESS_MARKER: &str = "<<<PROGRESS>>>";
 /// the previous write.
 pub const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the engine waits after a step was ended by SIGTERM, SIGINT or SIGHUP (or a
+/// script exited 143, 130 or 129) before it records the step. A shutdown that stopped the
+/// step stops the engine in that time too, and the step stays `running` for a resume.
+pub(crate) const SIGNAL_END_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// How many characters of a progress line's `doing` are kept (the first).
 pub const PROGRESS_DOING_MAX_CHARS: usize = 200;
 

@@ -225,6 +225,98 @@ pub(super) fn run_cancel_reason_in_store(
     Some(crate::cancellation_reason::CancellationReason::UserRequested(None))
 }
 
+/// How often [`wait_after_signal_end_in`] looks at the token, and the most it oversleeps.
+const SIGNAL_END_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// How often [`wait_after_signal_end_in`] reads the store's cancel.
+const SIGNAL_END_STORE_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Test-only waits after a signal end, by workflow run id, in place of
+/// [`crate::constants::SIGNAL_END_WAIT`]. Keyed by run, so tests running at once don't
+/// change each other's wait.
+#[cfg(any(test, feature = "test-utils"))]
+pub(crate) static SIGNAL_END_WAIT_OVERRIDES: std::sync::Mutex<
+    Option<HashMap<String, std::time::Duration>>,
+> = std::sync::Mutex::new(None);
+
+/// How long to wait after a signal end in the run `run_id`.
+fn signal_end_wait(run_id: &str) -> std::time::Duration {
+    #[cfg(any(test, feature = "test-utils"))]
+    {
+        let overrides = SIGNAL_END_WAIT_OVERRIDES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(wait) = overrides.as_ref().and_then(|m| m.get(run_id)) {
+            return *wait;
+        }
+    }
+    #[cfg(not(any(test, feature = "test-utils")))]
+    let _ = run_id;
+    crate::constants::SIGNAL_END_WAIT
+}
+
+/// Wait before recording a step whose process was ended by `signal` (#527): the shutdown
+/// that sent it may stop the engine too, and an engine stopped in the wait has written
+/// nothing, so the step stays `running` and the run is resumed from it.
+///
+/// The one gate every executor goes through, so the cancel rule is written once. It waits
+/// only when the run isn't cancelled (`token`, which a lost lease cancels too, or the run
+/// or an ancestor in the store): an engine's own cancel is recorded at once. Ends early on
+/// a cancel during the wait, and a cancel found in the store is set on `token`; the caller
+/// then checks the cancel as after any attempt. Writes nothing.
+pub(super) fn wait_after_signal_end(
+    token: &crate::cancellation::CancellationToken,
+    persistence: &dyn crate::traits::persistence::WorkflowPersistence,
+    run_id: &str,
+    label: &str,
+    signal: i32,
+) {
+    if token.is_cancelled() || run_cancelled_in_store(persistence, run_id, MAX_ANCESTOR_HOPS) {
+        return;
+    }
+    let wait = signal_end_wait(run_id);
+    tracing::info!(
+        "{label} was ended by signal {signal}; waiting {}ms before recording it, \
+         in case the engine is being stopped too",
+        wait.as_millis()
+    );
+    let start = std::time::Instant::now();
+    let mut last_store_check = start;
+    loop {
+        if token.is_cancelled() {
+            return;
+        }
+        if last_store_check.elapsed() >= SIGNAL_END_STORE_POLL {
+            last_store_check = std::time::Instant::now();
+            if let Some(reason) = run_cancel_reason_in_store(persistence, run_id) {
+                token.cancel(reason);
+                return;
+            }
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= wait {
+            return;
+        }
+        std::thread::sleep((wait - elapsed).min(SIGNAL_END_SLICE));
+    }
+}
+
+/// [`wait_after_signal_end`] for a step's dispatch `result`: waits if the step failed with
+/// [`StepFailureCause::Signal`], and does nothing for any other result.
+pub(super) fn wait_after_signal_end_of<T>(
+    token: &crate::cancellation::CancellationToken,
+    persistence: &dyn crate::traits::persistence::WorkflowPersistence,
+    run_id: &str,
+    label: &str,
+    result: &crate::engine_error::Result<T>,
+) {
+    if let Some(&StepFailureCause::Signal { signal }) =
+        result.as_ref().err().and_then(EngineError::failure_cause)
+    {
+        wait_after_signal_end(token, persistence, run_id, label, signal);
+    }
+}
+
 /// The `result_text` of an attempt a run cancel ended: the attempt's own error, so a real
 /// failure isn't lost, or a note that it finished after the cancel.
 pub(super) fn cancelled_result_text<T>(result: &crate::engine_error::Result<T>) -> String {
