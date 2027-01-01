@@ -181,20 +181,13 @@ impl AgentRuntime for ScriptRuntime {
                 Ok(Some(exit_status)) => {
                     // Ended by a signal a shutdown sends: whatever it left is no result.
                     if let Some(signal) = crate::process_utils::shutdown_signal(&exit_status) {
-                        let err = super::fail_signalled(
+                        return Err(super::fail_signalled(
                             tracker.as_ref(),
+                            event_sink.as_ref(),
                             run_id,
                             "ScriptRuntime",
                             signal,
-                        );
-                        event_sink.on_event(
-                            run_id,
-                            RuntimeEvent::Failed {
-                                error: err.to_string(),
-                                session_id: None,
-                            },
-                        );
-                        return Err(err);
+                        ));
                     }
                     let exit_code = exit_status.code().unwrap_or(1);
                     let is_error = exit_code != 0;

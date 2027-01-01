@@ -19,7 +19,7 @@ use runkon_runtimes::permission::PermissionMode;
 use runkon_runtimes::process_utils;
 use runkon_runtimes::run::RunHandle;
 use runkon_runtimes::runtime::{
-    fail_signalled, fail_turn_cap, AgentRuntime, PollError, RuntimeRequest,
+    fail_turn_cap, signalled_no_result, AgentRuntime, PollError, RuntimeRequest,
 };
 use runkon_runtimes::tracker::{RunEventSink, RunTracker, RuntimeEvent};
 
@@ -473,13 +473,15 @@ fn poll_unix(
     };
 
     // The agent's process died of a signal a shutdown sends, before any result.
-    if let (DrainOutcome::NoResult, Some(signal)) = (drain_outcome, signal) {
-        return Err(fail_signalled(
-            tracker.as_ref(),
-            run_id,
-            "GeminiRuntime",
-            signal,
-        ));
+    if let Some(err) = signalled_no_result(
+        drain_outcome,
+        signal,
+        tracker.as_ref(),
+        event_sink.as_ref(),
+        run_id,
+        "GeminiRuntime",
+    ) {
+        return Err(err);
     }
 
     match drain_outcome {
@@ -1073,22 +1075,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn poll_returns_signalled_when_sigterm_ends_the_agent() {
-        use std::io::Write as _;
-        use std::os::unix::process::CommandExt;
-        use std::process::Stdio;
-
         let runtime = make_runtime(None, None);
-        let mut script = tempfile::NamedTempFile::new().expect("tempfile");
-        writeln!(script, r#"echo '{{"type":"init"}}'; kill -TERM $$"#).unwrap();
-        let child = std::process::Command::new("sh")
-            .arg(script.path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .expect("sh must be available");
-        let handle =
-            runkon_runtimes::headless::HeadlessHandle::from_child(child).expect("HeadlessHandle");
+        let handle = runkon_runtimes::test_support::spawn_sh_headless(
+            r#"echo '{"type":"init"}'; kill -TERM $$"#,
+        );
         *runtime.handle.lock().unwrap() = Some(handle);
         *runtime.tracker.lock().unwrap() = Some(Arc::new(NoopTracker));
         *runtime.event_sink.lock().unwrap() = Some(Arc::new(NoopEventSink));

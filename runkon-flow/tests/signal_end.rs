@@ -450,6 +450,11 @@ fn a_script_ended_by_sigterm_while_the_engine_lives_on_fails_with_the_signal() {
         error.contains("signal 15") && error.contains("SIGTERM"),
         "the error names the signal: {error}"
     );
+    assert_eq!(
+        row.failure_cause,
+        Some(StepFailureCause::Signal { signal: 15 }),
+        "the signal is the cause of the failure"
+    );
     assert!(elapsed >= wait, "the engine waited first: {elapsed:?}");
     assert!(rows(&p, &run_id, LATER).is_empty(), "no later step started");
 }

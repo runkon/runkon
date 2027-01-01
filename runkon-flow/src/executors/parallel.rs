@@ -446,27 +446,13 @@ pub fn execute_parallel(
                 // An agent a signal ended may have been stopped by a shutdown that stops the
                 // engine too: wait before anything is recorded, as a `call` does. A branch
                 // the engine stopped itself (a cancel, a fail-fast) isn't waited for.
-                if let Err(EngineError::StepFailed {
-                    cause: crate::types::StepFailureCause::Signal { signal },
-                    ..
-                }) = &result
-                {
-                    let stopped = scope.is_cancelled()
-                        || super::run_cancelled_in_store(
-                            persistence.as_ref(),
-                            &run_id,
-                            super::MAX_ANCESTOR_HOPS,
-                        );
-                    if !stopped {
-                        super::wait_after_signal_end_in(
-                            &scope,
-                            persistence.as_ref(),
-                            &run_id,
-                            &format!("parallel: '{}'", params.name),
-                            *signal,
-                        );
-                    }
-                }
+                super::wait_after_signal_end_of(
+                    &scope,
+                    persistence.as_ref(),
+                    &run_id,
+                    &format!("parallel: '{}'", params.name),
+                    &result,
+                );
 
                 // A cancelled run starts no retry, and an attempt that finished after the
                 // cancel isn't recorded `completed`. The store is read with no throttle: a

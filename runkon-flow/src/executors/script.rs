@@ -190,7 +190,8 @@ enum ScriptAttempt {
     /// The script was ended by SIGTERM, SIGINT or SIGHUP, or exited 143, 130 or 129
     /// ([`shutdown_signal`]): maybe by a shutdown that stops the engine too. Nothing it
     /// printed counts, the stop marker included. The engine waits before it records it,
-    /// and then records it as `Failed` with `error`.
+    /// and then records it as failed with `error`, and a
+    /// [`crate::types::StepFailureCause::Signal`] as its cause.
     Signalled {
         signal: i32,
         error: String,
@@ -267,6 +268,37 @@ impl ScriptAttempt {
 
     /// The attempt as one a run cancel ended: a success or failure keeps its output, and a
     /// failure its error as the result text. A stop is final and is returned unchanged.
+    /// The error, output and structured cause of a `Failed` or `Signalled` attempt. Any
+    /// other attempt is not a failure: it gives its own text and no cause.
+    fn into_failure(
+        self,
+    ) -> (
+        String,
+        Option<CapturedOutput>,
+        Option<crate::types::StepFailureCause>,
+    ) {
+        match self {
+            Self::Failed { error, output } => (error, output, None),
+            Self::Signalled {
+                signal,
+                error,
+                output,
+            } => (
+                error,
+                output,
+                Some(crate::types::StepFailureCause::Signal { signal }),
+            ),
+            Self::Succeeded { output, .. } | Self::Stopped { output, .. } => {
+                (String::new(), Some(output), None)
+            }
+            Self::Cancelled {
+                result_text,
+                output,
+                ..
+            } => (result_text, output, None),
+        }
+    }
+
     fn into_cancelled(self, reason: CancellationReason) -> Self {
         match self {
             Self::Succeeded { output, .. } => Self::Cancelled {
@@ -274,11 +306,13 @@ impl ScriptAttempt {
                 result_text: crate::constants::RESULT_CANCELLED_AFTER_ATTEMPT.to_string(),
                 output: Some(output),
             },
-            Self::Failed { error, output } => Self::Cancelled {
-                reason,
-                result_text: error,
-                output,
-            },
+            Self::Failed { error, output } | Self::Signalled { error, output, .. } => {
+                Self::Cancelled {
+                    reason,
+                    result_text: error,
+                    output,
+                }
+            }
             other => other,
         }
     }
@@ -1432,7 +1466,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         )?;
         let err_msg = format!("Script '{}': {e}", node.name);
         tracing::warn!("{}", err_msg);
-        mark_attempt_failed(state, &step_id, &node.name, &err_msg, 0, None)?;
+        mark_attempt_failed(state, &step_id, &node.name, &err_msg, 0, None, None)?;
         return fail_step(state, node, err_msg, iteration, 1);
     }
 
@@ -1460,7 +1494,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             )?;
             let err_msg = format!("Script '{}': {e}", node.name);
             tracing::warn!("{}", err_msg);
-            mark_attempt_failed(state, &step_id, &node.name, &err_msg, 0, None)?;
+            mark_attempt_failed(state, &step_id, &node.name, &err_msg, 0, None, None)?;
             return fail_step(state, node, err_msg, iteration, 1);
         }
     };
@@ -1587,7 +1621,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                 Some(0),
             )?;
             tracing::warn!("{}", err_msg);
-            mark_attempt_failed(state, &step_id, &node.name, &err_msg, 0, None)?;
+            mark_attempt_failed(state, &step_id, &node.name, &err_msg, 0, None, None)?;
             return fail_step(state, node, err_msg, iteration, 1);
         }
     };
@@ -1663,19 +1697,15 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         // A script a signal ended may have been stopped by a shutdown that stops the engine
         // too: wait before recording anything, so an engine stopped in that time leaves the
         // step running for a resume. A run already cancelled is recorded at once below.
-        let attempt_result = match attempt_result {
-            ScriptAttempt::Signalled {
-                signal,
-                error,
-                output,
-            } => {
-                if super::run_cancel_reason(state).is_none() {
-                    super::wait_after_signal_end(state, &format!("script '{}'", node.name), signal);
-                }
-                ScriptAttempt::Failed { error, output }
-            }
-            other => other,
-        };
+        if let ScriptAttempt::Signalled { signal, .. } = &attempt_result {
+            super::wait_after_signal_end(
+                &state.cancellation,
+                state.persistence.as_ref(),
+                &state.workflow_run_id,
+                &format!("script '{}'", node.name),
+                *signal,
+            );
+        }
 
         // A run cancel stops a running script: the monitor kills its process group and
         // the attempt ends `Cancelled`. An attempt that ended on its own just before or
@@ -1683,12 +1713,12 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
         // `on_fail`, and an attempt that finished after the cancel isn't recorded
         // `completed`. A deliberate stop is already final and is recorded as one.
         let attempt_result = match attempt_result {
-            ScriptAttempt::Succeeded { .. } | ScriptAttempt::Failed { .. } => {
-                match super::run_cancel_reason(state) {
-                    Some(reason) => attempt_result.into_cancelled(reason),
-                    None => attempt_result,
-                }
-            }
+            ScriptAttempt::Succeeded { .. }
+            | ScriptAttempt::Failed { .. }
+            | ScriptAttempt::Signalled { .. } => match super::run_cancel_reason(state) {
+                Some(reason) => attempt_result.into_cancelled(reason),
+                None => attempt_result,
+            },
             other => other,
         };
 
@@ -1744,16 +1774,9 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
 
                 return Ok(());
             }
-            // A signal end was turned into a failure above, after its wait.
-            ScriptAttempt::Failed {
-                error: err_msg,
-                output,
-            }
-            | ScriptAttempt::Signalled {
-                error: err_msg,
-                output,
-                ..
-            } => {
+            // A signal end is recorded here after its wait, with the signal as its cause.
+            failed @ (ScriptAttempt::Failed { .. } | ScriptAttempt::Signalled { .. }) => {
+                let (err_msg, output, cause) = failed.into_failure();
                 let log_file =
                     finish_attempt_output(log_path.as_deref(), output.as_ref(), &live, reporter);
                 tracing::warn!(
@@ -1763,7 +1786,9 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                     max_attempts,
                     err_msg
                 );
-                mark_attempt_failed(state, &step_id, &node.name, &err_msg, attempt, log_file)?;
+                mark_attempt_failed(
+                    state, &step_id, &node.name, &err_msg, attempt, log_file, cause,
+                )?;
                 last_error = err_msg;
             }
             ScriptAttempt::Stopped { reason, output } => {
@@ -1820,6 +1845,7 @@ fn mark_attempt_failed(
     err_msg: &str,
     retry_count: u32,
     output_file: Option<String>,
+    cause: Option<crate::types::StepFailureCause>,
 ) -> Result<()> {
     let generation = state.expect_lease_generation();
     super::finish_step(
@@ -1829,7 +1855,8 @@ fn mark_attempt_failed(
             name: step_name,
         },
         StepUpdate::failed(generation, err_msg.to_string(), retry_count)
-            .with_output_file(output_file),
+            .with_output_file(output_file)
+            .with_failure_cause(cause),
     )
 }
 

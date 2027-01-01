@@ -13,7 +13,7 @@ use runkon_runtimes::permission::PermissionMode;
 use runkon_runtimes::process_utils;
 use runkon_runtimes::run::RunHandle;
 use runkon_runtimes::runtime::{
-    fail_signalled, fail_turn_cap, AgentRuntime, PollError, RuntimeRequest,
+    fail_turn_cap, signalled_no_result, AgentRuntime, PollError, RuntimeRequest,
 };
 use runkon_runtimes::tracker::{RunEventSink, RunTracker, RuntimeEvent};
 
@@ -594,13 +594,15 @@ fn poll_unix(
     };
 
     // The agent's process died of a signal a shutdown sends, before any result.
-    if let (DrainOutcome::NoResult, Some(signal)) = (drain_outcome, signal) {
-        return Err(fail_signalled(
-            tracker.as_ref(),
-            run_id,
-            "ClaudeRuntime",
-            signal,
-        ));
+    if let Some(err) = signalled_no_result(
+        drain_outcome,
+        signal,
+        tracker.as_ref(),
+        event_sink.as_ref(),
+        run_id,
+        "ClaudeRuntime",
+    ) {
+        return Err(err);
     }
 
     match drain_outcome {
@@ -1440,27 +1442,12 @@ mod tests {
 
     /// Inject a child that runs `body` with `sh`, as `claude` would run.
     #[cfg(unix)]
-    fn inject_sh_child(runtime: &ClaudeRuntime, body: &str) -> tempfile::NamedTempFile {
-        use std::io::Write as _;
-        use std::os::unix::process::CommandExt;
-        use std::process::Stdio;
-
-        let mut script = tempfile::NamedTempFile::new().expect("tempfile");
-        writeln!(script, "{body}").unwrap();
-        let child = std::process::Command::new("sh")
-            .arg(script.path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .expect("sh must be available");
-        let handle = runkon_runtimes::headless::HeadlessHandle::from_child(child)
-            .expect("HeadlessHandle from_child failed");
+    fn inject_sh_child(runtime: &ClaudeRuntime, body: &str) {
+        let handle = runkon_runtimes::test_support::spawn_sh_headless(body);
         *runtime.handle.lock().unwrap() = Some(handle);
         *runtime.tracker.lock().unwrap() = Some(Arc::new(NoopTracker));
         *runtime.event_sink.lock().unwrap() = Some(Arc::new(NoopEventSink));
         *runtime.runtime_name.lock().unwrap() = Some("claude".to_string());
-        script
     }
 
     /// An agent whose process dies of SIGTERM before a result is reported as ended by
@@ -1469,7 +1456,7 @@ mod tests {
     #[test]
     fn poll_returns_signalled_when_sigterm_ends_the_agent() {
         let runtime = make_test_runtime(None, None);
-        let _script = inject_sh_child(&runtime, r#"echo '{"type":"system"}'; kill -TERM $$"#);
+        inject_sh_child(&runtime, r#"echo '{"type":"system"}'; kill -TERM $$"#);
         let result = runtime.poll("sigterm-run", None, Duration::from_secs(30));
         let err = result.expect_err("a signal end is an error");
         assert!(
@@ -1485,7 +1472,7 @@ mod tests {
     #[test]
     fn poll_returns_no_result_when_the_agent_exits_without_result() {
         let runtime = make_test_runtime(None, None);
-        let _script = inject_sh_child(&runtime, r#"echo '{"type":"system"}'; exit 1"#);
+        inject_sh_child(&runtime, r#"echo '{"type":"system"}'; exit 1"#);
         let result = runtime.poll("exit-run", None, Duration::from_secs(30));
         assert!(
             matches!(result, Err(PollError::NoResult)),

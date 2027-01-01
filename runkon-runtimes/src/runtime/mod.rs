@@ -11,9 +11,10 @@ use std::sync::{atomic::AtomicBool, Arc};
 use crate::agent_def::AgentDef;
 use crate::config::RuntimeConfig;
 use crate::error::{Result, RuntimeError};
+use crate::headless::DrainOutcome;
 use crate::permission::PermissionMode;
 use crate::run::RunHandle;
-use crate::tracker::{RunEventSink, RunTracker};
+use crate::tracker::{RunEventSink, RunTracker, RuntimeEvent};
 
 /// Trait for resolving a runtime name to a boxed [`AgentRuntime`].
 ///
@@ -180,9 +181,11 @@ pub fn fail_turn_cap(
 
 /// What a runtime does when its agent's process was ended by a shutdown signal without a
 /// result: log the end under `label`, mark the run failed with the error's text if it is
-/// still running, and return the [`PollError::Signalled`] for `poll` to give back.
+/// still running, send a [`RuntimeEvent::Failed`] to `event_sink`, and return the
+/// [`PollError::Signalled`] for `poll` to give back.
 pub fn fail_signalled(
     tracker: &dyn RunTracker,
+    event_sink: &dyn RunEventSink,
     run_id: &str,
     label: &str,
     signal: i32,
@@ -193,7 +196,34 @@ pub fn fail_signalled(
     if let Err(e) = tracker.mark_failed_if_running(run_id, &msg) {
         tracing::warn!("{label}: failed to persist signal end for {run_id}: {e}");
     }
+    event_sink.on_event(
+        run_id,
+        RuntimeEvent::Failed {
+            error: msg,
+            session_id: None,
+        },
+    );
     err
+}
+
+/// The decision a headless runtime makes once its drain ended: an end with no result
+/// ([`DrainOutcome::NoResult`]) after `signal` (from [`no_result_signal`](crate::headless::no_result_signal))
+/// is [`fail_signalled`]'s [`PollError::Signalled`]; any other outcome is `None`, for the
+/// runtime's own handling.
+pub fn signalled_no_result(
+    outcome: DrainOutcome,
+    signal: Option<i32>,
+    tracker: &dyn RunTracker,
+    event_sink: &dyn RunEventSink,
+    run_id: &str,
+    label: &str,
+) -> Option<PollError> {
+    match (outcome, signal) {
+        (DrainOutcome::NoResult, Some(signal)) => {
+            Some(fail_signalled(tracker, event_sink, run_id, label, signal))
+        }
+        _ => None,
+    }
 }
 
 impl std::fmt::Display for PollError {
@@ -348,6 +378,33 @@ mod tests {
     use crate::tracker::NoopEventSink;
     use serde_json::json;
     use test_util::NoopTracker;
+
+    #[test]
+    fn fail_signalled_sends_a_failed_event_and_returns_the_signal() {
+        let sink = crate::test_support::RecordingSink::default();
+        let err = fail_signalled(&NoopTracker, &sink, "r", "TestRuntime", 15);
+        assert!(matches!(err, PollError::Signalled { signal: 15 }));
+        let events = sink.events.lock().unwrap();
+        assert!(
+            matches!(&events[..], [RuntimeEvent::Failed { error, .. }] if *error == err.to_string()),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn signalled_no_result_only_for_no_result_with_a_signal() {
+        let sink = crate::test_support::RecordingSink::default();
+        let call = |outcome, signal| {
+            signalled_no_result(outcome, signal, &NoopTracker, &sink, "r", "TestRuntime")
+        };
+        assert!(matches!(
+            call(DrainOutcome::NoResult, Some(15)),
+            Some(PollError::Signalled { signal: 15 })
+        ));
+        assert!(call(DrainOutcome::NoResult, None).is_none());
+        assert!(call(DrainOutcome::Completed, Some(15)).is_none());
+        assert_eq!(sink.events.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn validate_config_env_accepts_valid_entries() {

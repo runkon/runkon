@@ -259,32 +259,21 @@ fn signal_end_wait(run_id: &str) -> std::time::Duration {
 /// that sent it may stop the engine too, and an engine stopped in the wait has written
 /// nothing, so the step stays `running` and the run is resumed from it.
 ///
-/// Call it only when the run isn't cancelled: an engine's own cancel is recorded at once.
-/// Ends early on a cancel of the run (the token, which a lost lease cancels too, or the
-/// store); the caller then checks the cancel as after any attempt. Writes nothing.
+/// The one gate every executor goes through, so the cancel rule is written once. It waits
+/// only when the run isn't cancelled (`token`, which a lost lease cancels too, or the run
+/// or an ancestor in the store): an engine's own cancel is recorded at once. Ends early on
+/// a cancel during the wait, and a cancel found in the store is set on `token`; the caller
+/// then checks the cancel as after any attempt. Writes nothing.
 pub(super) fn wait_after_signal_end(
-    state: &crate::engine::ExecutionState,
-    label: &str,
-    signal: i32,
-) {
-    wait_after_signal_end_in(
-        &state.cancellation,
-        state.persistence.as_ref(),
-        &state.workflow_run_id,
-        label,
-        signal,
-    );
-}
-
-/// [`wait_after_signal_end`] over its parts, for callers with no `ExecutionState`
-/// (parallel branch threads). A cancel found in the store is set on `token`.
-pub(super) fn wait_after_signal_end_in(
     token: &crate::cancellation::CancellationToken,
     persistence: &dyn crate::traits::persistence::WorkflowPersistence,
     run_id: &str,
     label: &str,
     signal: i32,
 ) {
+    if token.is_cancelled() || run_cancelled_in_store(persistence, run_id, MAX_ANCESTOR_HOPS) {
+        return;
+    }
     let wait = signal_end_wait(run_id);
     tracing::info!(
         "{label} was ended by signal {signal}; waiting {}ms before recording it, \
@@ -309,6 +298,22 @@ pub(super) fn wait_after_signal_end_in(
             return;
         }
         std::thread::sleep((wait - elapsed).min(SIGNAL_END_SLICE));
+    }
+}
+
+/// [`wait_after_signal_end`] for a step's dispatch `result`: waits if the step failed with
+/// [`StepFailureCause::Signal`], and does nothing for any other result.
+pub(super) fn wait_after_signal_end_of<T>(
+    token: &crate::cancellation::CancellationToken,
+    persistence: &dyn crate::traits::persistence::WorkflowPersistence,
+    run_id: &str,
+    label: &str,
+    result: &crate::engine_error::Result<T>,
+) {
+    if let Some(&StepFailureCause::Signal { signal }) =
+        result.as_ref().err().and_then(EngineError::failure_cause)
+    {
+        wait_after_signal_end(token, persistence, run_id, label, signal);
     }
 }
 
