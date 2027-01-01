@@ -323,7 +323,9 @@ fn a_script_that_catches_sigterm_prints_an_output_and_exits_143_is_left_running(
     for row in rows(&p, &run_id, STEP) {
         assert_ne!(row.status, WorkflowStepStatus::Stopped, "{row:?}");
         assert!(
-            !row.markers_out.unwrap_or_default().contains("from_the_trap"),
+            !row.markers_out
+                .unwrap_or_default()
+                .contains("from_the_trap"),
             "what the caught script printed doesn't count"
         );
     }
@@ -354,7 +356,9 @@ impl ActionExecutor for AgentEndedOnce {
             .args(["-c", "kill -TERM $$; sleep 5"])
             .status()
             .expect("sh must be available");
-        let signal = status.signal().expect("the agent's process died of a signal");
+        let signal = status
+            .signal()
+            .expect("the agent's process died of a signal");
         self.ended.store(true, Ordering::SeqCst);
         Err(EngineError::StepFailed {
             message: format!("agent was ended by signal {signal} (SIGTERM) without result"),
@@ -387,11 +391,18 @@ fn an_agent_step_whose_process_sigterm_ended_is_left_running_and_a_resume_runs_i
     assert_eq!(row.status, WorkflowStepStatus::Running, "{row:?}");
     assert!(row.ended_at.is_none(), "no end recorded: {row:?}");
     assert!(row.failure_cause.is_none(), "no cause recorded: {row:?}");
-    assert!(rows(&p, &a.run_id, LATER).is_empty(), "no later step started");
+    assert!(
+        rows(&p, &a.run_id, LATER).is_empty(),
+        "no later step started"
+    );
 
     let run_id = a.run_id.clone();
     let result = take_over_and_resume(&p, a, &def, &make);
-    assert_eq!(calls.load(Ordering::SeqCst), 2, "the resume ran the agent again");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "the resume ran the agent again"
+    );
     assert!(result.all_succeeded, "{result:?}");
     assert!(rows(&p, &run_id, AGENT)
         .iter()
@@ -560,10 +571,7 @@ fn a_time_limit_is_recorded_without_the_wait() {
     let p = make_persistence();
     let def = make_def(
         "wf",
-        vec![
-            script(STEP, "sleep 30".to_string(), Some(1)),
-            later_step(),
-        ],
+        vec![script(STEP, "sleep 30".to_string(), Some(1)), later_step()],
     );
     let (run_id, _, elapsed) = run_with_long_wait(
         &p,
@@ -609,7 +617,10 @@ fn a_lost_lease_is_acted_on_without_the_wait() {
         move |_, run_id| stealer.expire_and_steal_lease(run_id, "another-engine"),
     );
     assert_no_wait(elapsed);
-    assert!(result.is_err(), "the engine stops on the lost lease: {result:?}");
+    assert!(
+        result.is_err(),
+        "the engine stops on the lost lease: {result:?}"
+    );
     assert!(rows(&p, &run_id, LATER).is_empty(), "no later step started");
 }
 

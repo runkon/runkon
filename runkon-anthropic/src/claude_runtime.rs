@@ -595,7 +595,12 @@ fn poll_unix(
 
     // The agent's process died of a signal a shutdown sends, before any result.
     if let (DrainOutcome::NoResult, Some(signal)) = (drain_outcome, signal) {
-        return Err(fail_signalled(tracker.as_ref(), run_id, "ClaudeRuntime", signal));
+        return Err(fail_signalled(
+            tracker.as_ref(),
+            run_id,
+            "ClaudeRuntime",
+            signal,
+        ));
     }
 
     match drain_outcome {
@@ -1464,10 +1469,7 @@ mod tests {
     #[test]
     fn poll_returns_signalled_when_sigterm_ends_the_agent() {
         let runtime = make_test_runtime(None, None);
-        let _script = inject_sh_child(
-            &runtime,
-            r#"echo '{"type":"system"}'; kill -TERM $$"#,
-        );
+        let _script = inject_sh_child(&runtime, r#"echo '{"type":"system"}'; kill -TERM $$"#);
         let result = runtime.poll("sigterm-run", None, Duration::from_secs(30));
         let err = result.expect_err("a signal end is an error");
         assert!(

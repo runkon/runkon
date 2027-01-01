@@ -210,12 +210,8 @@ impl AgentRuntime for CliRuntime {
                 Ok(Some(exit_status)) => {
                     // Ended by a signal a shutdown sends: whatever it left is no result.
                     if let Some(signal) = process_utils::shutdown_signal(&exit_status) {
-                        let err = super::fail_signalled(
-                            tracker.as_ref(),
-                            run_id,
-                            "CliRuntime",
-                            signal,
-                        );
+                        let err =
+                            super::fail_signalled(tracker.as_ref(), run_id, "CliRuntime", signal);
                         event_sink.on_event(
                             run_id,
                             RuntimeEvent::Failed {

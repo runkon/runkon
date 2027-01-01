@@ -96,9 +96,7 @@ impl AgentError {
     pub fn output_error(&self) -> Option<&OutputError> {
         match self {
             AgentError::Output { error, .. } => Some(error),
-            AgentError::TurnLimit { .. } | AgentError::Signal { .. } | AgentError::Other(_) => {
-                None
-            }
+            AgentError::TurnLimit { .. } | AgentError::Signal { .. } | AgentError::Other(_) => None,
         }
     }
 
@@ -264,14 +262,20 @@ mod tests {
         let e = AgentError::from(PollError::Signalled { signal: 15 });
         assert_eq!(e, AgentError::Signal { signal: 15 });
         assert!(e.output_error().is_none());
-        assert_eq!(e.failure_cause(), Some(StepFailureCause::Signal { signal: 15 }));
+        assert_eq!(
+            e.failure_cause(),
+            Some(StepFailureCause::Signal { signal: 15 })
+        );
         let err = EngineError::from(e);
         match err {
             EngineError::StepFailed {
                 ref message,
                 ref cause,
             } => {
-                assert_eq!(message, "agent was ended by signal 15 (SIGTERM) without result");
+                assert_eq!(
+                    message,
+                    "agent was ended by signal 15 (SIGTERM) without result"
+                );
                 assert_eq!(cause, &StepFailureCause::Signal { signal: 15 });
             }
             ref other => panic!("expected StepFailed, got {other:?}"),

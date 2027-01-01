@@ -474,7 +474,12 @@ fn poll_unix(
 
     // The agent's process died of a signal a shutdown sends, before any result.
     if let (DrainOutcome::NoResult, Some(signal)) = (drain_outcome, signal) {
-        return Err(fail_signalled(tracker.as_ref(), run_id, "GeminiRuntime", signal));
+        return Err(fail_signalled(
+            tracker.as_ref(),
+            run_id,
+            "GeminiRuntime",
+            signal,
+        ));
     }
 
     match drain_outcome {

@@ -177,10 +177,7 @@ impl HeadlessExit {
         };
         if self.status.is_some() {
             // Already reaped: stop what it left behind in its group.
-            crate::process_utils::stop_process_group(
-                self.pid,
-                std::time::Duration::from_secs(5),
-            );
+            crate::process_utils::stop_process_group(self.pid, std::time::Duration::from_secs(5));
         } else {
             crate::process_utils::cancel_subprocess(self.pid);
             let _ = child.wait();
@@ -758,7 +755,9 @@ mod tests {
         stdout.read_to_string(&mut output).unwrap();
         let status = exit.status_within(std::time::Duration::from_secs(10));
         exit.finish();
-        status.as_ref().and_then(crate::process_utils::shutdown_signal)
+        status
+            .as_ref()
+            .and_then(crate::process_utils::shutdown_signal)
     }
 
     /// The exit status read before the group is stopped says the agent died of SIGTERM,

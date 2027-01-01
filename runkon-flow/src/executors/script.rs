@@ -214,9 +214,7 @@ impl ScriptAttempt {
             }
             ScriptAttempt::Failed { output, .. }
             | ScriptAttempt::Signalled { output, .. }
-            | ScriptAttempt::Cancelled { output, .. } => {
-                output.as_mut()
-            }
+            | ScriptAttempt::Cancelled { output, .. } => output.as_mut(),
         }
     }
 }
@@ -1672,11 +1670,7 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
                 output,
             } => {
                 if super::run_cancel_reason(state).is_none() {
-                    super::wait_after_signal_end(
-                        state,
-                        &format!("script '{}'", node.name),
-                        signal,
-                    );
+                    super::wait_after_signal_end(state, &format!("script '{}'", node.name), signal);
                 }
                 ScriptAttempt::Failed { error, output }
             }
@@ -1936,7 +1930,15 @@ mod tests {
             assert_eq!(shutdown_signal(&status(signal)), Some(signal));
             assert_eq!(shutdown_signal(&status((128 + signal) << 8)), Some(signal));
         }
-        for raw in [0, 1 << 8, 2 << 8, 137 << 8, 255 << 8, libc::SIGKILL, libc::SIGSEGV] {
+        for raw in [
+            0,
+            1 << 8,
+            2 << 8,
+            137 << 8,
+            255 << 8,
+            libc::SIGKILL,
+            libc::SIGSEGV,
+        ] {
             assert_eq!(shutdown_signal(&status(raw)), None, "raw status {raw}");
         }
     }
@@ -1955,7 +1957,12 @@ mod tests {
         assert!(result.is_err(), "the step fails: {result:?}");
         let steps = persistence.get_steps(&run_id).unwrap();
         assert_eq!(steps.len(), 1);
-        assert_eq!(steps[0].status, WorkflowStepStatus::Failed, "{:?}", steps[0]);
+        assert_eq!(
+            steps[0].status,
+            WorkflowStepStatus::Failed,
+            "{:?}",
+            steps[0]
+        );
         let error = steps[0].step_error.as_deref().unwrap_or_default();
         assert!(
             error.starts_with("Script 'caught' exited with code 143 (SIGTERM)"),
