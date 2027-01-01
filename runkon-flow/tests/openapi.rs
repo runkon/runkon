@@ -318,7 +318,22 @@ fn an_optional_enum_field_is_any_of_it_or_null_and_null_on_the_wire() {
     assert_eq!(wire["failure_cause"], Value::Null);
     assert_eq!(wire["progress"], Value::Null);
     assert_eq!(wire["script_wait"], Value::Null);
+    assert_eq!(wire["progress_at"], Value::Null);
     check(&api, &step_schema, &wire, "a step");
+    let reported = WorkflowRunStep {
+        status: WorkflowStepStatus::Running,
+        progress: Some(StepProgress {
+            doing: "UI tests".into(),
+            done: Some(43),
+            total: Some(74),
+        }),
+        progress_at: Some("2026-12-31T18:02:11+00:00".into()),
+        last_output_at: Some("2026-12-31T18:09:40+00:00".into()),
+        ..WorkflowRunStep::default()
+    };
+    let wire = serde_json::to_value(reported).unwrap();
+    assert_eq!(wire["progress_at"], json!("2026-12-31T18:02:11+00:00"));
+    check(&api, &step_schema, &wire, "a step with progress");
     let failed = WorkflowRunStep {
         status: WorkflowStepStatus::Failed,
         failure_cause: Some(StepFailureCause::TurnLimit { turns: 3, limit: 3 }),

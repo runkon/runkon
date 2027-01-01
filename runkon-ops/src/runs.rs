@@ -1505,6 +1505,10 @@ runkon_pool::__schema_twin! {
         pub step_error: Option<String>,
         /// How far a running script is, as it reported.
         pub progress: Option<StepProgress>,
+        /// When `progress` last changed, RFC 3339. `None` for a script that reported none.
+        /// It stays while the script only prints, so a script that goes on printing without
+        /// moving on can be told from one that makes progress.
+        pub progress_at: Option<String>,
         pub last_output_at: Option<String>,
         /// Whether it has an output file.
         pub has_output_file: bool,
@@ -1539,6 +1543,7 @@ impl StepView {
             }),
             step_error: step.step_error.clone(),
             progress: step.progress.clone(),
+            progress_at: step.progress_at.clone(),
             last_output_at: step.last_output_at.clone(),
             has_output_file: step.output_file.is_some(),
             fan_out: step.fan_out_total.map(|total| FanOutView {

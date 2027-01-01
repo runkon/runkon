@@ -742,6 +742,7 @@ impl<'a> LiveReporter<'a> {
             generation: self.generation,
             output_file: self.output_file.clone(),
             progress: snap.progress.clone(),
+            progress_at: snap.progress_at,
             last_output_at: snap.last_output_at,
             script_wait: snap.wait.clone(),
         };
@@ -3276,8 +3277,180 @@ mod tests {
         let steps = attempts(&persistence, &run_id);
         assert_eq!(steps.len(), 2);
         assert_eq!(steps[0].progress, Some(progress("first try", None, None)));
+        assert!(
+            steps[0].progress_at.is_some(),
+            "the ended attempt keeps its progress_at"
+        );
         assert_eq!(steps[1].progress, None);
+        assert_eq!(steps[1].progress_at, None);
         assert_eq!(steps[1].last_output_at, None);
+    }
+
+    // ---- When the progress last changed (#525) ----
+
+    fn parse_time(text: Option<&str>) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(text.expect("a time"))
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    }
+
+    /// The `progress_at` of every write that has one, in order.
+    fn progress_at_writes(
+        cp: &crate::test_helpers::CountingPersistence,
+    ) -> Vec<chrono::DateTime<chrono::Utc>> {
+        cp.progress_writes()
+            .iter()
+            .filter_map(|w| w.progress_at)
+            .collect()
+    }
+
+    #[test]
+    fn a_progress_line_then_other_lines_moves_last_output_at_and_keeps_progress_at() {
+        let script =
+            "printf '<<<PROGRESS>>> {\"doing\":\"UI tests\",\"done\":43,\"total\":74}\\n'; \
+                      sleep 0.4; echo still running; sleep 0.4; echo still running; sleep 0.2";
+        let (cp, run_id, _sink, _, result, _dir) = run_watched("prints", script, |_| false);
+        result.unwrap();
+
+        let times = progress_at_writes(&cp);
+        assert!(times.len() >= 2, "written more than once: {times:?}");
+        assert!(
+            times.iter().all(|t| *t == times[0]),
+            "progress_at stays while the script only prints: {times:?}"
+        );
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(
+            step.progress,
+            Some(progress("UI tests", Some(43), Some(74)))
+        );
+        let progress_at = parse_time(step.progress_at.as_deref());
+        let last_output_at = parse_time(step.last_output_at.as_deref());
+        assert_eq!(progress_at, times[0]);
+        assert!(
+            last_output_at - progress_at >= chrono::Duration::milliseconds(600),
+            "last_output_at moves with the later lines: {progress_at} vs {last_output_at}"
+        );
+    }
+
+    #[test]
+    fn the_same_progress_line_again_keeps_progress_at() {
+        let line = "printf '<<<PROGRESS>>> {\"doing\":\"UI tests\",\"done\":43,\"total\":74}\\n'";
+        let script = format!("{line}; sleep 0.3; {line}; sleep 0.3; {line}; sleep 0.2");
+        let (cp, run_id, _sink, _, result, _dir) = run_watched("repeats", &script, |_| false);
+        result.unwrap();
+
+        let times = progress_at_writes(&cp);
+        assert!(times.len() >= 2, "written more than once: {times:?}");
+        assert!(
+            times.iter().all(|t| *t == times[0]),
+            "the same progress again leaves progress_at: {times:?}"
+        );
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        let progress_at = parse_time(step.progress_at.as_deref());
+        let last_output_at = parse_time(step.last_output_at.as_deref());
+        assert_eq!(progress_at, times[0]);
+        assert!(
+            last_output_at - progress_at >= chrono::Duration::milliseconds(400),
+            "each line is output, so last_output_at moves: {progress_at} vs {last_output_at}"
+        );
+    }
+
+    #[test]
+    fn a_changed_progress_line_moves_progress_at() {
+        let line = |doing: &str, done: u32, total: u32| {
+            format!(
+                "printf '<<<PROGRESS>>> {{\"doing\":\"{doing}\",\"done\":{done},\"total\":{total}}}\\n'"
+            )
+        };
+        let script = [
+            line("a", 1, 3),
+            "sleep 0.3".to_string(),
+            line("b", 1, 3),
+            "sleep 0.3".to_string(),
+            line("b", 2, 3),
+            "sleep 0.3".to_string(),
+            line("b", 2, 4),
+            "sleep 0.2".to_string(),
+        ]
+        .join("; ");
+        let (cp, run_id, _sink, _, result, _dir) = run_watched("moves", &script, |_| false);
+        result.unwrap();
+
+        let mut times = progress_at_writes(&cp);
+        times.dedup();
+        assert_eq!(
+            times.len(),
+            4,
+            "doing, done and total each move it: {times:?}"
+        );
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(parse_time(step.progress_at.as_deref()), times[3]);
+    }
+
+    /// An event with the same progress again changes no `progress_at`, though each one is
+    /// taken in.
+    #[test]
+    fn the_same_progress_event_again_keeps_progress_at() {
+        let script = [
+            emit(&ev_progress("a")),
+            "sleep 0.3".to_string(),
+            emit(&ev_progress("a")),
+            "sleep 0.3".to_string(),
+            emit(&ev_progress("a")),
+            "sleep 0.3".to_string(),
+        ]
+        .join("; ");
+        let (cp, run_id, _sink, _, result, _dir) = run_watched("events", &script, |_| false);
+        result.unwrap();
+
+        let times = progress_at_writes(&cp);
+        assert!(times.len() >= 2, "written more than once: {times:?}");
+        assert!(
+            times.iter().all(|t| *t == times[0]),
+            "the same progress event again leaves progress_at: {times:?}"
+        );
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        let progress_at = parse_time(step.progress_at.as_deref());
+        let ended_at = parse_time(step.ended_at.as_deref());
+        assert_eq!(progress_at, times[0]);
+        assert!(
+            ended_at - progress_at >= chrono::Duration::milliseconds(500),
+            "progress_at is the first event's: {progress_at} vs {ended_at}"
+        );
+    }
+
+    /// A progress event whose `at` is years ahead gives the engine's time when it took the
+    /// event in, not the event's.
+    #[test]
+    fn a_progress_event_with_a_future_at_gives_the_engines_time() {
+        let event =
+            r#"{"at":"2099-01-01T00:00:00Z","kind":"progress","doing":"later","done":1,"total":2}"#;
+        let script = format!("{}; sleep 0.3", emit(event));
+        let before = chrono::Utc::now();
+        let (cp, run_id, _sink, _, result, _dir) = run_watched("future", &script, |_| false);
+        result.unwrap();
+        let after = chrono::Utc::now();
+
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.progress, Some(progress("later", Some(1), Some(2))));
+        let progress_at = parse_time(step.progress_at.as_deref());
+        assert!(
+            before <= progress_at && progress_at <= after,
+            "the engine's time: {before} <= {progress_at} <= {after}"
+        );
+    }
+
+    #[test]
+    fn a_script_without_progress_has_no_progress_at() {
+        let (cp, run_id, _sink, _, result, _dir) =
+            run_watched("quiet", "echo a; sleep 0.3; echo b", |_| false);
+        result.unwrap();
+
+        assert!(progress_at_writes(&cp).is_empty());
+        let step = &cp.get_steps(&run_id).unwrap()[0];
+        assert_eq!(step.progress, None);
+        assert_eq!(step.progress_at, None);
+        assert!(step.last_output_at.is_some());
     }
 
     #[test]
