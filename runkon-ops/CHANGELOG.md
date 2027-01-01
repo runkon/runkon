@@ -1,5 +1,11 @@
 # Changelog — runkon-ops
 
+## 0.30.0 — Breaking
+
+- **Added:** `StepView::script_wait`, what a running script says it waits for (`ScriptWait`: a person, or a time it expects to be quiet, with `until` or `null`), with its OpenAPI schema under `utoipa`. It is `null` for a script that doesn't wait, for every other step and for a step that ended; the step's status stays `running` while it waits.
+
+- **Added:** `StepView::progress_at`, when a running script's `progress` last changed (RFC 3339, the engine's time). It stays while the script only prints, so a script that goes on printing without moving on can be told from one that makes progress. It is `null` for a script that reported no progress and for every other step.
+
 ## 0.29.0 — Breaking
 
 - **Changed:** with the `utoipa` feature, `NextWait` is a `oneOf` of the named schemas `NextWaitGate`, `NextWaitPaused`, `NextWaitEngine`, `NextWaitRunner`, `NextWaitRunnerStopped` and `NextWaitHost`, with a `discriminator` on `for`, and `RunResumed` a `oneOf` of `RunResumedRunner`, `RunResumedHost`, `RunResumedPauseTakenBack` and `RunResumedUnpaused`, with a `discriminator` on `by`. `RunResumed`'s schema now has its `pause_taken_back` and `unpaused` variants, which it lacked. The `Option` fields of named types (`PoolView.sized_by`, `RetryItem.option`, `SetAfter.option`, `Resumed.cleared`, `RunView.waiting_on` and `pause`, `StepView.gate`, `progress` and `fan_out`, `GateView.answer`, and those of `ItemView` and `QueueView`) are `anyOf` the type's schema or `null` instead of a `oneOf` with a `null` branch; `SetAfter.phase`, left out of the JSON when `None`, is a plain `$ref` outside `required`. Every enum's description says a client must accept a value it doesn't know. The JSON and the Rust API don't change; a client generated from the schemas gets the new type names.

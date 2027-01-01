@@ -3,7 +3,7 @@ members = ["runkon-anthropic", "runkon-events", "runkon-flow", "runkon-flow-exec
 resolver = "2"
 
 [workspace.package]
-version = "0.29.0-alpha"
+version = "0.30.0-alpha"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/runkon/runkon"
@@ -11,13 +11,13 @@ repository = "https://github.com/runkon/runkon"
 # Internal crates, declared once so a release bumps the version here and in
 # [workspace.package] only. Members use `<crate> = { workspace = true }`.
 [workspace.dependencies]
-runkon-events = { path = "runkon-events", version = "0.29.0-alpha" }
-runkon-flow = { path = "runkon-flow", version = "0.29.0-alpha" }
-runkon-flow-executors = { path = "runkon-flow-executors", version = "0.29.0-alpha" }
-runkon-http = { path = "runkon-http", version = "0.29.0-alpha" }
-runkon-ops = { path = "runkon-ops", version = "0.29.0-alpha" }
-runkon-pool = { path = "runkon-pool", version = "0.29.0-alpha" }
-runkon-queue = { path = "runkon-queue", version = "0.29.0-alpha" }
-runkon-runtimes = { path = "runkon-runtimes", version = "0.29.0-alpha" }
-runkon-sql-check = { path = "runkon-sql-check", version = "0.29.0-alpha" }
-runkon-stats = { path = "runkon-stats", version = "0.29.0-alpha" }
+runkon-events = { path = "runkon-events", version = "0.30.0-alpha" }
+runkon-flow = { path = "runkon-flow", version = "0.30.0-alpha" }
+runkon-flow-executors = { path = "runkon-flow-executors", version = "0.30.0-alpha" }
+runkon-http = { path = "runkon-http", version = "0.30.0-alpha" }
+runkon-ops = { path = "runkon-ops", version = "0.30.0-alpha" }
+runkon-pool = { path = "runkon-pool", version = "0.30.0-alpha" }
+runkon-queue = { path = "runkon-queue", version = "0.30.0-alpha" }
+runkon-runtimes = { path = "runkon-runtimes", version = "0.30.0-alpha" }
+runkon-sql-check = { path = "runkon-sql-check", version = "0.30.0-alpha" }
+runkon-stats = { path = "runkon-stats", version = "0.30.0-alpha" }

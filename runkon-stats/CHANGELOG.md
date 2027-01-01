@@ -1,5 +1,10 @@
 # Changelog — runkon-stats
 
+## 0.30.0 — Breaking
+
+- **Added:** `RunSetTimes::pool_waits`, how long a set of runs waited for each pool, by pool key. Each `PoolWait` gives the intervals and total, counted once and not while a step of the set worked, and the longest single wait, all without the time a pool was held for a usage limit. The other fields keep their values, and JSON written before reads back with an empty map.
+- **Changed (breaking):** `RunSetTimes` has a new public field, so code that builds it with a struct literal must add `pool_waits` (for example `pool_waits: BTreeMap::new()`).
+
 ## 0.28.0 — Breaking
 
 - **Added:** `run_set_times_of(src, roots, opts, now)`, which gives what `run_set_times` gives for runs the host has already read (`Vec<RunSummary>`), so they aren't read again. It deduplicates them by id and is bounded by `max_set_roots` and `max_set_runs` as `run_set_times` is.

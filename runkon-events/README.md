@@ -20,7 +20,7 @@ The crate depends on no other runkon crate, so a script's helper program can wri
 
 ```toml
 [dependencies]
-runkon-events = "0.29.0-alpha"
+runkon-events = "0.30.0-alpha"
 ```
 
 ## Usage

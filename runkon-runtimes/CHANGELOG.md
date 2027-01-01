@@ -1,5 +1,11 @@
 # Changelog — runkon-runtimes
 
+## 0.30.0 — Breaking
+
+- **Changed (breaking):** `PollError` has a new variant, `Signalled { signal }`: the agent's process died of SIGTERM, SIGINT or SIGHUP without a result. The Claude, Gemini, cli and script runtimes return it instead of `NoResult` or an exit error, and mark the run failed with a text naming the signal. A host that matches `PollError` handles it; runkon-flow-executors maps it to `AgentError::Signal`.
+- **Changed (breaking):** `PollError` is `#[non_exhaustive]`, so a later variant doesn't break hosts again. A `match` on it outside this crate needs a wildcard arm.
+- **Added:** `process_utils::shutdown_signal`, `signal_name`, `SHUTDOWN_SIGNALS` and `stop_process_group`, `runtime::fail_signalled` (which also sends the `Failed` event to the sink), `runtime::signalled_no_result`, and the `test_support::spawn_sh_headless` test helper, and `HeadlessHandle::into_status_drain_parts`, whose `HeadlessExit` reads the agent's exit status before its process group is stopped, with `headless::no_result_signal` and `NO_RESULT_EXIT_WAIT` for a drain that ended without a result. runkon-google's Gemini runtime uses them too.
+
 ## 0.29.0 — Breaking
 
 - **Changed:** with the `utoipa` feature, the description of the `RunStatus` schema says a client must accept a value it doesn't know. The JSON and the Rust API don't change.

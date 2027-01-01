@@ -1,5 +1,9 @@
 # Changelog — runkon-anthropic
 
+## 0.30.0 — Breaking
+
+- **Fixed:** the Claude runtime says when the `claude` process was ended by SIGTERM, SIGINT or SIGHUP before a result: `poll` returns `PollError::Signalled` instead of `NoResult`, so the engine can tell a shutdown from an agent that exited without a result. It reads the exit status before it stops the process group, waiting at most 2 seconds after the output ended.
+
 ## 0.28.0 — Breaking
 
 - **Changed:** `ClaudeRuntime::poll` returns `PollError::TurnCapReached { turns, limit }` instead of `PollError::Failed("turn_cap_reached: N turns")` when the agent reaches `max_turns`, so a host can tell a stop at the turn limit from any other failure. The error text and the run row's failure text are unchanged.

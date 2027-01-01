@@ -21,7 +21,7 @@ The crate is harness-neutral: no Anthropic-specific, GitHub-specific, or otherwi
 
 ```toml
 [dependencies]
-runkon-flow = "0.29.0-alpha"
+runkon-flow = "0.30.0-alpha"
 ```
 
 Optional features:
