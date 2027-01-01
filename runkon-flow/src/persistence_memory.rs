@@ -1061,6 +1061,7 @@ impl StepStore for InMemoryWorkflowPersistence {
             output_file: None,
             step_error: None,
             progress: None,
+            progress_at: None,
             last_output_at: None,
             script_file,
             script_layer,
@@ -1120,6 +1121,7 @@ impl StepStore for InMemoryWorkflowPersistence {
             step.started_at = Some(now);
             // A resumed step starts without the progress of its earlier attempt.
             step.progress = None;
+            step.progress_at = None;
             step.last_output_at = None;
             // ...and without the cause of its earlier failure, like SQLite.
             step.failure_cause = None;
@@ -1207,6 +1209,7 @@ impl StepStore for InMemoryWorkflowPersistence {
         }
         step.output_file = update.output_file;
         step.progress = update.progress;
+        step.progress_at = update.progress_at.map(|t| t.to_rfc3339());
         step.last_output_at = update.last_output_at.map(|t| t.to_rfc3339());
         step.script_wait = update.script_wait;
         Ok(())

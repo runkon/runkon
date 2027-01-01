@@ -1197,12 +1197,13 @@ pub trait StepStore: Send + Sync {
         }
         Ok(out)
     }
-    /// Write a running step's live state: its log path, its newest progress, what the
+    /// Write a running step's live state: its log path, its newest progress and when it
+    /// last changed, what the
     /// script says it waits for and the time of its last output. The script executor calls it when an attempt starts, then at
     /// most once per [`PROGRESS_INTERVAL`](crate::constants::PROGRESS_INTERVAL) while the
     /// script runs, and once more before the attempt's terminal update.
     ///
-    /// - **Replace:** the four values are stored as given; `None` clears a column (unlike
+    /// - **Replace:** the five values are stored as given; `None` clears a column (unlike
     ///   [`StepUpdate::output_file`], which keeps the stored value on `None`).
     /// - **Fenced:** compare-and-set on the run's generation, like
     ///   [`update_step`](Self::update_step); a stale `update.generation` changes nothing and
@@ -1210,7 +1211,8 @@ pub trait StepStore: Send + Sync {
     /// - **Running steps only:** on a step whose status isn't `running` it changes nothing
     ///   and returns `Ok(())`, so a late write never touches a terminal row.
     ///
-    /// A missing step is an error. `last_output_at` is stored as RFC 3339, and
+    /// A missing step is an error. `progress_at` and `last_output_at` are stored as
+    /// RFC 3339, and
     /// `script_wait` as the JSON of [`ScriptWait`](crate::types::ScriptWait).
     fn set_step_progress(
         &self,
@@ -1291,6 +1293,9 @@ pub struct StepProgressUpdate {
     pub output_file: Option<String>,
     /// The step's newest progress; `None` clears it.
     pub progress: Option<StepProgress>,
+    /// When `progress` last changed; `None` clears it. Stored like `progress`: cleared by
+    /// an update to `running` or `waiting`, kept by a terminal [`StepUpdate`].
+    pub progress_at: Option<DateTime<Utc>>,
     /// When the step last printed anything; `None` clears it.
     pub last_output_at: Option<DateTime<Utc>>,
     /// What the running script says it waits for; `None` clears it. Stored like

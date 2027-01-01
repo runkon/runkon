@@ -134,6 +134,9 @@ A script reports how far it is by printing a line of its own, on stdout or stder
 - Progress is for display only. No condition, marker, output or retry reads it.
 - A retry, and a run resumed at the step, start without progress. A step that ended keeps
   its last progress.
+- Printing the same progress again doesn't count as progress: the step's `progress_at`,
+  when its progress last changed, stays where it was
+  ([Progress and last output time](#progress-and-last-output-time)).
 
 A line counts as progress only when all of these hold:
 
@@ -452,14 +455,44 @@ log, no file is left and `output_file` is cleared again.
 
 ### Progress and last output time
 
-Two columns of `workflow_run_steps`, read on `WorkflowRunStep`:
+Three columns of `workflow_run_steps`, read on `WorkflowRunStep` and on `StepView` of
+`runkon-ops`:
 
 - `progress` (`Option<StepProgress>`): the newest progress.
+- `progress_at` (`Option<String>`, RFC 3339): when `progress` last changed. `None` for a
+  script that reported none, and for any step that isn't a script.
 - `last_output_at` (`Option<String>`, RFC 3339): when the script last printed anything,
   progress lines included. A running step whose `last_output_at` stands still has printed
   nothing since; a hung script and a slow one can be told apart without reading the log.
 
-The executor writes both, with the log path, through `StepStore::set_step_progress`: when
+`progress_at` moves when `doing`, `done` or `total` differs from the progress before,
+whether it came from a `<<<PROGRESS>>>` line or a progress event. The same progress again
+leaves it. The time is the engine's, taken when it took the progress in, as for
+`last_output_at`: a script's clock, or the `at` of an event, can't move it, not into the
+future either. A script that is blocked but goes on printing "still running" moves
+`last_output_at` every time and leaves `progress_at`, so a host can tell a stall from a
+heartbeat, and two hosts on one database see the same time. A script that reported
+progress at 18:02 and has only printed since:
+
+```json
+{
+  "progress": { "doing": "UI tests", "done": 43, "total": 74 },
+  "progress_at": "2026-12-31T18:02:11Z",
+  "last_output_at": "2026-12-31T18:09:40Z"
+}
+```
+
+A script that reported none, and any step that isn't a script:
+
+```json
+{ "progress": null, "progress_at": null, "last_output_at": "2026-12-31T18:09:40Z" }
+```
+
+(The SQLite and in-memory stores write the times as `chrono`'s RFC 3339, with `+00:00`
+for UTC.) `progress_at` lives as `progress` does: a retry, and a run resumed at the step,
+start without it, and a step that ended keeps it.
+
+The executor writes all three, with the log path, through `StepStore::set_step_progress`: when
 something changed, at most once per `runkon_flow::constants::PROGRESS_INTERVAL`
 (2 seconds), the first change at once, and always once more before the step's terminal
 update. A failed write is logged and never fails the step.
@@ -546,11 +579,12 @@ command, and a script that doesn't call it, see no change. In tests,
 ### Custom stores
 
 `StepStore::set_step_progress(step_id, StepProgressUpdate { generation, output_file,
-progress, last_output_at, script_wait })` is a required method. A store that implements
-it must:
+progress, progress_at, last_output_at, script_wait })` is a required method. A store that
+implements it must:
 
-- **replace** the four columns with the values given (`None` clears a column, unlike
-  `StepUpdate::output_file`); `script_wait` is stored as the JSON of `ScriptWait`
+- **replace** the five columns with the values given (`None` clears a column, unlike
+  `StepUpdate::output_file`); `progress_at` and `last_output_at` are stored as RFC 3339,
+  and `script_wait` as the JSON of `ScriptWait`
   (`ScriptWait::to_json`, read back with `ScriptWait::from_json`);
 - **fence** the write by the run's generation, as `update_step` does, and return
   `EngineError::Cancelled(CancellationReason::LeaseLost)` on a stale one;
@@ -558,8 +592,9 @@ it must:
   change otherwise, so a late write never touches an ended step;
 - return an error for a missing step.
 
-Its `update_step` must clear `progress`, `last_output_at` and `script_wait` on an update
-to `running` or `waiting`. A terminal update keeps `progress` and `last_output_at`, and
+Its `update_step` must clear `progress`, `progress_at`, `last_output_at` and `script_wait`
+on an update to `running` or `waiting`. A terminal update keeps `progress`, `progress_at`
+and `last_output_at`, and
 clears `script_wait`: an ended step waits for nothing. Any other write that ends a step
 row, such as a recovery, clears `script_wait` too.
 
@@ -587,6 +622,19 @@ it itself before running this build:
 
 ```sql
 ALTER TABLE workflow_run_steps ADD COLUMN script_wait TEXT;
+```
+
+`runkon_flow::constants::STEP_COLUMNS` names it, so a query built from it needs it too.
+
+### Schema version 13
+
+The SQLite store's schema version 13 adds one nullable column to `workflow_run_steps`,
+`progress_at`, when the progress last changed (RFC 3339). A row from before has none.
+`SchemaStore::migrate` adds it, only when the table lacks it. A host that owns the workflow
+tables and runs its own migrations adds it itself before running this build:
+
+```sql
+ALTER TABLE workflow_run_steps ADD COLUMN progress_at TEXT;
 ```
 
 `runkon_flow::constants::STEP_COLUMNS` names it, so a query built from it needs it too.
