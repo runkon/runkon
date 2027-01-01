@@ -179,6 +179,23 @@ impl AgentRuntime for ScriptRuntime {
 
             match state.child.try_wait() {
                 Ok(Some(exit_status)) => {
+                    // Ended by a signal a shutdown sends: whatever it left is no result.
+                    if let Some(signal) = crate::process_utils::shutdown_signal(&exit_status) {
+                        let err = super::fail_signalled(
+                            tracker.as_ref(),
+                            run_id,
+                            "ScriptRuntime",
+                            signal,
+                        );
+                        event_sink.on_event(
+                            run_id,
+                            RuntimeEvent::Failed {
+                                error: err.to_string(),
+                                session_id: None,
+                            },
+                        );
+                        return Err(err);
+                    }
                     let exit_code = exit_status.code().unwrap_or(1);
                     let is_error = exit_code != 0;
                     let duration_ms = state.start.elapsed().as_millis() as i64;
@@ -542,5 +559,35 @@ mod tests {
         let runtime = make_runtime(Some("echo hi"));
         let result = runtime.poll("no-such-run", None, Duration::from_millis(10));
         assert!(matches!(result, Err(PollError::Failed(_))));
+    }
+
+    /// A script agent that dies of SIGTERM is reported as ended by the signal.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_ended_by_sigterm_is_signalled() {
+        let runtime = make_runtime(Some("kill -TERM $$"));
+        runtime
+            .spawn_validated(&make_request("test-sigterm"))
+            .expect("spawn should succeed");
+        let result = runtime.poll("test-sigterm", None, Duration::from_secs(30));
+        assert!(
+            matches!(result, Err(PollError::Signalled { signal }) if signal == libc::SIGTERM),
+            "got: {result:?}"
+        );
+    }
+
+    /// A script agent that exits 143 is not reported as ended by a signal.
+    #[cfg(unix)]
+    #[test]
+    fn a_script_exiting_143_is_not_signalled() {
+        let runtime = make_runtime(Some("exit 143"));
+        runtime
+            .spawn_validated(&make_request("test-exit-143"))
+            .expect("spawn should succeed");
+        let result = runtime.poll("test-exit-143", None, Duration::from_secs(30));
+        assert!(
+            !matches!(result, Err(PollError::Signalled { .. })),
+            "got: {result:?}"
+        );
     }
 }

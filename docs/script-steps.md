@@ -336,7 +336,8 @@ Nothing else changes. A script still passes markers and context to later steps w
 `<<<FLOW_OUTPUT>>>` block on stdout, and still stops its run on purpose by exiting non-zero
 with `FLOW_STOP: <reason>` as the last non-empty line of its stderr
 (`runkon_flow::constants::STOP_MARKER`). Progress lines on either stream don't change
-which line is last.
+which line is last. A script that exits 143, 130 or 129, or that a signal ended, is not
+stopped by the marker: see [Ended by a signal](#ended-by-a-signal).
 
 ### Cancel and timeout
 
@@ -362,6 +363,35 @@ those 10 s.
   stops it.
 - **Windows** has no process groups: on a cancel or a timeout the script's process is
   killed at once, and processes it started are not.
+
+### Ended by a signal
+
+A script that SIGTERM, SIGINT or SIGHUP ended, or that exits with **143, 130 or 129**
+(128 + the signal's number: 15 for SIGTERM, 2 for SIGINT, 1 for SIGHUP), is taken as ended
+by a signal, maybe by a shutdown of the machine that stops the engine too. A script that
+traps the signal and cleans up should exit with that code, as shells do, to say so.
+
+- **What it printed doesn't count**: its `<<<FLOW_OUTPUT>>>` block and the `FLOW_STOP:`
+  marker are not read.
+- **The engine waits 10 seconds** before it records the step, and keeps nothing in the
+  store about the wait.
+- **The engine is stopped in that time**: nothing was recorded, the step stays `running`,
+  and the run is resumed from that step, as after any other death of the engine, within
+  the same limit (`max_resumes`).
+- **The engine is still there after it**: the attempt fails, as any other non-zero exit
+  does (it is retried, or `on_fail` runs), with the signal in its error, for example
+  `Script 'check' exited with code 143 (SIGTERM)` or
+  `Script 'check' was ended by signal 15 (SIGTERM)`. So a script that somebody killed by
+  hand, or that kills itself, fails 10 seconds later, and a script that exits 129, 130 or
+  143 for a reason of its own fails too.
+- **A cancel, a lost lease or the step's `timeout`** is not waited for: there the engine
+  stopped the script itself, and the attempt is recorded at once, as above. A run
+  cancelled in the wait is recorded as cancelled at once too.
+
+SIGKILL, and any other signal or exit code, fails the attempt at once, as before. An
+agent step gets the same wait when its runtime reports that a signal ended the agent's
+process without a result (`StepFailureCause::Signal`, `{"kind":"signal","signal":15}` in
+the failed row's `failure_cause`).
 
 ## For hosts
 

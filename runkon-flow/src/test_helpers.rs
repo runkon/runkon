@@ -205,6 +205,28 @@ pub fn make_test_execution_state(
     }
 }
 
+/// Make the engine wait `wait` instead of 10 seconds after a step of the run `run_id` was
+/// ended by a signal (SIGTERM, SIGINT or SIGHUP, or a script's exit 143, 130 or 129), so a
+/// test needn't wait 10 real seconds. Only for that run; [`clear_signal_end_wait`] undoes it.
+pub fn set_signal_end_wait(run_id: &str, wait: Duration) {
+    crate::executors::SIGNAL_END_WAIT_OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(HashMap::new)
+        .insert(run_id.to_string(), wait);
+}
+
+/// Undo [`set_signal_end_wait`] for the run `run_id`.
+pub fn clear_signal_end_wait(run_id: &str) {
+    if let Some(m) = crate::executors::SIGNAL_END_WAIT_OVERRIDES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+    {
+        m.remove(run_id);
+    }
+}
+
 /// `WorkflowPersistence` decorator that delegates to `InMemoryWorkflowPersistence`
 /// and lets tests force `is_run_cancelled` to return true at will, make the next gate
 /// approve/reject writes fail, or make gate-approval reads fail.

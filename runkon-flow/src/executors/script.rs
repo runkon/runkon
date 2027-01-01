@@ -187,6 +187,15 @@ enum ScriptAttempt {
         reason: String,
         output: CapturedOutput,
     },
+    /// The script was ended by SIGTERM, SIGINT or SIGHUP, or exited 143, 130 or 129
+    /// ([`shutdown_signal`]): maybe by a shutdown that stops the engine too. Nothing it
+    /// printed counts, the stop marker included. The engine waits before it records it,
+    /// and then records it as `Failed` with `error`.
+    Signalled {
+        signal: i32,
+        error: String,
+        output: Option<CapturedOutput>,
+    },
     /// The run was cancelled (or its lease lost): either the monitor stopped the script,
     /// or the attempt ended on its own around the cancel. `result_text` goes on the row.
     Cancelled {
@@ -203,11 +212,42 @@ impl ScriptAttempt {
             ScriptAttempt::Succeeded { output, .. } | ScriptAttempt::Stopped { output, .. } => {
                 Some(output)
             }
-            ScriptAttempt::Failed { output, .. } | ScriptAttempt::Cancelled { output, .. } => {
+            ScriptAttempt::Failed { output, .. }
+            | ScriptAttempt::Signalled { output, .. }
+            | ScriptAttempt::Cancelled { output, .. } => {
                 output.as_mut()
             }
         }
     }
+}
+
+/// The signals a shutdown ends a step with: SIGTERM, SIGINT and SIGHUP, whose numbers are
+/// the same on Linux and macOS.
+const SHUTDOWN_SIGNALS: [i32; 3] = [15, 2, 1];
+
+/// The name of a signal in [`SHUTDOWN_SIGNALS`].
+fn signal_name(signal: i32) -> &'static str {
+    match signal {
+        15 => "SIGTERM",
+        2 => "SIGINT",
+        1 => "SIGHUP",
+        _ => "a signal",
+    }
+}
+
+/// The signal that ended the script, when it was SIGTERM, SIGINT or SIGHUP: the script
+/// died of it, or exited with 128 + its number (143, 130 or 129), as a script that catches
+/// the signal does to say so. `None` for any other end, SIGKILL included.
+fn shutdown_signal(status: &ExitStatus) -> Option<i32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return SHUTDOWN_SIGNALS.contains(&signal).then_some(signal);
+        }
+    }
+    let signal = status.code()?.checked_sub(128)?;
+    SHUTDOWN_SIGNALS.contains(&signal).then_some(signal)
 }
 
 /// The stop reason a script gave, if the last non-empty line of its stderr starts
@@ -1104,6 +1144,36 @@ fn run_script_once(
     let (stdout, output) = join_output(stdout_handle, stderr_handle, live, None);
 
     if !status.success() {
+        // The reason a script fails is usually at the end of its stderr.
+        let with_stderr = |head: String| {
+            let captured_stderr = last_chars(output.stderr.trim(), STEP_ERROR_STDERR_CHARS);
+            if captured_stderr.is_empty() {
+                head
+            } else {
+                format!("{head}\n{captured_stderr}")
+            }
+        };
+
+        // Ended by a signal a shutdown sends: what it printed doesn't count, the stop
+        // marker included.
+        if let Some(signal) = shutdown_signal(&status) {
+            let how = match status.code() {
+                Some(code) => format!("exited with code {code}"),
+                None => format!("was ended by signal {signal}"),
+            };
+            let error = with_stderr(format!(
+                "Script '{}' {how} ({})",
+                node.name,
+                signal_name(signal)
+            ));
+            tracing::info!("script '{}': {how} ({})", node.name, signal_name(signal));
+            return ScriptAttempt::Signalled {
+                signal,
+                error,
+                output: Some(output),
+            };
+        }
+
         let exit_code = status.code().unwrap_or(-1);
 
         // A script stops the run on purpose by ending its stderr with the stop marker.
@@ -1123,17 +1193,10 @@ fn run_script_once(
             return ScriptAttempt::Stopped { reason, output };
         }
 
-        // The reason a script fails is usually at the end of its stderr.
-        let captured_stderr = last_chars(output.stderr.trim(), STEP_ERROR_STDERR_CHARS);
-
-        let error = if captured_stderr.is_empty() {
-            format!("Script '{}' exited with code {}", node.name, exit_code)
-        } else {
-            format!(
-                "Script '{}' exited with code {}\n{}",
-                node.name, exit_code, captured_stderr
-            )
-        };
+        let error = with_stderr(format!(
+            "Script '{}' exited with code {}",
+            node.name, exit_code
+        ));
         return ScriptAttempt::Failed {
             error,
             output: Some(output),
@@ -1599,6 +1662,27 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
             }
         }
 
+        // A script a signal ended may have been stopped by a shutdown that stops the engine
+        // too: wait before recording anything, so an engine stopped in that time leaves the
+        // step running for a resume. A run already cancelled is recorded at once below.
+        let attempt_result = match attempt_result {
+            ScriptAttempt::Signalled {
+                signal,
+                error,
+                output,
+            } => {
+                if super::run_cancel_reason(state).is_none() {
+                    super::wait_after_signal_end(
+                        state,
+                        &format!("script '{}'", node.name),
+                        signal,
+                    );
+                }
+                ScriptAttempt::Failed { error, output }
+            }
+            other => other,
+        };
+
         // A run cancel stops a running script: the monitor kills its process group and
         // the attempt ends `Cancelled`. An attempt that ended on its own just before or
         // after the cancel is checked here. A cancelled run starts no retry and no
@@ -1666,9 +1750,15 @@ pub fn execute_script(state: &mut ExecutionState, node: &ScriptNode, iteration: 
 
                 return Ok(());
             }
+            // A signal end was turned into a failure above, after its wait.
             ScriptAttempt::Failed {
                 error: err_msg,
                 output,
+            }
+            | ScriptAttempt::Signalled {
+                error: err_msg,
+                output,
+                ..
             } => {
                 let log_file =
                     finish_attempt_output(log_path.as_deref(), output.as_ref(), &live, reporter);
@@ -1831,6 +1921,46 @@ mod tests {
         let p = Arc::new(InMemoryWorkflowPersistence::new());
         let run_id = create_test_run(p.as_ref());
         (p, run_id)
+    }
+
+    /// A death by SIGTERM, SIGINT or SIGHUP, and an exit of 143, 130 or 129, are a
+    /// shutdown's signal; any other exit or signal, SIGKILL included, isn't.
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_signal_reads_a_signal_death_and_the_codes_128_plus_the_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        // Raw wait statuses: a signal death is the signal's number, an exit code sits in
+        // the second byte.
+        let status = ExitStatus::from_raw;
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            assert_eq!(shutdown_signal(&status(signal)), Some(signal));
+            assert_eq!(shutdown_signal(&status((128 + signal) << 8)), Some(signal));
+        }
+        for raw in [0, 1 << 8, 2 << 8, 137 << 8, 255 << 8, libc::SIGKILL, libc::SIGSEGV] {
+            assert_eq!(shutdown_signal(&status(raw)), None, "raw status {raw}");
+        }
+    }
+
+    /// A script that exits 143 with the stop marker is ended by a signal, not stopped, and
+    /// its error names the signal.
+    #[cfg(unix)]
+    #[test]
+    fn an_exit_143_with_the_stop_marker_fails_naming_the_signal() {
+        let (persistence, run_id) = make_persistence();
+        let mut state = make_state(Arc::clone(&persistence), run_id.clone());
+        crate::test_helpers::set_signal_end_wait(&run_id, Duration::ZERO);
+        let node = make_node("caught", "echo 'FLOW_STOP: caught' >&2; exit 143");
+        let result = execute_script(&mut state, &node, 0);
+        crate::test_helpers::clear_signal_end_wait(&run_id);
+        assert!(result.is_err(), "the step fails: {result:?}");
+        let steps = persistence.get_steps(&run_id).unwrap();
+        assert_eq!(steps.len(), 1);
+        assert_eq!(steps[0].status, WorkflowStepStatus::Failed, "{:?}", steps[0]);
+        let error = steps[0].step_error.as_deref().unwrap_or_default();
+        assert!(
+            error.starts_with("Script 'caught' exited with code 143 (SIGTERM)"),
+            "{error}"
+        );
     }
 
     fn make_state(

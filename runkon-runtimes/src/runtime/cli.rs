@@ -208,6 +208,23 @@ impl AgentRuntime for CliRuntime {
 
             match state.child.try_wait() {
                 Ok(Some(exit_status)) => {
+                    // Ended by a signal a shutdown sends: whatever it left is no result.
+                    if let Some(signal) = process_utils::shutdown_signal(&exit_status) {
+                        let err = super::fail_signalled(
+                            tracker.as_ref(),
+                            run_id,
+                            "CliRuntime",
+                            signal,
+                        );
+                        event_sink.on_event(
+                            run_id,
+                            RuntimeEvent::Failed {
+                                error: err.to_string(),
+                                session_id: None,
+                            },
+                        );
+                        return Err(err);
+                    }
                     let exit_code = exit_status.code().unwrap_or(1);
                     let duration_ms = state.start.elapsed().as_millis() as i64;
                     let is_error = exit_code != 0;
@@ -652,5 +669,54 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A CLI that dies of SIGTERM without a result is reported as ended by the signal,
+    /// and its sink sees a failure naming it.
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_ended_by_sigterm_is_signalled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("stub-sigterm.sh");
+        runkon_test_support::write_sh_script(&script, "kill -TERM $$\n");
+
+        let sink = Arc::new(RecordingSink::default());
+        let (runtime, request, workspace) =
+            make_request_with_sink("sigterm-test", script.to_str().unwrap(), sink.clone());
+        runtime.spawn_validated(&request).unwrap();
+        let result = runtime.poll("sigterm-test", None, std::time::Duration::from_secs(10));
+        assert!(
+            matches!(result, Err(PollError::Signalled { signal }) if signal == libc::SIGTERM),
+            "got: {result:?}"
+        );
+        let events = sink.events.lock().unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                RuntimeEvent::Failed { error, .. } if error.contains("SIGTERM")
+            )),
+            "a failure naming the signal: {events:?}"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    /// An exit with a code, 143 included, is the CLI's own answer, not a signal end.
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_exiting_143_is_not_signalled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("stub-143.sh");
+        runkon_test_support::write_sh_script(&script, "exit 143\n");
+
+        let sink = Arc::new(RecordingSink::default());
+        let (runtime, request, workspace) =
+            make_request_with_sink("exit-143-test", script.to_str().unwrap(), sink.clone());
+        runtime.spawn_validated(&request).unwrap();
+        let result = runtime.poll("exit-143-test", None, std::time::Duration::from_secs(10));
+        assert!(
+            !matches!(result, Err(PollError::Signalled { .. })),
+            "got: {result:?}"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

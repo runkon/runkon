@@ -12,7 +12,9 @@ use runkon_runtimes::headless::{
 use runkon_runtimes::permission::PermissionMode;
 use runkon_runtimes::process_utils;
 use runkon_runtimes::run::RunHandle;
-use runkon_runtimes::runtime::{fail_turn_cap, AgentRuntime, PollError, RuntimeRequest};
+use runkon_runtimes::runtime::{
+    fail_signalled, fail_turn_cap, AgentRuntime, PollError, RuntimeRequest,
+};
 use runkon_runtimes::tracker::{RunEventSink, RunTracker, RuntimeEvent};
 
 /// Per-spawn data passed to the injected argv builder.
@@ -509,13 +511,13 @@ fn poll_unix(
 
     let stall_threshold = rt.options.stall_threshold;
     let max_turns = rt.options.max_turns;
-    let (stderr_pipe, stdout_pipe, finish) = handle.into_stderr_drain_parts();
+    let (stderr_pipe, stdout_pipe, mut exit) = handle.into_status_drain_parts();
 
     let run_id_owned = run_id.to_string();
     let capture = Arc::new(TerminalEventCapture::new(event_sink.clone()));
     let capture_for_drain = capture.clone();
     let log_path_for_resolve = log_path.clone();
-    let (tx, rx) = std::sync::mpsc::channel::<DrainOutcome>();
+    let (tx, rx) = std::sync::mpsc::channel::<(DrainOutcome, Option<i32>)>();
 
     let stderr_run_id = run_id.to_string();
     std::thread::spawn(move || {
@@ -547,13 +549,15 @@ fn poll_unix(
         if let Some(pf) = prompt_file {
             let _ = std::fs::remove_file(pf);
         }
+        // An end with no result: read how the agent exited before its group is killed,
+        // or every end would look like the SIGTERM sent below.
+        let signal = runkon_runtimes::headless::no_result_signal(outcome, &mut exit);
         // Unblock poll_unix immediately — don't let cleanup gate the result.
-        let _ = tx.send(outcome);
+        let _ = tx.send((outcome, signal));
         // Kill the whole process group (pgid == pid because spawn_headless uses
-        // .process_group(0)). Terminates claude + all descendants.
-        process_utils::cancel_subprocess(pid);
-        // Reap the direct child; returns promptly since the group is now dead.
-        finish();
+        // .process_group(0)) and reap the direct child. Terminates claude + all
+        // descendants.
+        exit.finish();
     });
 
     // Helper: tear down the running agent (warn → mark cancelled → kill process
@@ -567,9 +571,9 @@ fn poll_unix(
     };
 
     let start = std::time::Instant::now();
-    let drain_outcome = loop {
+    let (drain_outcome, signal) = loop {
         match rx.recv_timeout(Duration::from_secs(1)) {
-            Ok(outcome) => break outcome,
+            Ok(received) => break received,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(flag) = shutdown {
                     if flag.load(std::sync::atomic::Ordering::Relaxed) {
@@ -579,15 +583,20 @@ fn poll_unix(
                 }
                 if start.elapsed() > step_timeout {
                     abort_poll("step timeout reached");
-                    break DrainOutcome::NoResult;
+                    break (DrainOutcome::NoResult, None);
                 }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 tracing::warn!("ClaudeRuntime: drain thread disconnected for run {run_id}");
-                break DrainOutcome::NoResult;
+                break (DrainOutcome::NoResult, None);
             }
         }
     };
+
+    // The agent's process died of a signal a shutdown sends, before any result.
+    if let (DrainOutcome::NoResult, Some(signal)) = (drain_outcome, signal) {
+        return Err(fail_signalled(tracker.as_ref(), run_id, "ClaudeRuntime", signal));
+    }
 
     match drain_outcome {
         DrainOutcome::Completed => resolve_completed_run(
@@ -1422,6 +1431,64 @@ mod tests {
             "expected TurnCapReached {{ turns: 3, limit: 3 }}, got: {err:?}"
         );
         assert_eq!(err.to_string(), "turn_cap_reached: 3 turns");
+    }
+
+    /// Inject a child that runs `body` with `sh`, as `claude` would run.
+    #[cfg(unix)]
+    fn inject_sh_child(runtime: &ClaudeRuntime, body: &str) -> tempfile::NamedTempFile {
+        use std::io::Write as _;
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let mut script = tempfile::NamedTempFile::new().expect("tempfile");
+        writeln!(script, "{body}").unwrap();
+        let child = std::process::Command::new("sh")
+            .arg(script.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("sh must be available");
+        let handle = runkon_runtimes::headless::HeadlessHandle::from_child(child)
+            .expect("HeadlessHandle from_child failed");
+        *runtime.handle.lock().unwrap() = Some(handle);
+        *runtime.tracker.lock().unwrap() = Some(Arc::new(NoopTracker));
+        *runtime.event_sink.lock().unwrap() = Some(Arc::new(NoopEventSink));
+        *runtime.runtime_name.lock().unwrap() = Some("claude".to_string());
+        script
+    }
+
+    /// An agent whose process dies of SIGTERM before a result is reported as ended by
+    /// the signal, not as an ordinary end without a result.
+    #[cfg(unix)]
+    #[test]
+    fn poll_returns_signalled_when_sigterm_ends_the_agent() {
+        let runtime = make_test_runtime(None, None);
+        let _script = inject_sh_child(
+            &runtime,
+            r#"echo '{"type":"system"}'; kill -TERM $$"#,
+        );
+        let result = runtime.poll("sigterm-run", None, Duration::from_secs(30));
+        let err = result.expect_err("a signal end is an error");
+        assert!(
+            // 15 is SIGTERM on Linux and macOS.
+            matches!(err, PollError::Signalled { signal: 15 }),
+            "expected Signalled(SIGTERM), got: {err:?}"
+        );
+        assert!(err.to_string().contains("SIGTERM"), "{err}");
+    }
+
+    /// An agent that exits with a code and no result is still `NoResult`.
+    #[cfg(unix)]
+    #[test]
+    fn poll_returns_no_result_when_the_agent_exits_without_result() {
+        let runtime = make_test_runtime(None, None);
+        let _script = inject_sh_child(&runtime, r#"echo '{"type":"system"}'; exit 1"#);
+        let result = runtime.poll("exit-run", None, Duration::from_secs(30));
+        assert!(
+            matches!(result, Err(PollError::NoResult)),
+            "expected NoResult, got: {result:?}"
+        );
     }
     // ── ClaudeLineEventParser tool-call tests ──
 

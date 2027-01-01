@@ -114,7 +114,10 @@ impl Default for RuntimeRequest {
 }
 
 /// Error returned by `AgentRuntime::poll`.
+///
+/// New variants may be added, so match with a wildcard arm.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PollError {
     /// Agent subprocess exited without emitting a `result` event.
     NoResult,
@@ -134,6 +137,14 @@ pub enum PollError {
         turns: u32,
         /// The turn limit in effect.
         limit: u32,
+    },
+    /// The agent's process was ended by SIGTERM, SIGINT or SIGHUP without a result, as
+    /// far as the runtime can tell: maybe by a shutdown that stops the host too. `signal`
+    /// is the signal's number (15 for SIGTERM). The runtime itself stopping the agent, at a
+    /// shutdown flag, a timeout or a turn limit, is not this.
+    Signalled {
+        /// The signal number.
+        signal: i32,
     },
 }
 
@@ -167,6 +178,24 @@ pub fn fail_turn_cap(
     err
 }
 
+/// What a runtime does when its agent's process was ended by a shutdown signal without a
+/// result: log the end under `label`, mark the run failed with the error's text if it is
+/// still running, and return the [`PollError::Signalled`] for `poll` to give back.
+pub fn fail_signalled(
+    tracker: &dyn RunTracker,
+    run_id: &str,
+    label: &str,
+    signal: i32,
+) -> PollError {
+    let err = PollError::Signalled { signal };
+    let msg = err.to_string();
+    tracing::warn!("{label}: {msg} for run {run_id}");
+    if let Err(e) = tracker.mark_failed_if_running(run_id, &msg) {
+        tracing::warn!("{label}: failed to persist signal end for {run_id}: {e}");
+    }
+    err
+}
+
 impl std::fmt::Display for PollError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -174,6 +203,11 @@ impl std::fmt::Display for PollError {
             Self::Cancelled => write!(f, "executor shutdown requested"),
             Self::Failed(msg) => write!(f, "{msg}"),
             Self::TurnCapReached { turns, .. } => write!(f, "turn_cap_reached: {turns} turns"),
+            Self::Signalled { signal } => write!(
+                f,
+                "agent was ended by signal {signal} ({}) without result",
+                crate::process_utils::signal_name(*signal)
+            ),
         }
     }
 }
