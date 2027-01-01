@@ -2325,11 +2325,7 @@ pub(crate) mod step_progress_contract {
             .unwrap();
             let row = step(p, &run_id, &step_id);
             assert_eq!(row.status, status);
-            assert_eq!(
-                stored_progress_at(&row),
-                Some(changed_at(1)),
-                "{status:?}"
-            );
+            assert_eq!(stored_progress_at(&row), Some(changed_at(1)), "{status:?}");
         }
     }
 }

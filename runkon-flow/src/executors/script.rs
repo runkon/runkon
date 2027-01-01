@@ -3306,7 +3306,8 @@ mod tests {
 
     #[test]
     fn a_progress_line_then_other_lines_moves_last_output_at_and_keeps_progress_at() {
-        let script = "printf '<<<PROGRESS>>> {\"doing\":\"UI tests\",\"done\":43,\"total\":74}\\n'; \
+        let script =
+            "printf '<<<PROGRESS>>> {\"doing\":\"UI tests\",\"done\":43,\"total\":74}\\n'; \
                       sleep 0.4; echo still running; sleep 0.4; echo still running; sleep 0.2";
         let (cp, run_id, _sink, _, result, _dir) = run_watched("prints", script, |_| false);
         result.unwrap();
@@ -3318,7 +3319,10 @@ mod tests {
             "progress_at stays while the script only prints: {times:?}"
         );
         let step = &cp.get_steps(&run_id).unwrap()[0];
-        assert_eq!(step.progress, Some(progress("UI tests", Some(43), Some(74))));
+        assert_eq!(
+            step.progress,
+            Some(progress("UI tests", Some(43), Some(74)))
+        );
         let progress_at = parse_time(step.progress_at.as_deref());
         let last_output_at = parse_time(step.last_output_at.as_deref());
         assert_eq!(progress_at, times[0]);
@@ -3374,7 +3378,11 @@ mod tests {
 
         let mut times = progress_at_writes(&cp);
         times.dedup();
-        assert_eq!(times.len(), 4, "doing, done and total each move it: {times:?}");
+        assert_eq!(
+            times.len(),
+            4,
+            "doing, done and total each move it: {times:?}"
+        );
         let step = &cp.get_steps(&run_id).unwrap()[0];
         assert_eq!(parse_time(step.progress_at.as_deref()), times[3]);
     }
@@ -3415,7 +3423,8 @@ mod tests {
     /// event in, not the event's.
     #[test]
     fn a_progress_event_with_a_future_at_gives_the_engines_time() {
-        let event = r#"{"at":"2099-01-01T00:00:00Z","kind":"progress","doing":"later","done":1,"total":2}"#;
+        let event =
+            r#"{"at":"2099-01-01T00:00:00Z","kind":"progress","doing":"later","done":1,"total":2}"#;
         let script = format!("{}; sleep 0.3", emit(event));
         let before = chrono::Utc::now();
         let (cp, run_id, _sink, _, result, _dir) = run_watched("future", &script, |_| false);

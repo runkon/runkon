@@ -1061,7 +1061,10 @@ mod tests {
         let snap = live.snapshot();
         assert_eq!(snap.last_output_at, Some(t(9)));
         assert_eq!(snap.progress_at, Some(t(1)));
-        assert_eq!(snap.progress, Some(progress("UI tests", Some(43), Some(74))));
+        assert_eq!(
+            snap.progress,
+            Some(progress("UI tests", Some(43), Some(74)))
+        );
     }
 
     #[test]
