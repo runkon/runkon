@@ -5231,7 +5231,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn endless_events_keep_the_files_under_a_fixed_size() {
-        const LIMIT: u64 = 4 * 1024 * 1024;
+        const LIMIT: u64 = 1024 * 1024;
         super::super::script_events::tests::TEST_EVENTS_FILE_CAP.with(|c| c.set(Some(64 * 1024)));
         let dir = tempfile::tempdir().unwrap();
         let out = tempfile::tempdir().unwrap();
@@ -5260,8 +5260,12 @@ mod tests {
                 false
             })
         };
+        // How much it writes mustn't depend on the machine. The pause after every 100 events
+        // (about 7 KB) keeps a fast one from filling the files between two polls. `last` is
+        // appended to and never truncated: ext4 writes a truncated file to the disk when it is
+        // closed, which made the script too slow for a single rotation on a slow disk.
         let script = format!(
-            r#"OUT='{out}'; dirname "$RUNKON_EVENTS_FILE" > "$OUT/dir.tmp"; mv "$OUT/dir.tmp" "$OUT/dir"; {}; i=0; while :; do i=$((i+1)); printf '{{"at":"2026-12-31T18:02:11Z","kind":"progress","doing":"n","done":%d}}\n' "$i" >> "$RUNKON_EVENTS_FILE"; echo "$i" > "$OUT/last"; done"#,
+            r#"OUT='{out}'; dirname "$RUNKON_EVENTS_FILE" > "$OUT/dir.tmp"; mv "$OUT/dir.tmp" "$OUT/dir"; {}; i=0; while :; do i=$((i+1)); printf '{{"at":"2026-12-31T18:02:11Z","kind":"progress","doing":"n","done":%d}}\n' "$i" >> "$RUNKON_EVENTS_FILE"; echo "$i" >> "$OUT/last"; [ $((i%100)) -ne 0 ] || sleep 0.01; done"#,
             emit(&ev_person("look", 1)),
             out = out.path().display(),
         );
@@ -5285,17 +5289,12 @@ mod tests {
         // down, or of the one after, should the timeout have come between the two.
         let step = &cp.get_steps(&run_id).unwrap()[0];
         let done = step.progress.as_ref().and_then(|p| p.done).unwrap();
-        // A timeout between the truncation and the write of `last` leaves it empty.
-        let last = std::fs::read_to_string(out.path().join("last"))
-            .ok()
-            .and_then(|t| t.trim().parse::<u64>().ok());
-        if let Some(last) = last {
-            assert!(
-                done == last || done == last + 1,
-                "stored {done}, wrote {last}"
-            );
-        }
-        assert!(done > 0);
+        let counts = std::fs::read_to_string(out.path().join("last")).unwrap();
+        let last: u64 = counts.lines().last().unwrap().parse().unwrap();
+        assert!(
+            done == last || done == last + 1,
+            "stored {done}, wrote {last}"
+        );
         assert!(
             cp.progress_writes()
                 .iter()
