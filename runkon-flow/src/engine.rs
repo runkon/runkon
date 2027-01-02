@@ -197,19 +197,6 @@ impl ResumeContext {
         }
     }
 
-    /// (name, iteration) -> the latest completed row, built on demand from the
-    /// recorded occurrences.
-    ///
-    /// The result is an owned copy so that nothing can write to it and expect resume
-    /// to honor the change: resume matches saved rows by occurrence and never reads it.
-    #[deprecated(
-        since = "0.7.2",
-        note = "lossy for repeated steps; build with `ResumeContext::from_steps` instead"
-    )]
-    pub fn step_map(&self) -> HashMap<String, HashMap<u32, WorkflowRunStep>> {
-        latest_completed_view(&self.occurrences)
-    }
-
     /// True when no recorded occurrence completed.
     pub fn is_empty(&self) -> bool {
         !self.any_occurrence(Occurrence::is_completed)
@@ -393,28 +380,6 @@ fn is_unhandled_rejection(row: &WorkflowRunStep, gate_step_id: Option<&str>) -> 
         && row.gate_type.is_some()
         && row.gate_approved_by.is_some()
         && row.gate_approved_at.is_none()
-}
-
-/// Last completed row per `(name, iteration)`, for the deprecated `step_map` view.
-fn latest_completed_view(
-    occurrences: &HashMap<String, HashMap<u32, Vec<Occurrence>>>,
-) -> HashMap<String, HashMap<u32, WorkflowRunStep>> {
-    occurrences
-        .iter()
-        .map(|(name, by_iter)| {
-            let rows = by_iter
-                .iter()
-                .filter_map(|(iter, slots)| {
-                    slots
-                        .iter()
-                        .rev()
-                        .find_map(|s| s.completed.clone())
-                        .map(|r| (*iter, r))
-                })
-                .collect();
-            (name.clone(), rows)
-        })
-        .collect()
 }
 
 /// Mutable runtime state for a workflow execution — no conductor-core deps.
@@ -1847,19 +1812,6 @@ pub fn handle_on_fail(
     record_step_failure(state, step_key, step_label, last_error, max_attempts, true)
 }
 
-/// Check whether the next unclaimed occurrence of a step completed in the resumed run.
-/// Does not claim it.
-#[deprecated(
-    since = "0.7.2",
-    note = "does not advance the occurrence counter; use `claim_completed_step`"
-)]
-pub fn should_skip(state: &ExecutionState, step_name: &str, iteration: u32) -> bool {
-    state
-        .resume_ctx
-        .as_ref()
-        .is_some_and(|ctx| ctx.next_completed(step_name, iteration).is_some())
-}
-
 /// Claim the next occurrence of `step_key` in `iteration` from the resume context.
 /// Returns its completed row when the step already completed (skip it and restore
 /// the row), or `None` when it must run. Advances the occurrence counter either way.
@@ -1882,64 +1834,6 @@ fn parse_markers_out(markers_json: Option<&str>, step_name: &str) -> Vec<String>
                 .ok()
         })
         .unwrap_or_default()
-}
-
-/// Temporarily take the `ResumeContext` out of `state` so we can borrow `state`
-/// mutably while reading from the context.
-fn with_resume_ctx<R>(
-    state: &mut ExecutionState,
-    f: impl FnOnce(&mut ExecutionState, &ResumeContext) -> R,
-) -> Option<R> {
-    let ctx = state.resume_ctx.take();
-    let out = ctx.as_ref().map(|ctx| f(state, ctx));
-    state.resume_ctx = ctx;
-    out
-}
-
-/// Look up the next unclaimed completed step in the resume context, warning when it is missing.
-fn find_completed_step<'a>(
-    ctx: &'a ResumeContext,
-    step_key: &str,
-    iteration: u32,
-) -> Option<&'a crate::types::WorkflowRunStep> {
-    let step = ctx.next_completed(step_key, iteration);
-    if step.is_none() {
-        tracing::warn!(
-            "resume: step '{step_key}:{iteration}' in skip set but not found in resume context \
-             — downstream variable substitution may be incorrect"
-        );
-    }
-    step
-}
-
-/// Restore the next unclaimed completed step from the resume context into `state`.
-#[deprecated(
-    since = "0.7.2",
-    note = "does not advance the occurrence counter; use `claim_completed_step` and `restore_step_row`"
-)]
-pub fn restore_step(state: &mut ExecutionState, key: &str, iteration: u32) {
-    with_resume_ctx(state, |state, ctx| {
-        if let Some(step) = find_completed_step(ctx, key, iteration) {
-            restore_step_row(state, step, key, iteration);
-        }
-    });
-}
-
-/// Restore the next unclaimed completed step's results from the resume context.
-#[deprecated(
-    since = "0.7.2",
-    note = "does not advance the occurrence counter; use `claim_completed_step` and `restore_step_row`"
-)]
-pub fn restore_completed_step(
-    state: &mut ExecutionState,
-    ctx: &ResumeContext,
-    step_key: &str,
-    iteration: u32,
-) {
-    let Some(step) = find_completed_step(ctx, step_key, iteration) else {
-        return;
-    };
-    restore_step_row(state, step, step_key, iteration);
 }
 
 /// Restore a claimed completed step row into the execution state.
@@ -1985,30 +1879,10 @@ fn success_from_row(
     )
 }
 
-/// Like [`restore_step`], but for a completed `call workflow` step: records the
-/// step the way a live run does, so conditions and `prior_contexts` match an
-/// uninterrupted run. `persisted_key` is the row's step name (`workflow:<name>`);
-/// `result_key` is the key the live path uses (`node.workflow`).
-#[deprecated(
-    since = "0.7.2",
-    note = "does not advance the occurrence counter; use `claim_completed_step` and `restore_call_workflow_step_row`"
-)]
-pub fn restore_call_workflow_step(
-    state: &mut ExecutionState,
-    persisted_key: &str,
-    result_key: &str,
-    iteration: u32,
-) -> Result<()> {
-    with_resume_ctx(state, |state, ctx| {
-        let Some(step) = find_completed_step(ctx, persisted_key, iteration) else {
-            return Ok(());
-        };
-        restore_call_workflow_step_row(state, step, persisted_key, result_key, iteration)
-    })
-    .unwrap_or(Ok(()))
-}
-
-/// Restore a claimed completed `call workflow` row; see [`restore_call_workflow_step`].
+/// Restore a claimed completed `call workflow` row: records the step the way a
+/// live run does, so conditions and `prior_contexts` match an uninterrupted run.
+/// `persisted_key` is the row's step name (`workflow:<name>`); `result_key` is the
+/// key the live path uses (`node.workflow`).
 pub fn restore_call_workflow_step_row(
     state: &mut ExecutionState,
     step: &WorkflowRunStep,
@@ -3839,16 +3713,6 @@ mod tests {
         ]);
         ctx.advance("a", 0, 1);
         assert_eq!(ctx.claim("a", 0).unwrap().id, "2");
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn resume_context_step_map_view_holds_latest_completed_row() {
-        let ctx = ResumeContext::from_steps(vec![
-            row("a", 0, 0, WorkflowStepStatus::Completed, "1"),
-            row("a", 0, 1, WorkflowStepStatus::Completed, "2"),
-        ]);
-        assert_eq!(ctx.step_map()["a"][&0].id, "2");
     }
 
     #[test]

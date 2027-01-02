@@ -688,57 +688,6 @@ fn validate_conditional_branch<F>(
 // Script step validation
 // ---------------------------------------------------------------------------
 
-/// Check that each script step's `run` resolves through `path_resolver`, and on unix
-/// that the file is executable. Templated `run` values are skipped. The resolver's `Err`
-/// is reported as the whole message, after the step's name.
-///
-/// Deprecated: call [`check_script_steps`] with
-/// [`make_layered_script_lookup`](crate::dsl::make_layered_script_lookup) instead. They
-/// follow the run's rules for shell commands and report the file and layer each step runs.
-#[deprecated(
-    since = "0.25.0",
-    note = "use check_script_steps with make_layered_script_lookup, which follow the run's rules for shell commands and report the file and layer each step runs"
-)]
-pub fn validate_script_steps<F>(def: &WorkflowDef, path_resolver: &F) -> Vec<ValidationError>
-where
-    F: Fn(&str) -> Result<std::path::PathBuf, String>,
-{
-    let mut errors = Vec::new();
-    let nodes: Vec<&ScriptNode> = collect_script_nodes(&def.body)
-        .into_iter()
-        .chain(collect_script_nodes(&def.always))
-        .collect();
-
-    for node in nodes {
-        let run = &node.run;
-
-        if run.contains("{{") {
-            continue;
-        }
-
-        match path_resolver(run) {
-            Err(message) => {
-                errors.push(
-                    ValidationError::new(format!("Script step '{}': {message}", node.name))
-                        .at_step(&node.name),
-                );
-            }
-            Ok(resolved) => {
-                #[cfg(unix)]
-                if let Some(err) = check_script_unix_permissions(&node.name, &resolved) {
-                    errors.push(err);
-                }
-                #[cfg(not(unix))]
-                {
-                    let _ = resolved;
-                }
-            }
-        }
-    }
-
-    errors
-}
-
 /// The file a script step will run, as [`check_script_steps`] found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptStepTarget {
@@ -888,8 +837,6 @@ mod tests {
     use std::any::Any;
     use std::collections::HashMap;
 
-    #[allow(deprecated)]
-    use super::validate_script_steps;
     use super::{validate_workflow_semantics, ValidationContext};
     use crate::dsl::parse_workflow_str;
     use crate::engine_error::EngineError;
@@ -903,14 +850,6 @@ mod tests {
             "sub-workflow '{}' not found",
             name
         )))
-    }
-
-    fn always_resolve_ok(run: &str) -> Result<std::path::PathBuf, String> {
-        Ok(std::path::PathBuf::from(run))
-    }
-
-    fn always_resolve_err(run: &str) -> Result<std::path::PathBuf, String> {
-        Err(format!("not found: {run}"))
     }
 
     const CONDUCTOR_TARGETS: &[&str] = &["worktree", "ticket", "repo", "pr", "workflow_run"];
@@ -1129,106 +1068,6 @@ workflow empty {
         );
     }
 
-    // ---- validate_script_steps ----
-
-    #[test]
-    #[allow(deprecated)]
-    fn script_with_template_variable_skips_path_check() {
-        let src = r#"
-workflow wf {
-    script my_script {
-        run = "{{scripts_dir}}/check.sh"
-    }
-}
-"#;
-        let def = parse_workflow_str(src, "test.wf").unwrap();
-        // Even though the resolver would fail, template variables bypass path checking
-        let errors = validate_script_steps(&def, &always_resolve_err);
-        assert!(
-            errors.is_empty(),
-            "script with template variable should skip path check; got: {:?}",
-            errors
-        );
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn script_path_not_found_produces_error() {
-        let src = r#"
-workflow wf {
-    script lint {
-        run = "/nonexistent/script.sh"
-    }
-}
-"#;
-        let def = parse_workflow_str(src, "test.wf").unwrap();
-        let errors = validate_script_steps(&def, &always_resolve_err);
-        assert!(
-            !errors.is_empty(),
-            "missing script path should produce a validation error"
-        );
-        assert!(
-            errors.iter().any(|e| e.message.contains("lint")),
-            "error should mention the step name; errors: {:?}",
-            errors
-        );
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn script_path_resolved_ok_has_no_errors() {
-        let src = r#"
-workflow wf {
-    script check {
-        run = "some_script.sh"
-    }
-}
-"#;
-        let def = parse_workflow_str(src, "test.wf").unwrap();
-        // On non-unix we can't check permissions, so resolution success → no errors
-        #[cfg(not(unix))]
-        {
-            let errors = validate_script_steps(&def, &always_resolve_ok);
-            assert!(
-                errors.is_empty(),
-                "successfully resolved script should produce no errors on non-unix; got: {:?}",
-                errors
-            );
-        }
-        // On unix the file must actually exist and be executable, so just verify
-        // we don't panic and the error (if any) mentions the step.
-        #[cfg(unix)]
-        {
-            let errors = validate_script_steps(&def, &always_resolve_ok);
-            // The path we resolve (/some_script.sh) likely doesn't exist — the
-            // important thing is that the function ran without panicking.
-            let _ = errors;
-        }
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn workflow_with_multiple_scripts_checks_each() {
-        let src = r#"
-workflow wf {
-    script step_a {
-        run = "/missing/a.sh"
-    }
-    script step_b {
-        run = "/missing/b.sh"
-    }
-}
-"#;
-        let def = parse_workflow_str(src, "test.wf").unwrap();
-        let errors = validate_script_steps(&def, &always_resolve_err);
-        assert_eq!(
-            errors.len(),
-            2,
-            "each unresolvable script should generate one error; got: {:?}",
-            errors
-        );
-    }
-
     // ---- check_script_steps ----
 
     fn script_wf(run: &str) -> crate::dsl::WorkflowDef {
@@ -1333,6 +1172,42 @@ workflow wf {{
     }
 
     #[test]
+    fn check_script_steps_checks_each_script_step() {
+        use crate::dsl::make_layered_script_lookup;
+        let repo = tempfile::tempdir().unwrap();
+        let fb = crate::lookup::FallbackRoots::default();
+        let lookup = make_layered_script_lookup(
+            repo.path(),
+            repo.path(),
+            &fb,
+            std::path::Path::new(".conductor"),
+            &crate::dsl::ScriptExtensions::default(),
+        );
+        let src = r#"
+workflow wf {
+    script step_a {
+        run = "scripts/a"
+    }
+    script step_b {
+        run = "scripts/b"
+    }
+}
+"#;
+        let def = parse_workflow_str(src, "test.wf").unwrap();
+        let report = super::check_script_steps(&def, &lookup);
+        assert_eq!(report.errors.len(), 2, "{:?}", report.errors);
+        for step in ["step_a", "step_b"] {
+            let prefix = format!("Script step '{step}'");
+            assert!(
+                report.errors.iter().any(|e| e.message.contains(&prefix)),
+                "no error names {step}: {:?}",
+                report.errors
+            );
+        }
+        assert!(report.targets.is_empty(), "{:?}", report.targets);
+    }
+
+    #[test]
     fn check_script_steps_finds_an_extra_ending_only_with_it() {
         use crate::dsl::{make_layered_script_lookup, ScriptExtensions, ScriptLayer};
         let repo = tempfile::tempdir().unwrap();
@@ -1399,43 +1274,6 @@ workflow wf {{
             assert!(report.is_ok(), "{run}: {:?}", report.errors);
             assert!(report.targets.is_empty(), "{run}: {:?}", report.targets);
         }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    #[allow(deprecated)]
-    fn validate_script_steps_reports_lookup_errors_as_they_are() {
-        use crate::dsl::make_script_resolver;
-        let root = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        write_script(root.path(), "scripts/two.sh");
-        write_script(root.path(), "scripts/two.py");
-        write_script(outside.path(), "evil.sh");
-        std::os::unix::fs::symlink(
-            outside.path().join("evil.sh"),
-            root.path().join("scripts/out.sh"),
-        )
-        .unwrap();
-        let resolver = make_script_resolver(vec![root.path().to_path_buf()]);
-        for (run, expected) in [
-            ("scripts/two", "matches more than one file"),
-            ("scripts/out", "escapes the base directory"),
-            ("/bin/sh", "absolute paths are not allowed"),
-        ] {
-            let errors = validate_script_steps(&script_wf(run), &resolver);
-            assert_eq!(errors.len(), 1, "{run}: {errors:?}");
-            let msg = &errors[0].message;
-            assert!(msg.starts_with("Script step 'verify': "), "{msg}");
-            assert!(msg.contains(expected), "{msg}");
-            assert!(!msg.contains("not found"), "{msg}");
-        }
-        let errors = validate_script_steps(&script_wf("scripts/none"), &resolver);
-        assert!(
-            errors[0]
-                .message
-                .starts_with("Script step 'verify': 'scripts/none' not found. Searched: "),
-            "{errors:?}"
-        );
     }
 
     // ---- foreach validation ----
