@@ -1843,7 +1843,7 @@ fn the_json_of_every_queue_event_is_as_before() {
         names.insert(value.name());
         assert_wire(&api, "QueueEvent", &value, wire);
     }
-    assert_eq!(names.len(), 24, "every event: {names:?}");
+    assert_eq!(names.len(), 25, "every event: {names:?}");
 }
 
 /// The plain text enums keep their values, and say a client must accept others.
