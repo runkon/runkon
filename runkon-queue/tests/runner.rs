@@ -11697,9 +11697,6 @@ fn a_mark_that_runs_out_is_cleared_and_announced_once() {
     assert_eq!(w.being_fixed_ended(a).len(), 1, "sent once");
 }
 
-/// A one-off action run against the store, as a `Renewing` hook.
-type RenewHook = Box<dyn FnOnce(&InMemoryQueueStore) + Send>;
-
 #[test]
 fn a_mark_renewed_while_the_runner_reads_stays() {
     let w = world(1);
