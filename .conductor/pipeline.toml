@@ -1,6 +1,6 @@
 # The conductor pipeline base this repo runs on (devinrosen/conductor-ai pipeline/).
 # Workflows, scripts, agents, prompts and schemas not in this directory come from it.
-base = "0.46.1"
+base = "0.55.0"
 
 # The most an agent may do with this repo's queue items, in any watch mode. It is read from the
 # registered checkout, so a PR can't widen its own policy. The values are the built-in `night` mode's;
@@ -9,8 +9,7 @@ base = "0.46.1"
 answer_holds = true
 answer_gates = ["plan", "review_stop", "pipeline", "removed_tests"]
 retry = true
-fix_attempts = 1
-fix_hours = 1
+fixes = { attempts = 1, longest = "1h" }
 cost_cap_usd = 20
 
 # The tag a release of runkon gets. runkon tags each crate, and the queue counts a release as
