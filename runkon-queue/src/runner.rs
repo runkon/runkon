@@ -42,7 +42,9 @@
 //!    [`RunEnder::finish_cancelled`](crate::cancel::RunEnder::finish_cancelled), which a
 //!    host's own cancel calls too.
 //! 2. **Grant:** put items parked on a remembered answer whose
-//!    [`fingerprint`](QueueHost::fingerprint) changed back in their phase, then put ready
+//!    [`fingerprint`](QueueHost::fingerprint) changed back in their phase, end the
+//!    being-fixed marks of parked items that ran out (`queue.being_fixed_ended`; a mark
+//!    renewed meanwhile stays), then put ready
 //!    items in the line ([`PoolStore::join`]) of the pool the host chooses for them
 //!    ([`QueueHost::pool`], the phase's own by default), ranked by the host's
 //!    [`pool_priority`](QueueHost::pool_priority), then set each item's waiter whose
@@ -104,7 +106,8 @@
 //! their pool's line, so they don't block finishing work or runs already going, and line
 //! up again once the pause clears. A remembered result is reused only once the pause lets
 //! the phase start, but a parked item whose input changed goes back to its phase while
-//! paused: that starts nothing. The runner emits `queue.paused` when it sees a pause
+//! paused: that starts nothing. So does ending a being-fixed mark that ran out, which a
+//! paused runner does too. The runner emits `queue.paused` when it sees a pause
 //! (at its start, or at the next poll after it is set or changed) and `queue.resumed` when
 //! it sees the pause cleared or its `until` pass. [`queue_busy`] says when a paused queue is
 //! idle; it doesn't count suspended runs, which may go on later when the pause allows
@@ -147,6 +150,7 @@ mod answered;
 mod busy;
 mod grant;
 mod lease;
+mod marks;
 mod reap;
 mod remember;
 mod renew;
@@ -1121,10 +1125,24 @@ where
         now: DateTime<Utc>,
         mut change: impl FnMut(&mut StoredItem) -> Result<Vec<QueueEvent>, QueueError>,
     ) -> Result<Option<StoredItem>, QueueError> {
+        self.update_item_if(item, now, |it| change(it).map(Some))
+    }
+
+    /// [`update_item`](Self::update_item) for a change that may find nothing to do: when
+    /// `change` returns `None` for the current copy, nothing is written and the result is
+    /// `None`.
+    fn update_item_if(
+        &self,
+        item: &StoredItem,
+        now: DateTime<Utc>,
+        mut change: impl FnMut(&mut StoredItem) -> Result<Option<Vec<QueueEvent>>, QueueError>,
+    ) -> Result<Option<StoredItem>, QueueError> {
         let mut current = item.clone();
         for _ in 0..3 {
             let mut next = current.clone();
-            let events = change(&mut next)?;
+            let Some(events) = change(&mut next)? else {
+                return Ok(None);
+            };
             match self.stores.queue.update(&next, now)? {
                 Fenced::Applied(stored) => {
                     self.notify(events);

@@ -10559,6 +10559,71 @@ mod across_processes {
             );
         });
     }
+
+    #[test]
+    fn a_mark_that_runs_out_is_cleared_and_announced_in_sqlite_stores() {
+        let w = world(1);
+        let db = database();
+        let (pools, queue) = other(&db);
+        let (pools, queue) = (Arc::new(pools), Arc::new(queue));
+        let runner = Runner::start(
+            RunnerStores {
+                queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+                runner: Arc::clone(&queue) as Arc<dyn RunnerStore>,
+                pools: Arc::clone(&pools) as Arc<dyn PoolStore>,
+                runs: Arc::clone(&w.runs) as Arc<dyn WorkflowPersistence>,
+            },
+            Arc::clone(&w.host),
+            RunnerInfo::new("test host"),
+            config(),
+            w.clock.now(),
+        )
+        .expect("start");
+        // The other process parks the item and marks it.
+        let (_, other_queue) = other(&db);
+        let a = enqueue(&other_queue, &["run"]);
+        let now = w.clock.now();
+        let mut item = other_queue.get(&a).expect("get").expect("the item");
+        item.park(
+            ParkReason::Failed {
+                phase: Some("run".into()),
+                run_id: None,
+                error: "verify failed".into(),
+            },
+            now,
+        )
+        .expect("park");
+        let until = now + Duration::seconds(60);
+        item.mark_being_fixed("repairing the flaky test", Some("dana".into()), until, now)
+            .expect("mark");
+        assert!(other_queue.update(&item, now).expect("update").is_applied());
+        let marked = other_queue
+            .get(&a)
+            .expect("get")
+            .expect("the item")
+            .park
+            .expect("parked");
+        assert!(marked.being_fixed.is_some());
+
+        w.clock.advance(30);
+        runner.poll_once(w.clock.now()).expect("poll");
+        let stored = other_queue.get(&a).expect("get").expect("the item");
+        assert_eq!(stored.park, Some(marked.clone()), "the mark stays");
+        assert!(w.being_fixed_ended(a).is_empty());
+
+        w.clock.advance(30);
+        runner.poll_once(w.clock.now()).expect("poll");
+        let stored = other_queue.get(&a).expect("get").expect("the item");
+        assert_eq!(
+            stored.park.expect("still parked").being_fixed,
+            None,
+            "the store wrote the mark cleared"
+        );
+        assert_eq!(w.being_fixed_ended(a), vec![ended_event(a, &marked)]);
+
+        runner.poll_once(w.clock.now()).expect("poll");
+        assert_eq!(w.being_fixed_ended(a).len(), 1, "sent once");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -11521,4 +11586,331 @@ fn a_suspended_run_with_a_pause_asked_is_paused_on_its_grant_and_not_resumed() {
     assert!(is_paused(&w, &run_a));
     assert!(w.waiters("agent").iter().all(|h| !is_run(h, &run_a)));
     assert!(w.holders("agent").iter().all(|h| !is_run(h, &run_a)));
+}
+
+// ---------------------------------------------------------------------------
+// Being-fixed marks that run out
+// ---------------------------------------------------------------------------
+
+/// How long the marks in these tests count.
+const MARK_SECS: i64 = 60;
+
+impl World {
+    /// A `run` item parked as failed, with its recommended options.
+    fn parked_item(&self) -> ItemId {
+        let id = self.enqueue(&["run"]);
+        let mut item = self.item(id);
+        item.park(
+            ParkReason::Failed {
+                phase: Some("run".into()),
+                run_id: None,
+                error: "verify failed".into(),
+            },
+            self.clock.now(),
+        )
+        .expect("park");
+        self.update(&item);
+        id
+    }
+
+    /// Mark the parked item `id` as being fixed by `by` until `until`.
+    fn mark(&self, id: ItemId, by: Option<&str>, until: DateTime<Utc>) {
+        let mut item = self.item(id);
+        item.mark_being_fixed(
+            "repairing the flaky test",
+            by.map(str::to_string),
+            until,
+            self.clock.now(),
+        )
+        .expect("mark");
+        self.update(&item);
+    }
+
+    /// The `queue.being_fixed_ended` events sent about `id`.
+    fn being_fixed_ended(&self, id: ItemId) -> Vec<QueueEvent> {
+        self.host
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| matches!(e, QueueEvent::BeingFixedEnded { item, .. } if *item == id))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The event that ending `park`'s mark sends for `id`.
+fn ended_event(id: ItemId, park: &runkon_queue::Park) -> QueueEvent {
+    QueueEvent::BeingFixedEnded {
+        item: id,
+        mark: park.being_fixed.clone().expect("a mark"),
+        reason: park.reason.clone(),
+        options: park.options.clone(),
+    }
+}
+
+#[test]
+fn a_mark_that_runs_out_is_cleared_and_announced_once() {
+    let w = world(1);
+    let runner = w.runner();
+    let a = w.parked_item();
+    let until = w.clock.now() + Duration::seconds(MARK_SECS);
+    w.mark(a, Some("dana"), until);
+    let marked = w.item(a).park.expect("parked");
+
+    w.clock.advance(MARK_SECS / 2);
+    w.poll(&runner);
+    assert_eq!(w.item(a).park, Some(marked.clone()), "the mark stays");
+    assert!(w.being_fixed_ended(a).is_empty());
+
+    w.clock.advance(MARK_SECS - MARK_SECS / 2);
+    assert_eq!(w.clock.now(), until);
+    w.poll(&runner);
+    let park = w.item(a).park.expect("still parked");
+    assert_eq!(park.being_fixed, None, "the mark is cleared");
+    assert_eq!(w.being_fixed_ended(a), vec![ended_event(a, &marked)]);
+    assert_eq!(
+        (park.reason.clone(), park.options.clone()),
+        (marked.reason.clone(), marked.options.clone())
+    );
+
+    w.poll(&runner);
+    assert_eq!(w.being_fixed_ended(a).len(), 1, "sent once");
+}
+
+/// The world's queue, which runs `hook` once, before it applies the first update of `item`.
+struct Renewing {
+    inner: Arc<InMemoryQueueStore>,
+    item: ItemId,
+    hook: Mutex<Option<Box<dyn FnOnce(&InMemoryQueueStore) + Send>>>,
+}
+
+impl QueueStore for Renewing {
+    fn enqueue(
+        &self,
+        item: NewItem<Value>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<StoredItem, QueueError> {
+        self.inner.enqueue(item, now)
+    }
+    fn enqueue_at(
+        &self,
+        items: Vec<NewItem<Value>>,
+        place: Placement,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.enqueue_at(items, place, now)
+    }
+    fn reposition(
+        &self,
+        items: &[ItemId],
+        place: Placement,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.reposition(items, place, now)
+    }
+    fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
+        self.inner.get(id)
+    }
+    fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.list()
+    }
+    fn list_open(&self) -> Result<Vec<StoredItem>, QueueError> {
+        self.inner.list_open()
+    }
+    fn update(
+        &self,
+        item: &StoredItem,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<StoredItem>, QueueError> {
+        if item.id == self.item {
+            if let Some(hook) = self.hook.lock().unwrap().take() {
+                hook(&self.inner);
+            }
+        }
+        self.inner.update(item, now)
+    }
+    fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
+        self.inner.remove(id)
+    }
+    fn remove_unchanged(
+        &self,
+        items: &[ItemRevision],
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<RemoveOutcome, QueueError> {
+        self.inner.remove_unchanged(items, now)
+    }
+    fn claim(
+        &self,
+        id: &ItemId,
+        claimant: &Claimant,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Claimed, QueueError> {
+        self.inner.claim(id, claimant, lease, now)
+    }
+    fn renew_claim(
+        &self,
+        claim: &Claim,
+        lease: Duration,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<Claim>, QueueError> {
+        self.inner.renew_claim(claim, lease, now)
+    }
+    fn attach_run(
+        &self,
+        claim: &Claim,
+        run_id: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<Claim>, QueueError> {
+        self.inner.attach_run(claim, run_id, now)
+    }
+    fn end_claim(
+        &self,
+        claim: &Claim,
+        end: ClaimEnd,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Fenced<ClaimEnded>, QueueError> {
+        self.inner.end_claim(claim, end, now)
+    }
+    fn reap_expired_claims(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<ClaimEnded>, QueueError> {
+        self.inner.reap_expired_claims(now)
+    }
+    fn remembered(
+        &self,
+        subject: &str,
+        phase: &PhaseName,
+    ) -> Result<Option<RememberedResult>, QueueError> {
+        self.inner.remembered(subject, phase)
+    }
+    fn remember(&self, result: &RememberedResult) -> Result<(), QueueError> {
+        self.inner.remember(result)
+    }
+    fn forget(&self, subject: &str) -> Result<usize, QueueError> {
+        self.inner.forget(subject)
+    }
+}
+
+#[test]
+fn a_mark_renewed_while_the_runner_reads_stays() {
+    let w = world(1);
+    let a = w.parked_item();
+    let until = w.clock.now() + Duration::seconds(MARK_SECS);
+    w.mark(a, None, until);
+    w.clock.advance(MARK_SECS);
+
+    // After the runner read the items, and before its update lands, someone renews the
+    // mark: the runner's update is stale.
+    let renewed_until = until + Duration::hours(1);
+    let clock = Arc::clone(&w.clock);
+    let renew: Box<dyn FnOnce(&InMemoryQueueStore) + Send> = Box::new(move |inner| {
+        let now = clock.now();
+        let mut item = inner.get(&a).expect("get").expect("the item");
+        item.mark_being_fixed("still on it", Some("dana".into()), renewed_until, now)
+            .expect("renew");
+        assert!(inner.update(&item, now).expect("update").is_applied());
+    });
+    let queue = Arc::new(Renewing {
+        inner: Arc::clone(&w.queue),
+        item: a,
+        hook: Mutex::new(Some(renew)),
+    });
+    let runner = Runner::start(
+        RunnerStores {
+            queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
+            ..w.stores()
+        },
+        Arc::clone(&w.host),
+        RunnerInfo::new("test host"),
+        config(),
+        w.clock.now(),
+    )
+    .expect("start");
+    let before = w.item(a).revision;
+
+    w.poll(&runner);
+    assert!(
+        queue.hook.lock().unwrap().is_none(),
+        "the mark was renewed during the runner's update"
+    );
+    let item = w.item(a);
+    let mark = item.park.expect("parked").being_fixed.expect("the new mark");
+    assert_eq!(
+        (mark.note.as_str(), mark.by.as_deref(), mark.until),
+        ("still on it", Some("dana"), renewed_until)
+    );
+    assert_eq!(item.revision, before + 1, "only the renewal was written");
+    assert!(w.being_fixed_ended(a).is_empty());
+}
+
+#[test]
+fn a_paused_runner_ends_a_mark_that_ran_out() {
+    let w = world(1);
+    let runner = w.runner();
+    w.pause(PauseAllow::Nothing);
+    let b = w.enqueue(&["run"]);
+    let a = w.parked_item();
+    let until = w.clock.now() + Duration::seconds(MARK_SECS);
+    w.mark(a, Some("dana"), until);
+    let marked = w.item(a).park.expect("parked");
+
+    w.clock.advance(MARK_SECS);
+    let report = w.poll(&runner);
+    assert!(report.started.is_empty(), "nothing starts while paused");
+    assert_eq!(w.start_count(), 0);
+    assert!(!w.item(b).is_parked());
+    assert_eq!(w.item(a).park.expect("parked").being_fixed, None);
+    assert_eq!(w.being_fixed_ended(a), vec![ended_event(a, &marked)]);
+}
+
+#[test]
+fn a_runner_started_after_the_mark_ran_out_announces_it_at_its_first_poll() {
+    let w = world(1);
+    let first = w.runner();
+    let a = w.parked_item();
+    w.poll(&first);
+    first.shutdown(w.clock.now()).expect("shutdown");
+
+    let until = w.clock.now() + Duration::seconds(MARK_SECS);
+    w.mark(a, None, until);
+    let marked = w.item(a).park.expect("parked");
+    w.clock.advance(MARK_SECS + 30);
+    assert!(w.being_fixed_ended(a).is_empty(), "no runner, no event");
+
+    let second = w.runner();
+    w.poll(&second);
+    assert_eq!(w.being_fixed_ended(a), vec![ended_event(a, &marked)]);
+    assert_eq!(w.item(a).park.expect("parked").being_fixed, None);
+}
+
+#[test]
+fn a_mark_cleared_by_hand_or_by_a_retry_sends_no_event() {
+    let w = world(1);
+    let runner = w.runner();
+
+    // Cleared by a person.
+    let a = w.parked_item();
+    w.mark(a, Some("dana"), w.clock.now() + Duration::seconds(MARK_SECS));
+    let mut item = w.item(a);
+    assert!(item.clear_being_fixed());
+    w.update(&item);
+
+    // Ended by a retry.
+    let b = w.parked_item();
+    w.mark(b, Some("dana"), w.clock.now() + Duration::seconds(MARK_SECS));
+    let mut item = w.item(b);
+    let option = item.park.as_ref().expect("parked").options[0].clone();
+    item.retry(option, w.clock.now()).expect("retry");
+    w.update(&item);
+
+    w.clock.advance(MARK_SECS + 1);
+    w.poll(&runner);
+    assert!(w.being_fixed_ended(a).is_empty());
+    assert!(w.being_fixed_ended(b).is_empty());
+    assert!(w.item(a).is_parked(), "a stays parked, with no mark");
+    assert!(!w.item(b).is_parked(), "b is back in line");
+    assert_eq!(w.count("queue.being_fixed_ended"), 0);
 }

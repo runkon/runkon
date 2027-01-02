@@ -476,6 +476,24 @@ impl<P> QueueItem<P> {
             .and_then(|park| park.being_fixed.as_ref())
             .filter(|mark| mark.counts_at(now))
     }
+
+    /// End the item's being-fixed mark when it no longer counts at `now`: take it off the
+    /// park and return [`QueueEvent::BeingFixedEnded`] with the park's reason and options.
+    /// Returns `None` and changes nothing when the item isn't parked, has no mark, or has
+    /// one that still counts.
+    pub(crate) fn end_run_out_mark(&mut self, now: DateTime<Utc>) -> Option<QueueEvent> {
+        let park = self.park.as_mut()?;
+        if park.being_fixed.as_ref()?.counts_at(now) {
+            return None;
+        }
+        let mark = park.being_fixed.take()?;
+        Some(QueueEvent::BeingFixedEnded {
+            item: self.id,
+            mark,
+            reason: park.reason.clone(),
+            options: park.options.clone(),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -801,6 +819,36 @@ mod tests {
         assert!(it.being_fixed_at(until).is_none());
         assert!(it.clear_being_fixed());
         assert!(!it.clear_being_fixed());
+    }
+
+    #[test]
+    fn a_mark_that_ran_out_is_ended_once_with_the_park() {
+        let mut it = running_item();
+        assert_eq!(it.end_run_out_mark(t0()), None, "not parked");
+        it.park(failed(Some("r")), t0()).unwrap();
+        assert_eq!(it.end_run_out_mark(t0()), None, "no mark");
+        let until = t0() + Duration::hours(1);
+        it.mark_being_fixed("fixing CI", Some("dana".into()), until, t0())
+            .unwrap();
+        let before = it.clone();
+        assert_eq!(it.end_run_out_mark(until - Duration::seconds(1)), None);
+        assert_eq!(it, before, "a mark that counts stays");
+
+        let park = it.park.clone().unwrap();
+        let event = it.end_run_out_mark(until).expect("ran out at until");
+        assert_eq!(
+            event,
+            QueueEvent::BeingFixedEnded {
+                item: it.id,
+                mark: park.being_fixed.clone().unwrap(),
+                reason: park.reason.clone(),
+                options: park.options.clone(),
+            }
+        );
+        let left = it.park.as_ref().expect("still parked");
+        assert_eq!(left.being_fixed, None);
+        assert_eq!(left.reason, park.reason);
+        assert_eq!(it.end_run_out_mark(until), None, "ended once");
     }
 
     /// The park of an item that waited for one parked with `reason`.
