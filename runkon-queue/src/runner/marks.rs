@@ -21,14 +21,6 @@ where
             if self.lease_lost() {
                 return;
             }
-            let ran_out = item
-                .park
-                .as_ref()
-                .and_then(|park| park.being_fixed.as_ref())
-                .is_some_and(|mark| !mark.counts_at(now));
-            if !ran_out {
-                continue;
-            }
             let ended = self.update_item_if(item, now, |it| {
                 Ok(it.end_run_out_mark(now).map(|event| vec![event]))
             });

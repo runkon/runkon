@@ -11197,14 +11197,19 @@ fn each_phase_has_its_own_send_back_limit_and_a_persons_retry_resets_it() {
     assert_eq!(item.send_backs.len(), 5);
 }
 
+/// A one-off action run against the store, as a `Watched` `before_update` hook.
+type RenewHook = Box<dyn FnOnce(&InMemoryQueueStore) + Send>;
+
 /// The world's queue, read after every change to `item`; each park seen is kept. With
 /// `stop_after_send_back` set, the next write that adds a send-back is stored and then
-/// fails, as when the runner stops right after it.
+/// fails, as when the runner stops right after it. With `before_update` set, its hook runs
+/// once, before the first update of its item is applied.
 struct Watched {
     inner: Arc<InMemoryQueueStore>,
     item: Mutex<Option<ItemId>>,
     parks: Mutex<Vec<ParkReason>>,
     stop_after_send_back: AtomicBool,
+    before_update: Mutex<Option<(ItemId, RenewHook)>>,
 }
 
 impl Watched {
@@ -11214,6 +11219,7 @@ impl Watched {
             item: Mutex::new(None),
             parks: Mutex::default(),
             stop_after_send_back: AtomicBool::new(false),
+            before_update: Mutex::new(None),
         }
     }
 
@@ -11273,6 +11279,19 @@ impl QueueStore for Watched {
         item: &StoredItem,
         now: chrono::DateTime<chrono::Utc>,
     ) -> Result<Fenced<StoredItem>, QueueError> {
+        let hook = {
+            let mut pending = self.before_update.lock().unwrap();
+            match pending.take() {
+                Some((id, hook)) if id == item.id => Some(hook),
+                other => {
+                    *pending = other;
+                    None
+                }
+            }
+        };
+        if let Some(hook) = hook {
+            hook(&self.inner);
+        }
         let before = self.inner.get(&item.id)?.map_or(0, |s| s.send_backs.len());
         let result = self.seen(self.inner.update(item, now));
         let added =
@@ -11681,122 +11700,6 @@ fn a_mark_that_runs_out_is_cleared_and_announced_once() {
 /// A one-off action run against the store, as a `Renewing` hook.
 type RenewHook = Box<dyn FnOnce(&InMemoryQueueStore) + Send>;
 
-/// The world's queue, which runs `hook` once, before it applies the first update of `item`.
-struct Renewing {
-    inner: Arc<InMemoryQueueStore>,
-    item: ItemId,
-    hook: Mutex<Option<RenewHook>>,
-}
-
-impl QueueStore for Renewing {
-    fn enqueue(
-        &self,
-        item: NewItem<Value>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<StoredItem, QueueError> {
-        self.inner.enqueue(item, now)
-    }
-    fn enqueue_at(
-        &self,
-        items: Vec<NewItem<Value>>,
-        place: Placement,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<StoredItem>, QueueError> {
-        self.inner.enqueue_at(items, place, now)
-    }
-    fn reposition(
-        &self,
-        items: &[ItemId],
-        place: Placement,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<StoredItem>, QueueError> {
-        self.inner.reposition(items, place, now)
-    }
-    fn get(&self, id: &ItemId) -> Result<Option<StoredItem>, QueueError> {
-        self.inner.get(id)
-    }
-    fn list(&self) -> Result<Vec<StoredItem>, QueueError> {
-        self.inner.list()
-    }
-    fn list_open(&self) -> Result<Vec<StoredItem>, QueueError> {
-        self.inner.list_open()
-    }
-    fn update(
-        &self,
-        item: &StoredItem,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Fenced<StoredItem>, QueueError> {
-        if item.id == self.item {
-            if let Some(hook) = self.hook.lock().unwrap().take() {
-                hook(&self.inner);
-            }
-        }
-        self.inner.update(item, now)
-    }
-    fn remove(&self, id: &ItemId) -> Result<bool, QueueError> {
-        self.inner.remove(id)
-    }
-    fn remove_unchanged(
-        &self,
-        items: &[ItemRevision],
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<RemoveOutcome, QueueError> {
-        self.inner.remove_unchanged(items, now)
-    }
-    fn claim(
-        &self,
-        id: &ItemId,
-        claimant: &Claimant,
-        lease: Duration,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Claimed, QueueError> {
-        self.inner.claim(id, claimant, lease, now)
-    }
-    fn renew_claim(
-        &self,
-        claim: &Claim,
-        lease: Duration,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Fenced<Claim>, QueueError> {
-        self.inner.renew_claim(claim, lease, now)
-    }
-    fn attach_run(
-        &self,
-        claim: &Claim,
-        run_id: &str,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Fenced<Claim>, QueueError> {
-        self.inner.attach_run(claim, run_id, now)
-    }
-    fn end_claim(
-        &self,
-        claim: &Claim,
-        end: ClaimEnd,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Fenced<ClaimEnded>, QueueError> {
-        self.inner.end_claim(claim, end, now)
-    }
-    fn reap_expired_claims(
-        &self,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> Result<Vec<ClaimEnded>, QueueError> {
-        self.inner.reap_expired_claims(now)
-    }
-    fn remembered(
-        &self,
-        subject: &str,
-        phase: &PhaseName,
-    ) -> Result<Option<RememberedResult>, QueueError> {
-        self.inner.remembered(subject, phase)
-    }
-    fn remember(&self, result: &RememberedResult) -> Result<(), QueueError> {
-        self.inner.remember(result)
-    }
-    fn forget(&self, subject: &str) -> Result<usize, QueueError> {
-        self.inner.forget(subject)
-    }
-}
-
 #[test]
 fn a_mark_renewed_while_the_runner_reads_stays() {
     let w = world(1);
@@ -11809,18 +11712,15 @@ fn a_mark_renewed_while_the_runner_reads_stays() {
     // mark: the runner's update is stale.
     let renewed_until = until + Duration::hours(1);
     let clock = Arc::clone(&w.clock);
-    let renew: Box<dyn FnOnce(&InMemoryQueueStore) + Send> = Box::new(move |inner| {
+    let renew: RenewHook = Box::new(move |inner| {
         let now = clock.now();
         let mut item = inner.get(&a).expect("get").expect("the item");
         item.mark_being_fixed("still on it", Some("dana".into()), renewed_until, now)
             .expect("renew");
         assert!(inner.update(&item, now).expect("update").is_applied());
     });
-    let queue = Arc::new(Renewing {
-        inner: Arc::clone(&w.queue),
-        item: a,
-        hook: Mutex::new(Some(renew)),
-    });
+    let queue = Arc::new(Watched::new(&w.queue));
+    *queue.before_update.lock().unwrap() = Some((a, renew));
     let runner = Runner::start(
         RunnerStores {
             queue: Arc::clone(&queue) as Arc<dyn QueueStore>,
@@ -11836,7 +11736,7 @@ fn a_mark_renewed_while_the_runner_reads_stays() {
 
     w.poll(&runner);
     assert!(
-        queue.hook.lock().unwrap().is_none(),
+        queue.before_update.lock().unwrap().is_none(),
         "the mark was renewed during the runner's update"
     );
     let item = w.item(a);
