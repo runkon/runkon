@@ -11837,7 +11837,11 @@ fn a_mark_renewed_while_the_runner_reads_stays() {
         "the mark was renewed during the runner's update"
     );
     let item = w.item(a);
-    let mark = item.park.expect("parked").being_fixed.expect("the new mark");
+    let mark = item
+        .park
+        .expect("parked")
+        .being_fixed
+        .expect("the new mark");
     assert_eq!(
         (mark.note.as_str(), mark.by.as_deref(), mark.until),
         ("still on it", Some("dana"), renewed_until)
@@ -11893,14 +11897,22 @@ fn a_mark_cleared_by_hand_or_by_a_retry_sends_no_event() {
 
     // Cleared by a person.
     let a = w.parked_item();
-    w.mark(a, Some("dana"), w.clock.now() + Duration::seconds(MARK_SECS));
+    w.mark(
+        a,
+        Some("dana"),
+        w.clock.now() + Duration::seconds(MARK_SECS),
+    );
     let mut item = w.item(a);
     assert!(item.clear_being_fixed());
     w.update(&item);
 
     // Ended by a retry.
     let b = w.parked_item();
-    w.mark(b, Some("dana"), w.clock.now() + Duration::seconds(MARK_SECS));
+    w.mark(
+        b,
+        Some("dana"),
+        w.clock.now() + Duration::seconds(MARK_SECS),
+    );
     let mut item = w.item(b);
     let option = item.park.as_ref().expect("parked").options[0].clone();
     item.retry(option, w.clock.now()).expect("retry");
