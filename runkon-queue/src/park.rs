@@ -477,15 +477,23 @@ impl<P> QueueItem<P> {
             .filter(|mark| mark.counts_at(now))
     }
 
+    /// Whether the item is parked with a being-fixed mark that no longer counts at `now`.
+    pub(crate) fn mark_ran_out(&self, now: DateTime<Utc>) -> bool {
+        self.park
+            .as_ref()
+            .and_then(|park| park.being_fixed.as_ref())
+            .is_some_and(|mark| !mark.counts_at(now))
+    }
+
     /// End the item's being-fixed mark when it no longer counts at `now`: take it off the
     /// park and return [`QueueEvent::BeingFixedEnded`] with the park's reason and options.
     /// Returns `None` and changes nothing when the item isn't parked, has no mark, or has
     /// one that still counts.
     pub(crate) fn end_run_out_mark(&mut self, now: DateTime<Utc>) -> Option<QueueEvent> {
-        let park = self.park.as_mut()?;
-        if park.being_fixed.as_ref()?.counts_at(now) {
+        if !self.mark_ran_out(now) {
             return None;
         }
+        let park = self.park.as_mut()?;
         let mark = park.being_fixed.take()?;
         Some(QueueEvent::BeingFixedEnded {
             item: self.id,

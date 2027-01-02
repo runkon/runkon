@@ -21,6 +21,9 @@ where
             if self.lease_lost() {
                 return;
             }
+            if !item.mark_ran_out(now) {
+                continue;
+            }
             let ended = self.update_item_if(item, now, |it| {
                 Ok(it.end_run_out_mark(now).map(|event| vec![event]))
             });
