@@ -415,10 +415,6 @@ only in a skills dir fails both. `find_script(run, &layers, &exts)` with
 (`RunContext::script_extensions()`), so the check finds the file the run does; pass
 `&ScriptExtensions::default()` for the default list.
 
-The older string resolvers (`validate_script_steps`, `make_script_resolver`,
-`make_layered_script_resolver` and `default_skills_dir`) are deprecated; use the
-functions above instead.
-
 ### Adding script endings
 
 A host can add endings to the default list, so a language that isn't on it (Kotlin
@@ -445,8 +441,7 @@ The run gets the list from `RunContext::script_extensions()`, which returns the 
 list unless the host overrides it, the way it gets `fallback_roots()`. Pass the same value
 to `make_layered_script_lookup` or `find_script`, so `check_script_steps` gives the run's
 answer. Every script step sees the list in `RUNKON_SCRIPT_EXTENSIONS`. The string
-functions `resolve_script_path` and `resolve_script_path_checked`, and the deprecated
-resolvers, use the default list.
+functions `resolve_script_path` and `resolve_script_path_checked` use the default list.
 
 ### Recording the script
 
