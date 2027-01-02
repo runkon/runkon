@@ -176,6 +176,8 @@ While paused, the runner keeps polling and does everything but start new work:
   queue or outside it (a resume continues work already started);
 - it records runs that ended and moves their items on, and restarts a run stuck in
   `pending`;
+- it ends the being-fixed marks of parked items that ran out and sends
+  `queue.being_fixed_ended`, which starts nothing;
 - it takes **no new claim** and **grants no place to a suspended run**, except what
   `allow` permits. `PauseAllow::Nothing` (the default) starts nothing.
   `PauseAllow::FinishPhases` still starts phases marked `PhaseDef::finishing` (a host's
@@ -1258,6 +1260,7 @@ reports:
 | `PhaseReused` | `queue.phase_reused`, when a remembered result ends a phase with no run, before the `queue.phase_done` or `queue.item_parked` it causes |
 | `PhaseRechecked` | `queue.phase_rechecked`, when an item parked on a remembered answer goes back to its phase because its fingerprint changed |
 | `ItemSentBack` | `queue.item_sent_back`, when an item is sent back to an earlier phase, with the phases and the record |
+| `BeingFixedEnded` | `queue.being_fixed_ended`, when a parked item's being-fixed mark runs out: the runner clears it at its first poll at or after the mark's `until`, also while paused, and sends the mark with the park's `reason` and `options`, as `queue.item_parked` has them. A mark renewed meanwhile stays. Not sent when a person clears the mark, or a retry, close or removal ends it |
 | the item's own events | `queue.phase_started`, `queue.item_gated`, `queue.item_parked`, … |
 | `Empty` | `queue.empty`, once each time every item is done or parked |
 

@@ -251,6 +251,7 @@ const VARIANTS: &[&str] = &[
     "QueueEventQueuePhaseRechecked",
     "QueueEventQueueItemGated",
     "QueueEventQueueItemParked",
+    "QueueEventQueueBeingFixedEnded",
     "QueueEventQueueItemSentBack",
     "QueueEventQueueItemRetried",
     "QueueEventQueueItemDone",
@@ -323,6 +324,10 @@ fn every_variant_of_an_enum_with_fields_is_a_named_schema() {
     assert_eq!(
         queue_event["discriminator"]["mapping"]["pool.granted"],
         "#/components/schemas/QueueEventPoolGranted"
+    );
+    assert_eq!(
+        queue_event["discriminator"]["mapping"]["queue.being_fixed_ended"],
+        "#/components/schemas/QueueEventQueueBeingFixedEnded"
     );
 }
 
@@ -1619,6 +1624,53 @@ fn the_json_of_every_queue_event_is_as_before() {
             }),
         ),
         (
+            QueueEvent::BeingFixedEnded {
+                item: id(),
+                mark: BeingFixed {
+                    note: "repairing the flaky test".into(),
+                    by: Some("dana".into()),
+                    since: at(),
+                    until: later(),
+                },
+                reason: ParkReason::Failed {
+                    phase: Some(phase()),
+                    run_id: Some("run-1".into()),
+                    error: "verify failed".into(),
+                },
+                options: vec![
+                    RetryOption::ResumeFrom {
+                        run_id: "run-1".into(),
+                        step: None,
+                    },
+                    RetryOption::RunPhaseAgain,
+                    RetryOption::StartOver,
+                    RetryOption::CloseAsDone,
+                ],
+            },
+            json!({
+                "event": "queue.being_fixed_ended",
+                "item": ID,
+                "mark": {
+                    "note": "repairing the flaky test",
+                    "by": "dana",
+                    "since": AT,
+                    "until": LATER,
+                },
+                "reason": {
+                    "reason": "failed",
+                    "phase": "run",
+                    "run_id": "run-1",
+                    "error": "verify failed",
+                },
+                "options": [
+                    { "option": "resume_from", "run_id": "run-1", "step": null },
+                    { "option": "run_phase_again" },
+                    { "option": "start_over" },
+                    { "option": "close_as_done" },
+                ],
+            }),
+        ),
+        (
             QueueEvent::ItemSentBack {
                 item: id(),
                 from: "finish".into(),
@@ -1818,7 +1870,7 @@ fn the_json_of_every_queue_event_is_as_before() {
         names.insert(value.name());
         assert_wire(&api, "QueueEvent", &value, wire);
     }
-    assert_eq!(names.len(), 24, "every event: {names:?}");
+    assert_eq!(names.len(), 25, "every event: {names:?}");
 }
 
 /// The plain text enums keep their values, and say a client must accept others.
