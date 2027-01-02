@@ -128,6 +128,10 @@ where
         // First, so an item whose input changed lines up in this poll, and no later check
         // sees it parked.
         self.recheck_parked(&mut items, now);
+        // Then end the being-fixed marks that ran out: an item the recheck moved back in its
+        // phase has no park left. Grant runs while paused, so this does too; it starts
+        // nothing.
+        self.end_run_out_marks(&mut items, now);
         let by_id: HashMap<ItemId, &StoredItem> = items.iter().map(|i| (i.id, i)).collect();
 
         // Items that already hold their phase's place (a start interrupted before the run

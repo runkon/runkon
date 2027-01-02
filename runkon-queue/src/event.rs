@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::claim::{Attempt, Claimant};
 use crate::host::ResumeReason;
 use crate::item::ItemId;
-use crate::park::{ParkReason, RetryOption};
+use crate::park::{BeingFixed, ParkReason, RetryOption};
 use crate::phase::PhaseName;
 use crate::remember::RememberedOutcome;
 use crate::runner_store::PauseAllow;
@@ -114,6 +114,22 @@ runkon_pool::__schema_twin! {
             /// Why.
             reason: ParkReason,
             /// What a person may do, the recommended option first.
+            options: Vec<RetryOption>,
+        },
+        /// A being-fixed mark on a parked item ran out, and the [runner](crate::Runner)
+        /// cleared it: the item needs a person again. Sent after the write, at the first poll
+        /// at or after the mark's `until`, also while the queue is paused. Not sent when a
+        /// person clears the mark, or when a retry, a close or a removal ends it.
+        #[serde(rename = "queue.being_fixed_ended")]
+        BeingFixedEnded {
+            /// The item.
+            item: ItemId,
+            /// The mark that ran out.
+            mark: BeingFixed,
+            /// Why the item is parked, as [`ItemParked`](Self::ItemParked) has it.
+            reason: ParkReason,
+            /// What a person may do, the recommended option first, as
+            /// [`ItemParked`](Self::ItemParked) has them.
             options: Vec<RetryOption>,
         },
         /// An item was sent back to an earlier phase, where it waits with no run
@@ -280,6 +296,7 @@ impl QueueEvent {
             Self::PhaseRechecked { .. } => "queue.phase_rechecked",
             Self::ItemGated { .. } => "queue.item_gated",
             Self::ItemParked { .. } => "queue.item_parked",
+            Self::BeingFixedEnded { .. } => "queue.being_fixed_ended",
             Self::ItemSentBack { .. } => "queue.item_sent_back",
             Self::ItemRetried { .. } => "queue.item_retried",
             Self::ItemDone { .. } => "queue.item_done",
@@ -310,6 +327,7 @@ impl QueueEvent {
             | Self::PhaseRechecked { item, .. }
             | Self::ItemGated { item, .. }
             | Self::ItemParked { item, .. }
+            | Self::BeingFixedEnded { item, .. }
             | Self::ItemSentBack { item, .. }
             | Self::ItemRetried { item, .. }
             | Self::ItemDone { item, .. }
@@ -380,6 +398,17 @@ mod tests {
                 item,
                 reason: ParkReason::Held { note: "n".into() },
                 options: vec![RetryOption::RunPhaseAgain],
+            },
+            QueueEvent::BeingFixedEnded {
+                item,
+                mark: BeingFixed {
+                    note: "fixing CI".into(),
+                    by: None,
+                    since: crate::test_util::t0(),
+                    until: crate::test_util::t0() + chrono::Duration::hours(1),
+                },
+                reason: ParkReason::Held { note: "n".into() },
+                options: vec![RetryOption::RunPhaseAgain, RetryOption::CloseAsDone],
             },
             QueueEvent::ItemSentBack {
                 item,
