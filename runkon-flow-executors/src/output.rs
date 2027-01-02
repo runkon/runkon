@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use runkon_flow::constants::metadata_keys;
 use runkon_flow::helpers::{
-    find_block_start, find_flow_output_block, find_flow_output_block_with_line,
-    find_output_block_marker, fix_backslash_escapes, parse_flow_output, strip_trailing_commas,
+    find_flow_output_block, find_flow_output_block_with_line, find_output_block_marker,
+    fix_backslash_escapes, parse_flow_output, strip_trailing_commas,
 };
 use runkon_flow::output_schema::{ArrayItems, FieldDef, FieldType, OutputSchema};
 
@@ -24,16 +24,6 @@ pub struct StructuredOutput {
     pub context: String,
     /// The full JSON as a string for storage.
     pub json_string: String,
-}
-
-/// Find the start position of the real `<<<FLOW_OUTPUT>>>` block: the last
-/// `marker` at the start of a line that is followed by `{`, `[` or a code fence.
-#[deprecated(
-    since = "0.7.1-alpha",
-    note = "use runkon_flow::helpers::find_flow_output_block, which also finds the end marker"
-)]
-pub fn find_flow_output_start(text: &str, marker: &str) -> Option<usize> {
-    find_block_start(text, marker)
 }
 
 /// Extract and clean the raw JSON string from a `<<<FLOW_OUTPUT>>>` block.
@@ -952,45 +942,6 @@ mod tests {
         assert!(structured.is_none());
     }
 
-    // ── find_flow_output_start (deprecated; kept working until removed) ─────
-
-    #[test]
-    #[allow(deprecated)]
-    fn find_flow_output_start_found_at_beginning() {
-        let text = "<<<FLOW_OUTPUT>>>\n{\"ok\": true}\n<<<END_FLOW_OUTPUT>>>";
-        let pos = find_flow_output_start(text, "<<<FLOW_OUTPUT>>>");
-        assert!(pos.is_some());
-        assert_eq!(pos.unwrap(), 0);
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn find_flow_output_start_found_after_preamble() {
-        let text = "some text\n<<<FLOW_OUTPUT>>>\n{\"ok\": true}\n<<<END_FLOW_OUTPUT>>>";
-        let pos = find_flow_output_start(text, "<<<FLOW_OUTPUT>>>");
-        assert!(pos.is_some());
-        assert_eq!(pos.unwrap(), 10);
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn find_flow_output_start_not_found_returns_none() {
-        let text = "no output block here";
-        let pos = find_flow_output_start(text, "<<<FLOW_OUTPUT>>>");
-        assert!(pos.is_none());
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn find_flow_output_start_requires_json_or_backtick_after_marker() {
-        let text = "<<<FLOW_OUTPUT>>>\nnot-json\n<<<END_FLOW_OUTPUT>>>";
-        let pos = find_flow_output_start(text, "<<<FLOW_OUTPUT>>>");
-        assert!(
-            pos.is_none(),
-            "marker without json/backtick follower should not match"
-        );
-    }
-
     // ── extract_output_block ──────────────────────────────────────────────────
 
     #[test]
@@ -1035,13 +986,6 @@ mod tests {
             extract_output_block(quoted_end).unwrap(),
             r#"{"summary": "use <<<END_FLOW_OUTPUT>>> markers"}"#
         );
-    }
-
-    #[test]
-    #[allow(deprecated)]
-    fn find_flow_output_start_skips_mid_line_markers() {
-        let text = "<<<FLOW_OUTPUT>>>\n{\"s\": \"a <<<FLOW_OUTPUT>>> {x}\"}\n<<<END_FLOW_OUTPUT>>>";
-        assert_eq!(find_flow_output_start(text, "<<<FLOW_OUTPUT>>>"), Some(0));
     }
 
     #[test]
