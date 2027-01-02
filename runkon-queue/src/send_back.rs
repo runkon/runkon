@@ -140,7 +140,7 @@ pub struct SendBack {
     pub counted: bool,
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
@@ -592,6 +592,76 @@ mod tests {
             .send_back_ended(&phases, &name("check"), reason(), "r", true, t0())
             .unwrap();
         assert!(matches!(events[..], [QueueEvent::ItemSentBack { .. }]));
+    }
+
+    /// An item with one counted send-back to `check` (limit 1), parked in `finish` and
+    /// retried with `retry`, a person's, or with the host's `retry_automatically`; then the
+    /// retry's events and those of a second send-back to `check`.
+    fn retried_and_sent_back_again(
+        by_person: bool,
+    ) -> (QueueItem<()>, Vec<QueueEvent>, Vec<QueueEvent>) {
+        let phases = phases(1, 3);
+        let mut it = running("finish");
+        it.send_back_ended(&phases, &name("check"), reason(), "r", true, t0())
+            .unwrap();
+        assert_eq!(it.counted_send_backs_to(&name("check")), 1);
+        it.phase = PhaseState::in_phase("finish", PhaseStep::Running);
+        let failed = ParkReason::Failed {
+            phase: Some(name("finish")),
+            run_id: None,
+            error: "the forge is down".into(),
+        };
+        it.park_with_options(failed, vec![RetryOption::RunPhaseAgain], t0())
+            .unwrap();
+        let retried = if by_person {
+            it.retry(RetryOption::RunPhaseAgain, t0())
+        } else {
+            it.retry_automatically(RetryOption::RunPhaseAgain, t0())
+        }
+        .unwrap();
+        it.phase = PhaseState::in_phase("finish", PhaseStep::Running);
+        let sent = it
+            .send_back_ended(&phases, &name("check"), reason(), "r", true, t0())
+            .unwrap();
+        (it, retried, sent)
+    }
+
+    #[test]
+    fn an_automatic_retry_keeps_the_send_backs_counted_so_the_limit_parks() {
+        let (it, retried, sent) = retried_and_sent_back_again(false);
+        assert_eq!(
+            retried,
+            vec![QueueEvent::ItemRetried {
+                item: it.id,
+                option: RetryOption::RunPhaseAgain,
+                by_person: false,
+            }]
+        );
+        assert!(matches!(sent[..], [QueueEvent::ItemParked { .. }]));
+        let park = it.park.as_ref().expect("parked at the limit");
+        assert!(
+            matches!(park.reason, ParkReason::NeedsPerson { .. }),
+            "{:?}",
+            park.reason
+        );
+        assert_eq!(it.counted_send_backs_to(&name("check")), 2);
+    }
+
+    #[test]
+    fn a_persons_retry_uncounts_the_send_backs_so_the_item_is_sent_back() {
+        let (it, retried, sent) = retried_and_sent_back_again(true);
+        assert_eq!(
+            retried,
+            vec![QueueEvent::ItemRetried {
+                item: it.id,
+                option: RetryOption::RunPhaseAgain,
+                by_person: true,
+            }]
+        );
+        assert!(matches!(sent[..], [QueueEvent::ItemSentBack { .. }]));
+        assert!(it.park.is_none());
+        assert_eq!(it.phase, PhaseState::in_phase("check", PhaseStep::Waiting));
+        assert_eq!(it.counted_send_backs_to(&name("check")), 1);
     }
 
     #[test]
