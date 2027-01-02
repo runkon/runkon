@@ -29,6 +29,8 @@ For a change to a crate, the crate's name, a colon, an imperative summary and th
 
 Exception: the fix-verify brief may list check commands from `.conductor/verify.toml`; that agent runs those, as its brief says (pipeline base 0.34.0, devinrosen/conductor-ai#3990).
 
+Exception: the commands of the plan's `measurements` (a time, a size, a benchmark the PR must show); the implement and take-measurements briefs run those, and only those, after the last code change, as their briefs say (pipeline base 0.55.0).
+
 ### Formatting and lint
 
 The lint-fix agent may run:

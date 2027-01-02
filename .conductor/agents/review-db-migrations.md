@@ -25,7 +25,7 @@ Prior step context: {{prior_context}}
 
 ## Focus
 
-The sections below up to *runkon-pool and runkon-queue* are about runkon-flow's schema; idempotence, rebuilds, name clashes and additive-versus-destructive apply to all three crates.
+The sections below up to *runkon-pool and runkon-queue* are about runkon-flow's schema; idempotence, rebuilds, name clashes, additive-versus-destructive and older binaries, locking and undoing apply to all three crates.
 
 ### Idempotence
 - `IF NOT EXISTS` on every CREATE; `INSERT OR IGNORE` for version rows.
@@ -47,6 +47,7 @@ The sections below up to *runkon-pool and runkon-queue* are about runkon-flow's 
 - Does the change alter what a host that mirrors `CANONICAL_SCHEMA_DDL` must have: a new, renamed or dropped column, a changed CHECK, a default, NOT NULL, an index? Does a host need a matching migration?
 - Does new DML (an INSERT naming a column, a SELECT through `RUN_COLUMNS` or `STEP_COLUMNS`) rely on a column or default a host's older table may not have?
 - Tables created outside the const (like `runkon_flow_schema_versions`) never reach mirroring hosts. Is that intended?
+- Does code in the diff, or one hop from it, still read or write a column or table the change drops or renames? Check the shared column lists (`RUN_COLUMNS`, `STEP_COLUMNS`, `PLACE_COLUMNS`, `WAITER_COLUMNS`, `ITEM_COLUMNS`, `RUNNER_COLUMNS`) and literal SQL in all three crates.
 
 ### Changelog for hosts
 - A change hosts must mirror needs a `runkon-flow/changelog.d/<n>.md` entry that says which migration to run (the exact DDL change). A missing or vague note is a `warning`.
@@ -63,6 +64,11 @@ The sections below up to *runkon-pool and runkon-queue* are about runkon-flow's 
 - Flag non-additive changes (drop, rename, narrowed CHECK or type), a new `NOT NULL` column without a `DEFAULT`, data-destructive statements without justification, a new foreign key against existing data, a new WHERE or JOIN column with no index, and `record_version` numbers that are reused, skipped or out of order.
 - A new migration needs a test on a legacy database and on a host-shaped one.
 
+### Older binaries, locking and undoing
+- Breaking older binaries that read the same database: a renamed or dropped column or table, a column whose meaning or type changes, or a new non-null column that an older writer won't fill. A host may run an older runkon build against a database a newer one migrated, or the reverse (`refuse_newer_schema` only guards pool and queue, and only by version).
+- Long rewrites: a table rebuild, or a backfill or data `UPDATE` in the same transaction as the schema change, on a table that can be large (`workflow_run_steps`, `workflow_runs`, `runkon_queue_attempts`, `runkon_queue_results`). SQLite holds its one write lock for the whole transaction, so every other writer waits.
+- Changes that can't be undone: runkon has no down migrations, so a change that can't be reversed without losing data (a dropped column, a narrowed type, a rewrite that discards values) needs a stated reason.
+
 ## Past misses
 
 - **#179 (#169):** the schema version table was first named `runkon_flow_schema_history`. conductor-ai's database already had a table of that name, from earlier refinery migrations, with different columns, so the first `create_canonical_schema` on such a host would have failed. Six reviewers missed it; it was found by hand from conductor's database.
@@ -72,10 +78,10 @@ The sections below up to *runkon-pool and runkon-queue* are about runkon-flow's 
 
 Start from the diff. You may read the whole schema sections of `runkon-flow/src/persistence_sqlite.rs` and `constants.rs`, of `runkon-pool/src/sqlite.rs` and `runkon-queue/src/sqlite.rs` and their `schema.rs`, and `docs/storage/pool-tables.md` and `docs/storage/queue-tables.md`. You may `grep` within `runkon-flow/src`, `runkon-pool/src` and `runkon-queue/src` for a changed table or column name. Do NOT sweep the rest of the codebase.
 
-Do NOT run `cargo build`, `cargo test`, `cargo clippy`, or any other build/test/lint commands — verifying compile/test correctness is CI's job, not a reviewer's.
+Do NOT run `cargo build`, `cargo test`, `cargo clippy`, or any other build/test/lint commands — verifying compile/test correctness is CI's job, not a reviewer's. Besides the reads and `grep` above, the only shell commands needed are `git diff` / `git log`.
 
 ## Findings
 
 - A defect on `+` or `-` lines, or one the diff introduces by interacting with unchanged lines, goes in `findings`.
-- A defect wholly in unchanged code goes in `off_diff_findings`, NOT `findings`. Never flag unchanged code as blocking.
+- A defect wholly in unchanged code goes in `off_diff_findings`, NOT `findings`. Never flag unchanged code as blocking. Your own previous blocking finding is the one exception: rule on it in `previous`, where `open` blocks (see **Previous review round** in the diff scope rules).
 - If the diff contains no schema or SQL changes, report no issues.
