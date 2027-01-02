@@ -329,20 +329,59 @@ impl<P> QueueItem<P> {
     /// The phase the retry lands on runs even when a [remembered](crate::PhaseDef::remembered())
     /// result matches; later phases reuse theirs as usual.
     ///
-    /// Returns [`QueueEvent::ItemRetried`], and [`QueueEvent::ItemDone`] for a close.
+    /// Returns [`QueueEvent::ItemRetried`] (with `by_person: true`), and
+    /// [`QueueEvent::ItemDone`] for a close.
     /// Errors: [`QueueError::InvalidTransition`] when the item isn't parked, the option
     /// isn't offered, or a resume is asked of an item in no phase. Nothing changes on error.
+    ///
+    /// For a retry the host makes by itself, use
+    /// [`retry_automatically`](Self::retry_automatically).
     pub fn retry(
         &mut self,
         option: RetryOption,
         now: DateTime<Utc>,
     ) -> Result<Vec<QueueEvent>, QueueError> {
+        self.retry_by(option, now, true)
+    }
+
+    /// The host retries the parked item with `option` by itself, with nobody asking: for
+    /// example a merge that failed on an outage of the forge.
+    ///
+    /// The checks, errors and effects are [`retry`](Self::retry)'s: the option must be
+    /// offered, the park, the `after` hold and the attempts are cleared, and the phase the
+    /// retry lands on runs whatever result is remembered. The one difference: the item's
+    /// [send-backs](QueueItem::send_backs) keep counting as they did, so
+    /// [`max_send_backs`](crate::PhaseDef::max_send_backs) goes on applying and an item
+    /// can't be sent back without end. A close is still recorded as closed by a person, as
+    /// `retry`'s is.
+    ///
+    /// Returns [`QueueEvent::ItemRetried`] with `by_person: false`, and
+    /// [`QueueEvent::ItemDone`] for a close. Nothing changes on error. `runkon-ops` and
+    /// `runkon-http` offer only a person's retry.
+    pub fn retry_automatically(
+        &mut self,
+        option: RetryOption,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
+        self.retry_by(option, now, false)
+    }
+
+    /// [`retry`](Self::retry) by a person or, with `by_person` false, by the host, which
+    /// leaves the send-backs counted.
+    fn retry_by(
+        &mut self,
+        option: RetryOption,
+        now: DateTime<Utc>,
+        by_person: bool,
+    ) -> Result<Vec<QueueEvent>, QueueError> {
         self.check_retry(&option)?;
         self.park = None;
         self.after = None;
         self.attempts.clear();
-        self.uncount_send_backs();
-        self.apply_retry(option, now)
+        if by_person {
+            self.uncount_send_backs();
+        }
+        self.apply_retry(option, now, by_person)
     }
 
     /// Check that the item is parked and offers `option`.
@@ -365,15 +404,18 @@ impl<P> QueueItem<P> {
         Ok(())
     }
 
-    /// Set the phase for `option`, on an item that is no longer parked.
+    /// Set the phase for `option`, on an item that is no longer parked. `by_person` goes
+    /// into the event.
     pub(crate) fn apply_retry(
         &mut self,
         option: RetryOption,
         now: DateTime<Utc>,
+        by_person: bool,
     ) -> Result<Vec<QueueEvent>, QueueError> {
         let mut events = vec![QueueEvent::ItemRetried {
             item: self.id,
             option: option.clone(),
+            by_person,
         }];
         match option {
             RetryOption::ResumeFrom { run_id, step } => {
@@ -692,7 +734,8 @@ mod tests {
             events,
             vec![QueueEvent::ItemRetried {
                 item: it.id,
-                option: chosen
+                option: chosen,
+                by_person: true,
             }]
         );
         assert!(it.park.is_none() && it.after.is_none() && it.attempts.is_empty());
@@ -781,6 +824,42 @@ mod tests {
             )
             .is_err());
         assert_eq!(it, before);
+    }
+
+    #[test]
+    fn an_automatic_retry_is_refused_as_a_retry_is_and_changes_nothing() {
+        let mut it = running_item();
+        it.send_backs.push(crate::send_back::SendBack::record(
+            "run".into(),
+            "check".into(),
+            Some("run-0".into()),
+            t0(),
+            crate::send_back::SendBackReason::new("base_moved", "the base moved"),
+        ));
+        assert!(it.send_backs[0].counted);
+        let refused = |it: &mut QueueItem<()>, option: RetryOption| {
+            let before = it.clone();
+            let by_person = it.clone().retry(option.clone(), t0()).unwrap_err();
+            let automatic = it.retry_automatically(option, t0()).unwrap_err();
+            assert!(matches!(automatic, QueueError::InvalidTransition { .. }));
+            assert_eq!(format!("{automatic:?}"), format!("{by_person:?}"));
+            assert_eq!(automatic.to_string(), by_person.to_string());
+            assert_eq!(*it, before, "nothing changes");
+        };
+        // Not parked.
+        refused(&mut it, RetryOption::RunPhaseAgain);
+        // Parked without the option.
+        it.park_with_options(failed(None), vec![RetryOption::CloseAsDone], t0())
+            .unwrap();
+        refused(&mut it, RetryOption::StartOver);
+        refused(
+            &mut it,
+            RetryOption::ResumeFrom {
+                run_id: "x".into(),
+                step: None,
+            },
+        );
+        assert!(it.send_backs[0].counted, "the send-back still counts");
     }
 
     #[test]

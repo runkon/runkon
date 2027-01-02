@@ -418,7 +418,16 @@ keeps its run. The record is kept. A limit of 0 parks the item at every send-bac
 phase.
 
 **A person's retry** keeps the records, but no longer counts them (`SendBack::counted`
-becomes false), so the limits start again.
+becomes false), so the limits start again. That holds for `retry`, `retry_after` and
+`retry_after_hold`, with or without a phase; a refused call changes nothing. A retry the host
+makes by itself, with nobody asking (a merge that failed on an outage, say), is
+`QueueItem::retry_automatically(option, now)`: the same checks, errors and effects as
+`retry`, but the records keep counting as they did, so the limits go on and an item can't be
+sent back without end.
+
+**The retry's event.** `QueueEvent::ItemRetried { item, option, by_person }`, named
+`queue.item_retried`, says who retried: `by_person` is `false` for `retry_automatically` and
+`true` otherwise. An event stored without the field reads as `true`.
 
 **The event.** `QueueEvent::ItemSentBack { item, from, to, record }`, named
 `queue.item_sent_back`, reports each send-back, through `QueueHost::notify`. A send-back
@@ -953,7 +962,8 @@ when the other item fails, needs a person or leaves the queue. A hold may not cl
   held phase. A phase the item doesn't have, one it is running or gated in, and one it is past
   are refused with `QueueError::InvalidAfter`; waiting in the phase with no run counts as
   before it. A parked item given a phase is retried now, with the retry's `queue.item_retried`
-  event, and keeps a plain hold on that phase. The cycle check covers holds with a phase too.
+  event (`by_person: true`), and keeps a plain hold on that phase; its send-backs no longer
+  count, as after `retry`. The cycle check covers holds with a phase too.
 - **A target already done.** A done item is refused unless the hold accepts one
   (`AfterHold::accepting_done()`). The hold is then stored, and the runner's next poll
   releases it the usual way, as when the other item finishes after the hold is set: a parked

@@ -148,13 +148,18 @@ runkon_pool::__schema_twin! {
             /// [`send_backs`](crate::QueueItem::send_backs).
             record: SendBack,
         },
-        /// A person retried a parked item.
+        /// A parked item was retried, by a person or by the host.
         #[serde(rename = "queue.item_retried")]
         ItemRetried {
             /// The item.
             item: ItemId,
-            /// The option they chose.
+            /// The option chosen.
             option: RetryOption,
+            /// Whether a person retried it: `false` for a retry the host made by itself
+            /// ([`QueueItem::retry_automatically`](crate::QueueItem::retry_automatically)).
+            /// `true` when absent from JSON.
+            #[serde(default = "crate::send_back::default_true")]
+            by_person: bool,
         },
         /// An item is done: it finished its last phase, or a person closed it.
         #[serde(rename = "queue.item_done")]
@@ -421,6 +426,7 @@ mod tests {
             QueueEvent::ItemRetried {
                 item,
                 option: RetryOption::StartOver,
+                by_person: false,
             },
             QueueEvent::ItemDone {
                 item,
@@ -498,6 +504,25 @@ mod tests {
             let back: QueueEvent = serde_json::from_value(json).unwrap();
             assert_eq!(back, event);
         }
+    }
+
+    #[test]
+    fn an_item_retried_event_without_by_person_reads_as_a_persons_retry() {
+        let item = ItemId::new();
+        let json = serde_json::json!({
+            "event": "queue.item_retried",
+            "item": item,
+            "option": { "option": "run_phase_again" },
+        });
+        let event: QueueEvent = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            event,
+            QueueEvent::ItemRetried {
+                item,
+                option: RetryOption::RunPhaseAgain,
+                by_person: true,
+            }
+        );
     }
 
     #[test]

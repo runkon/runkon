@@ -332,6 +332,18 @@ fn every_variant_of_an_enum_with_fields_is_a_named_schema() {
 }
 
 #[test]
+fn the_item_retried_event_says_whether_a_person_retried() {
+    let api = api();
+    let retried = schema(&api, "QueueEventQueueItemRetried");
+    assert_eq!(retried["properties"]["by_person"]["type"], "boolean");
+    let required = retried["required"].as_array().cloned().unwrap_or_default();
+    assert!(
+        !required.contains(&json!("by_person")),
+        "by_person reads as true when absent: {required:?}"
+    );
+}
+
+#[test]
 fn item_ref_and_placement_name_their_object_variants_and_keep_text_inline() {
     let api = api();
     for (variant, field) in [
@@ -1688,11 +1700,26 @@ fn the_json_of_every_queue_event_is_as_before() {
             QueueEvent::ItemRetried {
                 item: id(),
                 option: RetryOption::RunPhaseAgain,
+                by_person: true,
             },
             json!({
                 "event": "queue.item_retried",
                 "item": ID,
                 "option": { "option": "run_phase_again" },
+                "by_person": true,
+            }),
+        ),
+        (
+            QueueEvent::ItemRetried {
+                item: id(),
+                option: RetryOption::RunPhaseAgain,
+                by_person: false,
+            },
+            json!({
+                "event": "queue.item_retried",
+                "item": ID,
+                "option": { "option": "run_phase_again" },
+                "by_person": false,
             }),
         ),
         (

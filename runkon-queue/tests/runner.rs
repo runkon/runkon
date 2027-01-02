@@ -2180,7 +2180,8 @@ fn a_parked_item_retried_after_a_done_target_is_released_with_the_retry_event() 
         retried,
         vec![QueueEvent::ItemRetried {
             item: held,
-            option: again
+            option: again,
+            by_person: true,
         }],
         "the host sees the retry's event at release"
     );

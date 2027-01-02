@@ -329,8 +329,9 @@ impl<P> QueueItem<P> {
     /// at release.
     ///
     /// With `hold.phase`, the retry is applied now, as [`retry`](Self::retry) does (with
-    /// its events), and the item keeps a plain hold on that phase (`then = None`). The phase
-    /// must be one the item is still before once the retry is applied.
+    /// its events, and the send-backs no longer counted), and the item keeps a plain hold on
+    /// that phase (`then = None`). The phase must be one the item is still before once the
+    /// retry is applied.
     ///
     /// Errors: those of [`retry`](Self::retry) and [`set_after_hold`](Self::set_after_hold),
     /// with a phase hold refused for [`RetryOption::CloseAsDone`]. Nothing changes on error.
@@ -348,7 +349,7 @@ impl<P> QueueItem<P> {
             // and put back what it touched when the check or the retry refuses.
             let saved = (self.park.take(), std::mem::take(&mut self.attempts));
             let saved_phase = self.phase.clone();
-            let applied = self.apply_retry(option, now).and_then(|events| {
+            let applied = self.apply_retry(option, now, true).and_then(|events| {
                 check_after_phase(self.id, &self.phases, &self.phase, &phase)?;
                 Ok(events)
             });
@@ -366,6 +367,8 @@ impl<P> QueueItem<P> {
                 phase: Some(phase),
                 since: now,
             });
+            // Last, once nothing can refuse: a refused call leaves the records counted.
+            self.uncount_send_backs();
             return Ok(events);
         }
         self.park = None;
@@ -428,7 +431,8 @@ impl<P> QueueItem<P> {
             ));
         };
         let events = match after.then {
-            Some(option) => self.apply_retry(option, now)?,
+            // The `then` option was a person's choice (`retry_after`, `retry_after_hold`).
+            Some(option) => self.apply_retry(option, now, true)?,
             None => Vec::new(),
         };
         self.after = None;
@@ -692,7 +696,14 @@ mod tests {
             Some(RetryOption::RunPhaseAgain)
         );
         let events = a.release_after(t0()).unwrap();
-        assert_eq!(events[0].name(), "queue.item_retried");
+        assert_eq!(
+            events,
+            vec![QueueEvent::ItemRetried {
+                item: a.id,
+                option: RetryOption::RunPhaseAgain,
+                by_person: true,
+            }]
+        );
         assert_eq!(a.after, None);
     }
 
@@ -921,6 +932,50 @@ mod tests {
             (b.id, None, Some(PhaseName::new("finish")))
         );
         assert!(!a.after_applies(), "the earlier phase runs");
+    }
+
+    #[test]
+    fn a_phase_hold_retry_uncounts_the_send_backs_unless_refused() {
+        let (mut a, b, items) = two();
+        parked(&mut a);
+        a.send_backs.push(crate::send_back::SendBack::record(
+            PhaseName::new("run"),
+            PhaseName::new("check"),
+            Some("run-0".into()),
+            t0(),
+            crate::send_back::SendBackReason::new("base_moved", "the base moved"),
+        ));
+        assert!(a.send_backs[0].counted);
+
+        let before = a.clone();
+        let refused = a.retry_after_hold(
+            RetryOption::RunPhaseAgain,
+            AfterHold::on(b.id).at_phase("merge"),
+            lookup(&items),
+            t0(),
+        );
+        assert!(refused.is_err());
+        assert!(a.send_backs[0].counted, "a refused call leaves it counted");
+        assert_eq!(a, before);
+
+        let events = a
+            .retry_after_hold(
+                RetryOption::RunPhaseAgain,
+                AfterHold::on(b.id).at_phase("finish"),
+                lookup(&items),
+                t0(),
+            )
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![QueueEvent::ItemRetried {
+                item: a.id,
+                option: RetryOption::RunPhaseAgain,
+                by_person: true,
+            }]
+        );
+        assert_eq!(a.send_backs.len(), 1, "the record stays");
+        assert!(!a.send_backs[0].counted, "the send-back no longer counts");
     }
 
     #[test]
