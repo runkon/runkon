@@ -24,7 +24,7 @@ Each harness maps its own domain events to `Event` before calling `HookRunner::f
 
 ```toml
 [dependencies]
-runkon-notify = "0.30.0-alpha"
+runkon-notify = "0.31.0-alpha"
 ```
 
 Optional features:

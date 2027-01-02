@@ -25,7 +25,7 @@ What it doesn't see: SQL that no test runs, and plans that depend on the data, s
 
 ```toml
 [dev-dependencies]
-runkon-sql-check = "0.30.0-alpha"
+runkon-sql-check = "0.31.0-alpha"
 ```
 
 ## Example
