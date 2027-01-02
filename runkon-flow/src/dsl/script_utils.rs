@@ -672,7 +672,9 @@ mod tests {
             Path::new(".conductor"),
             &ScriptExtensions::default(),
         );
-        let hit = lookup("x.sh").unwrap().expect("the fallback's script is found");
+        let hit = lookup("x.sh")
+            .unwrap()
+            .expect("the fallback's script is found");
         assert!(hit.path.starts_with(base.path().canonicalize().unwrap()));
         assert_eq!(hit.layer, ScriptLayer::Fallback(0));
 
