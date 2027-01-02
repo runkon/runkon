@@ -1,5 +1,18 @@
 # Changelog — runkon-flow
 
+## 0.31.0 — Breaking
+
+- **Changed (breaking):** ten functions deprecated since 0.7.1-alpha to 0.25.0-alpha are removed; a host that still calls one gets a compile error and moves to the replacement. Nothing stored changes, and no workflow file has to change.
+  - `engine::ResumeContext::step_map`: build a context with `ResumeContext::from_steps`; nothing replaces reading the map.
+  - `engine::should_skip`: use `claim_completed_step`.
+  - `engine::restore_step` and `engine::restore_completed_step`: use `claim_completed_step` with `restore_step_row`.
+  - `engine::restore_call_workflow_step`: use `claim_completed_step` with `restore_call_workflow_step_row`.
+  - `dsl::validate_script_steps`, `dsl::make_script_resolver` and `dsl::make_layered_script_resolver`: use `check_script_steps` with `make_layered_script_lookup`, described in `docs/script-steps.md`.
+  - `dsl::default_skills_dir`: no replacement; a run doesn't search a skills dir.
+  - in runkon-flow-executors, `output::find_flow_output_start`: use `runkon_flow::helpers::find_flow_output_block`.
+
+  A host that restores a step itself changes `if should_skip(&state, "build", 0) { restore_step(&mut state, "build", 0); }` to `if let Some(row) = claim_completed_step(&mut state, "build", 0) { restore_step_row(&mut state, &row, "build", 0); }`. Unlike the removed functions, `claim_completed_step` advances the occurrence counter, so a repeated step is restored from its own row.
+
 ## 0.30.0 — Breaking
 
 - **Added:** each attempt of a script step gets a private events file (0600, in a 0700 directory made for the step), named in `RUNKON_EVENTS_FILE` with its format in `RUNKON_EVENTS_FORMAT` (`jsonl-1`, see runkon-events). The engine follows it while the script runs: progress events do what a `<<<PROGRESS>>>` line does (the newest of either wins), and waits become the step's `script_wait`. stdout and stderr stay the log, and `<<<PROGRESS>>>`, `<<<FLOW_OUTPUT>>>` and `FLOW_STOP` work as before. A rejected event never fails the step: the log gets one line that counts them and gives the first reason. The file is rotated at 1 MiB, so a script that writes events without end can't fill the disk, and it is removed when the attempt ends. The two variables are set last, so a step's `env` can't redirect them.
